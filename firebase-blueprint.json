@@ -1,0 +1,128 @@
+{
+  "entities": {
+    "fabrics": {
+      "title": "FabricItem",
+      "description": "Textile fabric and roll inventory records",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique fabric identifier" },
+        "code": { "type": "string", "description": "Fabric SKU code" },
+        "barcode": { "type": "string", "description": "Barcode identifier" },
+        "name": { "type": "string", "description": "Fabric product name" },
+        "category": { "type": "string", "description": "Textile category" },
+        "weave": { "type": "string", "description": "Weave type" },
+        "color": { "type": "string", "description": "Color name" },
+        "colorHex": { "type": "string", "description": "Color hex value" },
+        "widthInches": { "type": "number", "description": "Width in inches" },
+        "gsm": { "type": "number", "description": "Grams per square meter" },
+        "rollId": { "type": "string", "description": "Roll identifier" },
+        "batchNumber": { "type": "string", "description": "Batch / lot number" },
+        "unit": { "type": "string", "description": "Unit of measure" },
+        "costPrice": { "type": "number", "description": "Cost price per unit" },
+        "retailPrice": { "type": "number", "description": "Retail selling price" },
+        "wholesalePrice": { "type": "number", "description": "Wholesale selling price" },
+        "taxRatePercent": { "type": "number", "description": "Tax percentage" }
+      }
+    },
+    "staffUsers": {
+      "title": "StaffUser",
+      "description": "Staff users and terminal operators",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "User identifier" },
+        "username": { "type": "string", "description": "Login username" },
+        "name": { "type": "string", "description": "Full name" },
+        "role": { "type": "string", "description": "Role: super_admin | branch_admin | staff" },
+        "pin": { "type": "string", "description": "Security PIN" },
+        "active": { "type": "boolean", "description": "Account active flag" }
+      }
+    },
+    "sales": {
+      "title": "SaleTransaction",
+      "description": "Sales invoice records",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Sale ID" },
+        "invoiceNumber": { "type": "string", "description": "Invoice number" },
+        "locationId": { "type": "string", "description": "Branch location ID" },
+        "customerName": { "type": "string", "description": "Customer name" },
+        "date": { "type": "string", "description": "Sale timestamp" },
+        "grandTotal": { "type": "number", "description": "Total amount" },
+        "paymentStatus": { "type": "string", "description": "Payment status" }
+      }
+    },
+    "storeSettings": {
+      "title": "StoreSettings",
+      "description": "Global enterprise POS store settings, branding, receipts, catalog masters, and business configurations",
+      "type": "object",
+      "properties": {
+        "businessName": { "type": "string", "description": "Company trade name" },
+        "tagline": { "type": "string", "description": "Business tagline or motto" },
+        "gstinTaxId": { "type": "string", "description": "GSTIN or tax ID" },
+        "currencySymbol": { "type": "string", "description": "Currency symbol" },
+        "currencyCode": { "type": "string", "description": "Currency ISO code" },
+        "invoicePrefix": { "type": "string", "description": "Invoice number prefix" },
+        "receiptPaperSize": { "type": "string", "description": "Selected receipt paper format" },
+        "isTaxEnabled": { "type": "boolean", "description": "Global sales tax calculation enabled" },
+        "lastSavedToDbAt": { "type": "string", "description": "Timestamp of last DB save" }
+      }
+    },
+    "posShifts": {
+      "title": "PosShift",
+      "description": "Point-of-Sale terminal shifts, opening floats, cash drawer balances, and handover audit",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Shift unique ID" },
+        "shiftNumber": { "type": "string", "description": "Sequential shift code" },
+        "operatorId": { "type": "string", "description": "Staff cashier ID" },
+        "operatorName": { "type": "string", "description": "Staff cashier name" },
+        "counterName": { "type": "string", "description": "Billing counter terminal name" },
+        "locationId": { "type": "string", "description": "Branch location ID" },
+        "status": { "type": "string", "description": "Shift status: open | closed" },
+        "openingFloat": { "type": "number", "description": "Opening cash float in drawer" }
+      }
+    },
+    "floatDiscrepancyAlerts": {
+      "title": "FloatDiscrepancyAlert",
+      "description": "Alerts triggered when a cashier starts a shift with a float that differs from previous shift closing cash",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Alert ID" },
+        "shiftId": { "type": "string", "description": "Shift ID" },
+        "counterName": { "type": "string", "description": "Billing terminal" },
+        "locationName": { "type": "string", "description": "Branch location name" },
+        "operatorName": { "type": "string", "description": "Cashier who initiated float" },
+        "previousShiftClosingFloat": { "type": "number", "description": "Leftover float from previous shift" },
+        "enteredOpeningFloat": { "type": "number", "description": "Float entered by cashier" },
+        "discrepancyAmount": { "type": "number", "description": "Variance amount" },
+        "resolved": { "type": "boolean", "description": "Whether manager/admin has resolved the alert" }
+      }
+    }
+  },
+  "firestore": {
+    "/fabrics/{fabricId}": {
+      "schema": "fabrics",
+      "description": "Textile fabric catalog and inventory roll items"
+    },
+    "/staffUsers/{userId}": {
+      "schema": "staffUsers",
+      "description": "Staff and terminal user accounts"
+    },
+    "/sales/{saleId}": {
+      "schema": "sales",
+      "description": "Sales invoice transaction logs"
+    },
+    "/storeSettings/{settingId}": {
+      "schema": "storeSettings",
+      "description": "Global and branch-level store settings, numbering prefixes, receipt formats, and masters"
+    },
+    "/posShifts/{shiftId}": {
+      "schema": "posShifts",
+      "description": "Synchronized multi-device POS terminal shifts and beginning float states"
+    },
+    "/floatDiscrepancyAlerts/{alertId}": {
+      "schema": "floatDiscrepancyAlerts",
+      "description": "Security alerts for manager/superadmin dashboard when float variance occurs"
+    }
+  }
+}

@@ -1,0 +1,2420 @@
+import React, { useState, useMemo } from 'react';
+import { useApp } from '../../context/AppContext';
+import { Supplier, SupplierTransaction, BankAccount, VendorReturn, SupplierPaymentReminder } from '../../types';
+import {
+  Building2,
+  Users,
+  CreditCard,
+  Plus,
+  Search,
+  CheckCircle2,
+  AlertCircle,
+  FileText,
+  DollarSign,
+  TrendingUp,
+  X,
+  Phone,
+  Mail,
+  MapPin,
+  Calendar,
+  Landmark,
+  Wallet,
+  Receipt,
+  ExternalLink,
+  ChevronRight,
+  Filter,
+  RotateCcw,
+  Printer,
+  PackageX,
+  Share2,
+  Bell,
+  Clock,
+  Repeat,
+  Trash2,
+  Edit,
+} from 'lucide-react';
+import { VendorReturnModal } from './VendorReturnModal';
+import { executePrintDebitNote } from '../../utils/printReceipt';
+import { getCurrencySymbol } from '../../utils/currencyUtils';
+
+export const VendorManager: React.FC = () => {
+  const {
+    storeSettings,
+    suppliers,
+    addSupplier,
+    updateSupplier,
+    supplierTransactions,
+    recordSupplierPayment,
+    bankAccounts,
+    addBankAccount,
+    updateBankAccountBalance,
+    vendorReturns,
+    updateVendorReturnStatus,
+    currentLocation,
+    sendWhatsAppNotification,
+    supplierPaymentReminders = [],
+    addSupplierPaymentReminder,
+    updateSupplierPaymentReminder,
+    deleteSupplierPaymentReminder,
+    navigationTarget,
+    clearNavigationTarget,
+  } = useApp();
+
+  const currency = getCurrencySymbol(storeSettings);
+
+  const [activeTab, setActiveTab] = useState<'suppliers' | 'ledger' | 'reminders' | 'returns' | 'banks'>('suppliers');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('All');
+
+  // Handle incoming deep link navigation target
+  React.useEffect(() => {
+    if (navigationTarget?.tab === 'vendors') {
+      if (navigationTarget.subTab === 'returns') {
+        setActiveTab('returns');
+        if (navigationTarget.billNumber || navigationTarget.filter) {
+          setSearchQuery(navigationTarget.billNumber || navigationTarget.filter || '');
+        }
+      } else if (navigationTarget.subTab === 'ledger') {
+        setActiveTab('ledger');
+      } else {
+        setActiveTab('suppliers');
+        if (navigationTarget.filter) {
+          setSearchQuery(navigationTarget.filter);
+        }
+      }
+      clearNavigationTarget();
+    }
+  }, [navigationTarget, clearNavigationTarget]);
+
+  // Supplier Payment Reminders Filtering & Modal
+  const [reminderFilterStatus, setReminderFilterStatus] = useState<'all' | 'active' | 'completed'>('active');
+  const [reminderFilterType, setReminderFilterType] = useState<'all' | 'specific_date' | 'recurrent'>('all');
+  const [showAddReminderModal, setShowAddReminderModal] = useState(false);
+  const [newReminderData, setNewReminderData] = useState<{
+    supplierId: string;
+    amount: number;
+    reminderType: 'specific_date' | 'recurrent';
+    specificDate: string;
+    recurringFrequency: 'weekly' | 'biweekly' | 'monthly' | 'quarterly';
+    nextDueDate: string;
+    notes: string;
+  }>({
+    supplierId: '',
+    amount: 500,
+    reminderType: 'specific_date',
+    specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+    recurringFrequency: 'monthly',
+    nextDueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+    notes: '',
+  });
+
+  const today = new Date().toISOString().slice(0, 10);
+  const dueOrOverdueReminders = useMemo(() => {
+    return supplierPaymentReminders.filter((r) => r.status === 'active' && r.nextDueDate <= today);
+  }, [supplierPaymentReminders, today]);
+
+  // Vendor Returns & Debit Notes Filtering
+  const [rtvSearchQuery, setRtvSearchQuery] = useState('');
+  const [rtvStatusFilter, setRtvStatusFilter] = useState<string>('All');
+  const [showReturnModal, setShowReturnModal] = useState(false);
+  const [selectedRtvForView, setSelectedRtvForView] = useState<VendorReturn | null>(null);
+
+  // Modals
+  const [showAddSupplierModal, setShowAddSupplierModal] = useState(false);
+  const [showPaymentModal, setShowPaymentModal] = useState(false);
+  const [showLedgerModal, setShowLedgerModal] = useState(false);
+  const [showAddBankModal, setShowAddBankModal] = useState(false);
+
+  // Selected for modals
+  const [selectedSupplier, setSelectedSupplier] = useState<Supplier | null>(null);
+
+  // Payment Form State
+  const [payAmount, setPayAmount] = useState<number>(0);
+  const [payMethod, setPayMethod] = useState<'cash' | 'bank_transfer' | 'cheque'>('bank_transfer');
+  const [selectedBankId, setSelectedBankId] = useState<string>(bankAccounts[0]?.id || '');
+  const [payRefNumber, setPayRefNumber] = useState<string>('');
+  const [payNotes, setPayNotes] = useState<string>('');
+
+  // New Supplier Form State
+  const [newSupplier, setNewSupplier] = useState<{
+    name: string;
+    companyName: string;
+    category: Supplier['category'];
+    contactPerson: string;
+    phone: string;
+    email: string;
+    city: string;
+    address: string;
+    taxNumber: string;
+    bankName: string;
+    accountNumber: string;
+    accountHolder: string;
+    ifscOrBranch: string;
+    paymentTermsDays: number;
+    notes: string;
+  }>({
+    name: '',
+    companyName: '',
+    category: 'Weaving Mill',
+    contactPerson: '',
+    phone: '',
+    email: '',
+    city: '',
+    address: '',
+    taxNumber: '',
+    bankName: '',
+    accountNumber: '',
+    accountHolder: '',
+    ifscOrBranch: '',
+    paymentTermsDays: 30,
+    notes: '',
+  });
+
+  // New Bank Form State
+  const [newBank, setNewBank] = useState<{
+    bankName: string;
+    accountNumber: string;
+    accountType: BankAccount['accountType'];
+    branch: string;
+    currentBalance: number;
+  }>({
+    bankName: '',
+    accountNumber: '',
+    accountType: 'Current Account',
+    branch: '',
+    currentBalance: 10000,
+  });
+
+  // Calculate high-level KPIs
+  const totalPayable = useMemo(() => {
+    return suppliers.reduce((sum, s) => sum + s.outstandingPayable, 0);
+  }, [suppliers]);
+
+  const totalPurchases = useMemo(() => {
+    return suppliers.reduce((sum, s) => sum + s.totalPurchases, 0);
+  }, [suppliers]);
+
+  const totalPaid = useMemo(() => {
+    return suppliers.reduce((sum, s) => sum + s.paidAmount, 0);
+  }, [suppliers]);
+
+  const totalBankLiquidity = useMemo(() => {
+    return bankAccounts.reduce((sum, b) => sum + b.currentBalance, 0);
+  }, [bankAccounts]);
+
+  // Filtered suppliers
+  const filteredSuppliers = useMemo(() => {
+    return suppliers.filter((s) => {
+      const matchCat = categoryFilter === 'All' || s.category === categoryFilter;
+      const q = searchQuery.toLowerCase();
+      const matchSearch =
+        (s.name && s.name.toLowerCase().includes(q)) ||
+        (s.companyName && s.companyName.toLowerCase().includes(q)) ||
+        (s.contactPerson && s.contactPerson.toLowerCase().includes(q)) ||
+        (s.city && s.city.toLowerCase().includes(q)) ||
+        (s.phone && s.phone.includes(q));
+      return matchCat && matchSearch;
+    });
+  }, [suppliers, categoryFilter, searchQuery]);
+
+  // Handle opening payment modal for a supplier
+  const handleOpenPaymentModal = (supplier: Supplier) => {
+    setSelectedSupplier(supplier);
+    setPayAmount(supplier.outstandingPayable > 0 ? supplier.outstandingPayable : 500);
+    setPayMethod('bank_transfer');
+    setPayRefNumber(`TXN-BNK-${Math.floor(100000 + Math.random() * 900000)}`);
+    setPayNotes(`Disbursement for supplier bill clearance`);
+    setShowPaymentModal(true);
+  };
+
+  // Handle opening ledger modal
+  const handleOpenLedgerModal = (supplier: Supplier) => {
+    setSelectedSupplier(supplier);
+    setShowLedgerModal(true);
+  };
+
+  // Submit payment
+  const handleExecutePayment = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSupplier) return;
+    if (payAmount <= 0) {
+      alert('Please enter a valid payment amount (> 0)');
+      return;
+    }
+
+    recordSupplierPayment(
+      selectedSupplier.id,
+      payAmount,
+      payMethod,
+      payRefNumber,
+      payNotes,
+      selectedBankId
+    );
+
+    setShowPaymentModal(false);
+  };
+
+  // Submit new supplier
+  const handleCreateSupplier = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSupplier.name.trim()) {
+      alert('Please enter a supplier name');
+      return;
+    }
+
+    addSupplier({
+      name: newSupplier.name.trim(),
+      companyName: newSupplier.companyName.trim() || newSupplier.name.trim(),
+      category: newSupplier.category,
+      contactPerson: newSupplier.contactPerson.trim(),
+      phone: newSupplier.phone.trim(),
+      email: newSupplier.email.trim(),
+      city: newSupplier.city.trim(),
+      address: newSupplier.address.trim(),
+      taxNumber: newSupplier.taxNumber.trim(),
+      bankDetails: newSupplier.bankName.trim()
+        ? {
+            bankName: newSupplier.bankName.trim(),
+            accountNumber: newSupplier.accountNumber.trim(),
+            accountHolder: newSupplier.accountHolder.trim() || newSupplier.name.trim(),
+            ifscOrBranch: newSupplier.ifscOrBranch.trim(),
+          }
+        : undefined,
+      paymentTermsDays: newSupplier.paymentTermsDays,
+      notes: newSupplier.notes.trim(),
+    });
+
+    setShowAddSupplierModal(false);
+    setNewSupplier({
+      name: '',
+      companyName: '',
+      category: 'Weaving Mill',
+      contactPerson: '',
+      phone: '',
+      email: '',
+      city: '',
+      address: '',
+      taxNumber: '',
+      bankName: '',
+      accountNumber: '',
+      accountHolder: '',
+      ifscOrBranch: '',
+      paymentTermsDays: 30,
+      notes: '',
+    });
+  };
+
+  // Submit new bank account
+  const handleCreateBank = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newBank.bankName.trim() || !newBank.accountNumber.trim()) {
+      alert('Please enter bank name and account number');
+      return;
+    }
+
+    addBankAccount({
+      bankName: newBank.bankName.trim(),
+      accountNumber: newBank.accountNumber.trim(),
+      accountType: newBank.accountType,
+      branch: newBank.branch.trim(),
+      currentBalance: Number(newBank.currentBalance) || 0,
+      currency: 'USD',
+    });
+
+    setShowAddBankModal(false);
+  };
+
+  // Transactions for selected supplier
+  const supplierTransactionsList = useMemo(() => {
+    if (!selectedSupplier) return [];
+    return supplierTransactions.filter((tx) => tx.supplierId === selectedSupplier.id);
+  }, [supplierTransactions, selectedSupplier]);
+
+  const categories = useMemo(() => {
+    const list = storeSettings?.vendorCategories || [
+      'Weaving Mill',
+      'Yarn Supplier',
+      'Dyeing & Printing',
+      'Handloom Cluster',
+      'Imported Fabrics',
+      'Wholesaler',
+      'Accessories',
+      'Customer',
+    ];
+    return ['All', ...list];
+  }, [storeSettings?.vendorCategories]);
+
+  return (
+    <div className="w-full bg-[#f8fafc] min-h-screen text-slate-800 p-3 sm:p-5 font-sans space-y-4">
+      {/* Top Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3 sm:p-4 rounded-xl border border-slate-200 shadow-xs">
+        <div>
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold shadow-xs">
+              <Building2 className="w-4 h-4" />
+            </div>
+            <div>
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 leading-tight">
+                VENDOR & SUPPLIER MANAGEMENT
+              </h1>
+              <p className="text-xs text-slate-500">
+                Textile mills, weavers, accounts payable, bank liquidity, and supplier purchase ledgers
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            id="btn-return-goods-rtv"
+            onClick={() => {
+              setSelectedSupplier(null);
+              setShowReturnModal(true);
+            }}
+            className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Return Goods to Vendor (RTV)</span>
+          </button>
+          <button
+            id="btn-register-vendor"
+            onClick={() => setShowAddSupplierModal(true)}
+            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Register New Vendor</span>
+          </button>
+          <button
+            id="btn-add-bank-acc"
+            onClick={() => setShowAddBankModal(true)}
+            className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-xs flex items-center gap-1.5 border border-slate-200 transition-colors"
+          >
+            <Landmark className="w-3.5 h-3.5 text-indigo-600" />
+            <span>Add Bank Account</span>
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Cards Row */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+        <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between text-slate-500 text-[11px] font-semibold mb-1">
+            <span>OUTSTANDING PAYABLES</span>
+            <AlertCircle className={`w-3.5 h-3.5 ${totalPayable > 0 ? 'text-amber-500' : 'text-slate-400'}`} />
+          </div>
+          <div className="text-lg sm:text-xl font-black font-mono text-rose-700">
+            {currency} {totalPayable.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+          </div>
+          <div className="text-[10px] text-slate-400 mt-0.5">Owed to textile suppliers & mills</div>
+        </div>
+
+        <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between text-slate-500 text-[11px] font-semibold mb-1">
+            <span>REGISTERED VENDORS</span>
+            <Users className="w-3.5 h-3.5 text-indigo-500" />
+          </div>
+          <div className="text-lg sm:text-xl font-black font-mono text-slate-900">
+            {suppliers.length} Active Mills
+          </div>
+          <div className="text-[10px] text-slate-400 mt-0.5">
+            {suppliers.filter((s) => s.outstandingPayable > 0).length} with active credit balance
+          </div>
+        </div>
+
+        <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between text-slate-500 text-[11px] font-semibold mb-1">
+            <span>TOTAL PURCHASES YTD</span>
+            <TrendingUp className="w-3.5 h-3.5 text-emerald-500" />
+          </div>
+          <div className="text-lg sm:text-xl font-black font-mono text-slate-900">
+            {currency} {totalPurchases.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+          </div>
+          <div className="text-[10px] text-slate-400 mt-0.5">
+            Paid: {currency} {totalPaid.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+          </div>
+        </div>
+
+        <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between text-slate-500 text-[11px] font-semibold mb-1">
+            <span>BANK LIQUIDITY</span>
+            <Landmark className="w-3.5 h-3.5 text-blue-500" />
+          </div>
+          <div className="text-lg sm:text-xl font-black font-mono text-blue-700">
+            {currency} {totalBankLiquidity.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+          </div>
+          <div className="text-[10px] text-slate-400 mt-0.5">Across {bankAccounts.length} operational accounts</div>
+        </div>
+      </div>
+
+      {/* Reminders Alert Banner */}
+      {dueOrOverdueReminders.length > 0 && (
+        <div className="bg-amber-50 border-l-4 border-amber-500 p-3 rounded-lg flex items-center justify-between shadow-xs">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-amber-600 shrink-0" />
+            <span className="text-xs text-amber-900 font-bold">
+              {dueOrOverdueReminders.length} supplier payment reminder(s) due or scheduled for payment!
+            </span>
+          </div>
+          <button
+            onClick={() => setActiveTab('reminders')}
+            className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded font-bold text-xs shadow-xs"
+          >
+            Review Reminders
+          </button>
+        </div>
+      )}
+
+      {/* Tabs Navigation */}
+      <div className="flex items-center justify-between border-b border-slate-200 bg-white px-3 pt-2 rounded-t-xl">
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => setActiveTab('suppliers')}
+            className={`px-3 py-2 text-xs font-bold border-b-2 flex items-center gap-1.5 transition-colors ${
+              activeTab === 'suppliers'
+                ? 'border-indigo-600 text-indigo-700 bg-indigo-50/50 rounded-t'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Building2 className="w-3.5 h-3.5" />
+            <span>Suppliers & Accounts ({suppliers.length})</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('ledger')}
+            className={`px-3 py-2 text-xs font-bold border-b-2 flex items-center gap-1.5 transition-colors ${
+              activeTab === 'ledger'
+                ? 'border-indigo-600 text-indigo-700 bg-indigo-50/50 rounded-t'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Receipt className="w-3.5 h-3.5" />
+            <span>Purchase & Payment Ledger ({supplierTransactions.length})</span>
+          </button>
+          <button
+            id="tab-supplier-reminders"
+            onClick={() => setActiveTab('reminders')}
+            className={`px-3 py-2 text-xs font-bold border-b-2 flex items-center gap-1.5 transition-colors ${
+              activeTab === 'reminders'
+                ? 'border-amber-600 text-amber-700 bg-amber-50/50 rounded-t'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>Payment Reminders ({supplierPaymentReminders.filter((r) => r.status === 'active').length})</span>
+            {dueOrOverdueReminders.length > 0 && (
+              <span className="w-2 h-2 rounded-full bg-amber-500 inline-block animate-pulse"></span>
+            )}
+          </button>
+          <button
+            id="tab-vendor-returns"
+            onClick={() => setActiveTab('returns')}
+            className={`px-3 py-2 text-xs font-bold border-b-2 flex items-center gap-1.5 transition-colors ${
+              activeTab === 'returns'
+                ? 'border-rose-600 text-rose-700 bg-rose-50/50 rounded-t'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Vendor Returns & Debit Notes ({vendorReturns?.length || 0})</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('banks')}
+            className={`px-3 py-2 text-xs font-bold border-b-2 flex items-center gap-1.5 transition-colors ${
+              activeTab === 'banks'
+                ? 'border-indigo-600 text-indigo-700 bg-indigo-50/50 rounded-t'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Landmark className="w-3.5 h-3.5" />
+            <span>Bank Accounts & Liquidity ({bankAccounts.length})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* TAB 1: SUPPLIERS DIRECTORY & ACCOUNTS */}
+      {activeTab === 'suppliers' && (
+        <div className="space-y-3 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
+          {/* Filter / Search Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="relative flex-1 max-w-sm">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Search by vendor name, contact person, city, or phone..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:bg-white text-slate-900"
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+              <Filter className="w-3 h-3 text-slate-400 shrink-0" />
+              {categories.map((cat) => (
+                <button
+                  key={cat}
+                  onClick={() => setCategoryFilter(cat)}
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                    categoryFilter === cat
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Suppliers Table */}
+          <div className="overflow-x-auto rounded-lg border border-slate-200">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
+                <tr>
+                  <th className="py-2.5 px-3">Supplier / Mill</th>
+                  <th className="py-2.5 px-3">Category</th>
+                  <th className="py-2.5 px-3">Contact & Location</th>
+                  <th className="py-2.5 px-3">Bank Details</th>
+                  <th className="py-2.5 px-3 text-right">Purchases</th>
+                  <th className="py-2.5 px-3 text-right">Balance Payable</th>
+                  <th className="py-2.5 px-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {filteredSuppliers.map((supplier) => {
+                  const hasPayable = supplier.outstandingPayable > 0;
+                  return (
+                    <tr key={supplier.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-2.5 px-3">
+                        <div className="font-bold text-slate-900 text-xs">{supplier.name}</div>
+                        {supplier.taxNumber && (
+                          <span className="text-[10px] font-mono text-slate-400 block">
+                            GST: {supplier.taxNumber}
+                          </span>
+                        )}
+                        {supplier.paymentTermsDays && (
+                          <span className="text-[10px] text-slate-500">
+                            Terms: {supplier.paymentTermsDays} Days Credit
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-3">
+                        <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          {supplier.category}
+                        </span>
+                      </td>
+
+                      <td className="py-2.5 px-3">
+                        <div className="text-slate-800 font-medium">{supplier.contactPerson || 'Direct'}</div>
+                        <div className="text-[10px] text-slate-500 flex items-center gap-2 mt-0.5">
+                          <span className="flex items-center gap-0.5 font-mono">
+                            <Phone className="w-2.5 h-2.5 text-slate-400" />
+                            {supplier.phone}
+                          </span>
+                          <span className="flex items-center gap-0.5">
+                            <MapPin className="w-2.5 h-2.5 text-slate-400" />
+                            {supplier.city}
+                          </span>
+                        </div>
+                      </td>
+
+                      <td className="py-2.5 px-3">
+                        {supplier.bankDetails ? (
+                          <div className="text-[11px]">
+                            <span className="font-semibold text-slate-800 block">{supplier.bankDetails.bankName}</span>
+                            <span className="font-mono text-[10px] text-slate-500 block">
+                              A/C: {supplier.bankDetails.accountNumber}
+                            </span>
+                            <span className="text-[9px] text-slate-400 font-mono">
+                              {supplier.bankDetails.ifscOrBranch}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-[10px] text-slate-400 italic">No bank recorded</span>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-3 text-right font-mono">
+                        <div className="font-bold text-slate-900">{currency} {supplier.totalPurchases.toFixed(2)}</div>
+                        <div className="text-[10px] text-emerald-600">Paid: {currency} {supplier.paidAmount.toFixed(2)}</div>
+                      </td>
+
+                      <td className="py-2.5 px-3 text-right font-mono">
+                        <div
+                          className={`font-black text-xs ${
+                            hasPayable ? 'text-rose-600' : 'text-slate-500'
+                          }`}
+                        >
+                          {currency} {supplier.outstandingPayable.toFixed(2)}
+                        </div>
+                        {hasPayable ? (
+                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200 mt-0.5">
+                            Due
+                          </span>
+                        ) : (
+                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-emerald-50 text-emerald-700 border border-emerald-200 mt-0.5">
+                            Settled
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-3 text-right">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            id={`btn-rtv-${supplier.id}`}
+                            onClick={() => {
+                              setSelectedSupplier(supplier);
+                              setShowReturnModal(true);
+                            }}
+                            className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                            title="Return Goods & Issue Debit Note"
+                          >
+                            <RotateCcw className="w-3 h-3 text-rose-600" />
+                            <span>Return (RTV)</span>
+                          </button>
+                          <button
+                            id={`btn-ledger-${supplier.id}`}
+                            onClick={() => handleOpenLedgerModal(supplier)}
+                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors"
+                            title="View Statement & History"
+                          >
+                            <FileText className="w-3 h-3 text-slate-500" />
+                            <span>Ledger</span>
+                          </button>
+                          <button
+                            id={`btn-remind-${supplier.id}`}
+                            onClick={() => {
+                              setNewReminderData({
+                                supplierId: supplier.id,
+                                amount: supplier.outstandingPayable > 0 ? supplier.outstandingPayable : 500,
+                                reminderType: 'specific_date',
+                                specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                                recurringFrequency: 'monthly',
+                                nextDueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                                notes: `Payment for ${supplier.name}`,
+                              });
+                              setShowAddReminderModal(true);
+                            }}
+                            className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                            title="Set Payment Reminder"
+                          >
+                            <Bell className="w-3 h-3 text-amber-600" />
+                            <span>Remind</span>
+                          </button>
+                          <button
+                            id={`btn-pay-${supplier.id}`}
+                            onClick={() => handleOpenPaymentModal(supplier)}
+                            className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors"
+                            title="Disburse Payment"
+                          >
+                            <DollarSign className="w-3 h-3" />
+                            <span>Disburse Pay</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: VENDOR PURCHASE & PAYMENT LEDGER */}
+      {activeTab === 'ledger' && (
+        <div className="space-y-3 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Consolidated Supplier Accounts Ledger
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                All purchase bills, payment vouchers, bank disbursements, and credit entries
+              </p>
+            </div>
+            <span className="text-xs font-mono font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
+              {supplierTransactions.length} Total Records
+            </span>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-slate-200">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
+                <tr>
+                  <th className="py-2.5 px-3">Date</th>
+                  <th className="py-2.5 px-3">Voucher / Bill #</th>
+                  <th className="py-2.5 px-3">Supplier Name</th>
+                  <th className="py-2.5 px-3">Type</th>
+                  <th className="py-2.5 px-3">Payment Method</th>
+                  <th className="py-2.5 px-3">Particulars / Items</th>
+                  <th className="py-2.5 px-3 text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 font-mono">
+                {supplierTransactions.map((tx) => {
+                  const isBill = tx.type === 'purchase_bill';
+                  return (
+                    <tr key={tx.id} className="hover:bg-slate-50/70 transition-colors font-sans">
+                      <td className="py-2 px-3 text-slate-600 font-mono text-[11px]">{tx.date}</td>
+                      <td className="py-2 px-3 font-mono font-bold text-slate-900">{tx.referenceNumber || tx.id}</td>
+                      <td className="py-2 px-3 font-semibold text-slate-800">{tx.supplierName}</td>
+                      <td className="py-2 px-3">
+                        {isBill ? (
+                          <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                            Purchase Bill
+                          </span>
+                        ) : (
+                          <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                            Payment Settled
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 uppercase text-[10px] font-bold text-slate-600">
+                        {tx.paymentMethod || 'Credit'}
+                      </td>
+                      <td className="py-2 px-3 text-[11px] text-slate-600 max-w-xs truncate">
+                        {tx.itemsSummary || tx.notes}
+                      </td>
+                      <td
+                        className={`py-2 px-3 text-right font-mono font-bold text-xs ${
+                          isBill ? 'text-slate-900' : 'text-emerald-600'
+                        }`}
+                      >
+                        {isBill ? `+ ${currency} ${tx.amount.toFixed(2)}` : `- ${currency} ${tx.amount.toFixed(2)}`}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: SUPPLIER PAYMENT REMINDERS (SPECIFIC DATE OR RECURRENT) */}
+      {activeTab === 'reminders' && (
+        <div className="space-y-4 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
+          {/* Header */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+                <Bell className="w-3.5 h-3.5 text-amber-600" />
+                Supplier Payment Reminders & Due Schedules
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Track single-date payment reminders or recurrent payment schedules (weekly, bi-weekly, monthly, quarterly) for textile mills & suppliers
+              </p>
+            </div>
+            <button
+              onClick={() => {
+                setNewReminderData({
+                  supplierId: suppliers[0]?.id || '',
+                  amount: 500,
+                  reminderType: 'specific_date',
+                  specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                  recurringFrequency: 'monthly',
+                  nextDueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                  notes: '',
+                });
+                setShowAddReminderModal(true);
+              }}
+              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Schedule Payment Reminder</span>
+            </button>
+          </div>
+
+          {/* KPI Stat Cards */}
+          {(() => {
+            const allReminders = supplierPaymentReminders || [];
+            const activeReminders = allReminders.filter((r) => r.status === 'active');
+            const totalScheduledAmount = activeReminders.reduce((sum, r) => sum + r.amount, 0);
+            const dueCount = activeReminders.filter((r) => r.nextDueDate <= today).length;
+            const recurrentCount = activeReminders.filter((r) => r.reminderType === 'recurrent').length;
+
+            return (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  <div className="text-[10px] font-bold text-slate-500 uppercase">Active Reminders</div>
+                  <div className="text-xl font-black font-mono text-slate-900 mt-0.5">{activeReminders.length}</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">{allReminders.length} total created</div>
+                </div>
+
+                <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-xl">
+                  <div className="text-[10px] font-bold text-indigo-700 uppercase">Scheduled Due Amount</div>
+                  <div className="text-xl font-black font-mono text-indigo-900 mt-0.5">{currency} {totalScheduledAmount.toFixed(2)}</div>
+                  <div className="text-[10px] text-indigo-500 mt-0.5">Committed supplier payables</div>
+                </div>
+
+                <div className={`p-3 rounded-xl border ${dueCount > 0 ? 'bg-amber-50/80 border-amber-300' : 'bg-slate-50 border-slate-200'}`}>
+                  <div className={`text-[10px] font-bold uppercase ${dueCount > 0 ? 'text-amber-800' : 'text-slate-500'}`}>
+                    Due Today / Overdue
+                  </div>
+                  <div className={`text-xl font-black font-mono mt-0.5 ${dueCount > 0 ? 'text-amber-700' : 'text-slate-900'}`}>
+                    {dueCount}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">Require settlement</div>
+                </div>
+
+                <div className="p-3 bg-purple-50/60 border border-purple-200 rounded-xl">
+                  <div className="text-[10px] font-bold text-purple-700 uppercase">Recurrent Schedules</div>
+                  <div className="text-xl font-black font-mono text-purple-900 mt-0.5">{recurrentCount}</div>
+                  <div className="text-[10px] text-purple-500 mt-0.5">Weekly / monthly recurring</div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Filters */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-y border-slate-200 py-2.5">
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="text-[11px] font-bold text-slate-600">Status:</span>
+              <button
+                onClick={() => setReminderFilterStatus('active')}
+                className={`px-2.5 py-1 rounded text-xs font-semibold ${
+                  reminderFilterStatus === 'active' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                Active
+              </button>
+              <button
+                onClick={() => setReminderFilterStatus('completed')}
+                className={`px-2.5 py-1 rounded text-xs font-semibold ${
+                  reminderFilterStatus === 'completed' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                Completed
+              </button>
+              <button
+                onClick={() => setReminderFilterStatus('all')}
+                className={`px-2.5 py-1 rounded text-xs font-semibold ${
+                  reminderFilterStatus === 'all' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                All
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="text-[11px] font-bold text-slate-600">Type:</span>
+              <select
+                value={reminderFilterType}
+                onChange={(e) => setReminderFilterType(e.target.value as any)}
+                className="px-2 py-1 text-xs border border-slate-300 rounded bg-white font-medium"
+              >
+                <option value="all">All Types</option>
+                <option value="specific_date">Specific Date</option>
+                <option value="recurrent">Recurrent</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Reminders Table / List */}
+          {(() => {
+            const filtered = (supplierPaymentReminders || []).filter((r) => {
+              if (reminderFilterStatus !== 'all' && r.status !== reminderFilterStatus) return false;
+              if (reminderFilterType !== 'all' && r.reminderType !== reminderFilterType) return false;
+              return true;
+            });
+
+            if (filtered.length === 0) {
+              return (
+                <div className="py-12 text-center text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-300">
+                  <Bell className="w-8 h-8 text-slate-400 mx-auto mb-2 opacity-50" />
+                  <p className="text-xs font-medium">No supplier payment reminders found for selected filters.</p>
+                  <button
+                    onClick={() => {
+                      setNewReminderData({
+                        supplierId: suppliers[0]?.id || '',
+                        amount: 500,
+                        reminderType: 'specific_date',
+                        specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                        recurringFrequency: 'monthly',
+                        nextDueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                        notes: '',
+                      });
+                      setShowAddReminderModal(true);
+                    }}
+                    className="mt-3 px-3 py-1.5 bg-amber-600 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1 shadow-xs hover:bg-amber-700 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Create New Reminder</span>
+                  </button>
+                </div>
+              );
+            }
+
+            return (
+              <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase text-[10px]">
+                    <tr>
+                      <th className="py-2.5 px-3">Supplier / Mill</th>
+                      <th className="py-2.5 px-3">Reminder Type</th>
+                      <th className="py-2.5 px-3">Next Due Date</th>
+                      <th className="py-2.5 px-3 text-right">Amount</th>
+                      <th className="py-2.5 px-3">Notes</th>
+                      <th className="py-2.5 px-3 text-center">Status</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {filtered.map((r) => {
+                      const sup = suppliers.find((s) => s.id === r.supplierId);
+                      const isOverdue = r.status === 'active' && r.nextDueDate < today;
+                      const isToday = r.status === 'active' && r.nextDueDate === today;
+
+                      return (
+                        <tr key={r.id} className="hover:bg-slate-50/80 transition-colors">
+                          <td className="py-2.5 px-3">
+                            <div className="font-bold text-slate-900 text-xs">{r.supplierName || sup?.name || 'Supplier'}</div>
+                            {sup && (
+                              <div className="text-[10px] text-slate-500 flex items-center gap-1">
+                                <span>{sup.category}</span>
+                                {sup.outstandingPayable > 0 && (
+                                  <span className="text-rose-600 font-mono">
+                                    • Bal: {currency} {sup.outstandingPayable.toFixed(2)}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {r.reminderType === 'recurrent' ? (
+                              <span className="px-2 py-0.5 rounded-full text-purple-800 bg-purple-100 font-bold text-[10px] flex items-center gap-1 w-fit">
+                                <Repeat className="w-3 h-3" />
+                                <span className="capitalize">Recurrent ({r.recurringFrequency || 'monthly'})</span>
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full text-blue-800 bg-blue-100 font-bold text-[10px] flex items-center gap-1 w-fit">
+                                <Calendar className="w-3 h-3" />
+                                <span>Specific Date</span>
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono">
+                            <div className="font-semibold text-slate-800">{r.nextDueDate}</div>
+                            {isOverdue && (
+                              <span className="text-[10px] text-rose-600 font-bold block">Overdue!</span>
+                            )}
+                            {isToday && (
+                              <span className="text-[10px] text-amber-600 font-bold block">Due Today!</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
+                            {currency} {r.amount.toFixed(2)}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 text-[11px] max-w-[200px] truncate">
+                            {r.notes || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-center">
+                            {r.status === 'active' ? (
+                              <span className="px-2 py-0.5 rounded-full text-emerald-800 bg-emerald-100 font-bold text-[10px]">
+                                Active
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full text-slate-600 bg-slate-100 font-bold text-[10px]">
+                                Completed
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="flex items-center justify-end gap-1">
+                              {r.status === 'active' && sup && (
+                                <button
+                                  onClick={() => {
+                                    handleOpenPaymentModal(sup);
+                                    setPayAmount(r.amount);
+                                    setPayNotes(`Scheduled reminder payout (${r.reminderType === 'recurrent' ? r.recurringFrequency : r.nextDueDate}): ${r.notes || ''}`);
+                                  }}
+                                  className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-[10px] flex items-center gap-0.5 shadow-xs cursor-pointer"
+                                  title="Disburse Payment Now"
+                                >
+                                  <DollarSign className="w-3 h-3" />
+                                  <span>Pay Now</span>
+                                </button>
+                              )}
+                              {r.status === 'active' && (
+                                <button
+                                  onClick={() => {
+                                    if (r.reminderType === 'recurrent') {
+                                      const d = new Date(r.nextDueDate);
+                                      if (r.recurringFrequency === 'weekly') d.setDate(d.getDate() + 7);
+                                      else if (r.recurringFrequency === 'biweekly') d.setDate(d.getDate() + 14);
+                                      else if (r.recurringFrequency === 'quarterly') d.setMonth(d.getMonth() + 3);
+                                      else d.setMonth(d.getMonth() + 1);
+                                      const nextDate = d.toISOString().slice(0, 10);
+                                      updateSupplierPaymentReminder(r.id, { nextDueDate: nextDate });
+                                    } else {
+                                      updateSupplierPaymentReminder(r.id, { status: 'completed' });
+                                    }
+                                  }}
+                                  className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-[10px] flex items-center gap-0.5 cursor-pointer"
+                                  title={r.reminderType === 'recurrent' ? 'Advance to next cycle' : 'Mark as Completed'}
+                                >
+                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                  <span>{r.reminderType === 'recurrent' ? 'Next Cycle' : 'Done'}</span>
+                                </button>
+                              )}
+                              <button
+                                onClick={() => deleteSupplierPaymentReminder(r.id)}
+                                className="p-1 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                                title="Delete Reminder"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* TAB: VENDOR RETURNS & DEBIT NOTES (RTV) */}
+      {activeTab === 'returns' && (
+        <div className="space-y-4 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
+          {/* RTV KPI Stat Row */}
+          {(() => {
+            const list = vendorReturns || [];
+            const totalRtvCount = list.length;
+            const totalMetersReturned = list.reduce((sum, r) => sum + (r.totalMeters || 0), 0);
+            const totalDebitIssued = list.reduce((sum, r) => sum + (r.totalDebitAmount || 0), 0);
+            const settledDebit = list
+              .filter((r) => r.status === 'settled')
+              .reduce((sum, r) => sum + (r.totalDebitAmount || 0), 0);
+
+            return (
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+                <div className="p-3 bg-rose-50/60 border border-rose-200 rounded-xl">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-rose-800 mb-0.5">
+                    <span>DEBIT NOTES ISSUED</span>
+                    <RotateCcw className="w-3.5 h-3.5 text-rose-600" />
+                  </div>
+                  <div className="text-base sm:text-lg font-black font-mono text-rose-700">
+                    {currency} {totalDebitIssued.toFixed(2)}
+                  </div>
+                  <div className="text-[10px] text-rose-600/80 mt-0.5">
+                    {totalRtvCount} Outward Return Orders
+                  </div>
+                </div>
+
+                <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-xl">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-indigo-800 mb-0.5">
+                    <span>FABRIC METERS RETURNED</span>
+                    <PackageX className="w-3.5 h-3.5 text-indigo-600" />
+                  </div>
+                  <div className="text-base sm:text-lg font-black font-mono text-indigo-900">
+                    {totalMetersReturned.toFixed(1)}m
+                  </div>
+                  <div className="text-[10px] text-indigo-600/80 mt-0.5">
+                    Defective & Off-Spec Textile Lots
+                  </div>
+                </div>
+
+                <div className="p-3 bg-emerald-50/60 border border-emerald-200 rounded-xl">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-emerald-800 mb-0.5">
+                    <span>SETTLED DEBIT CREDITS</span>
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  </div>
+                  <div className="text-base sm:text-lg font-black font-mono text-emerald-700">
+                    {currency} {settledDebit.toFixed(2)}
+                  </div>
+                  <div className="text-[10px] text-emerald-600/80 mt-0.5">
+                    Adjusted against mill balances
+                  </div>
+                </div>
+
+                <div className="p-3 bg-amber-50/60 border border-amber-200 rounded-xl">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-amber-800 mb-0.5">
+                    <span>IN TRANSIT / PENDING</span>
+                    <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+                  </div>
+                  <div className="text-base sm:text-lg font-black font-mono text-amber-800">
+                    {list.filter((r) => r.status === 'dispatched' || r.status === 'draft').length}
+                  </div>
+                  <div className="text-[10px] text-amber-700/80 mt-0.5">
+                    Awaiting mill confirmation
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Search, Filter & Action Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
+            <div className="flex flex-wrap items-center gap-2 flex-1">
+              <div className="relative flex-1 min-w-[200px] max-w-sm">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Search by Return #, Debit Note #, supplier, or fabric..."
+                  value={rtvSearchQuery}
+                  onChange={(e) => setRtvSearchQuery(e.target.value)}
+                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:bg-white text-slate-900"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto pb-1 sm:pb-0 text-xs">
+                <Filter className="w-3 h-3 text-slate-400 shrink-0" />
+                {['All', 'dispatched', 'acknowledged', 'settled', 'draft', 'rejected'].map((st) => (
+                  <button
+                    key={st}
+                    onClick={() => setRtvStatusFilter(st)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors capitalize ${
+                      rtvStatusFilter === st
+                        ? 'bg-rose-700 text-white shadow-xs'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {st === 'All' ? 'All Statuses' : st}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              onClick={() => {
+                setSelectedSupplier(null);
+                setShowReturnModal(true);
+              }}
+              className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer self-start sm:self-auto"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Create Return to Vendor (RTV)</span>
+            </button>
+          </div>
+
+          {/* RTV Table */}
+          {(() => {
+            const filtered = (vendorReturns || []).filter((rtv) => {
+              const rtvQ = rtvSearchQuery.toLowerCase();
+              const matchesSearch =
+                rtvSearchQuery === '' ||
+                (rtv.returnNumber && rtv.returnNumber.toLowerCase().includes(rtvQ)) ||
+                (rtv.debitNoteNumber && rtv.debitNoteNumber.toLowerCase().includes(rtvQ)) ||
+                (rtv.supplierName && rtv.supplierName.toLowerCase().includes(rtvQ)) ||
+                (rtv.items && rtv.items.some((i) => i.fabricName && i.fabricName.toLowerCase().includes(rtvQ)));
+
+              const matchesStatus =
+                rtvStatusFilter === 'All' || rtv.status === rtvStatusFilter;
+
+              return matchesSearch && matchesStatus;
+            });
+
+            if (filtered.length === 0) {
+              return (
+                <div className="p-8 text-center bg-slate-50 rounded-xl border border-slate-200 text-slate-500 space-y-2">
+                  <PackageX className="w-8 h-8 text-slate-300 mx-auto" />
+                  <div className="font-bold text-slate-700 text-xs">No Vendor Returns found</div>
+                  <p className="text-[11px] text-slate-400 max-w-sm mx-auto">
+                    When defective fabric rolls, off-spec GSM, or excess consignment goods are sent back to weavers, log them here to deduct from payables.
+                  </p>
+                  <button
+                    onClick={() => setShowReturnModal(true)}
+                    className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-lg text-xs inline-flex items-center gap-1.5 mt-2"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Create First Vendor Return</span>
+                  </button>
+                </div>
+              );
+            }
+
+            return (
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
+                    <tr>
+                      <th className="py-2.5 px-3">Return & Debit Note #</th>
+                      <th className="py-2.5 px-3">Date & Origin</th>
+                      <th className="py-2.5 px-3">Supplier / Mill</th>
+                      <th className="py-2.5 px-3">Returned Fabric Lots</th>
+                      <th className="py-2.5 px-3 text-right">Debit Claim</th>
+                      <th className="py-2.5 px-3">Settlement</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filtered.map((rtv) => {
+                      return (
+                        <tr key={rtv.id} className="hover:bg-slate-50/70 transition-colors">
+                          <td className="py-2.5 px-3">
+                            <div className="font-mono font-bold text-rose-700 text-xs">
+                              {rtv.debitNoteNumber}
+                            </div>
+                            <span className="font-mono text-[10px] text-slate-500 block">
+                              Ref: {rtv.returnNumber}
+                            </span>
+                            {rtv.purchaseOrderId && (
+                              <span className="text-[9px] text-slate-400 font-mono">
+                                PO: {rtv.purchaseOrderId}
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3">
+                            <div className="font-mono text-slate-800 text-[11px]">{rtv.date}</div>
+                            <div className="text-[10px] text-slate-500">{rtv.locationName}</div>
+                          </td>
+
+                          <td className="py-2.5 px-3">
+                            <div className="font-bold text-slate-900">{rtv.supplierName}</div>
+                            {rtv.supplierPhone && (
+                              <span className="text-[10px] text-slate-400 font-mono block">
+                                {rtv.supplierPhone}
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3">
+                            <div className="text-slate-800 font-medium text-[11px]">
+                              {rtv.items.length} item{rtv.items.length > 1 ? 's' : ''} ({rtv.totalMeters.toFixed(1)}m)
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate max-w-xs">
+                              {rtv.items.map((i) => i.fabricName).join(', ')}
+                            </div>
+                          </td>
+
+                          <td className="py-2.5 px-3 text-right font-mono">
+                            <div className="font-bold text-rose-700 text-xs">
+                              {currency} {rtv.totalDebitAmount.toFixed(2)}
+                            </div>
+                          </td>
+
+                          <td className="py-2.5 px-3">
+                            <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700">
+                              {rtv.settlementType === 'debit_note_payable_deduction'
+                                ? 'Payable Deduction'
+                                : rtv.settlementType === 'bank_refund'
+                                ? 'Bank Refund'
+                                : 'Replacement'}
+                            </span>
+                          </td>
+
+                          <td className="py-2.5 px-3">
+                            <select
+                              value={rtv.status}
+                              onChange={(e) =>
+                                updateVendorReturnStatus(rtv.id, e.target.value as VendorReturn['status'])
+                              }
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border focus:outline-none cursor-pointer ${
+                                rtv.status === 'settled'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                  : rtv.status === 'acknowledged'
+                                  ? 'bg-blue-50 text-blue-800 border-blue-300'
+                                  : rtv.status === 'dispatched'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                  : rtv.status === 'rejected'
+                                  ? 'bg-rose-100 text-rose-900 border-rose-300'
+                                  : 'bg-slate-100 text-slate-700 border-slate-300'
+                              }`}
+                            >
+                              <option value="draft">Draft</option>
+                              <option value="dispatched">Dispatched</option>
+                              <option value="acknowledged">Acknowledged</option>
+                              <option value="settled">Settled</option>
+                              <option value="rejected">Rejected</option>
+                            </select>
+                          </td>
+
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                onClick={() => setSelectedRtvForView(rtv)}
+                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                                title="View Details"
+                              >
+                                <FileText className="w-3 h-3 text-slate-500" />
+                                <span>Details</span>
+                              </button>
+                              <button
+                                onClick={() =>
+                                  executePrintDebitNote(rtv, storeSettings, currentLocation)
+                                }
+                                className="px-2 py-1 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                                title="Print Official Debit Note"
+                              >
+                                <Printer className="w-3 h-3" />
+                                <span>Debit Note</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* TAB 3: BANK ACCOUNTS & LIQUIDITY */}
+      {activeTab === 'banks' && (
+        <div className="space-y-3 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Corporate Bank Accounts & Cash Working Capital
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Manage bank checking balances used for vendor payments and supplier transfers
+              </p>
+            </div>
+            <button
+              onClick={() => setShowAddBankModal(true)}
+              className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-md text-xs flex items-center gap-1 shadow-xs"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Link Account</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {bankAccounts.map((acc) => (
+              <div
+                key={acc.id}
+                className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2.5 hover:border-indigo-300 transition-colors"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <div className="w-7 h-7 rounded bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold">
+                      <Landmark className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h4 className="font-bold text-slate-900 text-xs leading-tight">{acc.bankName}</h4>
+                      <span className="text-[10px] text-slate-500 font-mono">{acc.accountType}</span>
+                    </div>
+                  </div>
+                  <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-emerald-100 text-emerald-800">
+                    Active
+                  </span>
+                </div>
+
+                <div className="border-t border-slate-200 pt-2 space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-500">Account #:</span>
+                    <span className="font-mono font-bold text-slate-800">{acc.accountNumber}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-500">Branch:</span>
+                    <span className="text-slate-700 text-[11px] truncate max-w-[150px]">{acc.branch}</span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1 border-t border-slate-200">
+                    <span className="text-xs font-semibold text-slate-700">Available Balance:</span>
+                    <span className="text-sm font-black font-mono text-indigo-700">
+                      {currency} {acc.currentBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 pt-1">
+                  <button
+                    onClick={() => {
+                      const deposit = parseFloat(prompt(`Enter amount to deposit into ${acc.bankName}:`, '1000') || '0');
+                      if (deposit > 0) updateBankAccountBalance(acc.id, deposit);
+                    }}
+                    className="flex-1 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold text-[11px] rounded"
+                  >
+                    + Deposit Funds
+                  </button>
+                  <button
+                    onClick={() => {
+                      const withdraw = parseFloat(prompt(`Enter amount to withdraw from ${acc.bankName}:`, '500') || '0');
+                      if (withdraw > 0) updateBankAccountBalance(acc.id, -withdraw);
+                    }}
+                    className="flex-1 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-rose-700 font-bold text-[11px] rounded"
+                  >
+                    - Withdraw Funds
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DISBURSE PAYMENT TO VENDOR */}
+      {showPaymentModal && selectedSupplier && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-xl max-w-md w-full p-4 shadow-xl border border-slate-200 space-y-3 animate-in zoom-in duration-150">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">DISBURSE VENDOR PAYMENT</h3>
+                <p className="text-[11px] text-slate-500">
+                  Pay {selectedSupplier.name} ({selectedSupplier.category})
+                </p>
+              </div>
+              <button
+                onClick={() => setShowPaymentModal(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Balance Overview Banner */}
+            <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200 flex items-center justify-between text-xs">
+              <div>
+                <span className="text-slate-500 block text-[10px]">CURRENT OUTSTANDING PAYABLE</span>
+                <span className="font-extrabold font-mono text-sm text-rose-600">
+                  {currency} {selectedSupplier.outstandingPayable.toFixed(2)}
+                </span>
+              </div>
+              <div className="text-right">
+                <span className="text-slate-500 block text-[10px]">SUPPLIER BANK</span>
+                <span className="font-semibold text-slate-800 text-[11px]">
+                  {selectedSupplier.bankDetails?.bankName || 'Direct Cash Settlement'}
+                </span>
+              </div>
+            </div>
+
+            <form onSubmit={handleExecutePayment} className="space-y-2.5 text-xs">
+              <div>
+                <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Payment Amount ({currency}) *</label>
+                <input
+                  type="number"
+                  required
+                  step="0.01"
+                  min="0.01"
+                  value={payAmount}
+                  onChange={(e) => setPayAmount(parseFloat(e.target.value) || 0)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono font-bold text-sm focus:outline-none focus:bg-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Payment Method</label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPayMethod('bank_transfer')}
+                    className={`py-1.5 px-2 rounded-lg font-bold text-xs border text-center transition-colors ${
+                      payMethod === 'bank_transfer'
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Bank Wire / NEFT
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPayMethod('cash')}
+                    className={`py-1.5 px-2 rounded-lg font-bold text-xs border text-center transition-colors ${
+                      payMethod === 'cash'
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Cash Drawer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPayMethod('cheque')}
+                    className={`py-1.5 px-2 rounded-lg font-bold text-xs border text-center transition-colors ${
+                      payMethod === 'cheque'
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Company Cheque
+                  </button>
+                </div>
+              </div>
+
+              {payMethod === 'bank_transfer' && (
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">From Bank Account</label>
+                  <select
+                    value={selectedBankId}
+                    onChange={(e) => setSelectedBankId(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  >
+                    {bankAccounts.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.bankName} - Avail: {currency} {b.currentBalance.toFixed(2)} ({b.accountNumber})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                  Reference / Cheque / UTR #
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. TXN-BNK-881920 or CHQ-09921"
+                  value={payRefNumber}
+                  onChange={(e) => setPayRefNumber(e.target.value)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono focus:outline-none focus:bg-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Remarks / Notes</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Cleared bill for 200m Pure Silk rolls"
+                  value={payNotes}
+                  onChange={(e) => setPayNotes(e.target.value)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPaymentModal(false)}
+                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors"
+                >
+                  Confirm & Settle {currency} {payAmount.toFixed(2)}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: SUPPLIER LEDGER STATEMENT */}
+      {showLedgerModal && selectedSupplier && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-xl max-w-2xl w-full p-4 shadow-xl border border-slate-200 space-y-3 animate-in zoom-in duration-150 max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">
+                  STATEMENT OF ACCOUNT: {selectedSupplier.name}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {selectedSupplier.category} • {selectedSupplier.city} • Contact: {selectedSupplier.contactPerson} ({selectedSupplier.phone})
+                </p>
+              </div>
+              <button
+                onClick={() => setShowLedgerModal(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Summary metrics header */}
+            <div className="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-lg border border-slate-200 text-xs">
+              <div>
+                <span className="text-[10px] text-slate-500 block">TOTAL PURCHASES</span>
+                <span className="font-bold font-mono text-slate-900 text-sm">
+                  {currency} {selectedSupplier.totalPurchases.toFixed(2)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 block">AMOUNT CLEARED</span>
+                <span className="font-bold font-mono text-emerald-600 text-sm">
+                  {currency} {selectedSupplier.paidAmount.toFixed(2)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 block">OUTSTANDING BALANCE</span>
+                <span className="font-black font-mono text-rose-600 text-sm">
+                  {currency} {selectedSupplier.outstandingPayable.toFixed(2)}
+                </span>
+              </div>
+            </div>
+
+            {/* Transaction List */}
+            <div className="overflow-y-auto flex-1 rounded-lg border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
+                  <tr>
+                    <th className="py-2 px-3">Date</th>
+                    <th className="py-2 px-3">Ref / Voucher #</th>
+                    <th className="py-2 px-3">Type</th>
+                    <th className="py-2 px-3">Description</th>
+                    <th className="py-2 px-3 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {supplierTransactionsList.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-6 text-center text-slate-400 italic">
+                        No transactions recorded for this supplier yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    supplierTransactionsList.map((tx) => {
+                      const isBill = tx.type === 'purchase_bill';
+                      return (
+                        <tr key={tx.id} className="hover:bg-slate-50 transition-colors">
+                          <td className="py-2 px-3 font-mono text-slate-600 text-[11px]">{tx.date}</td>
+                          <td className="py-2 px-3 font-mono font-semibold text-slate-900">
+                            {tx.referenceNumber || tx.id}
+                          </td>
+                          <td className="py-2 px-3">
+                            <span
+                              className={`inline-block px-1.5 py-0.2 rounded text-[9px] font-bold ${
+                                isBill
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-emerald-100 text-emerald-800'
+                              }`}
+                            >
+                              {isBill ? 'Purchase Bill' : 'Disbursed'}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-slate-700 text-[11px]">
+                            {tx.itemsSummary || tx.notes}
+                          </td>
+                          <td
+                            className={`py-2 px-3 text-right font-mono font-bold text-xs ${
+                              isBill ? 'text-slate-900' : 'text-emerald-600'
+                            }`}
+                          >
+                            {isBill ? `+ ${currency} ${tx.amount.toFixed(2)}` : `- ${currency} ${tx.amount.toFixed(2)}`}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Footer with actions */}
+            <div className="pt-2 flex items-center justify-between border-t border-slate-200">
+              <button
+                onClick={() => {
+                  if (selectedSupplier.phone) {
+                    sendWhatsAppNotification(
+                      selectedSupplier.contactPerson || selectedSupplier.name,
+                      selectedSupplier.phone,
+                      'invoice',
+                      `Statement Summary for ${selectedSupplier.name}: Total Purchases: ${currency} ${selectedSupplier.totalPurchases.toFixed(2)}, Amount Paid: ${currency} ${selectedSupplier.paidAmount.toFixed(2)}, Current Outstanding Balance: ${currency} ${selectedSupplier.outstandingPayable.toFixed(2)}.`,
+                      selectedSupplier.id,
+                      true
+                    );
+                  } else {
+                    alert('No phone number on record for this supplier.');
+                  }
+                }}
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1"
+              >
+                <Phone className="w-3.5 h-3.5" />
+                <span>Send WhatsApp Statement</span>
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setShowLedgerModal(false)}
+                  className="px-3 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50"
+                >
+                  Close
+                </button>
+                <button
+                  onClick={() => {
+                    setShowLedgerModal(false);
+                    handleOpenPaymentModal(selectedSupplier);
+                  }}
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1"
+                >
+                  <DollarSign className="w-3.5 h-3.5" />
+                  <span>Disburse Payment</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: REGISTER NEW VENDOR */}
+      {showAddSupplierModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-xl max-w-lg w-full p-4 shadow-xl border border-slate-200 space-y-3 animate-in zoom-in duration-150 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">REGISTER NEW TEXTILE VENDOR</h3>
+                <p className="text-[11px] text-slate-500">Record supplier profile, bank account, and credit terms</p>
+              </div>
+              <button
+                onClick={() => setShowAddSupplierModal(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateSupplier} className="space-y-2.5 text-xs">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                    Vendor / Mill Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Prestige Textile Mills"
+                    value={newSupplier.name}
+                    onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Vendor Category</label>
+                  <select
+                    value={newSupplier.category}
+                    onChange={(e) => setNewSupplier({ ...newSupplier, category: e.target.value as any })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  >
+                    {(storeSettings?.vendorCategories || [
+                      'Weaving Mill',
+                      'Yarn Supplier',
+                      'Dyeing & Printing',
+                      'Artisan Studio',
+                      'Imported Fabrics',
+                      'Wholesaler',
+                      'Accessories',
+                      'Customer',
+                    ]).map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Contact Person</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. David Miller"
+                    value={newSupplier.contactPerson}
+                    onChange={(e) => setNewSupplier({ ...newSupplier, contactPerson: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Phone / Contact</label>
+                  <input
+                    type="text"
+                    placeholder="+1 555 249 0182"
+                    value={newSupplier.phone}
+                    onChange={(e) => setNewSupplier({ ...newSupplier, phone: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">City / State</label>
+                  <input
+                    type="text"
+                    placeholder="New York, NY"
+                    value={newSupplier.city}
+                    onChange={(e) => setNewSupplier({ ...newSupplier, city: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Tax ID / Reg Number</label>
+                  <input
+                    type="text"
+                    placeholder="TAX-991283-A"
+                    value={newSupplier.taxNumber}
+                    onChange={(e) => setNewSupplier({ ...newSupplier, taxNumber: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono uppercase focus:outline-none focus:bg-white"
+                  />
+                </div>
+              </div>
+
+              {/* Vendor Bank Details */}
+              <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                <span className="text-[11px] font-bold text-slate-800 block">Supplier Bank Account (for Disbursements)</span>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-slate-600 block mb-0.5 text-[10px]">Bank Name</label>
+                    <input
+                      type="text"
+                      placeholder="Commercial Bank"
+                      value={newSupplier.bankName}
+                      onChange={(e) => setNewSupplier({ ...newSupplier, bankName: e.target.value })}
+                      className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-slate-600 block mb-0.5 text-[10px]">Account Number</label>
+                    <input
+                      type="text"
+                      placeholder="50200088192019"
+                      value={newSupplier.accountNumber}
+                      onChange={(e) => setNewSupplier({ ...newSupplier, accountNumber: e.target.value })}
+                      className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs font-mono focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-slate-600 block mb-0.5 text-[10px]">Account Holder</label>
+                    <input
+                      type="text"
+                      placeholder="Prestige Mills Ltd"
+                      value={newSupplier.accountHolder}
+                      onChange={(e) => setNewSupplier({ ...newSupplier, accountHolder: e.target.value })}
+                      className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-slate-600 block mb-0.5 text-[10px]">Routing / Swift / Branch</label>
+                    <input
+                      type="text"
+                      placeholder="CMBNUS33 - Downtown"
+                      value={newSupplier.ifscOrBranch}
+                      onChange={(e) => setNewSupplier({ ...newSupplier, ifscOrBranch: e.target.value })}
+                      className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs font-mono focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="pt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddSupplierModal(false)}
+                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors"
+                >
+                  Save Vendor
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ADD BANK ACCOUNT */}
+      {showAddBankModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-xl max-w-md w-full p-4 shadow-xl border border-slate-200 space-y-3 animate-in zoom-in duration-150">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">LINK COMPANY BANK ACCOUNT</h3>
+                <p className="text-[11px] text-slate-500">Add operational checking or CC account for payments</p>
+              </div>
+              <button
+                onClick={() => setShowAddBankModal(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateBank} className="space-y-2.5 text-xs">
+              <div>
+                <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Bank Name *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. First Commercial Merchant Bank"
+                  value={newBank.bankName}
+                  onChange={(e) => setNewBank({ ...newBank, bankName: e.target.value })}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Account Type</label>
+                  <select
+                    value={newBank.accountType}
+                    onChange={(e) => setNewBank({ ...newBank, accountType: e.target.value as any })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  >
+                    <option value="Current Account">Current Account</option>
+                    <option value="Savings Account">Savings Account</option>
+                    <option value="Cash Credit / Overdraft">Cash Credit / Overdraft</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Account Number *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="0921-4481-9920"
+                    value={newBank.accountNumber}
+                    onChange={(e) => setNewBank({ ...newBank, accountNumber: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono focus:outline-none focus:bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Branch Location</label>
+                  <input
+                    type="text"
+                    placeholder="Downtown Financial District"
+                    value={newBank.branch}
+                    onChange={(e) => setNewBank({ ...newBank, branch: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Opening Balance ($)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    value={newBank.currentBalance}
+                    onChange={(e) => setNewBank({ ...newBank, currentBalance: parseFloat(e.target.value) || 0 })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono focus:outline-none focus:bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddBankModal(false)}
+                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors"
+                >
+                  Save Account
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: RETURN GOODS TO VENDOR (RTV) & DEBIT NOTE */}
+      <VendorReturnModal
+        isOpen={showReturnModal}
+        onClose={() => {
+          setShowReturnModal(false);
+          setSelectedSupplier(null);
+        }}
+        preSelectedSupplier={selectedSupplier}
+        onSuccess={(rtv) => {
+          // Keep list updated
+        }}
+      />
+
+      {/* MODAL: RTV & DEBIT NOTE DETAIL INSPECTION */}
+      {selectedRtvForView && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden animate-in zoom-in-95 duration-150">
+            <div className="bg-slate-900 text-white p-4 flex items-center justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-bold text-sm tracking-wide">
+                    Vendor Return Details: {selectedRtvForView.returnNumber}
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500/30 text-rose-200 text-[10px] font-mono font-bold">
+                    {selectedRtvForView.debitNoteNumber}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Issued to {selectedRtvForView.supplierName} on {selectedRtvForView.date}
+                </p>
+              </div>
+              <button
+                onClick={() => setSelectedRtvForView(null)}
+                className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-white/80 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4 text-xs text-slate-700">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                <div>
+                  <span className="text-slate-400 text-[10px] block">Branch Location:</span>
+                  <span className="font-semibold text-slate-800">{selectedRtvForView.locationName}</span>
+                </div>
+                <div>
+                  <span className="text-slate-400 text-[10px] block">Debit Claim Total:</span>
+                  <span className="font-bold font-mono text-rose-700 text-sm">
+                    {currency} {(selectedRtvForView.totalDebitAmount || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 text-[10px] block">Returned Quantity:</span>
+                  <span className="font-semibold text-slate-800">
+                    {(selectedRtvForView.totalMeters || 0).toFixed(1)} meters
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 text-[10px] block">Current Status:</span>
+                  <span className="font-bold uppercase text-indigo-700 text-[11px]">
+                    {selectedRtvForView.status}
+                  </span>
+                </div>
+              </div>
+
+              {/* Items Breakdown */}
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="bg-slate-100 px-3 py-1.5 font-bold text-slate-700 text-[11px]">
+                  Returned Fabric Items ({selectedRtvForView.items.length})
+                </div>
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500 font-bold uppercase text-[10px] border-b border-slate-200">
+                    <tr>
+                      <th className="py-2 px-3">Fabric</th>
+                      <th className="py-2 px-2 text-right">Qty</th>
+                      <th className="py-2 px-2 text-right">Cost</th>
+                      <th className="py-2 px-2 text-right">Line Total</th>
+                      <th className="py-2 px-2">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-[11px]">
+                    {selectedRtvForView.items.map((item, idx) => (
+                      <tr key={item.id || idx}>
+                        <td className="py-2 px-3">
+                          <div className="font-bold text-slate-900">{item.fabricName}</div>
+                          <div className="text-[10px] text-slate-400 font-mono">{item.fabricSku}</div>
+                          {item.defectNotes && (
+                            <div className="text-[10px] text-rose-700 italic mt-0.5">
+                              {item.defectNotes}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-2 text-right font-semibold text-slate-800">
+                          {item.metersOrUnits} {item.unit}
+                        </td>
+                        <td className="py-2 px-2 text-right font-mono text-slate-600">
+                          {currency} {(item.unitCostPrice || 0).toFixed(2)}
+                        </td>
+                        <td className="py-2 px-2 text-right font-mono font-bold text-rose-700">
+                          {currency} {(item.totalDebitAmount || 0).toFixed(2)}
+                        </td>
+                        <td className="py-2 px-2 text-[10px] text-slate-600 capitalize">
+                          {item.returnReason.replace(/_/g, ' ')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Transporter & Settlement info */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200 text-[11px]">
+                <div>
+                  <span className="font-bold text-slate-700 block mb-0.5">Settlement Method:</span>
+                  <p className="text-slate-600">
+                    {selectedRtvForView.settlementType === 'debit_note_payable_deduction'
+                      ? 'Deducted directly from supplier account payable ledger.'
+                      : selectedRtvForView.settlementType === 'bank_refund'
+                      ? 'Demanded bank refund from supplier.'
+                      : 'Replacement fabric lot will be shipped by vendor.'}
+                  </p>
+                  {selectedRtvForView.notes && (
+                    <p className="text-slate-500 mt-1 italic">
+                      Remarks: "{selectedRtvForView.notes}"
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <span className="font-bold text-slate-700 block mb-0.5">Dispatch & Logistics:</span>
+                  <p className="text-slate-600">
+                    Carrier: <strong>{selectedRtvForView.transporterName || 'Self / In-house dispatch'}</strong>
+                  </p>
+                  {selectedRtvForView.lrDocketNumber && (
+                    <p className="text-slate-600 font-mono">
+                      LR / Docket: <strong>{selectedRtvForView.lrDocketNumber}</strong>
+                    </p>
+                  )}
+                  {selectedRtvForView.approvedBy && (
+                    <p className="text-slate-400 text-[10px] mt-1">
+                      Authorized by: {selectedRtvForView.approvedBy}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-slate-50 border-t border-slate-200 p-3 flex justify-between items-center">
+              <button
+                onClick={() => setSelectedRtvForView(null)}
+                className="px-3 py-1.5 bg-white border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-100 cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                onClick={() =>
+                  executePrintDebitNote(selectedRtvForView, storeSettings, currentLocation)
+                }
+                className="px-4 py-1.5 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-sm cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Debit Note / Return Slip</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADD/SCHEDULE SUPPLIER PAYMENT REMINDER MODAL */}
+      {showAddReminderModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-4 py-3 bg-gradient-to-r from-amber-600 to-amber-700 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Bell className="w-4 h-4" />
+                <h3 className="font-bold text-sm">Schedule Supplier Payment Reminder</h3>
+              </div>
+              <button
+                onClick={() => setShowAddReminderModal(false)}
+                className="text-amber-100 hover:text-white p-1 rounded transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const sup = suppliers.find((s) => s.id === newReminderData.supplierId) || suppliers[0];
+                if (!sup) return;
+
+                const dueDate = newReminderData.reminderType === 'specific_date' 
+                  ? newReminderData.specificDate 
+                  : newReminderData.nextDueDate;
+
+                addSupplierPaymentReminder({
+                  supplierId: sup.id,
+                  supplierName: sup.name,
+                  amount: Number(newReminderData.amount) || 0,
+                  reminderType: newReminderData.reminderType,
+                  specificDate: newReminderData.reminderType === 'specific_date' ? newReminderData.specificDate : undefined,
+                  recurringFrequency: newReminderData.reminderType === 'recurrent' ? newReminderData.recurringFrequency : undefined,
+                  nextDueDate: dueDate,
+                  notes: newReminderData.notes,
+                  status: 'active',
+                });
+
+                setShowAddReminderModal(false);
+              }}
+              className="p-4 space-y-3.5 text-xs"
+            >
+              {/* Supplier Select */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                  Textile Supplier / Mill *
+                </label>
+                <select
+                  value={newReminderData.supplierId}
+                  onChange={(e) => {
+                    const sup = suppliers.find((s) => s.id === e.target.value);
+                    setNewReminderData((prev) => ({
+                      ...prev,
+                      supplierId: e.target.value,
+                      amount: sup && sup.outstandingPayable > 0 ? sup.outstandingPayable : prev.amount,
+                    }));
+                  }}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold text-slate-900 bg-white"
+                  required
+                >
+                  <option value="">Select Mill or Vendor...</option>
+                  {suppliers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.category}) {(s.outstandingPayable || 0) > 0 ? `— Bal: ${currency} ${(s.outstandingPayable || 0).toFixed(2)}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Amount */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                  Reminder Payout Amount ({currency}) *
+                </label>
+                <div className="relative">
+                  <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 font-bold">{currency}</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="1"
+                    value={newReminderData.amount}
+                    onChange={(e) =>
+                      setNewReminderData((prev) => ({ ...prev, amount: parseFloat(e.target.value) || 0 }))
+                    }
+                    className="w-full pl-6 pr-3 py-1.5 border border-slate-300 rounded-lg font-mono font-bold text-slate-900 text-xs"
+                    required
+                  />
+                </div>
+              </div>
+
+              {/* Reminder Type: Specific Date or Recurrent */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1.5">
+                  Schedule Type
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <label
+                    className={`flex items-center gap-2 p-2.5 rounded-lg border cursor-pointer transition-all ${
+                      newReminderData.reminderType === 'specific_date'
+                        ? 'border-amber-600 bg-amber-50/70 text-amber-950 font-bold'
+                        : 'border-slate-200 hover:border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="reminderType"
+                      checked={newReminderData.reminderType === 'specific_date'}
+                      onChange={() =>
+                        setNewReminderData((prev) => ({ ...prev, reminderType: 'specific_date' }))
+                      }
+                      className="text-amber-600"
+                    />
+                    <div className="text-[11px]">
+                      <div>Specific Date</div>
+                      <span className="text-[10px] text-slate-500 font-normal">One-time invoice due date</span>
+                    </div>
+                  </label>
+
+                  <label
+                    className={`flex items-center gap-2 p-2.5 rounded-lg border cursor-pointer transition-all ${
+                      newReminderData.reminderType === 'recurrent'
+                        ? 'border-purple-600 bg-purple-50/70 text-purple-950 font-bold'
+                        : 'border-slate-200 hover:border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="reminderType"
+                      checked={newReminderData.reminderType === 'recurrent'}
+                      onChange={() =>
+                        setNewReminderData((prev) => ({ ...prev, reminderType: 'recurrent' }))
+                      }
+                      className="text-purple-600"
+                    />
+                    <div className="text-[11px]">
+                      <div>Recurrent</div>
+                      <span className="text-[10px] text-slate-500 font-normal">Regular cycles (monthly, etc.)</span>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              {/* Specific Date Picker */}
+              {newReminderData.reminderType === 'specific_date' && (
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                    Due Date *
+                  </label>
+                  <input
+                    type="date"
+                    value={newReminderData.specificDate}
+                    onChange={(e) =>
+                      setNewReminderData((prev) => ({
+                        ...prev,
+                        specificDate: e.target.value,
+                        nextDueDate: e.target.value,
+                      }))
+                    }
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono font-medium text-slate-900"
+                    required
+                  />
+                </div>
+              )}
+
+              {/* Recurrent Frequency & Next Due Date */}
+              {newReminderData.reminderType === 'recurrent' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      Cycle Frequency *
+                    </label>
+                    <select
+                      value={newReminderData.recurringFrequency}
+                      onChange={(e) =>
+                        setNewReminderData((prev) => ({
+                          ...prev,
+                          recurringFrequency: e.target.value as any,
+                        }))
+                      }
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-medium text-slate-900 bg-white"
+                    >
+                      <option value="weekly">Weekly</option>
+                      <option value="biweekly">Bi-weekly (Fortnightly)</option>
+                      <option value="monthly">Monthly</option>
+                      <option value="quarterly">Quarterly (3 Months)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      First / Next Due Date *
+                    </label>
+                    <input
+                      type="date"
+                      value={newReminderData.nextDueDate}
+                      onChange={(e) =>
+                        setNewReminderData((prev) => ({ ...prev, nextDueDate: e.target.value }))
+                      }
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono font-medium text-slate-900"
+                      required
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Notes */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                  Payment Purpose / Notes
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="e.g., Raw silk batch #440 balance or Monthly weaving unit maintenance retainer..."
+                  value={newReminderData.notes}
+                  onChange={(e) => setNewReminderData((prev) => ({ ...prev, notes: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowAddReminderModal(false)}
+                  className="px-3 py-1.5 bg-white border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors cursor-pointer"
+                >
+                  Save Reminder
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+@variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html.dark {
+    color-scheme: dark;
+  }
+
+  html.dark body {
+    background-color: #020617;
+    color: #f8fafc;
+  }
+}
+
+#app-print-root {
+  display: none;
+}
+
+/* Universal Print Styles - Ensures clean printing for both root spooler and in-page modals */
+@media print {
+  /* When #app-print-root has active content, prioritize it and hide sibling app chrome */
+  body:has(#app-print-root:not(:empty)) > *:not(#app-print-root),
+  body.app-printing-active > *:not(#app-print-root) {
+    display: none !important;
+  }
+  body:has(#app-print-root:not(:empty)) #app-print-root,
+  body.app-printing-active #app-print-root {
+    display: block !important;
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background: white !important;
+    color: black !important;
+    z-index: 999999;
+  }
+
+  /* Default print cleanup for all in-page printable components */
+  .no-print,
+  .print\:hidden {
+    display: none !important;
+  }
+
+  .print\:block {
+    display: block !important;
+    visibility: visible !important;
+  }
+
+  .print\:flex {
+    display: flex !important;
+    visibility: visible !important;
+  }
+
+  .print\:static {
+    position: static !important;
+  }
+
+  .print\:shadow-none {
+    box-shadow: none !important;
+  }
+
+  .print\:border-none {
+    border: none !important;
+  }
+
+  .print\:overflow-visible {
+    overflow: visible !important;
+  }
+
+  html, body {
+    background: white !important;
+    color: black !important;
+    overflow: visible !important;
+    height: auto !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  @page {
+    margin: 0.5cm;
+    size: auto;
+  }
+}

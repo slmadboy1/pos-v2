@@ -1,0 +1,6 @@
+{
+  "name": "Textile POS & Accounting Suite",
+  "description": "Multi-location textile POS, fabric inventory, accounting with cheque & hand exchanges, wholesale SCM, and customer store with WhatsApp alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

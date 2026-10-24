@@ -1,0 +1,4519 @@
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { useApp } from '../../context/AppContext';
+import { FabricItem, Customer, CartItem, PaymentBreakdown, UnitOfMeasure, AdditionalDiscountConfig } from '../../types';
+import { distributeAdditionalDiscount } from '../../utils/discountUtils';
+import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { encodePriceToCipher } from '../../utils/printBarcodes';
+import { formatUnitQuantity, getUnitNoun } from '../../utils/unitUtils';
+import {
+  executePrintReceipt,
+  generateReceiptHtml,
+  ReceiptPrintData,
+  executePrintChequeSlip,
+} from '../../utils/printReceipt';
+import { triggerCashDrawerKick } from '../../utils/hardwareBridge';
+import {
+  Search,
+  Plus,
+  Minus,
+  Trash2,
+  Edit2,
+  Printer,
+  Share2,
+  CheckCircle2,
+  X,
+  CreditCard,
+  Banknote,
+  FileText,
+  DollarSign,
+  Layers,
+  PauseCircle,
+  Archive,
+  LogOut,
+  Sparkles,
+  PackagePlus,
+  UserPlus,
+  Users,
+  Barcode,
+  RotateCcw,
+  Clock,
+  ListChecks,
+  Tag,
+  Split,
+  Percent,
+  Award,
+  Calendar,
+  AlertTriangle,
+  Link as LinkIcon,
+  Sparkle,
+  Globe,
+  Eye,
+  ArrowRight,
+  MessageSquare,
+  Lock,
+  LayoutGrid,
+  List,
+} from 'lucide-react';
+import { ShiftModal } from './ShiftModal';
+import { ReturnExchangeModal } from './ReturnExchangeModal';
+import { ReturnProductFromBillModal } from './ReturnProductFromBillModal';
+import { BillTrackingModal } from './BillTrackingModal';
+import { ActivityLogsModal } from '../activity/ActivityLogsModal';
+import { AdditionalDiscountModal } from './AdditionalDiscountModal';
+import { QuickEditPosHeadingModal } from './QuickEditPosHeadingModal';
+import { PosWebOffersModal } from './PosWebOffersModal';
+import { ProductDetailAuditModal } from '../inventory/ProductDetailAuditModal';
+import { CashierLiveChatModal } from '../chat/CashierLiveChatModal';
+import { ReceiptPrintModal } from './ReceiptPrintModal';
+import { OfflineStatusIndicator } from '../common/OfflineStatusIndicator';
+import { ManagerApprovalModal } from '../common/TextileToolsModals';
+
+interface PosTerminalProps {
+  onExit?: () => void;
+  onOpenBarcodePrinter?: (fabricId?: string) => void;
+}
+
+interface HeldBill {
+  id: string;
+  heldAt: string;
+  customerName: string;
+  holdName?: string;
+  items: CartItem[];
+  totalQty: number;
+  totalAmount: number;
+  additionalDiscount?: AdditionalDiscountConfig | null;
+  isTaxEnabledForBill?: boolean;
+  selectedTaxCategoryId?: string;
+  customTaxRateInput?: string;
+}
+
+export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodePrinter }) => {
+  const {
+    currentLocation,
+    locations,
+    setCurrentLocationId,
+    fabrics,
+    cart,
+    addToCart,
+    updateCartItemQty,
+    updateCartItemDiscount,
+    removeFromCart,
+    clearCart,
+    customers,
+    selectedCustomer,
+    setSelectedCustomer,
+    addCustomer,
+    addFabric,
+    completeSale,
+    sendWhatsAppNotification,
+    getRegisterBalance,
+    storeSettings,
+    updateStoreSettings,
+    sales,
+    currentShift,
+    customerCreditAccounts,
+    currentUser,
+    checkPermission,
+    checkModuleFeature,
+    navigationTarget,
+    clearNavigationTarget,
+    branchChats,
+    branchChatSettings,
+  } = useApp();
+
+  const currency = getCurrencySymbol(storeSettings);
+
+  // Website-to-Cashier Live Chat Modal
+  const [showCashierChatModal, setShowCashierChatModal] = useState(false);
+
+  // Count unreplied website chats for this branch
+  const pendingWebsiteChatsCount = useMemo(() => {
+    return (branchChats || []).filter(
+      (c) =>
+        !c.hasCashierReplied &&
+        c.status !== 'resolved' &&
+        (!currentLocation || c.locationId === currentLocation.id)
+    ).length;
+  }, [branchChats, currentLocation]);
+
+  // Play subtle chime on new incoming website inquiry if enabled in settings
+  const prevPendingCountRef = useRef(pendingWebsiteChatsCount);
+  useEffect(() => {
+    if (
+      branchChatSettings?.notifyCashierOnPos &&
+      branchChatSettings?.playSoundAlert &&
+      pendingWebsiteChatsCount > prevPendingCountRef.current
+    ) {
+      try {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+          osc.frequency.setValueAtTime(880, ctx.currentTime + 0.1);
+          gain.gain.setValueAtTime(0.12, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.35);
+        }
+      } catch {}
+    }
+    prevPendingCountRef.current = pendingWebsiteChatsCount;
+  }, [pendingWebsiteChatsCount, branchChatSettings]);
+
+  // Low stock indicator for scanned or selected products in POS
+  const [scannedStockAlert, setScannedStockAlert] = useState<{
+    fabricName: string;
+    fabricCode: string;
+    currentStock: number;
+    totalStock?: number;
+    minStock: number;
+    isOutOfStock: boolean;
+    isAvailableInOtherBranch?: boolean;
+    unit?: string;
+    cipherCode?: string;
+  } | null>(null);
+
+  // Instant staff scan feedback toast with confidential price code (cipher)
+  const [scannedFeedback, setScannedFeedback] = useState<{
+    name: string;
+    code: string;
+    cipherCode: string;
+    price: number;
+    unit?: string;
+  } | null>(null);
+
+  // Helper to generate staff-only cipher price code for fabrics
+  const getProductCipher = (item: FabricItem): string => {
+    const cipherConfig = storeSettings?.barcodeCipher || {
+      enabled: true,
+      enablePriceCode: true,
+      digit0: 'X', digit1: 'C', digit2: 'Y', digit3: 'B', digit4: 'E',
+      digit5: 'R', digit6: 'L', digit7: 'A', digit8: 'N', digit9: 'D',
+      repeatHandling: true,
+      repeatChar1: 'P', repeatChar2: 'J', repeatChar3: 'Z',
+      targetPrice: 'cost_price',
+      displayFormat: 'cp_label',
+    };
+    const targetVal =
+      cipherConfig.targetPrice === 'retail_price'
+        ? item.retailPrice
+        : cipherConfig.targetPrice === 'wholesale_price'
+        ? item.wholesalePrice
+        : (item.costPrice || item.retailPrice * 0.6);
+
+    const activeConfig = {
+      ...cipherConfig,
+      enabled: true,
+      enablePriceCode: true,
+    };
+    return encodePriceToCipher(targetVal, activeConfig as any);
+  };
+
+  // POS Web Offers & Announcement Controller Modal
+  const [showWebOffersModal, setShowWebOffersModal] = useState(false);
+
+  // Modals for Shifts, Returns, Bill Tracking & Activity Logs
+  const [showShiftModal, setShowShiftModal] = useState(false);
+  const [showReturnModal, setShowReturnModal] = useState(false);
+  const [showBillTrackingModal, setShowBillTrackingModal] = useState(false);
+  const [showActivityLogsModal, setShowActivityLogsModal] = useState(false);
+  const [returnPrefillInvoice, setReturnPrefillInvoice] = useState<string | undefined>(undefined);
+  const [customBillNotes, setCustomBillNotes] = useState('');
+
+  // Handle incoming deep link navigation target (e.g. from Product Audit Modal)
+  React.useEffect(() => {
+    if (navigationTarget?.tab === 'pos') {
+      if (navigationTarget.billNumber) {
+        setShowBillTrackingModal(true);
+      }
+      clearNavigationTarget();
+    }
+  }, [navigationTarget, clearNavigationTarget]);
+
+  // POS Shift Enforcement: Auto-prompt shift start if no active shift exists
+  useEffect(() => {
+    if (!currentShift) {
+      setShowShiftModal(true);
+    }
+  }, [currentShift]);
+
+  // Additional Bill Discount & Heading customization states
+  const [additionalDiscount, setAdditionalDiscount] = useState<AdditionalDiscountConfig | null>(null);
+  const [showAdditionalDiscountModal, setShowAdditionalDiscountModal] = useState(false);
+  const [showQuickEditHeadingModal, setShowQuickEditHeadingModal] = useState(false);
+
+  // Cheque print modal state
+  const [showChequeModal, setShowChequeModal] = useState(false);
+  const [chequeNumber, setChequeNumber] = useState('CHQ-9102');
+  const [chequeBank, setChequeBank] = useState('Commercial Bank');
+  const [chequePayee, setChequePayee] = useState('');
+  const [chequeAmount, setChequeAmount] = useState<number>(0);
+  const [chequeMemo, setChequeMemo] = useState('');
+
+  const handleOpenChequeModal = () => {
+    setChequePayee(selectedCustomer ? selectedCustomer.name : 'Walk-In Customer');
+    setChequeAmount(totalAmount > 0 ? totalAmount : (completedInvoice ? completedInvoice.grandTotal : 1500));
+    setChequeMemo(completedInvoice ? `Invoice ${completedInvoice.invoiceNumber}` : `POS Settlement`);
+    setShowChequeModal(true);
+  };
+
+  const handleExecuteChequePrint = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    executePrintChequeSlip(
+      {
+        chequeNumber: chequeNumber || `CHQ-${Date.now().toString().slice(-4)}`,
+        date: new Date().toISOString().slice(0, 10),
+        payeeName: chequePayee || 'Self / Bearer',
+        amount: chequeAmount,
+        bankName: chequeBank,
+        invoiceReference: completedInvoice?.invoiceNumber,
+        memo: chequeMemo,
+      },
+      storeSettings,
+      currentLocation
+    );
+    triggerPrintToast('Cheque payment voucher sent to printer!');
+    setShowChequeModal(false);
+  };
+
+  // Search input and ref for Alt+S
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [barcodeSearch, setBarcodeSearch] = useState('');
+
+  // Live Clock state (matching "9/5/2026, 12:12:43 PM")
+  const [currentDateTime, setCurrentDateTime] = useState<string>('');
+
+  // Modals state
+  const [showFindProductModal, setShowFindProductModal] = useState(false);
+  const [showReturnProductModal, setShowReturnProductModal] = useState(false);
+  const [auditProduct, setAuditProduct] = useState<FabricItem | null>(null);
+  const [showAddNonInventoryModal, setShowAddNonInventoryModal] = useState(false);
+  const [showCustomerModal, setShowCustomerModal] = useState(false);
+  const [showHoldModal, setShowHoldModal] = useState(false);
+  const [holdReferenceName, setHoldReferenceName] = useState('');
+  const [showHoldListModal, setShowHoldListModal] = useState(false);
+  const [showDrawerBalanceModal, setShowDrawerBalanceModal] = useState(false);
+  const [showReceiptModal, setShowReceiptModal] = useState(false);
+  const [completedInvoice, setCompletedInvoice] = useState<any>(null);
+  const [showReceiptPrintModal, setShowReceiptPrintModal] = useState(false);
+  const [receiptPrintModalData, setReceiptPrintModalData] = useState<ReceiptPrintData | null>(null);
+
+  const handleOpenReceiptPrintModal = (invoiceData?: any) => {
+    const inv = invoiceData || completedInvoice;
+    if (!inv) return;
+    const isTaxActive = isTaxEnabledForBill && storeSettings.isTaxEnabled !== false;
+    const printData: ReceiptPrintData = {
+      invoiceNumber: inv.invoiceNumber,
+      date: inv.date,
+      customerName: inv.customerName || 'Walk-in Retail',
+      customerPhone: inv.customerPhone || '',
+      items: inv.items || [],
+      subtotal: inv.subtotal || 0,
+      discountTotal: inv.discountTotal || 0,
+      itemDiscountsTotal: inv.itemDiscountsTotal ?? inv.discountTotal ?? 0,
+      additionalDiscount: inv.additionalDiscount,
+      taxTotal: inv.taxTotal || 0,
+      isTaxEnabled: isTaxActive,
+      grandTotal: inv.grandTotal || 0,
+      paymentMethod: inv.paymentMethod || inv.payments?.[0]?.method || paymentMethod,
+      totalPaidAmount: inv.totalPaidAmount,
+      balanceGiven: inv.balanceGiven,
+      returnedInvoiceRef: inv.returnedInvoiceRef,
+      creditDueDate: inv.creditDueDate,
+      customerCreditLimit: inv.customerCreditLimit,
+      customerOutstandingBalance: inv.customerOutstandingBalance,
+      notes: inv.notes,
+      customNotes: inv.customNotes,
+    };
+    setReceiptPrintModalData(printData);
+    setShowReceiptPrintModal(true);
+  };
+  const [drawerKickToast, setDrawerKickToast] = useState(false);
+  const [printToast, setPrintToast] = useState<{ message: string; type: 'success' | 'warning' } | null>(null);
+
+  const triggerPrintToast = (message: string, type: 'success' | 'warning' = 'success') => {
+    setPrintToast({ message, type });
+    setTimeout(() => setPrintToast(null), 2500);
+  };
+
+  // Credit flow & Customer modal helper state
+  const [isCreditFlow, setIsCreditFlow] = useState(false);
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [newCustCreditLimit, setNewCustCreditLimit] = useState('5000');
+  const [showCreditLimitOverrideModal, setShowCreditLimitOverrideModal] = useState(false);
+  const [creditLimitApprovedBy, setCreditLimitApprovedBy] = useState<string | null>(null);
+
+  // Non-inventory product quick-entry state
+  const [nonInvName, setNonInvName] = useState('');
+  const [nonInvCost, setNonInvCost] = useState('');
+  const [nonInvSelling, setNonInvSelling] = useState('');
+  const [nonInvQty, setNonInvQty] = useState(1);
+  const [nonInvUnit, setNonInvUnit] = useState<UnitOfMeasure>('meters');
+  const [nonInvTaxRate, setNonInvTaxRate] = useState(storeSettings.defaultTaxRatePercent ?? 5);
+  const [nonInvSaveToInventory, setNonInvSaveToInventory] = useState(false);
+
+  // Sales Tax / GST toggle & category configuration
+  const [isTaxEnabledForBill, setIsTaxEnabledForBill] = useState<boolean>(
+    storeSettings.isTaxEnabled !== false
+  );
+  const [selectedTaxCategoryId, setSelectedTaxCategoryId] = useState<string>(
+    storeSettings.defaultTaxCategoryId || 'item_default'
+  );
+  const [customTaxRateInput, setCustomTaxRateInput] = useState<string>(
+    String(storeSettings.defaultTaxRatePercent ?? 5)
+  );
+
+  // Keep in sync when storeSettings change
+  useEffect(() => {
+    setIsTaxEnabledForBill(storeSettings.isTaxEnabled !== false);
+  }, [storeSettings.isTaxEnabled]);
+
+  useEffect(() => {
+    if (storeSettings.defaultTaxCategoryId) {
+      setSelectedTaxCategoryId(storeSettings.defaultTaxCategoryId);
+    }
+  }, [storeSettings.defaultTaxCategoryId]);
+
+  // Held Bills state
+  const [heldBills, setHeldBills] = useState<HeldBill[]>([]);
+
+  // Selected payment method: 'cash' | 'card' | 'credit'
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'card' | 'credit'>('cash');
+
+  // Tendered Amount & Balance Given state (Requirement 6)
+  const [tenderedAmount, setTenderedAmount] = useState<string>('');
+
+  // Return / Exchange Invoice Tracking Ref (Requirement 7)
+  const [returnedInvoiceRef, setReturnedInvoiceRef] = useState<string>('');
+  const [showReturnRefSelector, setShowReturnRefSelector] = useState<boolean>(false);
+
+  // Cash Return Due Date for Credit Sales (Requirement 8b)
+  const defaultDueDate = useMemo(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 14);
+    return d.toISOString().split('T')[0];
+  }, []);
+  const [creditDueDate, setCreditDueDate] = useState<string>(defaultDueDate);
+
+  // Customer Loyalty Discount & Points Redemption (Requirement 5)
+  const [loyaltyPointsToRedeem, setLoyaltyPointsToRedeem] = useState<number>(0);
+
+  // Quick Walk-in Customer Registration modal / state (Requirement 5 - Phone mandatory, Name optional)
+  const [showQuickWalkInModal, setShowQuickWalkInModal] = useState<boolean>(false);
+  const [quickWalkInPhone, setQuickWalkInPhone] = useState<string>('');
+  const [quickWalkInName, setQuickWalkInName] = useState<string>('');
+
+  // Same Barcode Multi-Price Variant Picker modal
+  const [variantModalItem, setVariantModalItem] = useState<FabricItem | null>(null);
+  const [variantModalQty, setVariantModalQty] = useState<number>(1);
+
+  const handleSelectFabricForCart = (fabric: FabricItem, quantity: number = 1) => {
+    // POS shift enforcement: require active shift before adding items to cart
+    if (!currentShift) {
+      setShowShiftModal(true);
+      return;
+    }
+
+    // Check stock level at current location and across branches
+    const branchStock = Number(
+      fabric.stockByLocation?.[currentLocation.id] ??
+      (fabric as any).stock ??
+      (fabric as any).quantity ??
+      0
+    );
+    const locSum = Object.values(fabric.stockByLocation || {}).reduce((sum, val) => sum + Number(val || 0), 0);
+    const totalStock = locSum > 0 ? locSum : branchStock;
+    const minStock = fabric.minStockAlert ?? 10;
+    const cipherCode = getProductCipher(fabric);
+
+    // Provide instant staff feedback with price and confidential price code (cipher)
+    setScannedFeedback({
+      name: fabric.name,
+      code: fabric.code,
+      cipherCode,
+      price: fabric.retailPrice,
+      unit: fabric.unit,
+    });
+
+    if (branchStock <= 0) {
+      if (totalStock > 0) {
+        // Stock exists in warehouse or other branch showroom
+        setScannedStockAlert({
+          fabricName: fabric.name,
+          fabricCode: fabric.code,
+          currentStock: branchStock,
+          totalStock,
+          minStock,
+          isOutOfStock: false,
+          isAvailableInOtherBranch: true,
+          unit: fabric.unit,
+          cipherCode,
+        });
+      } else {
+        setScannedStockAlert({
+          fabricName: fabric.name,
+          fabricCode: fabric.code,
+          currentStock: branchStock,
+          totalStock: 0,
+          minStock,
+          isOutOfStock: true,
+          isAvailableInOtherBranch: false,
+          unit: fabric.unit,
+          cipherCode,
+        });
+      }
+    } else if (branchStock <= minStock) {
+      setScannedStockAlert({
+        fabricName: fabric.name,
+        fabricCode: fabric.code,
+        currentStock: branchStock,
+        totalStock,
+        minStock,
+        isOutOfStock: false,
+        isAvailableInOtherBranch: false,
+        unit: fabric.unit,
+        cipherCode,
+      });
+    }
+
+    if (fabric.allowSameBarcodeMultiPrice && fabric.barcodePriceVariants && fabric.barcodePriceVariants.length > 0) {
+      setVariantModalItem(fabric);
+      setVariantModalQty(quantity);
+    } else {
+      addToCart(fabric, quantity);
+    }
+  };
+
+  // Customer modal quick registration form
+  const [newCustomerMode, setNewCustomerMode] = useState(false);
+  const [newCustName, setNewCustName] = useState('');
+  const [newCustPhone, setNewCustPhone] = useState('');
+  const [newCustEmail, setNewCustEmail] = useState('');
+  const [newCustCity, setNewCustCity] = useState('');
+
+  // Find Product Modal Category Filter
+  const [catalogCategory, setCatalogCategory] = useState('All');
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [posViewMode, setPosViewMode] = useState<'catalog' | 'table'>('catalog');
+
+  // Setup Clock timer
+  useEffect(() => {
+    const updateTime = () => {
+      const now = new Date();
+      // Format: 9/5/2026, 12:12:43 PM
+      const dateStr = now.toLocaleDateString('en-US', {
+        month: 'numeric',
+        day: 'numeric',
+        year: 'numeric',
+      });
+      const timeStr = now.toLocaleTimeString('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true,
+      });
+      setCurrentDateTime(`${dateStr}, ${timeStr}`);
+    };
+
+    updateTime();
+    const timer = setInterval(updateTime, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Keyboard shortcut listener for Alt+S
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // Handle barcode or text search submission
+  const handleBarcodeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const query = barcodeSearch.trim().toLowerCase();
+    if (!query) return;
+
+    // Look for exact match by barcode or code
+    const exactMatch = fabrics.find(
+      (f) =>
+        (f.barcode && f.barcode.toLowerCase() === query) ||
+        (f.code && f.code.toLowerCase() === query)
+    );
+
+    if (exactMatch) {
+      handleSelectFabricForCart(exactMatch, 1);
+      setBarcodeSearch('');
+      return;
+    }
+
+    // Look for loose match by name
+    const matches = fabrics.filter(
+      (f) =>
+        (f.name && f.name.toLowerCase().includes(query)) ||
+        (f.color && f.color.toLowerCase().includes(query)) ||
+        (f.category && f.category.toLowerCase().includes(query))
+    );
+
+    if (matches.length === 1) {
+      handleSelectFabricForCart(matches[0], 1);
+      setBarcodeSearch('');
+    } else {
+      // Open product modal with this query
+      setCatalogSearch(barcodeSearch);
+      setShowFindProductModal(true);
+    }
+  };
+
+  // Calculations
+  const totalQty = useMemo(() => {
+    return cart.reduce((sum, item) => sum + item.quantity, 0);
+  }, [cart]);
+
+  // Calculate line item discount value (handles percentage or fixed amount; returns 0 for returned goods)
+  const calculateLineDiscount = (item: CartItem): number => {
+    if (item.isReturn) return 0;
+    const lineGross = item.quantity * item.unitPrice;
+    if (item.discountType === 'fixed') {
+      return Math.min(lineGross, Math.max(0, item.discountAmount || 0));
+    }
+    const pct = Math.min(100, Math.max(0, item.discountPercent || 0));
+    return lineGross * (pct / 100);
+  };
+
+  // Cart with allocated additional discount divided across products
+  const cartWithAllocations = useMemo(() => {
+    return distributeAdditionalDiscount(cart, additionalDiscount);
+  }, [cart, additionalDiscount]);
+
+  // Gross sales value of all non-return items
+  const salesSubtotal = useMemo(() => {
+    return cart
+      .filter((item) => !item.isReturn)
+      .reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+  }, [cart]);
+
+  // Total value of returned goods to deduct from this receipt
+  const returnsSubtotal = useMemo(() => {
+    return cart
+      .filter((item) => item.isReturn)
+      .reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+  }, [cart]);
+
+  // Net subtotal: sold goods minus returned goods
+  const subtotal = useMemo(() => {
+    return salesSubtotal - returnsSubtotal;
+  }, [salesSubtotal, returnsSubtotal]);
+
+  const itemDiscounts = useMemo(() => {
+    return cart
+      .filter((item) => !item.isReturn)
+      .reduce((sum, item) => {
+        return sum + calculateLineDiscount(item);
+      }, 0);
+  }, [cart]);
+
+  const additionalDiscountAmount = useMemo(() => {
+    if (!additionalDiscount) return 0;
+    return cartWithAllocations
+      .filter((item) => !item.isReturn)
+      .reduce(
+        (sum, item) => sum + (item.allocatedAdditionalDiscount || 0),
+        0
+      );
+  }, [cartWithAllocations, additionalDiscount]);
+
+  const totalDiscounts = itemDiscounts + additionalDiscountAmount;
+
+  // Automated Tax based on net taxable amounts after line discount AND allocated additional discount
+  const { totalTax, taxBreakdown } = useMemo(() => {
+    // If tax is disabled globally or toggled off for this bill, tax MUST be 0!
+    if (!isTaxEnabledForBill || storeSettings.isTaxEnabled === false) {
+      return {
+        totalTax: 0,
+        taxBreakdown: [],
+      };
+    }
+
+    let tax = 0;
+    const breakdownMap: Record<number, { taxable: number; tax: number }> = {};
+    const selectedSlab = (storeSettings.customTaxSlabs || []).find((s) => s.id === selectedTaxCategoryId);
+
+    cartWithAllocations.forEach((item) => {
+      if (item.isReturn) return; // Returned goods are deducted from the bill
+      const lineGross = item.quantity * item.unitPrice;
+      const discountVal = calculateLineDiscount(item);
+      const addlDisc = item.allocatedAdditionalDiscount || 0;
+      const discountedLine = Math.max(0, lineGross - discountVal - addlDisc);
+
+      let rate = 0;
+      if (selectedTaxCategoryId === 'custom') {
+        rate = Math.max(0, parseFloat(customTaxRateInput) || 0);
+      } else if (selectedSlab) {
+        rate = selectedSlab.rate;
+      } else if (selectedTaxCategoryId === 'item_default') {
+        rate = typeof item.taxRatePercent === 'number' ? item.taxRatePercent : (storeSettings.defaultTaxRatePercent ?? 5);
+      } else {
+        rate = typeof item.taxRatePercent === 'number' ? item.taxRatePercent : (storeSettings.defaultTaxRatePercent ?? 5);
+      }
+
+      const t = discountedLine * (rate / 100);
+      tax += t;
+
+      if (!breakdownMap[rate]) {
+        breakdownMap[rate] = { taxable: 0, tax: 0 };
+      }
+      breakdownMap[rate].taxable += discountedLine;
+      breakdownMap[rate].tax += t;
+    });
+
+    const breakdown = Object.keys(breakdownMap).map((rateStr) => {
+      const rate = Number(rateStr);
+      return {
+        taxRate: rate,
+        taxableAmount: parseFloat(breakdownMap[rate].taxable.toFixed(2)),
+        taxAmount: parseFloat(breakdownMap[rate].tax.toFixed(2)),
+      };
+    });
+
+    return {
+      totalTax: parseFloat(tax.toFixed(2)),
+      taxBreakdown: breakdown,
+    };
+  }, [
+    cartWithAllocations,
+    isTaxEnabledForBill,
+    storeSettings.isTaxEnabled,
+    storeSettings.customTaxSlabs,
+    storeSettings.defaultTaxRatePercent,
+    selectedTaxCategoryId,
+    customTaxRateInput,
+  ]);
+
+  // Customer Credit Account & Credit Limit calculations
+  const customerCreditAcc = useMemo(() => {
+    if (!selectedCustomer) return null;
+    return customerCreditAccounts?.find((a) => a.customerId === selectedCustomer.id) || null;
+  }, [customerCreditAccounts, selectedCustomer]);
+
+  const customerCreditLimit = customerCreditAcc?.creditLimit ?? selectedCustomer?.creditLimit ?? 15000;
+  const customerOutstanding = customerCreditAcc?.outstandingBalance ?? selectedCustomer?.creditBalance ?? 0;
+
+  // Loyalty Program Rules & Calculations (Requirement 5)
+  const loyaltySettings = storeSettings.loyaltySettings || {
+    enabled: true,
+    pointsPerSpend: 100,
+    currencyPerPoint: 1.0,
+    minPointsToRedeem: 50,
+    maxDiscountPercentPerBill: 20,
+    walkInLoyaltyRequiresPhoneOnly: true,
+  };
+
+  const availableLoyaltyPoints = selectedCustomer?.loyaltyPoints || 0;
+  const maxLoyaltyDiscountAllowed = (Math.max(0, salesSubtotal) * (loyaltySettings.maxDiscountPercentPerBill || 20)) / 100;
+  const maxRedeemablePoints = Math.min(
+    availableLoyaltyPoints,
+    Math.floor(maxLoyaltyDiscountAllowed / (loyaltySettings.currencyPerPoint || 1))
+  );
+
+  const loyaltyDiscountAmount =
+    loyaltySettings.enabled && loyaltyPointsToRedeem > 0
+      ? Math.min(maxLoyaltyDiscountAllowed, loyaltyPointsToRedeem * (loyaltySettings.currencyPerPoint || 1))
+      : 0;
+
+  const loyaltyPointsToEarn =
+    loyaltySettings.enabled && loyaltySettings.pointsPerSpend > 0 && subtotal > 0
+      ? Math.floor(subtotal / loyaltySettings.pointsPerSpend)
+      : 0;
+
+  // Net amount payable: sold goods - discounts - loyalty + tax - returned goods
+  // Strictly enforce that if tax is disabled, 0 tax is added to the bill
+  const appliedTax = isTaxEnabledForBill && storeSettings.isTaxEnabled !== false ? totalTax : 0;
+  const netPayable = (salesSubtotal - totalDiscounts - loyaltyDiscountAmount + appliedTax) - returnsSubtotal;
+  const totalAmount = Math.max(0, netPayable);
+  const refundDue = netPayable < 0 ? Math.abs(netPayable) : 0;
+
+  // Total Paid Amount & Balance Given (Requirement 6)
+  const paidAmount =
+    paymentMethod === 'credit'
+      ? 0
+      : tenderedAmount.trim() !== ''
+      ? parseFloat(tenderedAmount) || 0
+      : totalAmount;
+
+  const balanceGiven = Math.max(0, paidAmount - totalAmount);
+
+  // Top Bar Actions
+  const handleNewBill = () => {
+    if (cart.length > 0) {
+      if (window.confirm('Reset current bill and clear cart?')) {
+        clearCart();
+        setAdditionalDiscount(null);
+        setBarcodeSearch('');
+        setIsTaxEnabledForBill(storeSettings.isTaxEnabled !== false);
+        setSelectedTaxCategoryId(storeSettings.defaultTaxCategoryId || 'item_default');
+      }
+    } else {
+      clearCart();
+      setAdditionalDiscount(null);
+      setBarcodeSearch('');
+      setIsTaxEnabledForBill(storeSettings.isTaxEnabled !== false);
+      setSelectedTaxCategoryId(storeSettings.defaultTaxCategoryId || 'item_default');
+    }
+  };
+
+  const handleOpenHoldModal = () => {
+    if (cart.length === 0) {
+      alert('Cart is empty. Add items before putting bill on hold.');
+      return;
+    }
+    setHoldReferenceName(selectedCustomer ? selectedCustomer.name : '');
+    setShowHoldModal(true);
+  };
+
+  const handleConfirmHoldBill = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (cart.length === 0) return;
+
+    const trimmed = holdReferenceName.trim();
+    const newHold: HeldBill = {
+      id: `HOLD-${Date.now().toString().slice(-4)}`,
+      heldAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      customerName: selectedCustomer ? selectedCustomer.name : 'Walk In Customer',
+      holdName: trimmed || undefined,
+      items: [...cartWithAllocations],
+      totalQty,
+      totalAmount,
+      additionalDiscount: additionalDiscount,
+      isTaxEnabledForBill,
+      selectedTaxCategoryId,
+      customTaxRateInput,
+    };
+
+    setHeldBills((prev) => [newHold, ...prev]);
+    clearCart();
+    setAdditionalDiscount(null);
+    setShowHoldModal(false);
+    setHoldReferenceName('');
+  };
+
+  const handleRestoreHeldBill = (held: HeldBill) => {
+    clearCart();
+    held.items.forEach((it) => {
+      addToCart(it.fabric, it.quantity);
+    });
+    setAdditionalDiscount(held.additionalDiscount || null);
+    if (held.isTaxEnabledForBill !== undefined) {
+      setIsTaxEnabledForBill(held.isTaxEnabledForBill);
+    }
+    if (held.selectedTaxCategoryId) {
+      setSelectedTaxCategoryId(held.selectedTaxCategoryId);
+    }
+    if (held.customTaxRateInput) {
+      setCustomTaxRateInput(held.customTaxRateInput);
+    }
+    setHeldBills((prev) => prev.filter((b) => b.id !== held.id));
+    setShowHoldListModal(false);
+  };
+
+  const handleOpenCashDrawer = () => {
+    setDrawerKickToast(true);
+    setTimeout(() => setDrawerKickToast(false), 2500);
+  };
+
+  const handlePrintLastBill = () => {
+    // 1. If bill was just completed in current screen
+    if (completedInvoice) {
+      executePrintReceipt(
+        {
+          invoiceNumber: completedInvoice.invoiceNumber,
+          date: completedInvoice.date,
+          customerName: completedInvoice.customerName,
+          customerPhone: completedInvoice.customerPhone,
+          items: completedInvoice.items,
+          subtotal: completedInvoice.subtotal,
+          taxTotal: completedInvoice.taxTotal,
+          grandTotal: completedInvoice.grandTotal,
+          paymentMethod: completedInvoice.payments?.[0]?.method || paymentMethod,
+          notes: completedInvoice.customNotes || completedInvoice.notes,
+        },
+        storeSettings,
+        currentLocation
+      );
+      triggerPrintToast(`Printing receipt #${completedInvoice.invoiceNumber}...`);
+      return;
+    }
+
+    // 2. Otherwise print the most recent sale from transaction store
+    if (sales.length > 0) {
+      const last = sales[0];
+      executePrintReceipt(
+        {
+          invoiceNumber: last.invoiceNumber,
+          date: last.date,
+          customerName: last.customerName,
+          customerPhone: last.customerPhone,
+          items: last.items,
+          subtotal: last.subtotal,
+          taxTotal: last.taxTotal,
+          grandTotal: last.grandTotal,
+          paymentMethod: Object.keys(last.payments || {}).filter(k => (last.payments as any)[k] > 0).join(', ') || 'paid',
+          notes: last.customNotes || last.notes,
+        },
+        storeSettings,
+        currentLocation
+      );
+      triggerPrintToast(`Printing bill #${last.invoiceNumber}...`);
+      return;
+    }
+
+    if (cart.length > 0) {
+      const isTaxActive = isTaxEnabledForBill && storeSettings.isTaxEnabled !== false;
+      executePrintReceipt(
+        {
+          invoiceNumber: `DRAFT-${Date.now().toString().slice(-6)}`,
+          date: new Date().toLocaleString(),
+          customerName: selectedCustomer?.name || 'Walk-in Retail',
+          customerPhone: selectedCustomer?.phone,
+          items: cart,
+          subtotal,
+          taxTotal: isTaxActive ? totalTax : 0,
+          grandTotal: totalAmount,
+          paymentMethod,
+          notes: customBillNotes ? `POS Draft • ${customBillNotes}` : 'POS Estimate / Pro-forma',
+        },
+        storeSettings,
+        currentLocation
+      );
+      triggerPrintToast('Printing POS draft estimate...');
+      return;
+    }
+
+    triggerPrintToast('No recent bill or active cart to print.', 'warning');
+  };
+
+  // Credit payment selection trigger
+  const handleSelectCreditPayment = () => {
+    setPaymentMethod('credit');
+    setIsCreditFlow(true);
+    setCustomerSearch('');
+    setShowCustomerModal(true);
+  };
+
+  // Filtered customer list for search
+  const filteredCustomers = useMemo(() => {
+    if (!customerSearch.trim()) return customers;
+    const q = customerSearch.toLowerCase();
+    return customers.filter(
+      (c) =>
+        (c.name && c.name.toLowerCase().includes(q)) ||
+        (c.phone && c.phone.toLowerCase().includes(q)) ||
+        (c.city && c.city.toLowerCase().includes(q))
+    );
+  }, [customers, customerSearch]);
+
+  // Process Sale
+  const handleProcessSale = () => {
+    if (cart.length === 0) return;
+
+    if (!currentShift) {
+      setShowShiftModal(true);
+      return;
+    }
+
+    if (paymentMethod === 'credit' && !selectedCustomer) {
+      alert('Credit payment requires selecting a customer.');
+      setIsCreditFlow(true);
+      setShowCustomerModal(true);
+      return;
+    }
+
+    const isRefundTransaction = refundDue > 0;
+    const finalGrandTotal = isRefundTransaction ? -refundDue : totalAmount;
+
+    // Underpayment check for cash: prevent negative balance or cash drawer shortages
+    if (paymentMethod === 'cash' && !isRefundTransaction && tenderedAmount.trim() !== '') {
+      const parsedTendered = parseFloat(tenderedAmount);
+      if (isNaN(parsedTendered) || parsedTendered < totalAmount) {
+        triggerPrintToast(`Insufficient cash tendered: ${currency} ${(parsedTendered || 0).toFixed(2)}. Total due is ${currency} ${totalAmount.toFixed(2)}.`, 'warning');
+        return;
+      }
+    }
+
+    // Credit limit check: prevent unauthorized credit sales beyond customer limit without Manager PIN
+    const exceedsCredit = paymentMethod === 'credit' && ((customerOutstanding || 0) + (totalAmount || 0) > (customerCreditLimit || 0));
+    const isManagerRole = currentUser.role === 'super_admin' || currentUser.role === 'store_manager' || currentUser.role === 'branch_admin';
+    if (exceedsCredit && !isManagerRole && !creditLimitApprovedBy) {
+      setShowCreditLimitOverrideModal(true);
+      return;
+    }
+
+    const payments: PaymentBreakdown = {
+      cash: isRefundTransaction ? -refundDue : (paymentMethod === 'cash' ? totalAmount : 0),
+      card: !isRefundTransaction && paymentMethod === 'card' ? totalAmount : 0,
+      upiOnline: 0,
+      cheque: !isRefundTransaction && paymentMethod === 'cheque' ? totalAmount : 0,
+      creditHandExchange: !isRefundTransaction && paymentMethod === 'credit' ? totalAmount : 0,
+    };
+
+    const isTaxActive = isTaxEnabledForBill && storeSettings.isTaxEnabled !== false;
+    const finalTaxTotal = isTaxActive ? totalTax : 0;
+    const finalTaxBreakdown = isTaxActive ? taxBreakdown : [];
+
+    const notesPrefix = creditLimitApprovedBy ? `[Credit Limit Override Approved by: ${creditLimitApprovedBy}] ` : '';
+    const finalCustomNotes = (notesPrefix + (customBillNotes.trim() || '')).trim() || undefined;
+
+    const saleRecord = completeSale({
+      customerId: selectedCustomer?.id,
+      customerName: selectedCustomer ? selectedCustomer.name : 'Walk In Customer',
+      customerPhone: selectedCustomer ? selectedCustomer.phone : '+1 (555) 000-0000',
+      items: [...cartWithAllocations],
+      subtotal,
+      discountTotal: totalDiscounts + loyaltyDiscountAmount,
+      additionalDiscount: additionalDiscount || undefined,
+      taxTotal: finalTaxTotal,
+      isTaxEnabled: isTaxActive,
+      appliedTaxCategoryId: selectedTaxCategoryId,
+      taxBreakdown: finalTaxBreakdown,
+      loyaltyPointsUsed: loyaltyPointsToRedeem,
+      loyaltyDiscount: loyaltyDiscountAmount,
+      loyaltyPointsEarned: loyaltyPointsToEarn,
+      grandTotal: finalGrandTotal,
+      totalPaidAmount: isRefundTransaction ? 0 : paymentMethod === 'credit' ? 0 : paidAmount,
+      balanceGiven: isRefundTransaction ? refundDue : paymentMethod === 'credit' ? 0 : balanceGiven,
+      returnedInvoiceRef: returnedInvoiceRef.trim() || undefined,
+      creditDueDate: paymentMethod === 'credit' ? creditDueDate : undefined,
+      customerCreditLimit: paymentMethod === 'credit' ? customerCreditLimit : undefined,
+      customerOutstandingBalance: paymentMethod === 'credit' ? customerOutstanding + totalAmount : undefined,
+      payments,
+      paymentStatus: isRefundTransaction ? 'refunded' : paymentMethod === 'credit' ? 'credit' : 'paid',
+      notes: isRefundTransaction
+        ? `POS Sale with Net Refund Out of ${currency} ${refundDue.toFixed(2)}`
+        : `POS Terminal Sale (${paymentMethod.toUpperCase()})`,
+      customNotes: finalCustomNotes,
+    });
+
+    setTenderedAmount('');
+    setReturnedInvoiceRef('');
+    setLoyaltyPointsToRedeem(0);
+    setCustomBillNotes('');
+    setAdditionalDiscount(null);
+    setCreditLimitApprovedBy(null);
+    setCompletedInvoice(saleRecord);
+    setShowReceiptModal(true);
+
+    // Automated Hardware Cash Drawer Kick Trigger for cash transactions
+    const isCashInvolved = paymentMethod === 'cash' || (payments && payments.cash !== 0) || isRefundTransaction;
+    if (isCashInvolved && storeSettings.hardwareConfig?.autoDrawerKickOnCash !== false) {
+      triggerCashDrawerKick(storeSettings.hardwareConfig).then((res) => {
+        if (!res.simulated) {
+          triggerPrintToast(res.message, 'success');
+        } else {
+          setDrawerKickToast(true);
+          setTimeout(() => setDrawerKickToast(false), 2000);
+        }
+      });
+    }
+  };
+
+  // Open popup receipt preview for current cart items & returns
+  const handlePreviewCurrentReceipt = () => {
+    if (cart.length === 0) return;
+    const isRefundTransaction = refundDue > 0;
+    const finalGrandTotal = isRefundTransaction ? -refundDue : totalAmount;
+    const isTaxActive = isTaxEnabledForBill && storeSettings.isTaxEnabled !== false;
+    const previewData = {
+      invoiceNumber: `DRAFT-${Date.now().toString().slice(-4)}`,
+      date: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      customerName: selectedCustomer ? selectedCustomer.name : 'Walk-in Retail',
+      customerPhone: selectedCustomer ? selectedCustomer.phone : '',
+      items: [...cartWithAllocations],
+      subtotal,
+      discountTotal: totalDiscounts + loyaltyDiscountAmount,
+      itemDiscountsTotal: itemDiscounts,
+      additionalDiscount: additionalDiscount || undefined,
+      taxTotal: isTaxActive ? totalTax : 0,
+      grandTotal: finalGrandTotal,
+      paymentMethod,
+      totalPaidAmount: isRefundTransaction ? 0 : paidAmount,
+      balanceGiven: isRefundTransaction ? refundDue : balanceGiven,
+      returnedInvoiceRef: returnedInvoiceRef.trim() || undefined,
+      creditDueDate: paymentMethod === 'credit' ? creditDueDate : undefined,
+      customerCreditLimit: paymentMethod === 'credit' ? customerCreditLimit : undefined,
+      customerOutstandingBalance: paymentMethod === 'credit' ? customerOutstanding + totalAmount : undefined,
+      notes: isRefundTransaction
+        ? `Draft with Net Refund Out of ${currency} ${refundDue.toFixed(2)}`
+        : `Draft POS Receipt (${paymentMethod.toUpperCase()})`,
+      customNotes: customBillNotes.trim() || undefined,
+    };
+    setReceiptPrintModalData(previewData as any);
+    setShowReceiptPrintModal(true);
+  };
+
+  // Save new customer (Walk-in name optional, phone mandatory)
+  const handleSaveCustomer = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCustPhone.trim()) {
+      alert('Phone number is required for customer registration.');
+      return;
+    }
+
+    const fallbackName = newCustName.trim() || `Walk-in (${newCustPhone.trim().slice(-4)})`;
+
+    const created = addCustomer({
+      name: fallbackName,
+      phone: newCustPhone.trim(),
+      email: newCustEmail.trim() || `${fallbackName.toLowerCase().replace(/\s+/g, '')}@retail.pos`,
+      city: newCustCity.trim() || 'Retail Branch',
+      creditLimit: parseFloat(newCustCreditLimit) || 5000,
+    });
+
+    setSelectedCustomer(created);
+    setPaymentMethod(isCreditFlow ? 'credit' : paymentMethod);
+    setNewCustomerMode(false);
+    setShowCustomerModal(false);
+    setIsCreditFlow(false);
+    setNewCustName('');
+    setNewCustPhone('');
+    setNewCustEmail('');
+    setNewCustCity('');
+    setNewCustCreditLimit('5000');
+  };
+
+  // Instant Quick Walk-in enrollment (Phone only)
+  const handleQuickWalkInEnroll = (e: React.FormEvent) => {
+    e.preventDefault();
+    const phone = quickWalkInPhone.trim();
+    if (!phone) {
+      alert('Phone number is required for customer loyalty tracking.');
+      return;
+    }
+    const name = quickWalkInName.trim() || `Walk-in (${phone.slice(-4)})`;
+    const created = addCustomer({
+      name,
+      phone,
+      email: `${phone.replace(/\D/g, '')}@walkin.pos`,
+      city: currentLocation.name,
+      creditLimit: 5000,
+    });
+    setSelectedCustomer(created);
+    setShowQuickWalkInModal(false);
+    setQuickWalkInPhone('');
+    setQuickWalkInName('');
+    triggerPrintToast(`Enrolled ${name} for Loyalty Rewards!`, 'success');
+  };
+
+  // Add Non-Inventory / Custom Product to Bill
+  const handleAddNonInventoryProduct = (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = nonInvName.trim();
+    const cost = parseFloat(nonInvCost);
+    const selling = parseFloat(nonInvSelling);
+
+    if (!name) {
+      alert('Please enter a product name');
+      return;
+    }
+    if (isNaN(cost) || cost < 0) {
+      alert('Please enter a valid cost price (≥ 0)');
+      return;
+    }
+    if (isNaN(selling) || selling <= 0) {
+      alert('Please enter a valid selling price (> 0)');
+      return;
+    }
+
+    const newItem: FabricItem = {
+      id: `noninv_${Date.now()}`,
+      code: `NINV-${Math.floor(1000 + Math.random() * 9000)}`,
+      barcode: `NINV${Date.now().toString().slice(-8)}`,
+      name,
+      category: 'Cotton',
+      weave: 'Plain',
+      color: 'Custom Non-Inventory',
+      colorHex: '#10b981',
+      widthInches: 44,
+      gsm: 120,
+      rollId: 'NINV',
+      batchNumber: `ADHOC-${Date.now().toString().slice(-4)}`,
+      unit: nonInvUnit,
+      stockByLocation: {
+        [currentLocation.id]: 9999,
+      },
+      costPrice: cost,
+      retailPrice: selling,
+      wholesalePrice: selling,
+      minWholesaleQty: 1,
+      taxRatePercent: nonInvTaxRate,
+      hsnCode: '9999',
+      featuredImage: 'https://images.unsplash.com/photo-1584917865442-de89df76afd3?auto=format&fit=crop&w=600&q=80',
+      description: 'Custom non-inventory item entered directly at POS terminal',
+    };
+
+    if (nonInvSaveToInventory) {
+      addFabric(newItem);
+    }
+
+    addToCart(newItem, nonInvQty > 0 ? nonInvQty : 1);
+
+    // Reset and close
+    setNonInvName('');
+    setNonInvCost('');
+    setNonInvSelling('');
+    setNonInvQty(1);
+    setShowAddNonInventoryModal(false);
+  };
+
+  // Filter products for Find Product Modal
+  const catalogFilteredFabrics = useMemo(() => {
+    return fabrics.filter((fabric) => {
+      const matchesCat = catalogCategory === 'All' || fabric.category === catalogCategory;
+      const q = catalogSearch.toLowerCase();
+      const matchesSearch =
+        (fabric.name && fabric.name.toLowerCase().includes(q)) ||
+        (fabric.code && fabric.code.toLowerCase().includes(q)) ||
+        (fabric.barcode && fabric.barcode.toLowerCase().includes(q)) ||
+        (fabric.color && fabric.color.toLowerCase().includes(q));
+      return matchesCat && matchesSearch;
+    });
+  }, [fabrics, catalogCategory, catalogSearch]);
+
+  const categories = ['All', 'Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Georgette', 'Velvet', 'Denim'];
+
+  return (
+    <div className="w-full bg-[#f8fafc] min-h-screen text-slate-800 flex flex-col font-sans">
+      {/* 1. TOP HEADER BAR */}
+      <header className="bg-white border-b border-slate-200 px-3 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        {/* Brand Logo & Configurable POS Heading */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-black shadow-2xs">
+            <Sparkles className="w-4 h-4 text-white" />
+          </div>
+          <div className="flex flex-col">
+            <div className="flex items-center gap-1.5">
+              <span className="text-base sm:text-lg font-black tracking-tight text-slate-900 leading-none">
+                {storeSettings.posHeading || storeSettings.businessName || 'Takkufy POS'}
+              </span>
+              {storeSettings.posBadgeText && (
+                <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                  {storeSettings.posBadgeText}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowQuickEditHeadingModal(true)}
+                title="Edit POS Screen Heading & Announcement"
+                className="p-1 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded transition-colors cursor-pointer"
+              >
+                <Edit2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {storeSettings.posSubheading && (
+              <span className="text-[10px] text-slate-500 font-medium">
+                {storeSettings.posSubheading}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Scan Barcode / Search Box with Sleek Slate & Indigo Focus */}
+        <form
+          onSubmit={handleBarcodeSubmit}
+          className="flex-1 max-w-md relative"
+        >
+          <div className="relative flex items-center">
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={barcodeSearch}
+              onChange={(e) => setBarcodeSearch(e.target.value)}
+              placeholder="Scan Barcode / Search Product... [Alt+S]"
+              className="w-full pl-4 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-xl text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-500/10 font-medium transition-all shadow-2xs"
+            />
+            <button
+              type="submit"
+              className="absolute right-3 text-slate-400 hover:text-indigo-600"
+              title="Search / Scan"
+            >
+              <Search className="w-4 h-4 text-slate-400" />
+            </button>
+          </div>
+
+          {/* Quick Search Autocomplete Dropdown with Eye (View Details) Icon */}
+          {barcodeSearch.trim().length >= 2 && (
+            <div className="absolute left-0 right-0 top-full mt-1.5 bg-white rounded-xl shadow-xl border border-slate-200 z-50 max-h-72 overflow-y-auto divide-y divide-slate-100">
+              {fabrics
+                .filter(
+                  (f) =>
+                    (f.name && f.name.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                    (f.barcode && f.barcode.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                    (f.code && f.code.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                    (f.color && f.color.toLowerCase().includes(barcodeSearch.toLowerCase()))
+                )
+                .slice(0, 8)
+                .map((f) => {
+                  const branchStock = Number(f.stockByLocation?.[currentLocation.id] ?? 0);
+                  const totalStock = Object.values(f.stockByLocation || {}).reduce<number>((acc, q) => acc + Number(q || 0), 0);
+                  const cipherCode = getProductCipher(f);
+
+                  return (
+                    <div
+                      key={f.id}
+                      className="p-2.5 hover:bg-slate-50 flex items-center justify-between gap-3 text-xs transition-colors"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <img
+                          src={f.featuredImage}
+                          alt={f.name}
+                          className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
+                          referrerPolicy="no-referrer"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
+                            <span>{f.name}</span>
+                            <span className="font-mono text-[10px] text-slate-500 font-normal">[SKU: {f.code}]</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 flex items-center gap-2 flex-wrap">
+                            <span>{f.color} • {f.category}</span>
+                            <span className={`font-mono font-bold ${branchStock > 0 ? 'text-emerald-700' : totalStock > 0 ? 'text-sky-700' : 'text-rose-600'}`}>
+                              Stock: {branchStock > 0
+                                ? formatUnitQuantity(branchStock, f.unit, { short: true })
+                                : totalStock > 0
+                                ? `${formatUnitQuantity(totalStock, f.unit, { short: true })} (Other Br.)`
+                                : `0 ${f.unit === 'pieces' ? 'pcs' : 'm'}`}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div className="text-right">
+                          <span className="font-bold font-mono text-slate-900 block leading-tight">
+                            {currency} {Number(f.retailPrice || 0).toFixed(2)}
+                          </span>
+                          {cipherCode && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[9px] font-mono font-bold text-amber-800 bg-amber-50 px-1 py-0.2 rounded border border-amber-300 mt-0.5"
+                              title="Staff Confidential Price Code (Cipher)"
+                            >
+                              <Lock className="w-2 h-2 text-amber-600" />
+                              <span>Pcode: {cipherCode}</span>
+                            </span>
+                          )}
+                        </div>
+                        {/* Eye (View Details) button */}
+                        <button
+                          type="button"
+                          id={`pos-quicksearch-view-${f.id}`}
+                          title="View Product Lifecycle & Sourcing Details"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setAuditProduct(f);
+                          }}
+                          className="p-1.5 bg-slate-100 hover:bg-indigo-100 text-slate-600 hover:text-indigo-700 rounded-lg transition-colors border border-slate-200 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+                        {/* Add to Cart button */}
+                        <button
+                          type="button"
+                          id={`pos-quicksearch-add-${f.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSelectFabricForCart(f, 1);
+                            setBarcodeSearch('');
+                          }}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                        >
+                          + Add
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              {fabrics.filter(
+                (f) =>
+                  (f.name && f.name.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                  (f.barcode && f.barcode.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                  (f.code && f.code.toLowerCase().includes(barcodeSearch.toLowerCase()))
+              ).length === 0 && (
+                <div className="p-3 text-center text-xs text-slate-500">
+                  No products matched "{barcodeSearch}". Press Enter to search full catalog.
+                </div>
+              )}
+            </div>
+          )}
+        </form>
+
+        {/* Action Buttons Row */}
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {/* Shift Control Button */}
+          <button
+            onClick={() => setShowShiftModal(true)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold tracking-wide uppercase transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer ${
+              currentShift
+                ? 'border border-emerald-400 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                : 'border border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100 ring-2 ring-amber-400/50'
+            }`}
+            title="Shift Management (Start / End Shift with Opening Float & Cash Discrepancy Tracking)"
+          >
+            <Clock className={`w-3.5 h-3.5 ${currentShift ? 'text-emerald-700' : 'text-amber-700'}`} />
+            <span>
+              {currentShift
+                ? `${currentShift.counterName || 'Counter 1'} • Shift ${currentShift.shiftNumber}`
+                : 'START SHIFT TO BILL'}
+            </span>
+            {currentShift ? (
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            ) : (
+              <span className="text-[10px] bg-amber-600 text-white px-1.5 py-0.2 rounded font-bold uppercase">Required</span>
+            )}
+          </button>
+
+          {/* Return Product from Bill (Deduct from Current Receipt) */}
+          {checkModuleFeature('pos', 'returns') && (
+            <button
+              onClick={() => {
+                setReturnPrefillInvoice(undefined);
+                setShowReturnProductModal(true);
+              }}
+              className="px-3.5 py-1.5 rounded-lg border-2 border-amber-500/80 bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-amber-500/15 hover:from-amber-500/25 hover:to-orange-500/20 text-amber-950 text-xs font-black tracking-wide uppercase transition-all flex items-center gap-2 shadow-xs hover:shadow-md hover:scale-[1.02] active:scale-[0.98] ring-2 ring-amber-400/30 cursor-pointer"
+              title="Return product from a previous bill and deduct its price from the current sale receipt"
+            >
+              <RotateCcw className="w-4 h-4 text-amber-700 animate-spin-reverse" />
+              <span className="font-extrabold">RETURN PRODUCT</span>
+              <span className="text-[10px] bg-amber-600 text-white px-2 py-0.5 rounded-full font-bold shadow-2xs">
+                -Deduct from Bill
+              </span>
+            </button>
+          )}
+
+          {/* Bill Tracking */}
+          {checkModuleFeature('pos', 'bill_tracking') && (
+            <button
+              onClick={() => setShowBillTrackingModal(true)}
+              className="px-3 py-1.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold tracking-wide uppercase transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer"
+              title="Bill Tracking & Audit History (Search by yyddxxx, add notes, reprint, returns)"
+            >
+              <FileText className="w-3.5 h-3.5 text-sky-700" />
+              <span>BILL TRACKING</span>
+            </button>
+          )}
+
+          {/* Offline Mode & High-Capacity IndexedDB Indicator */}
+          <OfflineStatusIndicator />
+
+          <button
+            onClick={() => {
+              setCatalogSearch('');
+              setShowFindProductModal(true);
+            }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold tracking-wide uppercase transition-colors"
+          >
+            FIND PRODUCT
+          </button>
+
+          {checkModuleFeature('pos', 'hold_bills') && (
+            <button
+              onClick={handleOpenHoldModal}
+              className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50/70 hover:bg-amber-100/90 active:bg-amber-200 text-amber-900 text-xs font-bold tracking-wide uppercase transition-all flex items-center gap-1.5 shadow-2xs hover:shadow-xs active:scale-95 cursor-pointer"
+              title="Hold current bill (with optional reference name)"
+            >
+              <PauseCircle className="w-3.5 h-3.5 text-amber-600" />
+              <span>HOLD</span>
+            </button>
+          )}
+
+          {/* POS to Web Offers & Top Notice Controller */}
+          {(currentUser.role === 'super_admin' || currentUser.role === 'branch_admin' || checkPermission('canSetWebOffersFromPos')) && (
+            <button
+              type="button"
+              onClick={() => setShowWebOffersModal(true)}
+              className="px-3 py-1.5 rounded-lg border border-cyan-400 bg-cyan-50 hover:bg-cyan-100 text-cyan-950 text-xs font-bold tracking-wide uppercase transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer"
+              title="Publish Web Storefront Flash Offers, Discount Tags & Top Notice from POS"
+            >
+              <Globe className="w-3.5 h-3.5 text-cyan-700" />
+              <span>WEB OFFERS & NOTICE</span>
+            </button>
+          )}
+
+          {/* Website-to-Branch-Cashier Live Chat Button */}
+          <button
+            type="button"
+            onClick={() => setShowCashierChatModal(true)}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-bold tracking-wide uppercase transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer ${
+              pendingWebsiteChatsCount > 0
+                ? 'border-indigo-400 bg-indigo-50 text-indigo-900 hover:bg-indigo-100 ring-2 ring-indigo-400/40'
+                : 'border-slate-300 hover:bg-slate-50 text-slate-700'
+            }`}
+            title="Website customer live inquiries for this branch cashier (24h auto-expiry)"
+          >
+            <MessageSquare
+              className={`w-3.5 h-3.5 ${
+                pendingWebsiteChatsCount > 0 ? 'text-indigo-600' : 'text-slate-500'
+              }`}
+            />
+            <span>WEBSITE CHAT</span>
+            {pendingWebsiteChatsCount > 0 ? (
+              <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[10px] font-black animate-pulse">
+                {pendingWebsiteChatsCount}
+              </span>
+            ) : (
+              (branchChats || []).length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-slate-200 text-slate-700 text-[10px] font-bold">
+                  {(branchChats || []).length}
+                </span>
+              )
+            )}
+          </button>
+
+          {checkModuleFeature('pos', 'hold_bills') && (
+            <button
+              onClick={() => setShowHoldListModal(true)}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold tracking-wide uppercase transition-colors relative"
+            >
+              <span>HOLD LIST</span>
+              {heldBills.length > 0 && (
+                <span className="ml-1 px-1.5 py-0.2 rounded-full bg-amber-500 text-white text-[10px] font-bold">
+                  {heldBills.length}
+                </span>
+              )}
+            </button>
+          )}
+
+          {/* Print Last Bill Button */}
+          <button
+            onClick={handlePrintLastBill}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold tracking-wide uppercase transition-colors flex items-center gap-1.5"
+            title="Reprint the most recent completed bill"
+          >
+            <Printer className="w-3.5 h-3.5 text-slate-600" />
+            <span>PRINT LAST BILL</span>
+          </button>
+
+          {checkModuleFeature('pos', 'cash_drawer') && (
+            <button
+              onClick={handleOpenCashDrawer}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold tracking-wide uppercase transition-colors"
+            >
+              OPEN CASH DRAWER
+            </button>
+          )}
+
+          <button
+            onClick={onExit ? onExit : () => alert('POS session active')}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold tracking-wide uppercase transition-colors"
+          >
+            EXIT
+          </button>
+        </div>
+      </header>
+
+      {/* POS Shift Enforcement Banner */}
+      {!currentShift && (
+        <div className="bg-amber-500/10 border-b border-amber-300/80 px-3 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-amber-950">
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-medium">
+            <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-700 flex items-center justify-center shrink-0">
+              <Clock className="w-4 h-4" />
+            </div>
+            <div>
+              <span className="font-bold text-amber-900">Cashier Shift Required:</span>{' '}
+              <span>POS billing and cashier transactions are locked until you start your shift with opening cash float and branch counter.</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowShiftModal(true)}
+            className="px-4 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors shrink-0 flex items-center gap-1.5 cursor-pointer"
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>Start Shift Now</span>
+          </button>
+        </div>
+      )}
+
+      {/* Instant Staff Product Scan Feedback Bar with Confidential Price Code (Cipher) */}
+      {scannedFeedback && (
+        <div className="mx-3 sm:mx-6 mt-2.5 p-2.5 rounded-xl border bg-indigo-50/95 text-indigo-950 border-indigo-200 flex items-center justify-between text-xs shadow-xs animate-in slide-in-from-top-2 duration-150">
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
+              <Barcode className="w-3.5 h-3.5" />
+            </div>
+            <span>
+              <strong>{scannedFeedback.name}</strong> • <span className="font-mono text-slate-600 font-semibold">SKU: {scannedFeedback.code}</span>
+            </span>
+            <span className="text-slate-400">•</span>
+            <span className="font-mono font-bold text-slate-900">
+              {currency} {Number(scannedFeedback.price || 0).toFixed(2)}/{scannedFeedback.unit === 'pieces' ? 'pc' : 'm'}
+            </span>
+            <span className="text-slate-400">•</span>
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-600 text-white font-mono font-bold text-[11px] shadow-2xs"
+              title="Product Price Code"
+            >
+              <Lock className="w-2.5 h-2.5 text-indigo-200" />
+              <span>Pcode: {scannedFeedback.cipherCode}</span>
+            </span>
+            <span className="text-[10px] text-emerald-700 font-semibold bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
+              Added to Bill
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setScannedFeedback(null)}
+            className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/50 cursor-pointer"
+            title="Dismiss"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* POS Terminal Low Stock & Out of Stock Notification Banner */}
+      {scannedStockAlert && (
+        <div
+          className={`mx-3 sm:mx-6 mt-2.5 p-3 rounded-xl border flex items-center justify-between text-xs font-bold shadow-sm animate-in slide-in-from-top-2 duration-150 ${
+            scannedStockAlert.isOutOfStock
+              ? 'bg-rose-50 text-rose-950 border-rose-300'
+              : 'bg-amber-50 text-amber-950 border-amber-300'
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            <div
+              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                scannedStockAlert.isOutOfStock ? 'bg-rose-200 text-rose-800' : 'bg-amber-200 text-amber-800'
+              }`}
+            >
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-black uppercase tracking-wider text-[11px] block">
+                  {scannedStockAlert.isOutOfStock ? '🔴 OUT OF STOCK WARNING' : '⚠️ LOW STOCK ALERT IN POS'}
+                </span>
+                {scannedStockAlert.cipherCode && (
+                  <span
+                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded font-mono text-[10px] bg-indigo-100 text-indigo-900 border border-indigo-300"
+                    title="Product Price Code"
+                  >
+                    <Lock className="w-2.5 h-2.5 text-indigo-600" />
+                    <span>Pcode: {scannedStockAlert.cipherCode}</span>
+                  </span>
+                )}
+              </div>
+              <span className="text-xs font-medium">
+                <strong>{scannedStockAlert.fabricName}</strong> (SKU: {scannedStockAlert.fabricCode}) has only{' '}
+                <strong className="underline font-mono">
+                  {formatUnitQuantity(scannedStockAlert.currentStock, scannedStockAlert.unit)}
+                </strong>{' '}
+                available at <strong>{currentLocation.name}</strong>! (Alert threshold is{' '}
+                {scannedStockAlert.unit === 'pieces'
+                  ? `${scannedStockAlert.minStock} pieces`
+                  : `${scannedStockAlert.minStock}m`}
+                )
+                {scannedStockAlert.isAvailableInOtherBranch && (
+                  <span className="ml-1 text-sky-800 font-bold">
+                    (Stock is available in central warehouse / other showroom!)
+                  </span>
+                )}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setScannedStockAlert(null)}
+            className="p-1 rounded-lg hover:bg-black/10 text-slate-500 hover:text-slate-900 transition-colors cursor-pointer"
+            title="Dismiss Alert"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Optional Cashier Notice / Marquee Announcement Banner */}
+      {storeSettings.posAnnouncement && (
+        <div className="bg-gradient-to-r from-amber-500 via-amber-600 to-amber-500 text-white px-4 py-1.5 text-xs font-semibold flex items-center justify-between shadow-xs">
+          <div className="flex items-center gap-2 truncate">
+            <span className="px-1.5 py-0.2 bg-amber-800/60 rounded text-[10px] font-bold uppercase tracking-wider">
+              Staff Announcement
+            </span>
+            <span className="truncate">{storeSettings.posAnnouncement}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowQuickEditHeadingModal(true)}
+            className="text-[11px] underline opacity-90 hover:opacity-100 shrink-0 ml-2 cursor-pointer"
+          >
+            Edit Notice
+          </button>
+        </div>
+      )}
+
+      {/* 2. SUB-BAR: Status & Session Info (Modern Minimal) */}
+      <div className="bg-white border-b border-slate-200 px-4 sm:px-6 py-2 flex items-center justify-between text-xs text-slate-500">
+        <div className="flex items-center gap-3">
+          <span className="font-bold text-slate-900">
+            {currentShift ? `${currentShift.counterName || 'Counter 1'} · Shift #${currentShift.shiftNumber}` : 'Terminal Standby · Shift Required'}
+          </span>
+          <span className="text-slate-300">·</span>
+          <span>{currentLocation.name}</span>
+          <span className="text-slate-300">·</span>
+          <span>Cashier: <strong className="text-slate-800">{currentUser.name}</strong></span>
+        </div>
+        <div className="flex items-center gap-3 font-mono font-medium text-slate-600 tabular-nums">
+          <span>{currentDateTime}</span>
+        </div>
+      </div>
+
+      {/* 3. MAIN BILLING WORKSPACE: 60-40 SPLIT (Catalog Left / Cart Right) */}
+      <div className="p-3 sm:p-5 flex-1 max-w-[1680px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* LEFT COLUMN: 60% Split (Catalog Grid or Detailed Items Table) */}
+        <div className="lg:col-span-7 flex flex-col gap-4 min-w-0">
+          {/* View Mode Switcher & Catalog Controls Bar */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-3 sm:p-4 shadow-2xs flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setPosViewMode('catalog')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                  posViewMode === 'catalog'
+                    ? 'bg-slate-900 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>Product Catalog</span>
+                <span className="text-[10px] opacity-80 font-mono">({catalogFilteredFabrics.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPosViewMode('table')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                  posViewMode === 'table'
+                    ? 'bg-slate-900 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                <span>Detailed Items Table</span>
+                {cart.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-indigo-600 text-white text-[10px] font-mono font-bold">
+                    {cart.length}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {posViewMode === 'catalog' && (
+              <div className="flex-1 max-w-xs relative min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={catalogSearch}
+                  onChange={(e) => setCatalogSearch(e.target.value)}
+                  placeholder="Filter catalog fabrics..."
+                  className="w-full pl-8 pr-7 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-600 focus:bg-white transition-all font-medium"
+                />
+                {catalogSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setCatalogSearch('')}
+                    className="absolute right-2 top-2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Conditional Left Body: Catalog Grid vs Detailed Table */}
+          {posViewMode === 'catalog' ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-3.5 flex flex-col min-h-[640px]">
+              {/* Category Segmented Tabs */}
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs no-scrollbar">
+                {categories.map((cat) => (
+                  <button
+                    key={cat}
+                    onClick={() => setCatalogCategory(cat)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                      catalogCategory === cat
+                        ? 'bg-indigo-600 text-white shadow-2xs'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200 hover:text-slate-900'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+
+              {/* Products Grid */}
+              <div className="flex-1 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3 pr-1 max-h-[580px]">
+                {catalogFilteredFabrics.map((fabric) => {
+                  const branchStock = Number(
+                    fabric.stockByLocation?.[currentLocation.id] ??
+                    (fabric as any).stock ??
+                    (fabric as any).quantity ??
+                    0
+                  );
+                  const locValues = Object.values(fabric.stockByLocation || {});
+                  const totalStock = locValues.length > 0
+                    ? locValues.reduce<number>((sum, val) => sum + Number(val || 0), 0)
+                    : branchStock;
+                  const inStock = branchStock > 0;
+                  const cipherCode = getProductCipher(fabric);
+
+                  return (
+                    <div
+                      key={fabric.id}
+                      onClick={() => handleSelectFabricForCart(fabric, 1)}
+                      className="bg-white rounded-xl border border-slate-200 hover:border-indigo-600 hover:shadow-md transition-all cursor-pointer p-2.5 flex flex-col justify-between group relative"
+                    >
+                      <div className="relative h-28 w-full bg-slate-100 rounded-lg overflow-hidden mb-2">
+                        <img
+                          src={fabric.featuredImage}
+                          alt={fabric.name}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                          referrerPolicy="no-referrer"
+                        />
+                        <span className="absolute top-1.5 left-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-900/80 text-white">
+                          {fabric.category}
+                        </span>
+                        {fabric.color && (
+                          <span
+                            className="absolute bottom-1.5 right-1.5 w-3.5 h-3.5 rounded-full border border-white shadow-xs"
+                            style={{ backgroundColor: fabric.colorHex || '#ccc' }}
+                            title={fabric.color}
+                          />
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="font-bold text-slate-900 text-xs truncate group-hover:text-indigo-600 transition-colors">
+                          {fabric.name}
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-slate-500">
+                          <span className="font-mono text-[10px]">SKU: {fabric.code}</span>
+                          <span className={`font-mono font-bold text-[10px] ${inStock ? 'text-emerald-700' : totalStock > 0 ? 'text-sky-700' : 'text-rose-600'}`}>
+                            {inStock
+                              ? formatUnitQuantity(branchStock, fabric.unit, { short: true })
+                              : totalStock > 0
+                              ? `${formatUnitQuantity(totalStock, fabric.unit, { short: true })} (Other)`
+                              : 'Out'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between">
+                        <div className="flex flex-col">
+                          <span className="font-black font-mono text-slate-900 text-xs">
+                            {currency} {Number(fabric.retailPrice || 0).toFixed(2)}
+                            <span className="text-[10px] font-normal text-slate-500 ml-0.5">/{fabric.unit === 'pieces' ? 'pc' : 'm'}</span>
+                          </span>
+                          {cipherCode && (
+                            <span className="text-[9px] font-mono text-amber-800">
+                              {cipherCode}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSelectFabricForCart(fabric, 1);
+                          }}
+                          className="px-2 py-1 bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white rounded-lg text-xs font-bold transition-all shadow-2xs cursor-pointer"
+                        >
+                          + Add
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            /* DETAILED BILLING TABLE MODE */
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden flex flex-col min-h-[620px] relative">
+              {/* Billing Table */}
+              <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-white text-slate-800 text-xs font-bold uppercase tracking-wider">
+                  <th className="py-3 px-4 w-12 text-center">#</th>
+                  <th className="py-3 px-4">ITEM</th>
+                  <th className="py-3 px-4 text-right">PRICE</th>
+                  <th className="py-3 px-4 text-center">QTY</th>
+                  <th className="py-3 px-4 text-center min-w-[130px]">DISCOUNT</th>
+                  <th className="py-3 px-4 text-right">TOTAL</th>
+                  <th className="py-3 px-4 text-center w-20">ACTION</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs font-medium">
+                {cart.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-24 text-center">
+                      <p className="text-slate-500 italic text-sm">No items in cart</p>
+                    </td>
+                  </tr>
+                ) : (
+                  cartWithAllocations.map((item, index) => {
+                    const isReturn = Boolean(item.isReturn);
+                    const lineGross = item.quantity * item.unitPrice;
+                    const lineDiscount = calculateLineDiscount(item);
+                    const addlDisc = item.allocatedAdditionalDiscount || 0;
+                    const lineTotal = isReturn ? lineGross : Math.max(0, lineGross - lineDiscount - addlDisc);
+
+                    return (
+                      <tr
+                        key={`${item.fabric.id}_${index}`}
+                        className={`transition-colors ${
+                          isReturn
+                            ? 'bg-rose-50/50 hover:bg-rose-50 border-l-4 border-l-rose-500'
+                            : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <td className="py-3 px-4 text-center text-slate-500 font-bold">{index + 1}</td>
+                        <td className="py-3 px-4">
+                          <div className="font-bold text-slate-900 text-sm leading-tight flex items-center gap-1.5 flex-wrap">
+                            {isReturn && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-black bg-rose-100 text-rose-900 border border-rose-300 inline-flex items-center gap-1 shrink-0">
+                                <RotateCcw className="w-2.5 h-2.5 text-rose-700" />
+                                RETURN
+                              </span>
+                            )}
+                            <span>{item.fabric.name}</span>
+                          </div>
+                          {isReturn ? (
+                            <div className="text-[11px] text-rose-800 font-medium mt-0.5 space-y-0.5">
+                              {item.returnSourceInvoice && (
+                                <div className="font-bold text-rose-700">
+                                  Deducted from Bill #{item.returnSourceInvoice}
+                                </div>
+                              )}
+                              {item.returnReason && (
+                                <div className="text-[10px] text-slate-600 italic">
+                                  Reason: {item.returnReason}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full border border-slate-300 shrink-0"
+                                style={{ backgroundColor: item.fabric.colorHex }}
+                              />
+                              <span>{item.fabric.color}</span>
+                              <span>•</span>
+                              <span className="font-mono text-slate-500 text-[11px]">SKU: {item.fabric.code}</span>
+                              {item.selectedPriceVariantLabel && (
+                                <span className="px-1.5 py-0.2 rounded font-mono font-bold text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                  {item.selectedPriceVariantLabel}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {!isReturn && ((item.fabric.discountValue !== undefined && item.fabric.discountValue > 0) || Boolean(item.fabric.isOfferItem && item.fabric.offerDiscountPercent)) && (
+                            <div className="mt-1">
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                <Tag className="w-2.5 h-2.5 text-amber-700" />
+                                Barcode Discount: {item.fabric.discountType === 'fixed' ? `${currency} ${item.fabric.discountValue?.toFixed(2)} OFF` : `${item.fabric.discountValue || item.fabric.offerDiscountPercent}% OFF`}
+                              </span>
+                            </div>
+                          )}
+
+                          {/* Low Stock Indicator on Cart Item Row (only for sales) */}
+                          {!isReturn && (() => {
+                            const bStock = item.fabric.stockByLocation?.[currentLocation.id] ?? (item.fabric as any).stock ?? 0;
+                            const mStock = item.fabric.minStockAlert ?? 10;
+                            if (bStock <= 0) {
+                              return (
+                                <div className="mt-1">
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-black bg-rose-100 text-rose-900 border border-rose-300">
+                                    <AlertTriangle className="w-2.5 h-2.5 text-rose-600" />
+                                    OUT OF STOCK (0 {item.fabric.unit === 'pieces' ? 'pcs' : 'm'} at {currentLocation.name})
+                                  </span>
+                                </div>
+                              );
+                            }
+                            if (bStock <= mStock) {
+                              return (
+                                <div className="mt-1">
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-950 border border-amber-300">
+                                    <AlertTriangle className="w-2.5 h-2.5 text-amber-700" />
+                                    LOW STOCK: {formatUnitQuantity(bStock, item.fabric.unit)} left (Min: {item.fabric.unit === 'pieces' ? `${mStock} pieces` : `${mStock}m`})
+                                  </span>
+                                </div>
+                              );
+                            }
+                            return null;
+                          })()}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <div className="font-mono font-semibold text-slate-800 text-xs">
+                            {currency} {item.unitPrice.toFixed(2)}
+                          </div>
+                          {getProductCipher(item.fabric) && (
+                            <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                              Pcode: {getProductCipher(item.fabric)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-center">
+                          {(() => {
+                            const isPiece = item.fabric.unit === 'pieces';
+                            const stepVal = isPiece ? 1 : 0.25;
+                            const minVal = isPiece ? 1 : 0.25;
+                            return (
+                              <div className="inline-flex items-center border border-slate-300 rounded-lg bg-white overflow-hidden shadow-2xs">
+                                <button
+                                  type="button"
+                                  onClick={() => updateCartItemQty(index, Math.max(minVal, item.quantity - stepVal))}
+                                  className="px-2 py-1 text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                                  title="Decrease quantity"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <input
+                                  type="number"
+                                  step={stepVal}
+                                  min={minVal}
+                                  aria-label="Quantity"
+                                  value={item.quantity}
+                                  onChange={(e) => updateCartItemQty(index, parseFloat(e.target.value) || minVal)}
+                                  className="w-12 text-center font-mono font-bold text-slate-900 focus:outline-none text-xs"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => updateCartItemQty(index, item.quantity + stepVal)}
+                                  className="px-2 py-1 text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                                  title="Increase quantity"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })()}
+                        </td>
+                        <td className="py-3 px-4 text-center">
+                          {isReturn ? (
+                            <span className="text-[10px] font-bold text-rose-700 bg-rose-100 px-2 py-1 rounded border border-rose-200 inline-block">
+                              Returns Deducted
+                            </span>
+                          ) : (
+                            <>
+                              <div className="inline-flex items-center border border-slate-300 rounded-lg bg-white overflow-hidden shadow-2xs focus-within:ring-2 focus-within:ring-emerald-500/20 focus-within:border-emerald-500">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const currentType = item.discountType || 'percent';
+                                    const newType = currentType === 'fixed' ? 'percent' : 'fixed';
+                                    const currentVal =
+                                      currentType === 'fixed'
+                                        ? item.discountAmount ?? 0
+                                        : item.discountPercent ?? 0;
+                                    updateCartItemDiscount(index, currentVal, newType);
+                                  }}
+                                  className={`px-1.5 py-1 text-[10px] font-black border-r border-slate-200 transition-colors flex items-center gap-0.5 cursor-pointer select-none ${
+                                    item.discountType === 'fixed'
+                                      ? 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                                      : 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200'
+                                  }`}
+                                  title={`Click to toggle: ${
+                                    item.discountType === 'fixed'
+                                      ? 'Fixed (Rs) -> Switch to Percentage (%)'
+                                      : 'Percentage (%) -> Switch to Fixed (Rs)'
+                                  }`}
+                                >
+                                  <span>{item.discountType === 'fixed' ? 'Rs' : '%'}</span>
+                                  <span className="text-[9px] opacity-60">⇄</span>
+                                </button>
+                                <input
+                                  type="number"
+                                  step={item.discountType === 'fixed' ? '1' : '0.5'}
+                                  min="0"
+                                  max={item.discountType === 'fixed' ? lineGross : 100}
+                                  value={
+                                    item.discountType === 'fixed'
+                                      ? (item.discountAmount ?? 0) === 0
+                                        ? ''
+                                        : item.discountAmount
+                                      : (item.discountPercent ?? 0) === 0
+                                      ? ''
+                                      : item.discountPercent
+                                  }
+                                  placeholder="0"
+                                  onChange={(e) => {
+                                    const val = parseFloat(e.target.value);
+                                    updateCartItemDiscount(
+                                      index,
+                                      isNaN(val) ? 0 : val,
+                                      item.discountType || 'percent'
+                                    );
+                                  }}
+                                  className="w-14 px-1 py-1 text-center font-mono font-bold text-slate-900 focus:outline-none text-xs"
+                                  aria-label="Edit discount"
+                                />
+                              </div>
+                              {lineDiscount > 0 && (
+                                <div className="text-[10px] font-mono text-emerald-700 font-bold mt-0.5">
+                                  -Rs {lineDiscount.toFixed(2)}
+                                </div>
+                              )}
+                              {item.allocatedAdditionalDiscount && item.allocatedAdditionalDiscount > 0 && (
+                                <div
+                                  className="text-[10px] font-mono text-emerald-800 font-bold mt-0.5 bg-emerald-50 px-1 py-0.5 rounded border border-emerald-200"
+                                  title="Discount distributed from bill-level additional discount"
+                                >
+                                  + Addl: -Rs {(item.allocatedAdditionalDiscount || 0).toFixed(2)}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-bold">
+                          {isReturn ? (
+                            <span className="text-rose-700 font-black">-Rs {lineTotal.toFixed(2)}</span>
+                          ) : (
+                            <span className="text-slate-900">Rs {lineTotal.toFixed(2)}</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-center">
+                          <button
+                            onClick={() => removeFromCart(index)}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
+                            title="Remove row"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Bottom Left Floating Green Plus Button */}
+          <div className="p-4 flex items-center justify-between">
+            <button
+              onClick={() => {
+                setShowAddNonInventoryModal(true);
+              }}
+              className="w-12 h-12 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white rounded-full flex items-center justify-center shadow-lg hover:shadow-xl transition-all cursor-pointer focus:outline-none focus:ring-4 focus:ring-emerald-300 group relative"
+              title="Add Product Not In Inventory (Name, Cost, Selling Price)"
+              aria-label="Add product not in inventory"
+            >
+              <Plus className="w-6 h-6 stroke-[3] group-hover:rotate-90 transition-transform duration-200" />
+            </button>
+            <div className="flex items-center gap-1.5 text-xs text-slate-500">
+              <span className="hidden sm:inline-block font-medium">Quick-add item not in inventory</span>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+
+        {/* RIGHT COLUMN: 40% Split - Active Cart, Totals & Payment */}
+        <div id="pos-checkout-panel" className="lg:col-span-5 space-y-4 min-w-0">
+          {/* Card 1: User & Customer Info (Modern Minimal) */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs p-4 relative overflow-hidden">
+            <div className="space-y-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500 font-medium">User:</span>
+                <span className="text-slate-900 font-bold">{currentUser.name || 'Admin'}</span>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500 font-medium">Branch:</span>
+                <div className="flex items-center gap-1">
+                  <select
+                    aria-label="Branch"
+                    value={currentLocation.id}
+                    onChange={(e) => setCurrentLocationId(e.target.value)}
+                    className="bg-transparent text-slate-900 font-bold cursor-pointer focus:outline-none border-b border-dashed border-slate-300"
+                  >
+                    {locations.map((loc) => (
+                      <option key={loc.id} value={loc.id}>
+                        {loc.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500 font-medium">Customer:</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => setShowCustomerModal(true)}
+                    className="text-slate-900 font-bold hover:text-indigo-600 flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Edit2 className="w-3.5 h-3.5 text-slate-400" />
+                    <span className="truncate max-w-[120px]">{selectedCustomer ? selectedCustomer.name : 'Walk In Customer'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowQuickWalkInModal(true)}
+                    className="px-1.5 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded text-[10px] font-bold flex items-center gap-0.5 cursor-pointer"
+                    title="Quickly register walk-in customer using phone only"
+                  >
+                    <Sparkles className="w-2.5 h-2.5 text-indigo-600" />
+                    <span>+ Quick Phone</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Customer Loyalty Bar */}
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Award className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span className="font-bold text-slate-900 text-xs">Customer Loyalty</span>
+                  </div>
+                  {selectedCustomer ? (
+                    <span className="text-[10px] font-extrabold px-1.5 py-0.5 bg-indigo-100 text-indigo-900 rounded font-mono">
+                      {availableLoyaltyPoints} Pts
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setShowQuickWalkInModal(true)}
+                      className="text-[10px] font-bold text-indigo-600 underline hover:text-indigo-800 cursor-pointer"
+                    >
+                      + Add Phone
+                    </button>
+                  )}
+                </div>
+
+                {selectedCustomer ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-slate-600">
+                      <span>Will earn this purchase:</span>
+                      <span className="font-mono font-bold text-emerald-700">+{loyaltyPointsToEarn} pts</span>
+                    </div>
+
+                    {checkModuleFeature('pos', 'loyalty_redeem') && availableLoyaltyPoints >= (loyaltySettings.minPointsToRedeem || 50) ? (
+                      <div className="pt-1 border-t border-slate-200 flex items-center justify-between gap-1.5">
+                        <span className="text-[10px] text-slate-700 font-medium">Redeem for discount:</span>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="0"
+                            max={maxRedeemablePoints}
+                            value={loyaltyPointsToRedeem || ''}
+                            onChange={(e) => {
+                              const val = Math.max(0, Math.min(maxRedeemablePoints, parseInt(e.target.value) || 0));
+                              setLoyaltyPointsToRedeem(val);
+                            }}
+                            placeholder="Pts"
+                            className="w-14 px-1.5 py-0.5 bg-white border border-slate-300 rounded text-center text-xs font-mono font-bold text-slate-900 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setLoyaltyPointsToRedeem(maxRedeemablePoints)}
+                            className="px-1.5 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[10px] cursor-pointer"
+                            title={`Redeem all eligible points (max ${maxRedeemablePoints})`}
+                          >
+                            Max
+                          </button>
+                          {loyaltyPointsToRedeem > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setLoyaltyPointsToRedeem(0)}
+                              className="p-0.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                              title="Cancel point redemption"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-slate-500 italic">
+                        Min {loyaltySettings.minPointsToRedeem || 50} pts needed to redeem discounts.
+                      </div>
+                    )}
+
+                    {loyaltyDiscountAmount > 0 && (
+                      <div className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded flex justify-between border border-emerald-200">
+                        <span>Loyalty Discount Applied:</span>
+                        <span>-{currency} {loyaltyDiscountAmount.toFixed(2)}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-[10px] text-slate-600">
+                    Walk-in customer. Enter phone to award <strong>+{loyaltyPointsToEarn} pts</strong> for next visit!
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Active Cart Line Items (Always visible in 60-40 split) */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs p-4 space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-slate-900 text-xs uppercase tracking-wider">
+                  Active Bill Items
+                </span>
+                <span className="px-1.5 py-0.2 rounded-full bg-indigo-100 text-indigo-900 font-mono font-bold text-[10px]">
+                  {cart.length}
+                </span>
+              </div>
+              {cart.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearCart}
+                  className="text-[11px] font-semibold text-rose-600 hover:text-rose-800 transition-colors cursor-pointer"
+                >
+                  Clear Cart
+                </button>
+              )}
+            </div>
+
+            {cart.length === 0 ? (
+              <div className="py-7 text-center text-slate-400 space-y-1">
+                <p className="text-xs font-semibold text-slate-600">No items in current bill</p>
+                <p className="text-[11px] text-slate-400">Click any fabric on the left catalog or scan a barcode</p>
+              </div>
+            ) : (
+              <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 pr-1 space-y-1">
+                {cartWithAllocations.map((item, index) => {
+                  const isReturn = Boolean(item.isReturn);
+                  const lineGross = item.quantity * item.unitPrice;
+                  const lineDiscount = calculateLineDiscount(item);
+                  const addlDisc = item.allocatedAdditionalDiscount || 0;
+                  const lineTotal = isReturn ? lineGross : Math.max(0, lineGross - lineDiscount - addlDisc);
+
+                  return (
+                    <div key={`${item.fabric.id}_${index}`} className="py-2 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
+                          {isReturn && (
+                            <span className="px-1 py-0.2 rounded text-[9px] font-black bg-rose-100 text-rose-800">
+                              RET
+                            </span>
+                          )}
+                          <span>{item.fabric.name}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1">
+                          <span>{currency} {item.unitPrice.toFixed(2)}/{item.fabric.unit === 'pieces' ? 'pc' : 'm'}</span>
+                          {lineDiscount > 0 && (
+                            <span className="text-emerald-700 font-semibold">(-{currency} {lineDiscount.toFixed(2)})</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {/* Inline Quantity Stepper */}
+                        <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
+                          <button
+                            type="button"
+                            onClick={() => updateCartItemQty(index, Math.max(0.1, Number((item.quantity - 0.5).toFixed(2))))}
+                            className="px-1.5 py-0.5 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="0.1"
+                            value={item.quantity}
+                            onChange={(e) => updateCartItemQty(index, parseFloat(e.target.value) || 0.1)}
+                            className="w-12 text-center text-xs font-mono font-bold bg-white text-slate-900 border-x border-slate-200 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => updateCartItemQty(index, Number((item.quantity + 0.5).toFixed(2)))}
+                            className="px-1.5 py-0.5 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
+
+                        {/* Line Total */}
+                        <span className={`font-mono font-bold text-xs min-w-[70px] text-right ${isReturn ? 'text-rose-600' : 'text-slate-900'}`}>
+                          {isReturn ? '-' : ''}{currency} {lineTotal.toFixed(2)}
+                        </span>
+
+                        {/* Remove */}
+                        <button
+                          type="button"
+                          onClick={() => removeFromCart(index)}
+                          className="p-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
+                          title="Remove item"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Card 2: Totals Summary */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-4 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between text-slate-600">
+              <span>Total Qty:</span>
+              <span className="font-mono font-semibold text-slate-900">{totalQty.toFixed(2)}</span>
+            </div>
+
+            {returnsSubtotal > 0 ? (
+              <div className="space-y-1.5 p-2 bg-slate-50 rounded-xl border border-slate-200">
+                <div className="flex items-center justify-between text-slate-700">
+                  <span>Gross Sales:</span>
+                  <span className="font-mono font-semibold">{currency} {salesSubtotal.toFixed(2)}</span>
+                </div>
+                <div className="flex items-center justify-between text-rose-700 font-bold">
+                  <span className="flex items-center gap-1">
+                    <RotateCcw className="w-3 h-3 text-rose-600" />
+                    <span>Returned Goods Deducted:</span>
+                  </span>
+                  <span className="font-mono">-{currency} {returnsSubtotal.toFixed(2)}</span>
+                </div>
+                <div className="flex items-center justify-between text-slate-900 font-bold border-t border-slate-200 pt-1">
+                  <span>Net Subtotal:</span>
+                  <span className="font-mono">{currency} {subtotal.toFixed(2)}</span>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Subtotal:</span>
+                <span className="font-mono font-semibold text-slate-900">{currency} {subtotal.toFixed(2)}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between text-slate-600">
+              <span>Item Discounts:</span>
+              <span className="font-mono font-semibold text-slate-900">{currency} {itemDiscounts.toFixed(2)}</span>
+            </div>
+
+            {/* Loyalty Discount Row (if applied) */}
+            {loyaltyDiscountAmount > 0 && (
+              <div className="flex items-center justify-between text-emerald-700 font-semibold">
+                <span className="flex items-center gap-1">
+                  <Award className="w-3 h-3 text-amber-600" />
+                  <span>Loyalty Discount ({loyaltyPointsToRedeem} pts):</span>
+                </span>
+                <span className="font-mono font-bold">-{currency} {loyaltyDiscountAmount.toFixed(2)}</span>
+              </div>
+            )}
+
+            {/* Additional Bill Discount Section */}
+            {additionalDiscount ? (
+              <div className="p-2 rounded-xl bg-emerald-50 border border-emerald-200 space-y-1">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Tag className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span className="font-bold text-emerald-900 text-xs">
+                      Bill Discount ({additionalDiscount.type === 'percent' ? `${additionalDiscount.value}%` : `${currency} ${additionalDiscount.value}`})
+                    </span>
+                    <span className="text-[9px] bg-emerald-200/70 text-emerald-800 px-1 py-0.2 rounded font-bold uppercase">
+                      {additionalDiscount.distributionMethod}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="font-mono font-bold text-emerald-700 text-xs">
+                      -{currency} {additionalDiscountAmount.toFixed(2)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowAdditionalDiscountModal(true)}
+                      className="p-1 text-emerald-700 hover:text-emerald-900 hover:bg-emerald-100 rounded transition-colors"
+                      title="Edit Discount"
+                    >
+                      <Edit2 className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdditionalDiscount(null)}
+                      className="p-1 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded transition-colors"
+                      title="Remove Discount"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+                {additionalDiscount.reason && (
+                  <div className="text-[10px] text-emerald-700 italic truncate">
+                    Reason: {additionalDiscount.reason}
+                  </div>
+                )}
+                <div className="text-[9px] text-emerald-600">
+                  Divided across all {cart.length} products in cart
+                </div>
+              </div>
+            ) : checkModuleFeature('pos', 'discounts') ? (
+              <button
+                type="button"
+                onClick={() => setShowAdditionalDiscountModal(true)}
+                disabled={cart.length === 0}
+                className={`w-full py-1.5 px-2.5 rounded-xl border border-dashed text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  cart.length > 0
+                    ? 'border-emerald-500 bg-emerald-50/50 hover:bg-emerald-50 text-emerald-700'
+                    : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+                }`}
+                title={cart.length === 0 ? 'Add items to cart first' : 'Apply bill discount divided across products'}
+              >
+                <Tag className="w-3.5 h-3.5" />
+                <span>+ Apply Additional Bill Discount (% / Flat)</span>
+              </button>
+            ) : null}
+
+            {/* Sales Tax / GST Toggle & Category Selector */}
+            <div className="p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <Percent className="w-3.5 h-3.5 text-indigo-600" />
+                  <span className="text-xs font-bold text-slate-700">Sales Tax / GST</span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold ${
+                      isTaxEnabledForBill && storeSettings.isTaxEnabled !== false
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {isTaxEnabledForBill && storeSettings.isTaxEnabled !== false ? 'ON' : 'OFF'}
+                  </span>
+                  {storeSettings.isTaxEnabled === false && (
+                    <span className="text-[10px] text-amber-700 font-semibold bg-amber-50 px-1 py-0.2 rounded border border-amber-200">
+                      Store Tax Disabled
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label className="relative inline-flex items-center cursor-pointer" title={storeSettings.isTaxEnabled === false ? 'Tax is disabled in Store Settings' : 'Toggle tax on/off for this bill'}>
+                    <input
+                      type="checkbox"
+                      checked={isTaxEnabledForBill && storeSettings.isTaxEnabled !== false}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        setIsTaxEnabledForBill(enabled);
+                        if (enabled && storeSettings.isTaxEnabled === false) {
+                          // Allow cashier to turn on tax globally if desired
+                          updateStoreSettings({ ...storeSettings, isTaxEnabled: true });
+                        }
+                      }}
+                      className="sr-only peer"
+                    />
+                    <div className="w-8 h-4 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+              </div>
+
+              {isTaxEnabledForBill && storeSettings.isTaxEnabled !== false ? (
+                <div className="space-y-1.5 pt-1.5 border-t border-slate-200">
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="text-[10px] font-bold text-slate-600 whitespace-nowrap">Tax Category:</label>
+                    <select
+                      value={selectedTaxCategoryId}
+                      onChange={(e) => setSelectedTaxCategoryId(e.target.value)}
+                      className="text-xs py-1 px-2 border border-slate-300 rounded-lg bg-white font-medium text-slate-800 focus:ring-1 focus:ring-indigo-500 focus:outline-hidden max-w-[170px] truncate"
+                    >
+                      <option value="item_default">Item Catalog Rates</option>
+                      {(storeSettings.customTaxSlabs || []).map((slab) => (
+                        <option key={slab.id} value={slab.id}>
+                          {slab.name} ({slab.rate}%)
+                        </option>
+                      ))}
+                      <option value="custom">Custom Tax Rate...</option>
+                    </select>
+                  </div>
+
+                  {selectedTaxCategoryId === 'custom' && (
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[10px] text-slate-500">Custom Rate (%):</span>
+                      <div className="flex items-center gap-1 w-24">
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0"
+                          max="100"
+                          value={customTaxRateInput}
+                          onChange={(e) => setCustomTaxRateInput(e.target.value)}
+                          className="w-full text-xs py-0.5 px-1.5 border border-slate-300 rounded font-mono font-bold text-right"
+                        />
+                        <span className="text-xs text-slate-500 font-bold">%</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between text-xs text-slate-600 pt-0.5">
+                    <span>Applied Tax:</span>
+                    <span className="font-mono font-bold text-indigo-700">{currency} {totalTax.toFixed(2)}</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
+                  <span className="italic">Tax disabled for this bill</span>
+                  <span className="font-mono font-semibold text-slate-400">{currency} 0.00</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between text-slate-600">
+              <span>Total Discounts:</span>
+              <span className="font-mono font-semibold text-slate-900">{currency} {totalDiscounts.toFixed(2)}</span>
+            </div>
+
+            {isTaxEnabledForBill && storeSettings.isTaxEnabled !== false && totalTax > 0 && (
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Total Tax:</span>
+                <span className="font-mono font-semibold text-slate-900">
+                  {currency} {totalTax.toFixed(2)}
+                </span>
+              </div>
+            )}
+
+            <div className="border-t border-slate-200 pt-3">
+              <div className="flex items-baseline justify-between">
+                <span className="text-sm font-bold text-slate-800">
+                  {refundDue > 0 ? 'Net Refund Due (To Customer):' : 'Total Amount:'}
+                </span>
+                <span
+                  className={`text-xl font-black font-mono ${
+                    refundDue > 0 ? 'text-rose-700' : 'text-emerald-700'
+                  }`}
+                >
+                  {refundDue > 0 ? `Refund ${currency} ${refundDue.toFixed(2)}` : `${currency} ${totalAmount.toFixed(2)}`}
+                </span>
+              </div>
+              {returnsSubtotal > 0 && (
+                <div className="text-[10px] text-slate-500 text-right mt-0.5">
+                  Deductions applied directly to this receipt
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Card 3: Payment Buttons & Process Sale */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-4 space-y-3">
+            {/* 4 Payment Method Buttons */}
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('cash')}
+                className={`py-2 px-1 rounded-xl border text-xs font-semibold flex flex-col sm:flex-row items-center justify-center gap-1 transition-all cursor-pointer ${
+                  paymentMethod === 'cash'
+                    ? 'border-2 border-indigo-600 bg-indigo-50/80 text-indigo-950 font-bold shadow-2xs'
+                    : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                }`}
+              >
+                <DollarSign className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Cash</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('card')}
+                className={`py-2 px-1 rounded-xl border text-xs font-semibold flex flex-col sm:flex-row items-center justify-center gap-1 transition-all cursor-pointer ${
+                  paymentMethod === 'card'
+                    ? 'border-2 border-indigo-600 bg-indigo-50/80 text-indigo-950 font-bold shadow-2xs'
+                    : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                }`}
+              >
+                <CreditCard className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Card</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('cheque')}
+                className={`py-2 px-1 rounded-xl border text-xs font-semibold flex flex-col sm:flex-row items-center justify-center gap-1 transition-all cursor-pointer ${
+                  paymentMethod === 'cheque'
+                    ? 'border-2 border-indigo-600 bg-indigo-50/80 text-indigo-950 font-bold shadow-2xs'
+                    : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                }`}
+                title="Cheque payment with printable bank voucher"
+              >
+                <FileText className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Cheque</span>
+              </button>
+
+              {checkModuleFeature('pos', 'credit_sale') && (
+                <button
+                  type="button"
+                  onClick={handleSelectCreditPayment}
+                  className={`py-2 px-1 rounded-xl border text-xs font-semibold flex flex-col sm:flex-row items-center justify-center gap-1 transition-all relative ${
+                    paymentMethod === 'credit'
+                      ? 'border-amber-600 bg-amber-50 text-amber-900 font-bold shadow-2xs ring-2 ring-amber-500/20'
+                      : 'border-slate-200 hover:border-amber-300 hover:bg-amber-50/40 text-slate-700'
+                  }`}
+                  title="Credit transaction (Customer account required)"
+                >
+                  <FileText className={`w-3.5 h-3.5 ${paymentMethod === 'credit' ? 'text-amber-700' : 'text-amber-600'}`} />
+                  <span>Credit</span>
+                  {paymentMethod === 'credit' && selectedCustomer && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 absolute top-1.5 right-1.5 ring-1 ring-white" />
+                  )}
+                </button>
+              )}
+            </div>
+
+            {/* Custom Notes on Bill */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Custom Notes on Bill (Optional)
+              </label>
+              <input
+                type="text"
+                value={customBillNotes}
+                onChange={(e) => setCustomBillNotes(e.target.value)}
+                placeholder="e.g. Alteration needed, Gift packing, Special instructions"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 text-slate-800 placeholder-slate-400"
+              />
+            </div>
+
+            {/* Total Paid Amount & Balance Given section (Requirement 6) */}
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1">
+                  <Banknote className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Total Paid / Tendered Amount (Rs)</span>
+                </label>
+                <span className="text-[10px] text-slate-500 font-mono">
+                  Bill: Rs {totalAmount.toFixed(2)}
+                </span>
+              </div>
+
+              <div className="relative">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={tenderedAmount}
+                  onChange={(e) => setTenderedAmount(e.target.value)}
+                  placeholder={`Exact: ${currency} ${totalAmount.toFixed(2)}`}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:border-emerald-500 font-mono font-bold text-slate-900"
+                />
+                {tenderedAmount && (
+                  <button
+                    type="button"
+                    onClick={() => setTenderedAmount('')}
+                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {/* Quick Cash Tender Pills */}
+              <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => setTenderedAmount(totalAmount.toFixed(2))}
+                  className="px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-200 rounded text-[10px] font-mono font-bold text-slate-700 shrink-0"
+                >
+                  Exact
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTenderedAmount((Math.ceil(totalAmount / 100) * 100).toFixed(2))}
+                  className="px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-200 rounded text-[10px] font-mono font-bold text-slate-700 shrink-0"
+                >
+                  Round 100
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTenderedAmount((Math.ceil(totalAmount / 500) * 500 || 500).toFixed(2))}
+                  className="px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-200 rounded text-[10px] font-mono font-bold text-slate-700 shrink-0"
+                >
+                  Round 500
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTenderedAmount((totalAmount + 100).toFixed(2))}
+                  className="px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-200 rounded text-[10px] font-mono font-bold text-slate-700 shrink-0"
+                >
+                  +100
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTenderedAmount((totalAmount + 500).toFixed(2))}
+                  className="px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-200 rounded text-[10px] font-mono font-bold text-slate-700 shrink-0"
+                >
+                  +500
+                </button>
+              </div>
+
+              {/* Balance Given (Change) or Shortage Display */}
+              {paidAmount >= totalAmount ? (
+                <div className="p-2 bg-emerald-50 border border-emerald-300 rounded-lg flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-emerald-900 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Balance Given (Change):</span>
+                  </span>
+                  <span className="font-mono font-black text-sm text-emerald-800">
+                    Rs {balanceGiven.toFixed(2)}
+                  </span>
+                </div>
+              ) : (
+                <div className="p-2 bg-amber-50 border border-amber-300 rounded-lg flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-amber-900">Short / Due Amount:</span>
+                  <span className="font-mono font-bold text-xs text-amber-800">
+                    Rs {(totalAmount - paidAmount).toFixed(2)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Bill Tracking: Return Invoice Linkage (Requirement 7) */}
+            <div className="p-2.5 bg-indigo-50/50 rounded-xl border border-indigo-200 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-bold text-indigo-950 flex items-center gap-1">
+                  <LinkIcon className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Link Returned/Exchange Invoice Ref (Optional)</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowReturnRefSelector(!showReturnRefSelector)}
+                  className="text-[10px] text-indigo-700 hover:text-indigo-900 font-bold underline"
+                >
+                  {showReturnRefSelector ? 'Hide List' : 'Select Past Bill'}
+                </button>
+              </div>
+
+              <div className="relative">
+                <input
+                  type="text"
+                  value={returnedInvoiceRef}
+                  onChange={(e) => setReturnedInvoiceRef(e.target.value)}
+                  placeholder="e.g. 2616001 or INV-7890 (Original sale bill)"
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-indigo-200 rounded-lg focus:outline-none focus:border-indigo-500 font-mono text-indigo-950"
+                />
+                {returnedInvoiceRef && (
+                  <button
+                    type="button"
+                    onClick={() => setReturnedInvoiceRef('')}
+                    className="absolute right-2 top-2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              {showReturnRefSelector && (
+                <div className="max-h-32 overflow-y-auto space-y-1 bg-white p-1 rounded-lg border border-indigo-200">
+                  <div className="text-[9px] font-bold text-slate-400 px-1 uppercase">Recent Sales for Linkage:</div>
+                  {sales.slice(0, 5).map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        setReturnedInvoiceRef(s.invoiceNumber);
+                        setShowReturnRefSelector(false);
+                      }}
+                      className="w-full text-left p-1 rounded hover:bg-indigo-50 text-[10px] flex items-center justify-between font-mono"
+                    >
+                      <span className="font-bold text-indigo-900">#{s.invoiceNumber}</span>
+                      <span className="text-slate-500 truncate max-w-[90px]">{s.customerName}</span>
+                      <span className="font-bold text-slate-700">Rs {s.grandTotal.toFixed(2)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Credit Sale Return Date & Overdue Management (Requirement 8b) */}
+            {paymentMethod === 'credit' && (
+              <div className="p-3 bg-amber-50 rounded-xl border border-amber-300 space-y-2 animate-in fade-in duration-150">
+                <div className="flex items-center justify-between text-xs font-bold text-amber-950">
+                  <div className="flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-amber-700" />
+                    <span>Credit Cash Return Date *</span>
+                  </div>
+                  <span className="text-[10px] text-amber-800 font-mono">
+                    Limit: Rs {(customerCreditLimit ?? 0).toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-[10px]">
+                  <div className="p-1.5 bg-white rounded border border-amber-200">
+                    <div className="text-slate-500">Current Outstanding:</div>
+                    <div className="font-mono font-bold text-amber-900">
+                      Rs {(customerOutstanding ?? 0).toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="p-1.5 bg-white rounded border border-amber-200">
+                    <div className="text-slate-500">Projected Balance:</div>
+                    <div className={`font-mono font-bold ${(customerOutstanding || 0) + (totalAmount || 0) > (customerCreditLimit || 0) ? 'text-rose-600' : 'text-slate-900'}`}>
+                      Rs {((customerOutstanding || 0) + (totalAmount || 0)).toFixed(2)}
+                    </div>
+                  </div>
+                </div>
+
+                {(customerOutstanding || 0) + (totalAmount || 0) > (customerCreditLimit || 0) && (
+                  <div className="p-2 bg-rose-50 border border-rose-300 rounded-lg text-rose-900 text-[10px] flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Exceeds Credit Limit:</strong> This transaction will exceed customer's allowed limit by Rs {(((customerOutstanding || 0) + (totalAmount || 0)) - (customerCreditLimit || 0)).toFixed(2)}. Manager approval recorded.
+                    </span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="text-[10px] font-bold text-amber-900 block mb-0.5">
+                    Select Cash Return Due Date:
+                  </label>
+                  <input
+                    type="date"
+                    value={creditDueDate}
+                    onChange={(e) => setCreditDueDate(e.target.value)}
+                    className="w-full px-2 py-1.5 text-xs bg-white border border-amber-300 rounded-lg font-mono text-slate-800 focus:outline-none focus:border-amber-600"
+                  />
+                </div>
+
+                {/* Quick Date Shortcuts */}
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const d = new Date();
+                      d.setDate(d.getDate() + 7);
+                      setCreditDueDate(d.toISOString().split('T')[0]);
+                    }}
+                    className="px-2 py-0.5 bg-white hover:bg-amber-100 border border-amber-300 rounded text-[10px] font-bold text-amber-900"
+                  >
+                    +7 Days
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const d = new Date();
+                      d.setDate(d.getDate() + 14);
+                      setCreditDueDate(d.toISOString().split('T')[0]);
+                    }}
+                    className="px-2 py-0.5 bg-white hover:bg-amber-100 border border-amber-300 rounded text-[10px] font-bold text-amber-900"
+                  >
+                    +14 Days
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const d = new Date();
+                      d.setDate(d.getDate() + 30);
+                      setCreditDueDate(d.toISOString().split('T')[0]);
+                    }}
+                    className="px-2 py-0.5 bg-white hover:bg-amber-100 border border-amber-300 rounded text-[10px] font-bold text-amber-900"
+                  >
+                    +30 Days (1 Mo)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Popup Receipt Preview for current bill (Selling & Returning goods combined) */}
+            {cart.length > 0 && (
+              <button
+                type="button"
+                onClick={handlePreviewCurrentReceipt}
+                className="w-full py-2.5 px-3 bg-gradient-to-r from-slate-100 to-indigo-50/60 hover:from-slate-200 hover:to-indigo-100/80 text-slate-800 text-xs font-bold rounded-xl border border-slate-300 flex items-center justify-center gap-2 cursor-pointer transition-all shadow-2xs hover:shadow-xs active:scale-[0.99]"
+                title="Preview printable receipt popup for current items & returns"
+              >
+                <FileText className="w-3.5 h-3.5 text-indigo-600" />
+                <span>
+                  Popup Receipt Preview {returnsSubtotal > 0 ? `(Sales & Returns Included)` : ''}
+                </span>
+                {returnsSubtotal > 0 && (
+                  <span className="text-[10px] bg-rose-100 text-rose-800 font-extrabold px-1.5 py-0.2 rounded">
+                    -{currency} {returnsSubtotal.toFixed(2)}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {/* Large Process Sale Button */}
+            <button
+              onClick={handleProcessSale}
+              disabled={cart.length === 0 && !!currentShift}
+              className={`w-full py-3.5 rounded-xl font-bold text-sm tracking-wide transition-all shadow-xs flex items-center justify-center gap-2 ${
+                !currentShift
+                  ? 'bg-amber-600 hover:bg-amber-700 text-white cursor-pointer active:scale-[0.99] ring-2 ring-amber-400'
+                  : cart.length > 0
+                  ? refundDue > 0
+                    ? 'bg-rose-600 hover:bg-rose-700 text-white cursor-pointer active:scale-[0.99] ring-2 ring-rose-400/30'
+                    : 'bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer active:scale-[0.99] shadow-sm'
+                  : 'bg-slate-300 text-slate-500 cursor-not-allowed'
+              }`}
+            >
+              {!currentShift ? (
+                <>
+                  <Clock className="w-4 h-4" />
+                  <span>Start Shift to Bill</span>
+                </>
+              ) : refundDue > 0 ? (
+                <>
+                  <RotateCcw className="w-4 h-4 text-rose-100" />
+                  <span>PROCESS REFUND OUT ({currency} {refundDue.toFixed(2)})</span>
+                </>
+              ) : (
+                <span>Process Sale ({currency} {totalAmount.toFixed(2)})</span>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* CASH DRAWER EJECTION TOAST */}
+      {drawerKickToast && (
+        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 border border-slate-700 animate-in fade-in slide-in-from-bottom-2 duration-150">
+          <Archive className="w-5 h-5 text-emerald-400" />
+          <div>
+            <div className="text-xs font-bold">Cash Drawer Opened</div>
+            <div className="text-[10px] text-slate-300">Pulse Sent to RJ11 Receipt Printer Port</div>
+          </div>
+        </div>
+      )}
+
+      {/* PRINT NOTIFICATION TOAST */}
+      {printToast && (
+        <div
+          className={`fixed bottom-6 right-6 z-50 px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 border animate-in fade-in slide-in-from-bottom-2 duration-150 ${
+            printToast.type === 'warning'
+              ? 'bg-amber-900 text-amber-100 border-amber-700'
+              : 'bg-slate-900 text-white border-slate-700'
+          }`}
+        >
+          <Printer className={`w-5 h-5 ${printToast.type === 'warning' ? 'text-amber-400' : 'text-indigo-400'}`} />
+          <div>
+            <div className="text-xs font-bold">{printToast.message}</div>
+            <div className="text-[10px] text-slate-300">Thermal Printer Spooler Active</div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ADD NON-INVENTORY PRODUCT */}
+      {showAddNonInventoryModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                  <PackagePlus className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Add Non-Inventory Product</h3>
+                  <p className="text-[11px] text-slate-500">Quick-entry for items or fabrics not in inventory</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowAddNonInventoryModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddNonInventoryProduct} className="space-y-3 text-xs">
+              {/* Product Name */}
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                  Product Name <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Custom Silk Border / Stitching Work / Remnant"
+                  value={nonInvName}
+                  onChange={(e) => setNonInvName(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-medium"
+                  autoFocus
+                />
+              </div>
+
+              {/* Cost Price & Selling Price */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                    Cost Price (Rs) <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <span className="absolute left-3 top-2 text-slate-400 font-mono text-xs">Rs</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      required
+                      placeholder="0.00"
+                      value={nonInvCost}
+                      onChange={(e) => setNonInvCost(e.target.value)}
+                      className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                    />
+                  </div>
+                  <span className="text-[10px] text-slate-400 mt-0.5 block">Store purchase cost</span>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                    Selling Price (Rs) <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <span className="absolute left-3 top-2 text-slate-400 font-mono text-xs">Rs</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      placeholder="0.00"
+                      value={nonInvSelling}
+                      onChange={(e) => setNonInvSelling(e.target.value)}
+                      className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 font-mono font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 text-emerald-700"
+                    />
+                  </div>
+                  <span className="text-[10px] text-slate-400 mt-0.5 block">Customer bill rate</span>
+                </div>
+              </div>
+
+              {/* Margin Preview */}
+              {parseFloat(nonInvCost) >= 0 && parseFloat(nonInvSelling) > 0 && (
+                <div className="p-2 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between text-emerald-800">
+                  <span className="text-[11px] font-medium">Gross Margin:</span>
+                  <span className="font-mono font-bold text-xs">
+                    Rs {(parseFloat(nonInvSelling) - parseFloat(nonInvCost)).toFixed(2)}
+                    {parseFloat(nonInvSelling) > 0 && (
+                      <span className="ml-1 text-[10px] font-semibold text-emerald-600">
+                        (
+                        {(
+                          ((parseFloat(nonInvSelling) - parseFloat(nonInvCost)) /
+                            parseFloat(nonInvSelling)) *
+                          100
+                        ).toFixed(1)}
+                        %)
+                      </span>
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {/* Quantity, Unit & Tax */}
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">Qty</label>
+                  <input
+                    type="number"
+                    step="0.25"
+                    min="0.25"
+                    required
+                    value={nonInvQty}
+                    onChange={(e) => setNonInvQty(parseFloat(e.target.value) || 1)}
+                    className="w-full px-2 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 font-mono text-center focus:bg-white focus:outline-none focus:border-emerald-500 text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">Unit</label>
+                  <select
+                    value={nonInvUnit}
+                    onChange={(e) => setNonInvUnit(e.target.value as UnitOfMeasure)}
+                    className="w-full px-2 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500 text-xs"
+                  >
+                    <option value="meters">Meters</option>
+                    <option value="yards">Yards</option>
+                    <option value="pieces">Pieces</option>
+                    <option value="rolls">Rolls</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">Tax</label>
+                  <select
+                    value={nonInvTaxRate}
+                    onChange={(e) => setNonInvTaxRate(Number(e.target.value))}
+                    className="w-full px-2 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500 text-xs"
+                  >
+                    <option value={5}>5%</option>
+                    <option value={12}>12%</option>
+                    <option value={0}>0%</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Checkbox: Save to inventory database */}
+              <label className="flex items-center gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-xl cursor-pointer hover:bg-slate-100 transition-colors">
+                <input
+                  type="checkbox"
+                  checked={nonInvSaveToInventory}
+                  onChange={(e) => setNonInvSaveToInventory(e.target.checked)}
+                  className="rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4"
+                />
+                <div className="text-[11px] text-slate-700">
+                  <span className="font-semibold block text-slate-900">Save to inventory catalog</span>
+                  <span className="text-slate-500 text-[10px]">
+                    Stores item for future barcode scans and searches
+                  </span>
+                </div>
+              </label>
+
+              {/* Action buttons */}
+              <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowAddNonInventoryModal(false)}
+                  className="flex-1 py-2.5 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all"
+                >
+                  Add to Bill
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: FIND PRODUCT / ADD TO BILL */}
+      {showFindProductModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-4xl w-full p-5 shadow-2xl border border-slate-200 space-y-4 max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">Find & Add Product</h3>
+                <p className="text-xs text-slate-500">
+                  Select fabrics or garments to add directly to current bill
+                </p>
+              </div>
+              <button
+                onClick={() => setShowFindProductModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Search & Category Filter */}
+            <div className="space-y-2.5">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={catalogSearch}
+                  onChange={(e) => setCatalogSearch(e.target.value)}
+                  placeholder="Search by fabric name, color, barcode, or code..."
+                  className="w-full pl-9 pr-4 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:bg-white focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
+                {categories.map((cat) => (
+                  <button
+                    key={cat}
+                    onClick={() => setCatalogCategory(cat)}
+                    className={`px-3 py-1 rounded-lg font-bold whitespace-nowrap transition-colors ${
+                      catalogCategory === cat
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Products Grid */}
+            <div className="flex-1 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 pr-1">
+              {catalogFilteredFabrics.map((fabric) => {
+                const branchStock = Number(
+                  fabric.stockByLocation?.[currentLocation.id] ??
+                  (fabric as any).stock ??
+                  (fabric as any).quantity ??
+                  0
+                );
+                const locValues = Object.values(fabric.stockByLocation || {});
+                const totalStock = locValues.length > 0
+                  ? locValues.reduce<number>((sum, val) => sum + Number(val || 0), 0)
+                  : branchStock;
+                const inStock = branchStock > 0;
+                const cipherCode = getProductCipher(fabric);
+
+                return (
+                  <div
+                    key={fabric.id}
+                    onClick={() => {
+                      handleSelectFabricForCart(fabric, 1);
+                    }}
+                    className="bg-white rounded-xl border border-slate-200 p-2.5 hover:border-emerald-500 transition-all cursor-pointer flex flex-col justify-between shadow-2xs hover:shadow-sm group"
+                  >
+                    <div className="relative h-28 w-full bg-slate-100 rounded-lg overflow-hidden mb-2">
+                      <img
+                        src={fabric.featuredImage}
+                        alt={fabric.name}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                        referrerPolicy="no-referrer"
+                      />
+                      <span className="absolute top-1.5 left-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-900/80 text-white">
+                        {fabric.category}
+                      </span>
+                      {fabric.allowSameBarcodeMultiPrice && fabric.barcodePriceVariants && fabric.barcodePriceVariants.length > 0 && (
+                        <span className="absolute top-1.5 right-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-600 text-white shadow-xs">
+                          {fabric.barcodePriceVariants.length} Prices
+                        </span>
+                      )}
+                      {((fabric.discountValue !== undefined && fabric.discountValue > 0) || Boolean(fabric.isOfferItem && fabric.offerDiscountPercent)) && (
+                        <span className="absolute top-7 right-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500 text-white shadow-xs">
+                          {fabric.discountType === 'fixed' ? `Rs ${fabric.discountValue?.toFixed(0)} OFF` : `${fabric.discountValue || fabric.offerDiscountPercent}% OFF`}
+                        </span>
+                      )}
+                      <span
+                        className={`absolute bottom-1.5 right-1.5 text-[10px] font-mono font-bold px-1.5 py-0.5 rounded shadow-xs ${
+                          inStock
+                            ? 'bg-emerald-600 text-white'
+                            : totalStock > 0
+                            ? 'bg-sky-600 text-white'
+                            : 'bg-rose-600 text-white'
+                        }`}
+                      >
+                        {inStock
+                          ? `${formatUnitQuantity(branchStock, fabric.unit, { short: true })} in stock`
+                          : totalStock > 0
+                          ? `${formatUnitQuantity(totalStock, fabric.unit, { short: true })} (Other Br.)`
+                          : `0 ${fabric.unit === 'pieces' ? 'pcs' : 'm'} (Out of stock)`}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1">
+                      <h4 className="font-bold text-slate-900 text-xs truncate">{fabric.name}</h4>
+                      <div className="flex items-center justify-between text-[11px] text-slate-500">
+                        <span className="truncate max-w-[90px]">{fabric.color}</span>
+                        <span className="font-mono text-slate-500">SKU: {fabric.code}</span>
+                      </div>
+                      {cipherCode && (
+                        <div className="pt-0.5">
+                          <span
+                            className="inline-flex items-center gap-1 text-[10px] font-mono font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200"
+                            title="Product Price Code (Pcode)"
+                          >
+                            <Lock className="w-2.5 h-2.5 text-indigo-500" />
+                            <span>Pcode: {cipherCode}</span>
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="pt-2 mt-2 border-t border-slate-100 flex items-center justify-between">
+                      <div>
+                        <span className="font-bold font-mono text-xs text-slate-900 block leading-tight">
+                          {currency} {Number(fabric.retailPrice || 0).toFixed(2)}/{fabric.unit === 'pieces' ? 'pc' : 'm'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          id={`pos-find-view-${fabric.id}`}
+                          title="View Product Sourcing & Inventory Details"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setAuditProduct(fabric);
+                          }}
+                          className="p-1.5 bg-slate-100 hover:bg-indigo-100 text-slate-600 hover:text-indigo-700 rounded-lg text-xs font-bold transition-colors border border-slate-200 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSelectFabricForCart(fabric, 1);
+                          }}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                        >
+                          + Add
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: HOLD BILL (ASK OPTIONAL NAME) */}
+      {showHoldModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center border border-amber-200">
+                  <PauseCircle className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Hold Current Bill</h3>
+                  <p className="text-[11px] text-slate-500">Park transaction temporarily</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowHoldModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmHoldBill} className="space-y-3.5 text-xs">
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between">
+                <span className="text-slate-600 font-medium">Cart Summary:</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {cart.length} items • Rs {totalAmount.toFixed(2)}
+                </span>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] font-bold text-slate-700">
+                    Hold Name / Reference
+                  </label>
+                  <span className="text-[10px] text-slate-400 font-medium">(Not mandatory)</span>
+                </div>
+                <input
+                  type="text"
+                  autoFocus
+                  value={holdReferenceName}
+                  onChange={(e) => setHoldReferenceName(e.target.value)}
+                  placeholder="e.g. Table 4 / Blue Silk / Customer on call"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 font-medium"
+                />
+                <p className="text-[10px] text-slate-400 mt-1">
+                  Optional. Leave blank to identify by customer name or ID.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowHoldModal(false)}
+                  className="flex-1 py-2.5 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2.5 bg-amber-600 hover:bg-amber-700 active:bg-amber-800 text-white rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <PauseCircle className="w-3.5 h-3.5" />
+                  <span>Hold Bill</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CUSTOMER SELECTION & QUICK REGISTRATION */}
+      {showCustomerModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">
+                  {isCreditFlow
+                    ? newCustomerMode
+                      ? 'Register New Customer for Credit'
+                      : 'Credit Sale — Select or Register Customer'
+                    : newCustomerMode
+                    ? 'Register New Customer'
+                    : 'Select Customer'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {isCreditFlow
+                    ? 'Choose an existing customer or register a new one to approve credit'
+                    : 'Attach customer details to the transaction'}
+                </p>
+              </div>
+              <button
+                onClick={() => {
+                  setShowCustomerModal(false);
+                  setNewCustomerMode(false);
+                  if (isCreditFlow && !selectedCustomer) {
+                    setPaymentMethod('cash');
+                    setIsCreditFlow(false);
+                  }
+                }}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Credit Notice Banner */}
+            {isCreditFlow && (
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+                <FileText className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+                <div>
+                  <span className="font-bold block">Customer Details Required for Credit</span>
+                  <span className="text-[11px] text-amber-800/90">
+                    Credit sales cannot be processed for anonymous walk-ins. Please select an existing customer or register a new one below.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Mode Switcher Pills: Existing vs Register New */}
+            <div className="flex items-center p-1 bg-slate-100 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setNewCustomerMode(false)}
+                className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${
+                  !newCustomerMode
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Existing Customer</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewCustomerMode(true)}
+                className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${
+                  newCustomerMode
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>+ Register New</span>
+              </button>
+            </div>
+
+            {!newCustomerMode ? (
+              <div className="space-y-3">
+                {/* Search existing customers */}
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    value={customerSearch}
+                    onChange={(e) => setCustomerSearch(e.target.value)}
+                    placeholder="Search by customer name, phone, or city..."
+                    className="w-full pl-9 pr-4 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:border-amber-500"
+                  />
+                  {customerSearch && (
+                    <button
+                      onClick={() => setCustomerSearch('')}
+                      className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 text-xs"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Walk-in option (only when NOT in credit mode) */}
+                {!isCreditFlow ? (
+                  <button
+                    onClick={() => {
+                      setSelectedCustomer(null);
+                      setShowCustomerModal(false);
+                      setIsCreditFlow(false);
+                    }}
+                    className={`w-full p-2.5 rounded-xl border text-left text-xs font-semibold transition-all flex items-center justify-between ${
+                      !selectedCustomer
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-900 font-bold'
+                        : 'border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span>Walk In Customer (Default)</span>
+                    {!selectedCustomer && <CheckCircle2 className="w-4 h-4 text-emerald-600" />}
+                  </button>
+                ) : (
+                  <div className="p-2.5 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 text-slate-400 text-xs flex items-center justify-between">
+                    <span>Walk In Customer</span>
+                    <span className="text-[10px] font-semibold text-rose-500 bg-rose-50 px-1.5 py-0.5 rounded">
+                      Not available for Credit
+                    </span>
+                  </div>
+                )}
+
+                {/* Existing Customers List */}
+                <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                  {filteredCustomers.length === 0 ? (
+                    <div className="p-4 text-center text-slate-400 text-xs">
+                      No matching customers found. Click "+ Register New" to create one.
+                    </div>
+                  ) : (
+                    filteredCustomers.map((c) => (
+                      <button
+                        key={c.id}
+                        onClick={() => {
+                          setSelectedCustomer(c);
+                          setShowCustomerModal(false);
+                          setIsCreditFlow(false);
+                        }}
+                        className={`w-full p-2.5 rounded-xl border text-left text-xs transition-all flex items-center justify-between group ${
+                          selectedCustomer?.id === c.id
+                            ? 'border-emerald-600 bg-emerald-50 text-emerald-900 font-bold ring-1 ring-emerald-500/20'
+                            : 'border-slate-200 hover:border-amber-400 hover:bg-amber-50/30'
+                        }`}
+                      >
+                        <div>
+                          <div className="font-bold leading-tight text-slate-900">{c.name}</div>
+                          <div className="text-[11px] text-slate-500 font-mono mt-0.5">
+                            {c.phone} {c.city ? `• ${c.city}` : ''}
+                          </div>
+                          <div className="text-[10px] text-amber-700 font-semibold mt-0.5">
+                            Credit Limit: Rs {(c.creditLimit ?? 0).toFixed(2)}
+                          </div>
+                        </div>
+                        <div className="text-right flex flex-col items-end gap-1">
+                          <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
+                            {c.loyaltyPoints} pts
+                          </span>
+                          <span className="text-[10px] font-bold text-emerald-600 opacity-0 group-hover:opacity-100 transition-opacity">
+                            {isCreditFlow ? 'Select for Credit →' : 'Select →'}
+                          </span>
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleSaveCustomer} className="space-y-3 text-xs">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-bold text-slate-700">
+                      Customer Name (Optional for Walk-in)
+                    </label>
+                    <span className="text-[10px] text-slate-500">Auto-named if left empty</span>
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Full Customer Name (Leave blank for walk-in)"
+                    value={newCustName}
+                    onChange={(e) => setNewCustName(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                    WhatsApp Phone Number * (Mandatory for Loyalty)
+                  </label>
+                  <input
+                    type="tel"
+                    required
+                    placeholder="+94 77 123 4567 or (555) 000-0000"
+                    value={newCustPhone}
+                    onChange={(e) => setNewCustPhone(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:border-amber-500 font-mono font-bold"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                      City / Area
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Colombo, Downtown"
+                      value={newCustCity}
+                      onChange={(e) => setNewCustCity(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                      Credit Limit (Rs)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="100"
+                      placeholder="5000"
+                      value={newCustCreditLimit}
+                      onChange={(e) => setNewCustCreditLimit(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:border-amber-500 font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                    Email Address (Optional)
+                  </label>
+                  <input
+                    type="email"
+                    placeholder="customer@example.com"
+                    value={newCustEmail}
+                    onChange={(e) => setNewCustEmail(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+
+                <div className="flex items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewCustomerMode(false)}
+                    className="flex-1 py-2.5 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                  >
+                    Back to List
+                  </button>
+                  <button
+                    type="submit"
+                    className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>{isCreditFlow ? 'Register & Set for Credit' : 'Save & Select'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: HOLD LIST */}
+      {showHoldListModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">Hold Bills ({heldBills.length})</h3>
+                <p className="text-xs text-slate-500">Restore or discard held transactions</p>
+              </div>
+              <button
+                onClick={() => setShowHoldListModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {heldBills.length === 0 ? (
+              <div className="py-10 text-center text-slate-400 text-xs">
+                No bills currently on hold.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1 text-xs">
+                {heldBills.map((h) => (
+                  <div
+                    key={h.id}
+                    className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <div className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                        {h.holdName && (
+                          <span className="bg-amber-100 text-amber-900 border border-amber-200 px-2 py-0.5 rounded text-[11px] font-bold">
+                            {h.holdName}
+                          </span>
+                        )}
+                        <span className="font-mono text-xs text-slate-700">#{h.id}</span>
+                        <span className="text-slate-500 font-normal">({h.customerName})</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {h.heldAt} • {h.items.every(i => i.fabric?.unit === 'pieces') ? `${Math.round(h.totalQty)} pcs` : `${h.totalQty.toFixed(1)}m`} • {h.items.length} items
+                      </div>
+                      <div className="font-mono font-bold text-emerald-700 mt-0.5">
+                        Rs {h.totalAmount.toFixed(2)}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => handleRestoreHeldBill(h)}
+                        className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold shadow-2xs cursor-pointer"
+                      >
+                        Restore
+                      </button>
+                      <button
+                        onClick={() => setHeldBills((prev) => prev.filter((b) => b.id !== h.id))}
+                        className="p-1 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50 cursor-pointer"
+                        title="Delete held bill"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DRAWER BALANCE */}
+      {showDrawerBalanceModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h3 className="font-bold text-slate-900 text-sm">Register Drawer Balance</h3>
+              <button
+                onClick={() => setShowDrawerBalanceModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5">
+                <div className="flex justify-between text-slate-600">
+                  <span>Opening Float:</span>
+                  <span className="font-mono font-bold text-slate-800">Rs 5,000.00</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Current Register Cash:</span>
+                  <span className="font-mono font-bold text-emerald-700">
+                    Rs {(getRegisterBalance(currentLocation.id) * 80).toFixed(2)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Branch:</span>
+                  <span className="font-bold text-slate-800">{currentLocation.name}</span>
+                </div>
+              </div>
+            </div>
+
+            <button
+              onClick={() => setShowDrawerBalanceModal(false)}
+              className="w-full py-2 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-bold"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: RECEIPT MODAL WITH WHATSAPP E-INVOICE & PRINT */}
+      {showReceiptModal && completedInvoice && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="text-center space-y-1">
+              <div className="w-9 h-9 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto">
+                <CheckCircle2 className="w-5 h-5" />
+              </div>
+              <h3 className="font-bold text-slate-900 text-base">Sale Processed</h3>
+              <p className="text-xs text-slate-500 font-mono">Invoice #{completedInvoice.invoiceNumber}</p>
+            </div>
+
+            {/* Thermal Slip Receipt */}
+            <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 font-mono text-xs space-y-2">
+              <div className="text-center border-b border-dashed border-slate-300 pb-2 text-[11px]">
+                <div className="font-bold text-slate-900 text-xs">
+                  {(storeSettings.posHeading || storeSettings.businessName || 'TAKKUFY POS').toUpperCase()} • {currentLocation.name}
+                </div>
+                {storeSettings.posSubheading && (
+                  <div className="text-[10px] text-slate-500">{storeSettings.posSubheading}</div>
+                )}
+                <div className="text-slate-500">{completedInvoice.date}</div>
+              </div>
+
+              <div className="flex justify-between text-slate-700">
+                <span>Customer:</span>
+                <span className="font-bold truncate max-w-[150px]">{completedInvoice.customerName}</span>
+              </div>
+
+              <div className="border-b border-dashed border-slate-300 pb-2 space-y-1">
+                {completedInvoice.items.map((it: CartItem, i: number) => {
+                  if (it.isReturn) {
+                    const returnLineTotal = it.quantity * it.unitPrice;
+                    return (
+                      <div key={i} className="flex justify-between text-[11px] text-rose-800 bg-rose-50/80 px-1 py-0.5 rounded">
+                        <span className="truncate max-w-[170px]">
+                          <span className="font-extrabold text-[9px] bg-rose-200 text-rose-900 px-1 py-0.2 rounded mr-1">
+                            RETURN
+                          </span>
+                          {it.quantity}{it.fabric?.unit === 'pieces' ? ' pcs' : 'm'} x {it.fabric?.name || 'Item'}
+                          {it.returnSourceInvoice && (
+                            <span className="text-[9px] text-rose-600 block">
+                              (Deducted from Bill #{it.returnSourceInvoice})
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-bold text-rose-700">-Rs {returnLineTotal.toFixed(2)}</span>
+                      </div>
+                    );
+                  }
+                  const lineGross = it.quantity * it.unitPrice;
+                  const disc = it.discountType === 'fixed'
+                    ? Math.min(lineGross, it.discountAmount || 0)
+                    : lineGross * ((it.discountPercent || 0) / 100);
+                  const addl = it.allocatedAdditionalDiscount || 0;
+                  const net = Math.max(0, lineGross - disc - addl);
+                  return (
+                    <div key={i} className="flex justify-between text-[11px]">
+                      <span className="truncate max-w-[160px]">
+                        {it.quantity}{it.fabric?.unit === 'pieces' ? ' pcs' : 'm'} x {it.fabric?.name || 'Item'}
+                        {(disc > 0 || addl > 0) && (
+                          <span className="text-[10px] text-slate-500 block">
+                            (Disc: -Rs {(disc + addl).toFixed(2)})
+                          </span>
+                        )}
+                      </span>
+                      <span>Rs {net.toFixed(2)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-0.5 text-xs">
+                {(() => {
+                  const hasRet = completedInvoice.items.some((it: CartItem) => it.isReturn);
+                  const grossSales = completedInvoice.items
+                    .filter((it: CartItem) => !it.isReturn)
+                    .reduce((sum: number, it: CartItem) => sum + it.quantity * it.unitPrice, 0);
+                  const grossReturns = completedInvoice.items
+                    .filter((it: CartItem) => it.isReturn)
+                    .reduce((sum: number, it: CartItem) => sum + it.quantity * it.unitPrice, 0);
+
+                  if (!hasRet) {
+                    return (
+                      <div className="flex justify-between text-slate-600">
+                        <span>Subtotal:</span>
+                        <span>Rs {completedInvoice.subtotal.toFixed(2)}</span>
+                      </div>
+                    );
+                  }
+                  return (
+                    <>
+                      <div className="flex justify-between text-slate-600">
+                        <span>Gross Sales:</span>
+                        <span>Rs {grossSales.toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between text-rose-700 font-bold">
+                        <span>Returned Goods Deducted:</span>
+                        <span>-Rs {grossReturns.toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-800 font-bold border-t border-dotted border-slate-300 pt-0.5">
+                        <span>Net Subtotal:</span>
+                        <span>Rs {(grossSales - grossReturns).toFixed(2)}</span>
+                      </div>
+                    </>
+                  );
+                })()}
+                {completedInvoice.discountTotal !== undefined && completedInvoice.discountTotal > 0 && (
+                  <div className="flex justify-between text-emerald-800 font-bold bg-emerald-50 px-2 py-1 rounded border border-emerald-200 text-xs my-0.5">
+                    <span>★ Total Saved (Discount):</span>
+                    <span>-{currency} {completedInvoice.discountTotal.toFixed(2)}</span>
+                  </div>
+                )}
+                {completedInvoice.additionalDiscount && (
+                  <div className="flex justify-between text-emerald-700 font-semibold">
+                    <span>
+                      Addl Disc ({completedInvoice.additionalDiscount.type === 'percent' ? `${completedInvoice.additionalDiscount.value}%` : `Rs ${completedInvoice.additionalDiscount.value}`}):
+                    </span>
+                    <span>-{currency} {(completedInvoice.additionalDiscount.amount ?? 0).toFixed(2)}</span>
+                  </div>
+                )}
+                {(completedInvoice.taxTotal || 0) > 0 && completedInvoice.isTaxEnabled !== false && (
+                  <div className="flex justify-between text-slate-600">
+                    <span>Tax:</span>
+                    <span>{currency} {completedInvoice.taxTotal.toFixed(2)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between font-bold text-slate-900 pt-1 border-t border-dashed border-slate-300 text-sm">
+                  <span>{completedInvoice.grandTotal < 0 ? 'NET REFUND DUE:' : 'NET TOTAL:'}</span>
+                  <span className={completedInvoice.grandTotal < 0 ? 'text-rose-700 font-black' : 'text-emerald-700 font-black'}>
+                    {completedInvoice.grandTotal < 0 ? `-${currency} ${Math.abs(completedInvoice.grandTotal).toFixed(2)}` : `${currency} ${completedInvoice.grandTotal.toFixed(2)}`}
+                  </span>
+                </div>
+                {completedInvoice.totalPaidAmount !== undefined && (
+                  <div className="flex justify-between text-slate-700 pt-1 border-t border-dashed border-slate-200">
+                    <span>Total Paid:</span>
+                    <span className="font-bold">{currency} {completedInvoice.totalPaidAmount.toFixed(2)}</span>
+                  </div>
+                )}
+                {completedInvoice.balanceGiven !== undefined && completedInvoice.balanceGiven > 0 && (
+                  <div className="flex justify-between text-emerald-700 font-bold">
+                    <span>Balance Given:</span>
+                    <span>{currency} {completedInvoice.balanceGiven.toFixed(2)}</span>
+                  </div>
+                )}
+                {completedInvoice.returnedInvoiceRef && (
+                  <div className="p-1.5 mt-1 bg-amber-50 text-amber-900 rounded border border-amber-200 text-[10px] text-center">
+                    Linked to Original Return/Exchange: #{completedInvoice.returnedInvoiceRef}
+                  </div>
+                )}
+                {completedInvoice.creditDueDate && (
+                  <div className="p-1.5 mt-1 bg-rose-50 text-rose-900 rounded border border-rose-200 text-[10px] text-center font-bold">
+                    ★ CASH RETURN DUE DATE: {completedInvoice.creditDueDate} ★
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div className="space-y-2">
+              <button
+                onClick={() => {
+                  const hasTax = (completedInvoice.taxTotal || 0) > 0;
+                  const taxTxt = hasTax ? `\nTax: ${currency} ${completedInvoice.taxTotal.toFixed(2)}` : '';
+                  const linkedTxt = completedInvoice.returnedInvoiceRef ? `\nLinked Bill Ref: #${completedInvoice.returnedInvoiceRef}` : '';
+                  const notesTxt = completedInvoice.customNotes ? `\nNote: ${completedInvoice.customNotes}` : '';
+                  const message = `*${(storeSettings.posHeading || storeSettings.businessName || 'TAKKUFY POS').toUpperCase()} RECEIPT*\n*Invoice: ${completedInvoice.invoiceNumber}*\nCustomer: ${completedInvoice.customerName}\nTotal Amount: ${currency} ${completedInvoice.grandTotal.toFixed(2)}${taxTxt}${linkedTxt}${notesTxt}\nThank you for your visit!`;
+                  sendWhatsAppNotification(
+                    completedInvoice.customerName,
+                    completedInvoice.customerPhone,
+                    'invoice',
+                    message,
+                    completedInvoice.invoiceNumber,
+                    true
+                  );
+                }}
+                className="w-full py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-xs"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Send WhatsApp E-Invoice</span>
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  id="pos-completed-print-receipt-btn"
+                  onClick={() => {
+                    executePrintReceipt(
+                      {
+                        invoiceNumber: completedInvoice.invoiceNumber,
+                        date: completedInvoice.date,
+                        customerName: completedInvoice.customerName,
+                        customerPhone: completedInvoice.customerPhone,
+                        items: completedInvoice.items,
+                        subtotal: completedInvoice.subtotal,
+                        taxTotal: completedInvoice.taxTotal || 0,
+                        grandTotal: completedInvoice.grandTotal,
+                        paymentMethod: completedInvoice.paymentMethod,
+                        balanceGiven: completedInvoice.balanceGiven,
+                        notes: completedInvoice.notes,
+                        customNotes: completedInvoice.customNotes,
+                        returnedInvoiceRef: completedInvoice.returnedInvoiceRef,
+                        creditDueDate: completedInvoice.creditDueDate,
+                      },
+                      storeSettings,
+                      currentLocation
+                    );
+                    handleOpenReceiptPrintModal(completedInvoice);
+                  }}
+                  className="flex-1 py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-md shadow-indigo-200 transition-all cursor-pointer active:scale-[0.98]"
+                  title="Launch Printer Dialog & Receipt Popup"
+                >
+                  <Printer className="w-4 h-4 text-white" />
+                  <span>Print Receipt</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    executePrintChequeSlip(
+                      {
+                        chequeNumber: `CHQ-${completedInvoice.invoiceNumber.replace(/[^0-9]/g, '').slice(-4) || '8001'}`,
+                        date: completedInvoice.date,
+                        payeeName: completedInvoice.customerName,
+                        amount: completedInvoice.grandTotal,
+                        bankName: 'Commercial Clearing Bank',
+                        invoiceReference: completedInvoice.invoiceNumber,
+                        memo: `Invoice settlement #${completedInvoice.invoiceNumber}`,
+                      },
+                      storeSettings,
+                      currentLocation
+                    );
+                    triggerPrintToast('Cheque slip sent to printer!');
+                  }}
+                  className="py-2 px-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold rounded-xl text-xs border border-emerald-300 flex items-center justify-center gap-1 cursor-pointer"
+                  title="Print official Bank Cheque Voucher / Payment Slip"
+                >
+                  <FileText className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Cheque</span>
+                </button>
+
+                <button
+                  onClick={() => setShowReceiptModal(false)}
+                  className="py-2 px-4 bg-slate-900 hover:bg-black text-white font-bold rounded-xl text-xs cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CHEQUE PRINTING MODAL */}
+      {showChequeModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                  <FileText className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Print Bank Cheque / Payment Voucher</h3>
+                  <p className="text-[11px] text-slate-500">Official check slip printing with MICR band & amount in words</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowChequeModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleExecuteChequePrint} className="space-y-3 text-xs">
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">Payee Name</label>
+                <input
+                  type="text"
+                  required
+                  value={chequePayee}
+                  onChange={(e) => setChequePayee(e.target.value)}
+                  placeholder="e.g. M/S Royal Fabrics or Walk-In Customer"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-medium"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">Cheque Amount (Rs)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    required
+                    value={chequeAmount}
+                    onChange={(e) => setChequeAmount(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 font-mono font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">Cheque Number</label>
+                  <input
+                    type="text"
+                    required
+                    value={chequeNumber}
+                    onChange={(e) => setChequeNumber(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 font-mono uppercase focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">Drawee Bank Name</label>
+                  <input
+                    type="text"
+                    value={chequeBank}
+                    onChange={(e) => setChequeBank(e.target.value)}
+                    placeholder="e.g. State Bank / HDFC Bank"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">Invoice / Reference</label>
+                  <input
+                    type="text"
+                    value={chequeMemo}
+                    onChange={(e) => setChequeMemo(e.target.value)}
+                    placeholder="Invoice reference or memo"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-xl text-[11px] text-emerald-900 flex items-center justify-between">
+                <div>
+                  <span className="font-bold block">Print Cheque Slip Layout</span>
+                  <span className="text-[10px] text-emerald-700">Bank clearing layout with MICR band & authorized signature lines</span>
+                </div>
+                <Printer className="w-5 h-5 text-emerald-600 shrink-0" />
+              </div>
+
+              <div className="flex items-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowChequeModal(false)}
+                  className="flex-1 py-2 rounded-xl border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print Cheque Slip</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* SHIFT START & END MODAL */}
+      <ShiftModal
+        isOpen={showShiftModal}
+        onClose={() => setShowShiftModal(false)}
+      />
+
+      {/* RETURN PRODUCT FROM PREVIOUS BILL (DEDUCT FROM CURRENT RECEIPT) */}
+      <ReturnProductFromBillModal
+        isOpen={showReturnProductModal}
+        onClose={() => {
+          setShowReturnProductModal(false);
+          setReturnPrefillInvoice(undefined);
+        }}
+        prefillInvoiceNumber={returnPrefillInvoice}
+        onProductTakenToReceipt={(fabricName, qty, deductedAmount, invoiceNum) => {
+          triggerPrintToast(
+            `Added return for ${qty}m ${fabricName} (-${currency} ${deductedAmount.toFixed(2)}) from Bill #${invoiceNum}`
+          );
+          setShowReturnProductModal(false);
+        }}
+      />
+
+      {/* PRODUCT RETURN & EXCHANGE TERMINAL (STANDALONE REFUNDS) */}
+      <ReturnExchangeModal
+        isOpen={showReturnModal}
+        onClose={() => {
+          setShowReturnModal(false);
+          setReturnPrefillInvoice(undefined);
+        }}
+        preselectedInvoiceNumber={returnPrefillInvoice}
+      />
+
+      {/* BILL TRACKING & AUDIT MODAL */}
+      <BillTrackingModal
+        isOpen={showBillTrackingModal}
+        onClose={() => setShowBillTrackingModal(false)}
+        onInitiateReturn={(inv) => {
+          setReturnPrefillInvoice(inv);
+          setShowReturnProductModal(true);
+        }}
+      />
+
+      {/* SYSTEM ACTIVITY AUDIT LOGS MODAL */}
+      <ActivityLogsModal
+        isOpen={showActivityLogsModal}
+        onClose={() => setShowActivityLogsModal(false)}
+      />
+
+      {/* ADDITIONAL BILL-LEVEL DISCOUNT MODAL */}
+      <AdditionalDiscountModal
+        isOpen={showAdditionalDiscountModal}
+        onClose={() => setShowAdditionalDiscountModal(false)}
+        cart={cart}
+        currentDiscount={additionalDiscount}
+        onApplyDiscount={(conf) => setAdditionalDiscount(conf)}
+        currency={currency}
+      />
+
+      {/* QUICK EDIT POS HEADING MODAL */}
+      <QuickEditPosHeadingModal
+        isOpen={showQuickEditHeadingModal}
+        onClose={() => setShowQuickEditHeadingModal(false)}
+      />
+
+      {/* RECEIPT PRINT & PREVIEW POPUP MODAL */}
+      <ReceiptPrintModal
+        isOpen={showReceiptPrintModal}
+        onClose={() => setShowReceiptPrintModal(false)}
+        data={receiptPrintModalData}
+      />
+
+      {/* MANAGER SECURITY APPROVAL FOR CREDIT LIMIT OVERRIDE */}
+      <ManagerApprovalModal
+        isOpen={showCreditLimitOverrideModal}
+        onClose={() => setShowCreditLimitOverrideModal(false)}
+        onApproved={(approver, reason) => {
+          setCreditLimitApprovedBy(approver);
+          setShowCreditLimitOverrideModal(false);
+          triggerPrintToast(`Credit Limit Override Authorized by ${approver}`, 'success');
+        }}
+        actionTitle="Authorize Credit Limit Override"
+        actionDescription={`Customer ${selectedCustomer?.name || 'Customer'} has exceeded their credit limit by ${currency} ${Math.max(0, ((customerOutstanding || 0) + (totalAmount || 0)) - (customerCreditLimit || 0)).toFixed(2)}. Enter Manager or Super Admin PIN to authorize.`}
+      />
+
+      {/* QUICK WALK-IN CUSTOMER REGISTRATION MODAL (Requirement 5 - Phone mandatory, Name optional) */}
+      {showQuickWalkInModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-amber-100 flex items-center justify-center text-amber-700">
+                  <Award className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Quick Loyalty Registration</h3>
+                  <p className="text-[11px] text-slate-500">Walk-in customers require phone only</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQuickWalkInModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleQuickWalkInEnroll} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Customer Phone Number <span className="text-rose-600">*</span>
+                </label>
+                <input
+                  type="tel"
+                  required
+                  autoFocus
+                  placeholder="+94 77 123 4567 or 0771234567"
+                  value={quickWalkInPhone}
+                  onChange={(e) => setQuickWalkInPhone(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 font-mono text-sm font-bold text-slate-900"
+                />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Mandatory for earning and redeeming loyalty points & WhatsApp receipts.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Customer Name <span className="text-slate-400 font-normal">(Optional for Walk-ins)</span>
+                </label>
+                <input
+                  type="text"
+                  placeholder="Leave empty for auto-generated 'Walk-in (Last 4)'"
+                  value={quickWalkInName}
+                  onChange={(e) => setQuickWalkInName(e.target.value)}
+                  className="w-full px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 text-xs text-slate-900"
+                />
+              </div>
+
+              <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-[11px] text-amber-900 space-y-1">
+                <div className="font-bold flex items-center gap-1 text-amber-950">
+                  <Sparkles className="w-3 h-3 text-amber-600" />
+                  <span>Instant Points Activation</span>
+                </div>
+                <div>
+                  This customer will instantly earn <strong>+{loyaltyPointsToEarn} loyalty points</strong> from this sale.
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowQuickWalkInModal(false)}
+                  className="flex-1 py-2.5 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Award className="w-3.5 h-3.5" />
+                  <span>Enroll & Select</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* SAME BARCODE MULTI-PRICE VARIANT PICKER MODAL */}
+      {variantModalItem && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-indigo-500/20 text-indigo-400 rounded-lg border border-indigo-500/30">
+                  <Barcode className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-white">Select Price Tier</h3>
+                  <p className="text-[11px] text-slate-300">
+                    Same Barcode Multi-Price Options ({variantModalItem.barcodePriceVariants?.length || 0} variants)
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setVariantModalItem(null)}
+                className="p-1 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4">
+              {/* Product Summary Header */}
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between">
+                <div>
+                  <div className="font-bold text-slate-900 text-xs">{variantModalItem.name}</div>
+                  <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-300 inline-block"
+                      style={{ backgroundColor: variantModalItem.colorHex }}
+                    />
+                    <span>{variantModalItem.color}</span>
+                    <span>•</span>
+                    <span className="font-mono">{variantModalItem.code}</span>
+                  </div>
+                </div>
+                <div className="text-right font-mono">
+                  <div className="text-[10px] text-slate-400">Barcode</div>
+                  <div className="text-xs font-bold text-slate-800">{variantModalItem.barcode}</div>
+                </div>
+              </div>
+
+              {/* Price Options List */}
+              <div className="space-y-2">
+                <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider">
+                  Available Pricing Options
+                </label>
+
+                {/* Default Base Retail Price */}
+                <div
+                  onClick={() => {
+                    addToCart(variantModalItem, variantModalQty, variantModalItem.retailPrice, 'Standard Base');
+                    setVariantModalItem(null);
+                  }}
+                  className="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 transition-all cursor-pointer flex items-center justify-between group"
+                >
+                  <div>
+                    <div className="flex items-center gap-1.5 font-bold text-xs text-slate-900">
+                      <span>Standard Base Price</span>
+                      <span className="text-[9px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 font-normal">
+                        Default
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">Regular catalog showroom rate</div>
+                  </div>
+                  <div className="text-right">
+                    <div className="font-mono font-bold text-sm text-slate-900 group-hover:text-indigo-600">
+                      Rs {((variantModalItem as any)?.retailPrice ?? 0).toFixed(2)}
+                    </div>
+                    <span className="text-[10px] font-semibold text-indigo-600 group-hover:underline">Select &rarr;</span>
+                  </div>
+                </div>
+
+                {/* Custom Configured Barcode Variants */}
+                {(variantModalItem.barcodePriceVariants || []).map((v) => (
+                  <div
+                    key={v.id}
+                    onClick={() => {
+                      addToCart(variantModalItem, variantModalQty, v.retailPrice, v.label);
+                      setVariantModalItem(null);
+                    }}
+                    className="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 transition-all cursor-pointer flex items-center justify-between group"
+                  >
+                    <div>
+                      <div className="flex items-center gap-1.5 font-bold text-xs text-slate-900">
+                        <span>{v.label}</span>
+                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 font-mono font-bold">
+                          Tier
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {v.costPrice ? `Cost: Rs ${(v.costPrice ?? 0).toFixed(2)} | ` : ''}
+                        Special barcode variant rate
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="font-mono font-bold text-sm text-indigo-700 group-hover:text-indigo-900">
+                        Rs {(v.retailPrice ?? 0).toFixed(2)}
+                      </div>
+                      <span className="text-[10px] font-semibold text-indigo-600 group-hover:underline">Select &rarr;</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-2 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setVariantModalItem(null)}
+                  className="px-4 py-2 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* POS Web Offers & Storefront Notice Controller Modal */}
+      {showWebOffersModal && (
+        <PosWebOffersModal
+          onClose={() => setShowWebOffersModal(false)}
+          onSavedToast={(msg) => triggerPrintToast(msg)}
+        />
+      )}
+
+      {/* Product Lifecycle & Sourcing Audit Modal */}
+      {auditProduct && (
+        <ProductDetailAuditModal
+          fabric={auditProduct}
+          isOpen={true}
+          onClose={() => setAuditProduct(null)}
+          onSelectForCart={(fab, qty) => {
+            handleSelectFabricForCart(fab, qty);
+            setAuditProduct(null);
+            setShowFindProductModal(false);
+          }}
+        />
+      )}
+
+      {/* Website-to-Cashier Live Chat Inquiries Modal */}
+      <CashierLiveChatModal
+        isOpen={showCashierChatModal}
+        onClose={() => setShowCashierChatModal(false)}
+        onAddFabricToCart={(fabric) => {
+          handleSelectFabricForCart(fabric, 1);
+          setShowCashierChatModal(false);
+          triggerPrintToast(`Added ${fabric.name} to active bill!`);
+        }}
+      />
+
+      {/* Mobile Floating Cart Summary Bar (Visible only on < lg when cart has items) */}
+      {cart.length > 0 && (
+        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 p-3 shadow-2xl flex items-center justify-between gap-3 text-white">
+          <div className="min-w-0">
+            <div className="text-xs font-bold flex items-center gap-1.5">
+              <span>{cart.length} item{cart.length > 1 ? 's' : ''}</span>
+              <span>•</span>
+              <span className="font-mono text-emerald-400 font-extrabold">
+                {cart.every((c) => c.fabric.unit === 'pieces')
+                  ? `${Math.round(totalQty)} pcs`
+                  : `${totalQty.toFixed(1)}m`}
+              </span>
+            </div>
+            <div className="text-sm font-black font-mono text-white">
+              {currency} {totalAmount.toFixed(2)}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              const el = document.getElementById('pos-checkout-panel');
+              el?.scrollIntoView({ behavior: 'smooth' });
+            }}
+            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-xl shadow-md flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <span>Proceed to Pay</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

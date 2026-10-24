@@ -1,0 +1,1340 @@
+import React, { useMemo } from 'react';
+import { useApp } from '../../context/AppContext';
+import { ActiveTab, UserRole } from '../../types';
+import { TAB_PERMISSIONS_MAP } from '../Navbar';
+import { getCurrencySymbol } from '../../utils/currencyUtils';
+import {
+  Store,
+  Layers,
+  Barcode,
+  Scissors,
+  Truck,
+  Building2,
+  Receipt,
+  CreditCard,
+  FileSpreadsheet,
+  BarChart3,
+  TrendingUp,
+  Settings,
+  ShieldCheck,
+  ShieldAlert,
+  Clock,
+  User,
+  Users,
+  AlertTriangle,
+  CheckCircle2,
+  ArrowRight,
+  Sparkles,
+  Package,
+  DollarSign,
+  FileText,
+  ListChecks,
+  Printer,
+  ChevronRight,
+  Globe,
+  Sliders,
+  Calendar,
+} from 'lucide-react';
+
+interface RoleDashboardProps {
+  onNavigate: (tab: ActiveTab) => void;
+}
+
+export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
+  const {
+    currentUser,
+    currentUserId,
+    staffUsers,
+    locations,
+    currentLocation,
+    sales,
+    fabrics,
+    cart,
+    cashTransactions,
+    suppliers,
+    tailoringOrders,
+    fabricRemnants,
+    stockTransfers,
+    wholesaleOrders,
+    storeSettings,
+    checkPermission,
+    isDummyAdminActive,
+    currentShift,
+    floatDiscrepancyAlerts,
+    resolveFloatDiscrepancyAlert,
+  } = useApp();
+
+  const currency = getCurrencySymbol(storeSettings);
+  const activeUser = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+  const userRole: UserRole = activeUser.role;
+
+  // Feature Modules conditional flags
+  const fm = storeSettings.featureModules || {};
+  const isPosEnabled = fm.enablePos !== false;
+  const isInventoryEnabled = fm.enableInventory !== false;
+  const isBarcodesEnabled = fm.enableBarcodes !== false;
+  const isRemnantsEnabled = fm.enableRemnants !== false;
+  const isTailoringEnabled = fm.enableTailoring !== false;
+  const isTransfersEnabled = fm.enableBranchTransfers !== false && (fm as any).enableStockTransfers !== false;
+  const isVendorsEnabled = fm.enableVendors !== false;
+  const isPoEnabled = fm.enablePurchaseOrders !== false && (fm as any).enableInwardPO !== false;
+  const isAccountingEnabled = fm.enableAccounting !== false;
+  const isCreditEnabled = fm.enableCustomerCredit !== false;
+  const isDayClosingEnabled = fm.enableDayClosingZReport !== false;
+  const isWholesaleEnabled = fm.enableWholesale !== false;
+  const isReportsEnabled = fm.enableReports !== false;
+  const isAnalyseEnabled = fm.enableAnalyse !== false;
+  const isStorefrontEnabled = fm.enableStorefront !== false;
+  const isActivityLogsEnabled = fm.enableActivityLogs !== false;
+
+  const [deniedBanner, setDeniedBanner] = React.useState<string | null>(null);
+  const [resolvingAlertId, setResolvingAlertId] = React.useState<string | null>(null);
+  const [resolutionNotes, setResolutionNotes] = React.useState<string>('');
+
+  // Float Discrepancy Alerts for Super Admin, Branch Admin, and Store Manager
+  const activeFloatAlerts = useMemo(() => {
+    if (!floatDiscrepancyAlerts || floatDiscrepancyAlerts.length === 0) return [];
+    const unresolved = floatDiscrepancyAlerts.filter((a) => !a.resolved);
+    if (userRole === 'super_admin') return unresolved;
+    if (userRole === 'branch_admin' || userRole === 'store_manager') {
+      const userBranch = activeUser.assignedLocationId || currentLocation?.id;
+      return unresolved.filter((a) => a.locationId === userBranch || userBranch === 'all');
+    }
+    return [];
+  }, [floatDiscrepancyAlerts, userRole, activeUser.assignedLocationId, currentLocation]);
+
+  const handleResolveAlert = (alertId: string) => {
+    resolveFloatDiscrepancyAlert(alertId, resolutionNotes.trim() || `Verified & audited by ${activeUser.name}`);
+    setResolvingAlertId(null);
+    setResolutionNotes('');
+  };
+
+  // Per-user overrides & role permissions check
+  const isTabAllowedForUser = (tab: ActiveTab): boolean => {
+    if (tab === 'dashboard') return true;
+    if (Array.isArray(activeUser.allowedModules)) {
+      return activeUser.allowedModules.includes(tab);
+    }
+    const requiredPerm = TAB_PERMISSIONS_MAP[tab];
+    if (requiredPerm) {
+      return checkPermission(requiredPerm);
+    }
+    return true;
+  };
+
+  const handleNavigate = (tab: ActiveTab) => {
+    if (!isTabAllowedForUser(tab)) {
+      setDeniedBanner(`Access Restricted: The module "${tab.toUpperCase()}" is not permitted for your profile.`);
+      return;
+    }
+    setDeniedBanner(null);
+    onNavigate(tab);
+  };
+
+  // Compute Today's Date String
+  const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), []);
+
+  // Filter Sales for Today & Current Location (if branch restricted)
+  const branchFilteredSales = useMemo(() => {
+    if (userRole === 'super_admin' || activeUser.assignedLocationId === 'all') {
+      return sales;
+    }
+    const branchLoc = activeUser.assignedLocationId || currentLocation?.id;
+    return sales.filter((s) => s.locationId === branchLoc || !s.locationId);
+  }, [sales, userRole, activeUser.assignedLocationId, currentLocation]);
+
+  const todaySales = useMemo(() => {
+    return branchFilteredSales.filter((s) => (s.date || '').slice(0, 10) === todayStr);
+  }, [branchFilteredSales, todayStr]);
+
+  const todayRevenue = useMemo(() => {
+    return todaySales.reduce((acc, s) => acc + (s.grandTotal || 0), 0);
+  }, [todaySales]);
+
+  // Cashier specific sales
+  const mySalesToday = useMemo(() => {
+    return todaySales.filter(
+      (s) => s.cashierId === currentUserId || s.cashierName === activeUser.name
+    );
+  }, [todaySales, currentUserId, activeUser.name]);
+
+  const myRevenueToday = useMemo(() => {
+    return mySalesToday.reduce((acc, s) => acc + (s.grandTotal || 0), 0);
+  }, [mySalesToday]);
+
+  // Inventory Metrics
+  const lowStockFabrics = useMemo(() => {
+    return fabrics.filter((f) => {
+      const stock = Object.values(f.stockByLocation || {}).reduce<number>((a, b) => a + (Number(b) || 0), 0);
+      return stock > 0 && stock <= 10;
+    });
+  }, [fabrics]);
+
+  const outOfStockFabrics = useMemo(() => {
+    return fabrics.filter((f) => {
+      const stock = Object.values(f.stockByLocation || {}).reduce<number>((a, b) => a + (Number(b) || 0), 0);
+      return stock <= 0;
+    });
+  }, [fabrics]);
+
+  // Tailoring Stats
+  const activeTailoringJobs = useMemo(() => {
+    return (tailoringOrders || []).filter((o) => o.status !== 'delivered' && o.status !== 'cancelled');
+  }, [tailoringOrders]);
+
+  // Remnants Stats
+  const activeRemnants = useMemo(() => {
+    return (fabricRemnants || []).filter((r) => r.status === 'available');
+  }, [fabricRemnants]);
+
+  // Pending Transfers
+  const pendingTransfers = useMemo(() => {
+    return (stockTransfers || []).filter((t) => t.status === 'in_transit');
+  }, [stockTransfers]);
+
+  // Staff on duty at this branch
+  const staffOnDuty = useMemo(() => {
+    if (userRole === 'super_admin') return staffUsers.filter((u) => u.active);
+    return staffUsers.filter(
+      (u) => u.active && (u.assignedLocationId === activeUser.assignedLocationId || u.assignedLocationId === 'all')
+    );
+  }, [staffUsers, userRole, activeUser.assignedLocationId]);
+
+  // Role display label & styling
+  const roleDisplay = useMemo(() => {
+    switch (userRole) {
+      case 'super_admin':
+        return {
+          title: 'Super Administrator',
+          subtitle: 'Multi-Branch Enterprise Command Center',
+          badgeBg: 'bg-purple-600 text-white',
+          themeColor: 'purple',
+        };
+      case 'branch_admin':
+        return {
+          title: 'Branch Administrator',
+          subtitle: `${currentLocation?.name || 'Branch'} Executive Dashboard`,
+          badgeBg: 'bg-indigo-600 text-white',
+          themeColor: 'indigo',
+        };
+      case 'store_manager':
+        return {
+          title: 'Store Operations Manager',
+          subtitle: `${currentLocation?.name || 'Store'} Operations & Floor Hub`,
+          badgeBg: 'bg-blue-600 text-white',
+          themeColor: 'blue',
+        };
+      case 'cashier':
+        return {
+          title: 'Cashier & POS Billing Specialist',
+          subtitle: 'Point of Sale Terminal & Cash Drawer Register',
+          badgeBg: 'bg-emerald-600 text-white',
+          themeColor: 'emerald',
+        };
+      case 'accountant':
+        return {
+          title: 'Chief Accountant & Comptroller',
+          subtitle: 'Financial Ledgers, Tax & Cashflow Cockpit',
+          badgeBg: 'bg-cyan-700 text-white',
+          themeColor: 'cyan',
+        };
+      case 'inventory_manager':
+        return {
+          title: 'Inventory & Warehouse Manager',
+          subtitle: 'Fabric Bolts, Barcodes & Inward Shipments',
+          badgeBg: 'bg-amber-600 text-white',
+          themeColor: 'amber',
+        };
+      case 'cutting_master':
+        return {
+          title: 'Cutting Master & Fabric Technician',
+          subtitle: 'Bolt Measurement, Precision Cuts & Remnants',
+          badgeBg: 'bg-rose-600 text-white',
+          themeColor: 'rose',
+        };
+      case 'tailor_master':
+        return {
+          title: 'Tailoring & Alterations Master',
+          subtitle: 'Customer Garments, Measurement Cards & Stitching Queue',
+          badgeBg: 'bg-orange-600 text-white',
+          themeColor: 'orange',
+        };
+      case 'wholesale_manager':
+        return {
+          title: 'Wholesale & B2B Trade Director',
+          subtitle: 'Mill Purchase Orders, Bulk Buyers & Tier Pricing',
+          badgeBg: 'bg-teal-600 text-white',
+          themeColor: 'teal',
+        };
+      case 'auditor':
+        return {
+          title: 'Independent Compliance Auditor',
+          subtitle: 'Audit Logs, Price Overrides & Regulatory Inspection',
+          badgeBg: 'bg-red-700 text-white',
+          themeColor: 'red',
+        };
+      default:
+        return {
+          title: 'Showroom Sales Staff',
+          subtitle: 'Sales Floor & Customer Fabric Assistant',
+          badgeBg: 'bg-slate-700 text-white',
+          themeColor: 'slate',
+        };
+    }
+  }, [userRole, currentLocation]);
+
+  return (
+    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6 animate-fadeIn">
+      {/* Denied Tab Access Notification */}
+      {deniedBanner && (
+        <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-900 rounded-xl text-xs font-semibold flex items-center justify-between shadow-xs animate-fadeIn">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse" />
+            <span>{deniedBanner}</span>
+          </div>
+          <button
+            onClick={() => setDeniedBanner(null)}
+            className="text-rose-700 hover:text-rose-900 font-bold px-2 py-1 rounded hover:bg-rose-100 transition-colors"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* POS Cash Drawer Float Discrepancy Alerts for Super Admin & Store Manager */}
+      {activeFloatAlerts.length > 0 && (
+        <div className="bg-rose-50/90 dark:bg-rose-950/40 border-2 border-rose-300 dark:border-rose-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4 animate-in fade-in">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-rose-200 dark:border-rose-800/80 pb-3">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 bg-rose-600 text-white rounded-xl shadow-xs">
+                <ShieldAlert className="w-5 h-5 animate-pulse" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm sm:text-base font-black text-rose-950 dark:text-rose-100 uppercase tracking-tight">
+                    Cash Drawer Float Audit Alerts ({activeFloatAlerts.length})
+                  </h3>
+                  <span className="text-[10px] font-bold uppercase tracking-wider bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-200 px-2 py-0.5 rounded-full">
+                    Action Required
+                  </span>
+                </div>
+                <p className="text-xs text-rose-700 dark:text-rose-300 mt-0.5">
+                  Cashiers initiated a shift with a <strong>New Float</strong> while leftover cash remained in the terminal drawer. Please audit drawer balance.
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => handleNavigate('pos')}
+              className="self-start sm:self-center px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 shadow-2xs cursor-pointer"
+            >
+              <Store className="w-3.5 h-3.5" />
+              <span>Go to POS</span>
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            {activeFloatAlerts.map((alert) => (
+              <div
+                key={alert.id}
+                className="bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900 rounded-xl p-3.5 sm:p-4 shadow-2xs space-y-3"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-xs text-slate-900 dark:text-white">
+                        {alert.counterName || 'Terminal'}
+                      </span>
+                      <span className="text-slate-300 dark:text-slate-700">•</span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        {alert.locationName}
+                      </span>
+                      <span className="text-slate-300 dark:text-slate-700">•</span>
+                      <span className="text-[11px] font-mono text-slate-500">
+                        Shift #{alert.shiftNumber}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      Cashier: <strong className="text-slate-800 dark:text-slate-200">{alert.operatorName}</strong>
+                      <span className="text-slate-400 text-[11px] ml-2">
+                        {new Date(alert.timestamp).toLocaleString()}
+                      </span>
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <div className="text-right">
+                      <span className="text-[10px] uppercase font-bold text-slate-400 block tracking-wider">
+                        Leftover Drawer Cash
+                      </span>
+                      <span className="font-mono font-black text-rose-700 dark:text-rose-400 text-sm">
+                        {currency} {(alert.previousShiftClosingFloat || 0).toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="text-right pl-3 border-l border-slate-200 dark:border-slate-800">
+                      <span className="text-[10px] uppercase font-bold text-slate-400 block tracking-wider">
+                        New Float Started
+                      </span>
+                      <span className="font-mono font-bold text-slate-700 dark:text-slate-300 text-sm">
+                        {currency} {(alert.enteredOpeningFloat || 0).toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {resolvingAlertId === alert.id ? (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2 animate-in fade-in duration-100">
+                    <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                      Audit Verification Notes (Recorded in System Activity Log):
+                    </label>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        type="text"
+                        value={resolutionNotes}
+                        onChange={(e) => setResolutionNotes(e.target.value)}
+                        placeholder="e.g. Leftover cash counted & transferred to branch safe by Store Manager"
+                        className="flex-1 px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
+                        autoFocus
+                      />
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setResolvingAlertId(null)}
+                          className="px-3 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResolveAlert(alert.id)}
+                          className="px-3 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-2xs transition-colors flex items-center gap-1 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Confirm Audit & Resolve</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+                    <span className="text-[11px] text-rose-800 dark:text-rose-300">
+                      Physical drawer verification required to ensure leftover cash was safely accounted for.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResolvingAlertId(alert.id);
+                        setResolutionNotes(`Leftover ${currency} ${alert.previousShiftClosingFloat.toFixed(2)} verified and deposited by ${activeUser.name}`);
+                      }}
+                      className="px-3 py-1 text-xs font-bold text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-300 dark:border-rose-700 rounded-lg transition-colors cursor-pointer"
+                    >
+                      Audit & Resolve
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Top Welcome & Role Banner */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 shadow-xs relative overflow-hidden">
+        <div className="absolute top-0 right-0 w-96 h-96 bg-indigo-500/5 dark:bg-indigo-500/10 rounded-full blur-3xl pointer-events-none" />
+
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 relative z-10">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`text-[11px] font-mono font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider ${roleDisplay.badgeBg}`}
+              >
+                {roleDisplay.title}
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1 font-medium">
+                <Building2 className="w-3.5 h-3.5 text-slate-400" />
+                <span>
+                  {userRole === 'super_admin' || activeUser.assignedLocationId === 'all'
+                    ? 'Universal Access (All Branches)'
+                    : currentLocation?.name || 'Assigned Branch'}
+                </span>
+              </span>
+              {currentShift?.status === 'open' && (
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                  <span>Shift Active ({currentShift.counterName || 'Counter 1'})</span>
+                </span>
+              )}
+            </div>
+
+            <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight">
+              Welcome back, {activeUser.name}
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
+              {roleDisplay.subtitle} — Tailored operational controls and real-time metrics.
+            </p>
+          </div>
+
+          {/* Quick Primary Actions tailored to role */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {isPosEnabled && (userRole === 'cashier' || userRole === 'store_manager' || userRole === 'branch_admin' || userRole === 'super_admin' || checkPermission('canAccessPos')) && (
+              <button
+                id="role-dashboard-btn-pos"
+                onClick={() => handleNavigate('pos')}
+                className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+              >
+                <Store className="w-4 h-4" />
+                <span>Open POS Terminal</span>
+                {cart.length > 0 && (
+                  <span className="px-1.5 py-0.2 bg-white text-indigo-700 rounded-full font-mono text-[10px] font-black">
+                    {cart.reduce((s, i) => s + i.quantity, 0)}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {isInventoryEnabled && (userRole === 'inventory_manager' || userRole === 'cutting_master' || userRole === 'super_admin' || checkPermission('canManageInventory')) && (
+              <button
+                onClick={() => handleNavigate('inventory')}
+                className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+              >
+                <Layers className="w-4 h-4 text-emerald-400" />
+                <span>Inventory Rolls</span>
+              </button>
+            )}
+
+            {isTailoringEnabled && userRole === 'tailor_master' && (
+              <button
+                onClick={() => handleNavigate('tailoring')}
+                className="px-4 py-2.5 bg-orange-600 hover:bg-orange-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+              >
+                <Scissors className="w-4 h-4 text-white" />
+                <span>Stitching Queue ({activeTailoringJobs.length})</span>
+              </button>
+            )}
+
+            {isAccountingEnabled && userRole === 'accountant' && (
+              <button
+                onClick={() => handleNavigate('accounting')}
+                className="px-4 py-2.5 bg-cyan-700 hover:bg-cyan-800 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-white" />
+                <span>Ledgers & Day Cash</span>
+              </button>
+            )}
+
+            {isActivityLogsEnabled && userRole === 'auditor' && (
+              <button
+                onClick={() => handleNavigate('settings')}
+                className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+              >
+                <ShieldAlert className="w-4 h-4 text-white" />
+                <span>Compliance Station</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* KPI Cards Row (Role-Tailored) */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+        {/* Card 1: Today's Sales Revenue */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+            <span>{userRole === 'cashier' ? 'My Sales Today' : "Today's Sales"}</span>
+            <div className="p-1.5 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 rounded-lg">
+              <DollarSign className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+            {currency}
+            {(userRole === 'cashier' ? myRevenueToday : todayRevenue).toLocaleString(undefined, {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 font-medium">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+            <span>
+              {userRole === 'cashier' ? mySalesToday.length : todaySales.length} Invoices generated
+            </span>
+          </div>
+        </div>
+
+        {/* Card 2: Fabric Inventory Health */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+            <span>Fabric Inventory</span>
+            <div className="p-1.5 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 rounded-lg">
+              <Layers className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+            {fabrics.length}{' '}
+            <span className="text-xs font-normal text-slate-500">Designs</span>
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between font-medium">
+            <span className={lowStockFabrics.length > 0 ? 'text-amber-600 font-bold' : ''}>
+              {lowStockFabrics.length} Low Stock
+            </span>
+            <span className={outOfStockFabrics.length > 0 ? 'text-rose-600 font-bold' : ''}>
+              {outOfStockFabrics.length} Depleted
+            </span>
+          </div>
+        </div>
+
+        {/* Card 3: Role Specific Operational Focus */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+            <span>
+              {userRole === 'tailor_master'
+                ? 'Stitching Jobs'
+                : userRole === 'cutting_master'
+                ? 'Active Remnants'
+                : userRole === 'inventory_manager'
+                ? 'Low Stock Alerts'
+                : userRole === 'wholesale_manager'
+                ? 'Wholesale Orders'
+                : userRole === 'accountant'
+                ? 'Cash Register'
+                : 'Branch Staff'}
+            </span>
+            <div className="p-1.5 bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 rounded-lg">
+              {userRole === 'tailor_master' ? (
+                <Scissors className="w-4 h-4" />
+              ) : userRole === 'cutting_master' ? (
+                <Scissors className="w-4 h-4 text-pink-500" />
+              ) : userRole === 'inventory_manager' ? (
+                <Package className="w-4 h-4 text-amber-500" />
+              ) : userRole === 'wholesale_manager' ? (
+                <Truck className="w-4 h-4 text-teal-500" />
+              ) : userRole === 'accountant' ? (
+                <Receipt className="w-4 h-4" />
+              ) : (
+                <Users className="w-4 h-4" />
+              )}
+            </div>
+          </div>
+          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+            {userRole === 'tailor_master'
+              ? activeTailoringJobs.length
+              : userRole === 'cutting_master'
+              ? activeRemnants.length
+              : userRole === 'inventory_manager'
+              ? lowStockFabrics.length
+              : userRole === 'wholesale_manager'
+              ? (wholesaleOrders || []).length
+              : userRole === 'accountant'
+              ? `${currency}${cashTransactions.reduce((acc, t) => acc + (t.type === 'cash_in' ? t.amount : -t.amount), 0).toFixed(0)}`
+              : staffOnDuty.length}
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+            {userRole === 'tailor_master'
+              ? 'Garments in progress'
+              : userRole === 'cutting_master'
+              ? 'Cut pieces for clearance'
+              : userRole === 'inventory_manager'
+              ? 'Fabrics needing reorder'
+              : userRole === 'wholesale_manager'
+              ? 'Active B2B consignments'
+              : userRole === 'accountant'
+              ? 'Current drawer balance'
+              : 'Active colleagues on duty'}
+          </div>
+        </div>
+
+        {/* Card 4: Transfers & Inward / Day Status */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+            <span>{isTransfersEnabled ? 'Inter-Branch STN' : 'System Modules'}</span>
+            <div className="p-1.5 bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 rounded-lg">
+              <Truck className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+            {pendingTransfers.length}{' '}
+            <span className="text-xs font-normal text-slate-500">In-Transit</span>
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium flex items-center justify-between">
+            <span>{locations.length} Locations</span>
+            <span className="text-emerald-600 font-bold">100% Synced</span>
+          </div>
+        </div>
+      </div>
+
+      {/* ROLE SPECIFIC DASHBOARD WORKSPACE */}
+
+      {/* 1. CASHIER SPECIFIC WORKSPACE */}
+      {userRole === 'cashier' && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="font-bold text-slate-900 dark:text-white text-sm">
+                  My Recent Invoices Issued Today
+                </h3>
+                <p className="text-xs text-slate-500">Fast lookup, re-print and customer receipt</p>
+              </div>
+              {isPosEnabled && (
+                <button
+                  onClick={() => handleNavigate('pos')}
+                  className="px-3 py-1.5 bg-indigo-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 hover:bg-indigo-700"
+                >
+                  <Store className="w-3.5 h-3.5" />
+                  <span>New Sale</span>
+                </button>
+              )}
+            </div>
+
+            {mySalesToday.length === 0 ? (
+              <div className="text-center py-10 text-slate-400 space-y-2">
+                <Store className="w-8 h-8 mx-auto text-slate-300" />
+                <p className="text-xs">No sales billed during this shift yet. Open POS to begin!</p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 font-semibold">
+                      <th className="pb-2">Invoice #</th>
+                      <th className="pb-2">Customer</th>
+                      <th className="pb-2">Payment</th>
+                      <th className="pb-2 text-right">Items</th>
+                      <th className="pb-2 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
+                    {mySalesToday.slice(0, 5).map((sale) => {
+                      const paySummary = (() => {
+                        const parts = [];
+                        if ((sale.payments?.cash || 0) > 0) parts.push('Cash');
+                        if ((sale.payments?.card || 0) > 0) parts.push('Card');
+                        if ((sale.payments?.upiOnline || 0) > 0) parts.push('UPI');
+                        if ((sale.payments?.creditHandExchange || 0) > 0) parts.push('Credit');
+                        if ((sale.payments?.cheque || 0) > 0) parts.push('Cheque');
+                        return parts.length > 0 ? parts.join(' + ') : (sale.paymentStatus || 'Paid');
+                      })();
+
+                      return (
+                        <tr key={sale.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                          <td className="py-2.5 font-bold text-indigo-600 dark:text-indigo-400">
+                            {sale.invoiceNumber || sale.id}
+                          </td>
+                          <td className="py-2.5 font-sans text-slate-800 dark:text-slate-200">
+                            {sale.customerName || 'Walk-in Customer'}
+                          </td>
+                          <td className="py-2.5 uppercase text-[10px] text-indigo-600 dark:text-indigo-400 font-bold font-sans">
+                            {paySummary}
+                          </td>
+                          <td className="py-2.5 text-right font-sans text-slate-600">
+                            {sale.items.length}
+                          </td>
+                          <td className="py-2.5 text-right font-bold text-slate-900 dark:text-white">
+                            {currency}
+                            {(sale.grandTotal || 0).toFixed(2)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Cashier Quick Shortcuts */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+            <h3 className="font-bold text-slate-900 dark:text-white text-sm">Cashier Terminal Tools</h3>
+            <div className="space-y-2.5">
+              {isDayClosingEnabled && (
+                <button
+                  onClick={() => handleNavigate('day_closing')}
+                  className="w-full p-3 bg-violet-50 dark:bg-violet-950/40 hover:bg-violet-100 border border-violet-200 dark:border-violet-800 rounded-xl text-left flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <FileSpreadsheet className="w-4 h-4 text-violet-600" />
+                    <div>
+                      <div className="font-bold text-xs text-violet-950 dark:text-violet-200">
+                        Day Closing & Handover
+                      </div>
+                      <div className="text-[10px] text-violet-700 dark:text-violet-400">
+                        Count drawer cash & denominations
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-violet-400" />
+                </button>
+              )}
+
+              {isCreditEnabled && (
+                <button
+                  onClick={() => handleNavigate('credit_ledger')}
+                  className="w-full p-3 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 border border-emerald-200 dark:border-emerald-800 rounded-xl text-left flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <CreditCard className="w-4 h-4 text-emerald-600" />
+                    <div>
+                      <div className="font-bold text-xs text-emerald-950 dark:text-emerald-200">
+                        Customer Credit Dues
+                      </div>
+                      <div className="text-[10px] text-emerald-700 dark:text-emerald-400">
+                        Accept customer payment on balance
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-emerald-400" />
+                </button>
+              )}
+
+              {isBarcodesEnabled && (
+                <button
+                  onClick={() => handleNavigate('barcodes')}
+                  className="w-full p-3 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 border border-amber-200 dark:border-amber-800 rounded-xl text-left flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Barcode className="w-4 h-4 text-amber-600" />
+                    <div>
+                      <div className="font-bold text-xs text-amber-950 dark:text-amber-200">
+                        Barcode Label Re-print
+                      </div>
+                      <div className="text-[10px] text-amber-700 dark:text-amber-400">
+                        Tag replacement for damaged bolt labels
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-amber-400" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 2. ACCOUNTANT SPECIFIC WORKSPACE */}
+      {userRole === 'accountant' && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+            <h3 className="font-bold text-slate-900 dark:text-white text-sm">
+              Financial Reconciliation Summary
+            </h3>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-1">
+                <span className="text-[10px] uppercase font-bold text-slate-400">Cash Receipts Today</span>
+                <div className="text-base font-black text-slate-900 dark:text-white font-mono">
+                  {currency}
+                  {todaySales
+                    .reduce((a, b) => a + (b.payments?.cash || 0), 0)
+                    .toFixed(2)}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-1">
+                <span className="text-[10px] uppercase font-bold text-slate-400">Card & UPI Digital</span>
+                <div className="text-base font-black text-slate-900 dark:text-white font-mono">
+                  {currency}
+                  {todaySales
+                    .reduce(
+                      (a, b) =>
+                        a +
+                        (b.payments?.card || 0) +
+                        (b.payments?.upiOnline || 0) +
+                        (b.payments?.cheque || 0),
+                      0
+                    )
+                    .toFixed(2)}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-1">
+                <span className="text-[10px] uppercase font-bold text-slate-400">Total Billed Credit</span>
+                <div className="text-base font-black text-rose-600 font-mono">
+                  {currency}
+                  {todaySales
+                    .reduce((a, b) => a + (b.payments?.creditHandExchange || 0), 0)
+                    .toFixed(2)}
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-2 flex items-center justify-between">
+              <span className="text-xs text-slate-500">Need complete ledger journals or trial balance?</span>
+              {isAccountingEnabled && (
+                <button
+                  onClick={() => handleNavigate('accounting')}
+                  className="px-3.5 py-2 bg-cyan-700 hover:bg-cyan-800 text-white font-bold rounded-lg text-xs flex items-center gap-1.5"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Open Accounting Ledgers</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-3">
+            <h3 className="font-bold text-slate-900 dark:text-white text-sm">Quick Financial Links</h3>
+            <div className="space-y-2">
+              {isCreditEnabled && (
+                <button
+                  onClick={() => handleNavigate('credit_ledger')}
+                  className="w-full p-2.5 bg-slate-50 hover:bg-slate-100 rounded-lg text-left text-xs font-semibold text-slate-800 flex items-center justify-between"
+                >
+                  <span>Customer Credit Aging</span>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                </button>
+              )}
+              {isVendorsEnabled && (
+                <button
+                  onClick={() => handleNavigate('vendors')}
+                  className="w-full p-2.5 bg-slate-50 hover:bg-slate-100 rounded-lg text-left text-xs font-semibold text-slate-800 flex items-center justify-between"
+                >
+                  <span>Vendor Outstanding Payables</span>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                </button>
+              )}
+              {isReportsEnabled && (
+                <button
+                  onClick={() => handleNavigate('reports')}
+                  className="w-full p-2.5 bg-slate-50 hover:bg-slate-100 rounded-lg text-left text-xs font-semibold text-slate-800 flex items-center justify-between"
+                >
+                  <span>Sales & Tax Reports (GST)</span>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 3. TAILOR MASTER SPECIFIC WORKSPACE */}
+      {userRole === 'tailor_master' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+            <div>
+              <h3 className="font-bold text-slate-900 dark:text-white text-sm">
+                Active Stitching & Tailoring Orders Queue
+              </h3>
+              <p className="text-xs text-slate-500">Customer garments currently assigned to workshop</p>
+            </div>
+            {isTailoringEnabled && (
+              <button
+                onClick={() => handleNavigate('tailoring')}
+                className="px-3.5 py-2 bg-orange-600 hover:bg-orange-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5"
+              >
+                <Scissors className="w-3.5 h-3.5" />
+                <span>Manage All Tailoring Orders</span>
+              </button>
+            )}
+          </div>
+
+          {activeTailoringJobs.length === 0 ? (
+            <div className="text-center py-8 text-slate-400">
+              <Scissors className="w-8 h-8 mx-auto text-slate-300 mb-2" />
+              <p className="text-xs">No pending stitching jobs in the queue.</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {activeTailoringJobs.slice(0, 6).map((job) => (
+                <div
+                  key={job.id}
+                  className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-xs text-orange-600 font-mono">{job.orderNumber}</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full font-bold uppercase bg-amber-100 text-amber-800">
+                      {job.status}
+                    </span>
+                  </div>
+                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    {job.customerName}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Garment: <strong className="text-slate-700">{job.garmentType}</strong>
+                  </div>
+                  <div className="text-[10px] text-slate-400">Due: {job.trialDate || job.deliveryDate || 'Flexible'}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 4. CUTTING MASTER SPECIFIC WORKSPACE */}
+      {userRole === 'cutting_master' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+            <div>
+              <h3 className="font-bold text-slate-900 dark:text-white text-sm">
+                Bolt Cutting & Remnants Clearance Hub
+              </h3>
+              <p className="text-xs text-slate-500">
+                Wastage reduction, cut-piece pricing & bolt roll balance
+              </p>
+            </div>
+            {isRemnantsEnabled && (
+              <button
+                onClick={() => handleNavigate('remnants')}
+                className="px-3.5 py-2 bg-pink-600 hover:bg-pink-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5"
+              >
+                <Scissors className="w-3.5 h-3.5" />
+                <span>Open Remnants Hub</span>
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="p-4 bg-pink-50/60 dark:bg-pink-950/20 border border-pink-200 dark:border-pink-900 rounded-xl space-y-1">
+              <span className="text-xs font-bold text-pink-900 dark:text-pink-300">Active Remnants</span>
+              <div className="text-2xl font-black text-pink-950 dark:text-white font-mono">
+                {activeRemnants.length} Pieces
+              </div>
+              <p className="text-[11px] text-pink-700 dark:text-pink-400">
+                Ready for discount clearance on sales counter
+              </p>
+            </div>
+            <div className="p-4 bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900 rounded-xl space-y-1">
+              <span className="text-xs font-bold text-amber-900 dark:text-amber-300">Low Bolt Ends</span>
+              <div className="text-2xl font-black text-amber-950 dark:text-white font-mono">
+                {lowStockFabrics.length} Rolls
+              </div>
+              <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                Rolls under 10 meters needing clearance tag
+              </p>
+            </div>
+            <div className="p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl space-y-1">
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-300">Barcode Tag Station</span>
+              <div className="text-2xl font-black text-slate-900 dark:text-white font-mono">
+                Code128
+              </div>
+              <button
+                onClick={() => handleNavigate('barcodes')}
+                className="text-xs text-indigo-600 font-bold hover:underline"
+              >
+                Print Bolt Hangtags →
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5. GENERAL MODULE ACCESS GRID FOR ALL ROLES */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="font-bold text-slate-900 dark:text-white text-sm">
+              Operational Modules & Feature Directory
+            </h3>
+            <p className="text-xs text-slate-500">
+              Live status based on Super Admin system configurations and your role permissions
+            </p>
+          </div>
+          <span className="text-[11px] font-mono text-slate-400">
+            Current Operator: @{activeUser.username}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 text-xs">
+          {/* POS Terminal */}
+          <button
+            disabled={!isPosEnabled}
+            onClick={() => handleNavigate('pos')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isPosEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-indigo-50/50 hover:border-indigo-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <Store className={`w-4 h-4 ${isPosEnabled ? 'text-indigo-600' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isPosEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isPosEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">POS Billing</div>
+              <div className="text-[10px] text-slate-500">Retail Invoicing</div>
+            </div>
+          </button>
+
+          {/* Inventory */}
+          <button
+            disabled={!isInventoryEnabled}
+            onClick={() => handleNavigate('inventory')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isInventoryEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-indigo-50/50 hover:border-indigo-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <Layers className={`w-4 h-4 ${isInventoryEnabled ? 'text-teal-600' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isInventoryEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isInventoryEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Fabric Catalog</div>
+              <div className="text-[10px] text-slate-500">{fabrics.length} Rolls</div>
+            </div>
+          </button>
+
+          {/* Barcodes */}
+          <button
+            disabled={!isBarcodesEnabled}
+            onClick={() => handleNavigate('barcodes')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isBarcodesEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-indigo-50/50 hover:border-indigo-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <Barcode className={`w-4 h-4 ${isBarcodesEnabled ? 'text-amber-500' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isBarcodesEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isBarcodesEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Barcode Tags</div>
+              <div className="text-[10px] text-slate-500">Label Designer</div>
+            </div>
+          </button>
+
+          {/* Remnants */}
+          <button
+            disabled={!isRemnantsEnabled}
+            onClick={() => handleNavigate('remnants')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isRemnantsEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-pink-50/50 hover:border-pink-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <Scissors className={`w-4 h-4 ${isRemnantsEnabled ? 'text-pink-500' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isRemnantsEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isRemnantsEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Remnants</div>
+              <div className="text-[10px] text-slate-500">Cut-Pieces Hub</div>
+            </div>
+          </button>
+
+          {/* Tailoring */}
+          <button
+            disabled={!isTailoringEnabled}
+            onClick={() => handleNavigate('tailoring')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isTailoringEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-orange-50/50 hover:border-orange-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <Scissors className={`w-4 h-4 ${isTailoringEnabled ? 'text-orange-500' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isTailoringEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isTailoringEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Tailoring</div>
+              <div className="text-[10px] text-slate-500">{activeTailoringJobs.length} Jobs</div>
+            </div>
+          </button>
+
+          {/* Stock Transfers */}
+          <button
+            disabled={!isTransfersEnabled}
+            onClick={() => handleNavigate('transfers')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isTransfersEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-teal-50/50 hover:border-teal-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <Truck className={`w-4 h-4 ${isTransfersEnabled ? 'text-teal-600' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isTransfersEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isTransfersEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Branch Transfers</div>
+              <div className="text-[10px] text-slate-500">STN Dispatch</div>
+            </div>
+          </button>
+
+          {/* Day Closing */}
+          <button
+            disabled={!isDayClosingEnabled}
+            onClick={() => handleNavigate('day_closing')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isDayClosingEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-violet-50/50 hover:border-violet-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <FileSpreadsheet className={`w-4 h-4 ${isDayClosingEnabled ? 'text-violet-600' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isDayClosingEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isDayClosingEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Day Closing</div>
+              <div className="text-[10px] text-slate-500">Z-Report Shift</div>
+            </div>
+          </button>
+
+          {/* Customer Credit */}
+          <button
+            disabled={!isCreditEnabled}
+            onClick={() => handleNavigate('credit_ledger')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isCreditEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-emerald-50/50 hover:border-emerald-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <CreditCard className={`w-4 h-4 ${isCreditEnabled ? 'text-emerald-600' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isCreditEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isCreditEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Credit Ledger</div>
+              <div className="text-[10px] text-slate-500">Receivables</div>
+            </div>
+          </button>
+
+          {/* Accounting */}
+          <button
+            disabled={!isAccountingEnabled}
+            onClick={() => handleNavigate('accounting')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isAccountingEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-cyan-50/50 hover:border-cyan-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <FileSpreadsheet className={`w-4 h-4 ${isAccountingEnabled ? 'text-cyan-700' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isAccountingEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isAccountingEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Accounting</div>
+              <div className="text-[10px] text-slate-500">General Ledger</div>
+            </div>
+          </button>
+
+          {/* Vendors */}
+          <button
+            disabled={!isVendorsEnabled}
+            onClick={() => handleNavigate('vendors')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isVendorsEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <Building2 className={`w-4 h-4 ${isVendorsEnabled ? 'text-slate-700 dark:text-slate-300' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isVendorsEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isVendorsEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Vendors & Mills</div>
+              <div className="text-[10px] text-slate-500">{suppliers.length} Parties</div>
+            </div>
+          </button>
+
+          {/* Analytics */}
+          <button
+            disabled={!isAnalyseEnabled}
+            onClick={() => handleNavigate('analyse')}
+            className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
+              isAnalyseEnabled
+                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-amber-50/50 hover:border-amber-300 border-slate-200 dark:border-slate-700 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800/30 opacity-60 border-slate-200 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <TrendingUp className={`w-4 h-4 ${isAnalyseEnabled ? 'text-amber-500' : 'text-slate-400'}`} />
+              <span
+                className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                  isAnalyseEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {isAnalyseEnabled ? 'ACTIVE' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Enterprise BI</div>
+              <div className="text-[10px] text-slate-500">Deep Analytics</div>
+            </div>
+          </button>
+
+          {/* Settings */}
+          {(userRole === 'super_admin' || checkPermission('canManageSettings')) && (
+            <button
+              onClick={() => handleNavigate('settings')}
+              className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 hover:bg-indigo-50/50 hover:border-indigo-300 text-left transition-all flex flex-col justify-between h-28 cursor-pointer"
+            >
+              <div className="flex items-center justify-between">
+                <Settings className="w-4 h-4 text-indigo-600" />
+                <span className="text-[9px] px-1.5 py-0.2 rounded font-bold uppercase bg-purple-100 text-purple-800">
+                  ADMIN
+                </span>
+              </div>
+              <div>
+                <div className="font-bold text-slate-900 dark:text-white">Settings</div>
+                <div className="text-[10px] text-slate-500">Modules & Roles</div>
+              </div>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

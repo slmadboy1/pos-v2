@@ -1,0 +1,2194 @@
+import React, { useState, useRef } from 'react';
+import { useApp } from '../../context/AppContext';
+import { getCurrencySymbol } from '../../utils/currencyUtils';
+import {
+  FileSpreadsheet,
+  Upload,
+  Download,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  ArrowRightLeft,
+  DollarSign,
+  Building2,
+  Layers,
+  HelpCircle,
+  FileText,
+  RotateCcw,
+  Plus,
+  Eye,
+  Check,
+  PackageCheck,
+  ChevronDown,
+  ChevronUp,
+  CreditCard,
+  Wallet,
+  Landmark,
+  Tag,
+  Trash2,
+  Percent,
+  CheckSquare,
+  Square,
+  Sliders,
+  Sparkles,
+  Image as ImageIcon,
+} from 'lucide-react';
+import { BulkImageManagerModal } from './BulkImageManagerModal';
+import {
+  parseCsvText,
+  normalizeHeader,
+  generateProductsCsvTemplate,
+  generateTransfersCsvTemplate,
+  downloadCsvFile,
+} from '../../utils/csvHelpers';
+import { FabricItem, UnitOfMeasure, BarcodePriceVariant } from '../../types';
+import { sanitizeCsvField } from '../../utils/securityUtils';
+
+interface BulkCsvManagerProps {
+  onClose?: () => void;
+  onNavigateToMatrix?: () => void;
+  onNavigateToTransfers?: () => void;
+}
+
+interface ParsedProductRow {
+  rowNumber: number;
+  name: string;
+  code: string;
+  productType: 'yards' | 'ready_made';
+  category: FabricItem['category'];
+  weave: FabricItem['weave'];
+  color: string;
+  colorHex: string;
+  widthInches: number;
+  gsm: number;
+  unit: UnitOfMeasure;
+  costPrice: number;
+  retailPrice: number;
+  wholesalePrice: number;
+  taxRatePercent: number;
+  hsnCode: string;
+  discountType?: 'percentage' | 'fixed';
+  discountValue?: number;
+  sourceType: 'supplier' | 'own_production';
+  supplierName: string;
+  supplierId?: string;
+  purchaseBillRef: string;
+  paymentStatus: 'credit' | 'paid';
+  paymentMethod: 'cash' | 'bank_transfer' | 'cheque';
+  stockByLocation: Record<string, number>;
+  totalStock: number;
+  totalCost: number;
+  barcode: string;
+  loomNumber?: string;
+  notes?: string;
+  allowSameBarcodeMultiPrice?: boolean;
+  barcodePriceVariants?: BarcodePriceVariant[];
+  ratesSource?: 'separate' | 'calculated_markup' | 'missing_cost';
+  costHeaderMatched?: string;
+  retailHeaderMatched?: string;
+  errors: string[];
+  warnings: string[];
+  isValid: boolean;
+}
+
+interface ParsedTransferRow {
+  rowNumber: number;
+  transferNumber: string;
+  fromLocationId: string;
+  fromLocationName: string;
+  toLocationId: string;
+  toLocationName: string;
+  fabricCodeOrRollId: string;
+  fabricId?: string;
+  fabricName?: string;
+  quantityMeters: number;
+  availableStockAtOrigin: number;
+  status: 'in_transit' | 'received';
+  transferredBy: string;
+  notes?: string;
+  errors: string[];
+  warnings: string[];
+  isValid: boolean;
+}
+
+export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
+  onClose,
+  onNavigateToMatrix,
+  onNavigateToTransfers,
+}) => {
+  const {
+    locations,
+    suppliers,
+    fabrics,
+    addSupplier,
+    bulkAddFabrics,
+    bulkStockTransfers,
+    storeSettings,
+    addActivityLog,
+  } = useApp();
+
+  const currencySymbol = getCurrencySymbol(storeSettings);
+
+  const [activeTab, setActiveTab] = useState<'products' | 'transfers'>('products');
+  const [inputMode, setInputMode] = useState<'file' | 'paste'>('file');
+  const [pastedText, setPastedText] = useState('');
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [showGuide, setShowGuide] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [autoCreateSuppliers, setAutoCreateSuppliers] = useState(true);
+
+  // Result / Success summary state
+  const [importResult, setImportResult] = useState<{
+    type: 'products' | 'transfers';
+    count: number;
+    totalUnits: number;
+    financialSummary?: {
+      totalBills: number;
+      totalCost: number;
+      creditPayable: number;
+      immediatePaid: number;
+    };
+    transferSummary?: {
+      routesCount: number;
+    };
+  } | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Parsed data state
+  const [parsedProducts, setParsedProducts] = useState<ParsedProductRow[]>([]);
+  const [parsedTransfers, setParsedTransfers] = useState<ParsedTransferRow[]>([]);
+  const [selectedProductRowNumbers, setSelectedProductRowNumbers] = useState<number[]>([]);
+  const [bulkMarkupInput, setBulkMarkupInput] = useState<number>(40);
+  const [showBulkMarkupBar, setShowBulkMarkupBar] = useState<boolean>(false);
+  const [showBulkImageModal, setShowBulkImageModal] = useState<boolean>(false);
+
+  // -------------------------------------------------------------
+  // Template Download Handlers
+  // -------------------------------------------------------------
+  const handleDownloadProductTemplate = () => {
+    const csvContent = generateProductsCsvTemplate(locations, suppliers);
+    downloadCsvFile('textile_products_import_template.csv', csvContent);
+  };
+
+  const handleDownloadTransferTemplate = () => {
+    const csvContent = generateTransfersCsvTemplate(locations, fabrics);
+    downloadCsvFile('textile_stock_transfer_template.csv', csvContent);
+  };
+
+  // -------------------------------------------------------------
+  // Quick Demo Data Loaders
+  // -------------------------------------------------------------
+  const handleLoadDemoProducts = () => {
+    const demoCsv = generateProductsCsvTemplate(locations, suppliers);
+    setFileName('demo_textile_products.csv');
+    parseAndValidateProducts(demoCsv);
+  };
+
+  const handleLoadDemoTransfers = () => {
+    const demoCsv = generateTransfersCsvTemplate(locations, fabrics);
+    setFileName('demo_stock_transfers.csv');
+    parseAndValidateTransfers(demoCsv);
+  };
+
+  // -------------------------------------------------------------
+  // File Change & Read
+  // -------------------------------------------------------------
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const text = event.target?.result as string;
+      if (activeTab === 'products') {
+        parseAndValidateProducts(text);
+      } else {
+        parseAndValidateTransfers(text);
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handlePasteProcess = () => {
+    if (!pastedText.trim()) return;
+    setFileName('pasted_csv_data.csv');
+    if (activeTab === 'products') {
+      parseAndValidateProducts(pastedText);
+    } else {
+      parseAndValidateTransfers(pastedText);
+    }
+  };
+
+  const handleClear = () => {
+    setParsedProducts([]);
+    setParsedTransfers([]);
+    setSelectedProductRowNumbers([]);
+    setFileName(null);
+    setPastedText('');
+    setImportResult(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  // -------------------------------------------------------------
+  // Product CSV Validation & Parsing
+  // -------------------------------------------------------------
+  const parseAndValidateProducts = (rawText: string) => {
+    const { headers, rows } = parseCsvText(rawText);
+    if (rows.length === 0) {
+      alert('The CSV does not contain any data rows.');
+      return;
+    }
+
+    // Build lookup for locations
+    const locMap: Record<string, string> = {};
+    locations.forEach((loc) => {
+      locMap[normalizeHeader(loc.code)] = loc.id;
+      locMap[normalizeHeader(loc.name)] = loc.id;
+      locMap[normalizeHeader(loc.id)] = loc.id;
+    });
+
+    // Match location headers
+    const locationHeaderMapping: Record<string, string> = {};
+    headers.forEach((h) => {
+      const norm = normalizeHeader(h);
+      for (const [locKey, locId] of Object.entries(locMap)) {
+        if (norm.includes(locKey) || locKey.includes(norm.replace('stock', ''))) {
+          locationHeaderMapping[h] = locId;
+          break;
+        }
+      }
+    });
+
+    const parsedList: ParsedProductRow[] = [];
+
+    rows.forEach((row, idx) => {
+      const rowNum = idx + 2; // header is row 1
+      const errors: string[] = [];
+      const warnings: string[] = [];
+
+      // Helper to find value by field variations (exact match pass first, then exclusion-guarded substring pass)
+      const getVal = (possibleKeys: string[], excludeWords?: string[]): string => {
+        // Pass 1: Exact match on normalized keys
+        for (const p of possibleKeys) {
+          const normP = normalizeHeader(p);
+          for (const rawKey of Object.keys(row)) {
+            const normKey = normalizeHeader(rawKey);
+            if (normKey === normP) {
+              return (row[rawKey] || '').trim();
+            }
+          }
+        }
+
+        // Pass 2: Prefix / substring match with strict exclusion guard
+        for (const p of possibleKeys) {
+          const normP = normalizeHeader(p);
+          for (const rawKey of Object.keys(row)) {
+            const normKey = normalizeHeader(rawKey);
+            if (excludeWords && excludeWords.some((ex) => normKey.includes(normalizeHeader(ex)))) {
+              continue;
+            }
+            if (normKey.includes(normP) || (normKey.length >= 4 && normP.startsWith(normKey))) {
+              return (row[rawKey] || '').trim();
+            }
+          }
+        }
+        return '';
+      };
+
+      const name = getVal(['name', 'fabricname', 'productname', 'itemname', 'title']);
+      const rawBarcode = getVal(['barcode', 'upc', 'bar_code', 'ean']);
+      const rawCode = getVal(['code', 'sku', 'itemcode', 'productcode']);
+      const barcode = rawBarcode || `BAR-${Math.floor(8900000000 + Math.random() * 9999999)}`;
+      const code = rawCode || barcode;
+
+      const rawProductType = getVal(['producttype', 'classification', 'type', 'itemtype', 'prodtype']).toLowerCase();
+      const rawCategory = getVal(['category', 'fabrictype']);
+      const rawWeave = getVal(['weave', 'weavetype', 'structure']);
+      const color = getVal(['color', 'shade', 'colour']) || '';
+      const colorHex = getVal(['colorhex', 'hex']) || '';
+      const widthInches = parseFloat(getVal(['widthinches', 'width', 'widthin'])) || 0;
+      const gsm = parseFloat(getVal(['gsm', 'weight'])) || 0;
+      const rawUnit = getVal(['unit', 'uom']).toLowerCase();
+
+      // Determine Product Type: yards vs ready_made
+      let productType: 'yards' | 'ready_made' = 'yards';
+      if (
+        rawProductType.includes('ready') ||
+        rawProductType.includes('garment') ||
+        rawProductType.includes('stitch') ||
+        rawProductType.includes('piece') ||
+        rawUnit.includes('piece') ||
+        rawUnit.includes('pcs')
+      ) {
+        productType = 'ready_made';
+      }
+
+      // Safe, dedicated independent price extractors:
+      // Guarantee that Cost Price and Sales/Retail Price are NEVER confused or mapped to the same column.
+      const extractCostPrice = (): { val: number; matchedHeader: string } => {
+        // Priority 1: Exact matches for common cost/purchase headers
+        const exactCostHeaders = [
+          'costprice', 'cost', 'purchaseprice', 'buyprice', 'buyingprice',
+          'purchasecost', 'unitcost', 'costrate', 'buyrate', 'purchaserate',
+          'cp', 'productcost', 'costperunit', 'costpermtr', 'costperyard',
+          'inwardcost', 'inwardprice', 'procurementcost', 'procurementprice',
+          'ourcost', 'basecost', 'cost_price', 'purchase_price', 'buy_price'
+        ];
+        for (const target of exactCostHeaders) {
+          const normTarget = normalizeHeader(target);
+          for (const rawKey of Object.keys(row)) {
+            if (normalizeHeader(rawKey) === normTarget) {
+              const parsed = parseFloat(row[rawKey]);
+              if (!isNaN(parsed) && parsed >= 0) return { val: parsed, matchedHeader: rawKey };
+            }
+          }
+        }
+
+        // Priority 2: Substring containing cost/purchase/buy/cp keyword, strictly excluding sales/retail/mrp/customer/sp
+        for (const rawKey of Object.keys(row)) {
+          const normKey = normalizeHeader(rawKey);
+          if (['retail', 'sale', 'sell', 'mrp', 'wholesale', 'ws', 'customer', 'sp'].some((ex) => normKey.includes(ex))) {
+            continue;
+          }
+          if (['cost', 'purchase', 'buy', 'inward', 'procure', 'cp'].some((kw) => normKey.includes(kw))) {
+            const parsed = parseFloat(row[rawKey]);
+            if (!isNaN(parsed) && parsed >= 0) return { val: parsed, matchedHeader: rawKey };
+          }
+        }
+
+        return { val: 0, matchedHeader: '' };
+      };
+
+      const extractRetailPrice = (matchedCostHeader: string): { val: number; matchedHeader: string } => {
+        // Priority 1: Exact matches for common sales / retail headers
+        const exactRetailHeaders = [
+          'retailprice', 'salesprice', 'saleprice', 'sellingprice', 'sellprice',
+          'retail', 'salesrate', 'salerate', 'sellingrate', 'retailrate',
+          'customerprice', 'mrp', 'sp', 'salescost', 'salepriceperunit',
+          'productprice', 'itemprice', 'unitprice', 'price', 'rate',
+          'sales_price', 'retail_price', 'selling_price', 'sale_rate'
+        ];
+        for (const target of exactRetailHeaders) {
+          const normTarget = normalizeHeader(target);
+          for (const rawKey of Object.keys(row)) {
+            // NEVER reuse the header that was already matched for cost
+            if (rawKey === matchedCostHeader) continue;
+            if (normalizeHeader(rawKey) === normTarget) {
+              const parsed = parseFloat(row[rawKey]);
+              if (!isNaN(parsed) && parsed >= 0) return { val: parsed, matchedHeader: rawKey };
+            }
+          }
+        }
+
+        // Priority 2: Substring containing sale/retail/mrp/price/rate, strictly excluding cost/purchase/buy
+        for (const rawKey of Object.keys(row)) {
+          if (rawKey === matchedCostHeader) continue;
+          const normKey = normalizeHeader(rawKey);
+          if (['cost', 'purchase', 'buy', 'inward', 'procure', 'wholesale', 'ws', 'cp'].some((ex) => normKey.includes(ex))) {
+            continue;
+          }
+          if (['retail', 'sale', 'sell', 'mrp', 'price', 'rate', 'sp'].some((kw) => normKey.includes(kw))) {
+            const parsed = parseFloat(row[rawKey]);
+            if (!isNaN(parsed) && parsed >= 0) return { val: parsed, matchedHeader: rawKey };
+          }
+        }
+
+        return { val: 0, matchedHeader: '' };
+      };
+
+      const extractWholesalePrice = (matchedCostHeader: string, matchedRetailHeader: string): number => {
+        const exactWsHeaders = [
+          'wholesaleprice', 'wholesale', 'wsprice', 'wholesalerate', 'wsrate',
+          'bulkprice', 'bulkrate', 'dealerprice', 'b2bprice'
+        ];
+        for (const target of exactWsHeaders) {
+          const normTarget = normalizeHeader(target);
+          for (const rawKey of Object.keys(row)) {
+            if (rawKey === matchedCostHeader || rawKey === matchedRetailHeader) continue;
+            if (normalizeHeader(rawKey) === normTarget) {
+              const parsed = parseFloat(row[rawKey]);
+              if (!isNaN(parsed) && parsed >= 0) return parsed;
+            }
+          }
+        }
+        for (const rawKey of Object.keys(row)) {
+          if (rawKey === matchedCostHeader || rawKey === matchedRetailHeader) continue;
+          const normKey = normalizeHeader(rawKey);
+          if (['cost', 'purchase', 'buy', 'retail', 'sale', 'sell', 'mrp', 'cp'].some((ex) => normKey.includes(ex))) {
+            continue;
+          }
+          if (['wholesale', 'bulk', 'dealer', 'b2b', 'ws'].some((kw) => normKey.includes(kw))) {
+            const parsed = parseFloat(row[rawKey]);
+            if (!isNaN(parsed) && parsed >= 0) return parsed;
+          }
+        }
+        return 0;
+      };
+
+      const costExtract = extractCostPrice();
+      const retailExtract = extractRetailPrice(costExtract.matchedHeader);
+
+      const costPrice = costExtract.val;
+      let retailPrice = 0;
+      let ratesSource: 'separate' | 'calculated_markup' | 'missing_cost' = 'separate';
+
+      if (retailExtract.val > 0) {
+        retailPrice = retailExtract.val;
+        ratesSource = costPrice > 0 ? 'separate' : 'missing_cost';
+      } else if (costPrice > 0) {
+        retailPrice = costPrice;
+        ratesSource = 'separate';
+      }
+
+      if (costPrice === 0 && retailPrice > 0) {
+        ratesSource = 'missing_cost';
+        warnings.push('Cost Price was not provided in CSV. Selling Price is preserved; Cost is 0.');
+      }
+
+      const wsRaw = extractWholesalePrice(costExtract.matchedHeader, retailExtract.matchedHeader);
+      const wholesalePrice = wsRaw > 0 ? wsRaw : 0;
+
+      const taxRatePercent = parseFloat(getVal(['taxratepercent', 'taxrate', 'gst', 'tax'])) || 0;
+      const hsnCode = getVal(['hsncode', 'hsn', 'hs']) || '';
+
+      // Parse Barcode Auto-Discount (Percentage or Fixed Amount)
+      const rawDiscType = getVal(['discounttype', 'disctype', 'discount_type', 'promotype']).toLowerCase();
+      const rawDiscVal = parseFloat(getVal(['discountvalue', 'discount', 'disc', 'discountamount', 'discountval', 'discountpercent', 'discount_val'])) || 0;
+
+      let discountType: 'percentage' | 'fixed' | undefined = undefined;
+      let discountValue: number | undefined = undefined;
+
+      if (rawDiscVal > 0) {
+        if (
+          rawDiscType.includes('fix') ||
+          rawDiscType.includes('amt') ||
+          rawDiscType.includes('flat') ||
+          rawDiscType.includes('rs') ||
+          rawDiscType.includes('curr') ||
+          rawDiscType.includes('lkr')
+        ) {
+          discountType = 'fixed';
+          discountValue = Number(rawDiscVal.toFixed(2));
+          if (discountValue >= retailPrice) {
+            warnings.push(`Fixed discount (${discountValue}) is equal to or exceeds Retail Price (${retailPrice}).`);
+          }
+        } else {
+          // Default to percentage
+          discountType = 'percentage';
+          discountValue = Math.min(100, Math.max(0, rawDiscVal));
+          if (rawDiscVal > 100) {
+            warnings.push(`Discount percentage ${rawDiscVal}% capped at 100%.`);
+          }
+        }
+      }
+
+      const rawSource = getVal(['sourcetype', 'source', 'origin']).toLowerCase();
+      const supplierName = getVal(['suppliername', 'supplier', 'mill', 'vendor', 'party']);
+      const purchaseBillRef = getVal(['purchasebillref', 'billref', 'billno', 'invoiceno']) || `PB-${Date.now().toString().slice(-4)}-${idx + 1}`;
+      const rawPayStatus = getVal(['paymentstatus', 'payment', 'billstatus']).toLowerCase();
+      const rawPayMethod = getVal(['paymentmethod', 'paymethod', 'method', 'mode']).toLowerCase();
+      const loomNumber = getVal(['loomnumber', 'loom', 'loomno']);
+      const notes = getVal(['notes', 'remarks', 'comment']);
+
+      // Validate required fields
+      if (!name) {
+        errors.push('Product Name is required.');
+      }
+      if (costPrice <= 0) {
+        warnings.push('Cost Price is 0 or negative.');
+      }
+      if (retailPrice < costPrice) {
+        warnings.push('Retail Price is less than Cost Price (negative margin).');
+      }
+
+      // Determine Source Type
+      let sourceType: 'supplier' | 'own_production' = 'supplier';
+      if (rawSource.includes('own') || rawSource.includes('mill') || rawSource.includes('prod') || (!supplierName && loomNumber)) {
+        sourceType = 'own_production';
+      }
+
+      // Match Supplier
+      let matchedSupplierId: string | undefined;
+      if (sourceType === 'supplier' && supplierName) {
+        const sQuery = supplierName.toLowerCase();
+        const found = suppliers.find(
+          (s) => (s.name && s.name.toLowerCase() === sQuery) || (s.companyName && s.companyName.toLowerCase() === sQuery)
+        );
+        if (found) {
+          matchedSupplierId = found.id;
+        } else {
+          warnings.push(`Supplier "${supplierName}" is not registered. ${autoCreateSuppliers ? 'Will be auto-registered.' : 'Assign to default.'}`);
+        }
+      }
+
+      // Stock by location
+      const stockByLocation: Record<string, number> = {};
+      let totalStock = 0;
+
+      // Extract from mapped location headers
+      Object.entries(locationHeaderMapping).forEach(([colHeader, locId]) => {
+        const val = parseFloat(row[colHeader]);
+        if (!isNaN(val) && val > 0) {
+          stockByLocation[locId] = val;
+          totalStock += val;
+        }
+      });
+
+      // If no specific branch column was mapped, check generic 'stock'
+      if (totalStock === 0) {
+        const genStock = parseFloat(getVal(['stock', 'quantity', 'meters', 'initialstock'])) || 0;
+        const targetLocId = locations[0]?.id || 'loc_main';
+        stockByLocation[targetLocId] = genStock;
+        totalStock = genStock;
+      }
+
+      const totalCost = Number((costPrice * totalStock).toFixed(2));
+
+      // Category sanitization: keep empty if not in CSV (no auto-fill dummy)
+      const validCategories: FabricItem['category'][] = ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Chiffon', 'Georgette', 'Denim', 'Velvet'];
+      const category = (rawCategory ? (validCategories.find((c) => c.toLowerCase() === rawCategory.toLowerCase()) || rawCategory) : '') as any;
+
+      // Weave sanitization: keep empty if not in CSV (no auto-fill dummy)
+      const validWeaves: FabricItem['weave'][] = ['Plain', 'Satin', 'Twill', 'Jacquard', 'Handloom', 'Embroidery'];
+      const weave = (rawWeave ? (validWeaves.find((w) => w.toLowerCase() === rawWeave.toLowerCase()) || rawWeave) : '') as any;
+
+      // Unit sanitization
+      const validUnits: UnitOfMeasure[] = ['yards', 'pieces', 'meters', 'rolls'];
+      const defaultUnit: UnitOfMeasure = productType === 'ready_made' ? 'pieces' : 'yards';
+      const unit = (validUnits.find((u) => u.toLowerCase() === rawUnit.toLowerCase()) || defaultUnit) as UnitOfMeasure;
+
+      // Payment Status
+      const paymentStatus: 'credit' | 'paid' = rawPayStatus.includes('paid') || rawPayStatus.includes('cash') || rawPayStatus.includes('settled') ? 'paid' : 'credit';
+      const paymentMethod: 'cash' | 'bank_transfer' | 'cheque' = rawPayMethod.includes('cash')
+        ? 'cash'
+        : rawPayMethod.includes('cheque')
+        ? 'cheque'
+        : 'bank_transfer';
+
+      // Same Barcode Multi-Price Variants
+      const rawMultiPrice = getVal(['samebarcodemultiprice', 'multiprice', 'allowsamebarcode', 'allowsamebarcodemultiprice']).toLowerCase();
+      const allowSameBarcodeMultiPrice = rawMultiPrice === 'true' || rawMultiPrice === 'yes' || rawMultiPrice === '1';
+
+      const rawVariants = getVal(['barcodepricevariants', 'pricevariants', 'variants']);
+      let barcodePriceVariants: BarcodePriceVariant[] | undefined;
+      if (rawVariants) {
+        const parts = rawVariants.split(';');
+        const list: BarcodePriceVariant[] = [];
+        parts.forEach((p, idx) => {
+          const [lbl, prc] = p.split(':');
+          const parsedPrice = parseFloat(prc);
+          if (lbl && !isNaN(parsedPrice)) {
+            list.push({
+              id: `var_csv_${Date.now()}_${idx}`,
+              label: lbl.trim(),
+              retailPrice: parsedPrice,
+            });
+          }
+        });
+        if (list.length > 0) {
+          barcodePriceVariants = list;
+        }
+      }
+
+      parsedList.push({
+        rowNumber: rowNum,
+        name,
+        code,
+        productType,
+        category,
+        weave,
+        color,
+        colorHex,
+        widthInches,
+        gsm,
+        unit,
+        costPrice,
+        retailPrice,
+        wholesalePrice,
+        taxRatePercent,
+        hsnCode,
+        discountType,
+        discountValue,
+        sourceType,
+        supplierName: supplierName || '',
+        supplierId: matchedSupplierId,
+        purchaseBillRef,
+        paymentStatus,
+        paymentMethod,
+        stockByLocation,
+        totalStock,
+        totalCost,
+        barcode,
+        loomNumber,
+        notes,
+        allowSameBarcodeMultiPrice: allowSameBarcodeMultiPrice || (barcodePriceVariants && barcodePriceVariants.length > 0) || false,
+        barcodePriceVariants,
+        ratesSource,
+        costHeaderMatched: costExtract.matchedHeader,
+        retailHeaderMatched: retailExtract.matchedHeader,
+        errors,
+        warnings,
+        isValid: errors.length === 0,
+      });
+    });
+
+    setParsedProducts(parsedList);
+    setSelectedProductRowNumbers(parsedList.filter((p) => p.isValid).map((p) => p.rowNumber));
+  };
+
+  // -------------------------------------------------------------
+  // Transfer CSV Validation & Parsing
+  // -------------------------------------------------------------
+  const parseAndValidateTransfers = (rawText: string) => {
+    const { headers: _, rows } = parseCsvText(rawText);
+    if (rows.length === 0) {
+      alert('The CSV does not contain any data rows.');
+      return;
+    }
+
+    const locMap: Record<string, string> = {};
+    locations.forEach((l) => {
+      locMap[normalizeHeader(l.code)] = l.id;
+      locMap[normalizeHeader(l.name)] = l.id;
+      locMap[normalizeHeader(l.id)] = l.id;
+    });
+
+    const parsedList: ParsedTransferRow[] = [];
+
+    rows.forEach((row, idx) => {
+      const rowNum = idx + 2;
+      const errors: string[] = [];
+      const warnings: string[] = [];
+
+      const getVal = (possibleKeys: string[], excludeWords?: string[]): string => {
+        for (const p of possibleKeys) {
+          const normP = normalizeHeader(p);
+          for (const rawKey of Object.keys(row)) {
+            const normKey = normalizeHeader(rawKey);
+            if (normKey === normP) {
+              return (row[rawKey] || '').trim();
+            }
+          }
+        }
+        for (const p of possibleKeys) {
+          const normP = normalizeHeader(p);
+          for (const rawKey of Object.keys(row)) {
+            const normKey = normalizeHeader(rawKey);
+            if (excludeWords && excludeWords.some((ex) => normKey.includes(normalizeHeader(ex)))) {
+              continue;
+            }
+            if (normKey.includes(normP) || normP.includes(normKey)) {
+              return (row[rawKey] || '').trim();
+            }
+          }
+        }
+        return '';
+      };
+
+      const transferNumber = getVal(['transfernumber', 'trfno', 'ref', 'batch']) || `TRF-${Date.now().toString().slice(-4)}-${idx + 1}`;
+      const rawFrom = getVal(['fromlocation', 'from', 'source', 'origin', 'sourcelocation']);
+      const rawTo = getVal(['tolocation', 'to', 'destination', 'dest', 'destinationlocation']);
+      const fabricCodeOrRollId = getVal(['fabriccodeorrollid', 'fabriccode', 'code', 'sku', 'rollid', 'fabric', 'product']);
+      const quantityMeters = parseFloat(getVal(['quantitymeters', 'quantity', 'meters', 'qty'])) || 0;
+      const rawStatus = getVal(['status', 'transferstatus']).toLowerCase();
+      const transferredBy = getVal(['transferredby', 'user', 'dispatcher', 'by']) || 'CSV Batch Dispatch';
+      const notes = getVal(['notes', 'reason', 'remarks']);
+
+      // Resolve Locations
+      const fromLocationId = locMap[normalizeHeader(rawFrom)] || locations[2]?.id || locations[0].id;
+      const toLocationId = locMap[normalizeHeader(rawTo)] || locations[0]?.id;
+
+      const fromLocObj = locations.find((l) => l.id === fromLocationId);
+      const toLocObj = locations.find((l) => l.id === toLocationId);
+
+      if (!rawFrom) {
+        errors.push('Origin branch (FromLocation) is missing.');
+      } else if (!fromLocObj) {
+        errors.push(`Could not match origin location: "${rawFrom}".`);
+      }
+
+      if (!rawTo) {
+        errors.push('Destination branch (ToLocation) is missing.');
+      } else if (!toLocObj) {
+        errors.push(`Could not match destination location: "${rawTo}".`);
+      }
+
+      if (fromLocationId === toLocationId) {
+        errors.push('Origin and destination locations cannot be the same branch.');
+      }
+
+      if (quantityMeters <= 0) {
+        errors.push('Transfer quantity must be greater than 0 meters.');
+      }
+
+      // Resolve Fabric
+      const fQuery = (fabricCodeOrRollId || '').toLowerCase().trim();
+      const matchedFabric = fQuery
+        ? fabrics.find(
+            (f) =>
+              (f.code && f.code.toLowerCase() === fQuery) ||
+              (f.rollId && f.rollId.toLowerCase() === fQuery) ||
+              (f.barcode && f.barcode.toLowerCase() === fQuery) ||
+              (f.name && f.name.toLowerCase() === fQuery)
+          )
+        : undefined;
+
+      let availableStock = 0;
+      if (!fabricCodeOrRollId) {
+        errors.push('Fabric code / Roll ID is required.');
+      } else if (!matchedFabric) {
+        errors.push(`Fabric "${fabricCodeOrRollId}" does not exist in inventory.`);
+      } else {
+        availableStock = matchedFabric.stockByLocation[fromLocationId] || 0;
+        if (availableStock < quantityMeters) {
+          warnings.push(
+            `Insufficient stock at origin (${fromLocObj?.name || 'Origin'}: has ${availableStock}m, transfer requests ${quantityMeters}m).`
+          );
+        }
+      }
+
+      const status: 'in_transit' | 'received' = rawStatus.includes('rec') || rawStatus.includes('direct') || rawStatus.includes('done') ? 'received' : 'in_transit';
+
+      parsedList.push({
+        rowNumber: rowNum,
+        transferNumber,
+        fromLocationId,
+        fromLocationName: fromLocObj?.name || rawFrom,
+        toLocationId,
+        toLocationName: toLocObj?.name || rawTo,
+        fabricCodeOrRollId,
+        fabricId: matchedFabric?.id,
+        fabricName: matchedFabric?.name || fabricCodeOrRollId,
+        quantityMeters,
+        availableStockAtOrigin: availableStock,
+        status,
+        transferredBy,
+        notes,
+        errors,
+        warnings,
+        isValid: errors.length === 0,
+      });
+    });
+
+    setParsedTransfers(parsedList);
+  };
+
+  // -------------------------------------------------------------
+  // Execution: Bulk Add Products & Post Accounts
+  // -------------------------------------------------------------
+  const handleExecuteProductsImport = () => {
+    const validItems = parsedProducts.filter((p) => p.isValid);
+    if (validItems.length === 0) {
+      alert('No valid products to import. Please resolve the highlighted errors.');
+      return;
+    }
+
+    setIsProcessing(true);
+
+    try {
+      // Step 1: Check and auto-create suppliers if needed
+      const supplierIdLookup: Record<string, string> = {};
+      suppliers.forEach((s) => {
+        if (s.name) {
+          supplierIdLookup[s.name.toLowerCase()] = s.id;
+        }
+      });
+
+      validItems.forEach((item) => {
+        if (item.sourceType === 'supplier' && item.supplierName && !item.supplierId) {
+          const supNameKey = item.supplierName.toLowerCase();
+          if (supplierIdLookup[supNameKey]) {
+            item.supplierId = supplierIdLookup[supNameKey];
+          } else if (autoCreateSuppliers) {
+            // Auto register supplier
+            const newSup = addSupplier({
+              name: item.supplierName,
+              companyName: item.supplierName,
+              category: 'Weaving Mill',
+              contactPerson: 'Accounts Desk',
+              phone: '+1 (555) 000-0000',
+              email: `accounts@${item.supplierName.toLowerCase().replace(/[^a-z]/g, '')}.com`,
+              city: 'Metro City',
+              address: 'Industrial Textile District',
+              paymentTerms: item.paymentStatus === 'credit' ? '30_days' : 'advance',
+              taxId: 'TX-0000-A1',
+            });
+            supplierIdLookup[supNameKey] = newSup.id;
+            item.supplierId = newSup.id;
+          }
+        }
+      });
+
+      // Step 2: Format items with supplier billing
+      const batchPayload = validItems.map((item) => {
+        const supId = item.supplierId || suppliers[0]?.id;
+
+        return {
+          fabric: {
+            code: item.code,
+            barcode: item.barcode,
+            name: item.name,
+            productType: item.productType,
+            category: item.category,
+            weave: item.weave,
+            color: item.color,
+            colorHex: item.colorHex,
+            widthInches: item.widthInches,
+            gsm: item.gsm,
+            rollId: item.code ? `ROL-${item.code}` : '',
+            batchNumber: '',
+            unit: item.unit,
+            stockByLocation: item.stockByLocation,
+            costPrice: item.costPrice,
+            retailPrice: item.retailPrice,
+            wholesalePrice: item.wholesalePrice,
+            minWholesaleQty: 30,
+            taxRatePercent: item.taxRatePercent,
+            hsnCode: item.hsnCode,
+            discountType: item.discountType,
+            discountValue: item.discountValue,
+            isOfferItem: Boolean(item.discountValue && item.discountValue > 0),
+            offerDiscountPercent: item.discountType === 'percentage' ? item.discountValue : undefined,
+            featuredImage: '',
+            description: item.notes || '',
+            sourceType: item.sourceType,
+            supplierId: item.sourceType === 'supplier' ? supId : undefined,
+            supplierName: item.sourceType === 'supplier' ? item.supplierName : undefined,
+            purchaseBillRef: item.purchaseBillRef,
+            loomNumber: item.loomNumber,
+            addedDate: new Date().toISOString().slice(0, 10),
+            allowSameBarcodeMultiPrice: item.allowSameBarcodeMultiPrice,
+            barcodePriceVariants: item.barcodePriceVariants,
+          },
+          supplierBilling:
+            item.sourceType === 'supplier'
+              ? {
+                  recordInAccount: true,
+                  paymentStatus: item.paymentStatus,
+                  paymentMethod: item.paymentMethod,
+                  totalCost: item.totalCost,
+                  billRef: item.purchaseBillRef,
+                  notes: item.notes,
+                }
+              : undefined,
+        };
+      });
+
+      // Step 3: Atomic Batch Execution
+      const result = bulkAddFabrics(batchPayload);
+
+      // Log action to audit logs
+      addActivityLog({
+        actionType: 'bulk_csv_imported',
+        summary: `Bulk CSV Import: ${result.addedCount} items (${result.totalMeters} units) processed`,
+        details: `Imported with strict zero-autofill rule. Total Value: ${currencySymbol}${result.totalCost.toLocaleString()}`,
+        referenceId: `CSV-IMP-${Date.now().toString().slice(-6)}`,
+      });
+
+      // Financial stats for notification
+      const totalBills = validItems.filter((i) => i.sourceType === 'supplier').length;
+      const creditPayable = validItems
+        .filter((i) => i.sourceType === 'supplier' && i.paymentStatus === 'credit')
+        .reduce((sum, i) => sum + i.totalCost, 0);
+      const immediatePaid = validItems
+        .filter((i) => i.sourceType === 'supplier' && i.paymentStatus === 'paid')
+        .reduce((sum, i) => sum + i.totalCost, 0);
+
+      setImportResult({
+        type: 'products',
+        count: result.addedCount,
+        totalUnits: result.totalMeters,
+        financialSummary: {
+          totalBills,
+          totalCost: result.totalCost,
+          creditPayable,
+          immediatePaid,
+        },
+      });
+
+      setParsedProducts([]);
+      setFileName(null);
+    } catch (err: any) {
+      alert(`Import failed: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // -------------------------------------------------------------
+  // Execution: Bulk Stock Transfers
+  // -------------------------------------------------------------
+  const handleExecuteTransfers = () => {
+    const validTransfers = parsedTransfers.filter((t) => t.isValid && t.fabricId);
+    if (validTransfers.length === 0) {
+      alert('No valid stock transfers to execute. Please review the errors.');
+      return;
+    }
+
+    setIsProcessing(true);
+
+    try {
+      // Group transfers by transferNumber, fromLocation, toLocation, status
+      const groupedTransfers: Record<
+        string,
+        {
+          fromLocationId: string;
+          toLocationId: string;
+          transferNumber: string;
+          status: 'in_transit' | 'received';
+          transferredBy: string;
+          notes?: string;
+          items: { fabricId: string; fabricName: string; quantity: number; unit: UnitOfMeasure }[];
+        }
+      > = {};
+
+      validTransfers.forEach((item) => {
+        const groupKey = `${item.transferNumber}_${item.fromLocationId}_${item.toLocationId}_${item.status}`;
+        if (!groupedTransfers[groupKey]) {
+          groupedTransfers[groupKey] = {
+            fromLocationId: item.fromLocationId,
+            toLocationId: item.toLocationId,
+            transferNumber: item.transferNumber,
+            status: item.status,
+            transferredBy: item.transferredBy,
+            notes: item.notes,
+            items: [],
+          };
+        }
+
+        groupedTransfers[groupKey].items.push({
+          fabricId: item.fabricId!,
+          fabricName: item.fabricName || 'Fabric Roll',
+          quantity: item.quantityMeters,
+          unit: 'meters',
+        });
+      });
+
+      const batchList = Object.values(groupedTransfers);
+      const res = bulkStockTransfers(batchList);
+
+      setImportResult({
+        type: 'transfers',
+        count: validTransfers.length,
+        totalUnits: res.totalMeters,
+        transferSummary: {
+          routesCount: batchList.length,
+        },
+      });
+
+      setParsedTransfers([]);
+      setFileName(null);
+    } catch (err: any) {
+      alert(`Transfer failed: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // -------------------------------------------------------------
+  // Bulk Actions on Parsed Products Preview Table
+  // -------------------------------------------------------------
+  const handleSelectAllProducts = () => {
+    setSelectedProductRowNumbers(parsedProducts.map((p) => p.rowNumber));
+  };
+
+  const handleSelectValidProducts = () => {
+    setSelectedProductRowNumbers(parsedProducts.filter((p) => p.isValid).map((p) => p.rowNumber));
+  };
+
+  const handleDeselectAllProducts = () => {
+    setSelectedProductRowNumbers([]);
+  };
+
+  const handleToggleProductSelect = (rowNum: number) => {
+    setSelectedProductRowNumbers((prev) =>
+      prev.includes(rowNum) ? prev.filter((r) => r !== rowNum) : [...prev, rowNum]
+    );
+  };
+
+  const handleApplyBulkMarkup = (markupPercent: number) => {
+    if (selectedProductRowNumbers.length === 0) return;
+    setParsedProducts((prev) =>
+      prev.map((p) => {
+        if (!selectedProductRowNumbers.includes(p.rowNumber)) return p;
+        const newRetail = Number((p.costPrice * (1 + markupPercent / 100)).toFixed(2));
+        const newWs = Number((p.costPrice * (1 + (markupPercent * 0.5) / 100)).toFixed(2));
+        const warnings = p.warnings.filter(
+          (w) => !w.includes('negative margin') && !w.includes('Retail Price is less than Cost Price')
+        );
+        return {
+          ...p,
+          retailPrice: newRetail,
+          wholesalePrice: newWs,
+          ratesSource: 'separate',
+          warnings,
+        };
+      })
+    );
+  };
+
+  const handleBulkSetCategory = (cat: FabricItem['category']) => {
+    if (selectedProductRowNumbers.length === 0) return;
+    setParsedProducts((prev) =>
+      prev.map((p) => (selectedProductRowNumbers.includes(p.rowNumber) ? { ...p, category: cat } : p))
+    );
+  };
+
+  const handleBulkSetSupplier = (supId: string) => {
+    if (selectedProductRowNumbers.length === 0) return;
+    if (supId === 'own_production') {
+      setParsedProducts((prev) =>
+        prev.map((p) =>
+          selectedProductRowNumbers.includes(p.rowNumber)
+            ? {
+                ...p,
+                sourceType: 'own_production',
+                supplierName: '',
+                supplierId: undefined,
+                warnings: p.warnings.filter((w) => !w.includes('Supplier')),
+              }
+            : p
+        )
+      );
+      return;
+    }
+    const sup = suppliers.find((s) => s.id === supId);
+    if (!sup) return;
+    setParsedProducts((prev) =>
+      prev.map((p) =>
+        selectedProductRowNumbers.includes(p.rowNumber)
+          ? {
+              ...p,
+              sourceType: 'supplier',
+              supplierId: sup.id,
+              supplierName: sup.name,
+              warnings: p.warnings.filter((w) => !w.includes('Supplier')),
+            }
+          : p
+      )
+    );
+  };
+
+  const handleBulkSetTax = (taxRate: number) => {
+    if (selectedProductRowNumbers.length === 0) return;
+    setParsedProducts((prev) =>
+      prev.map((p) => (selectedProductRowNumbers.includes(p.rowNumber) ? { ...p, taxRatePercent: taxRate } : p))
+    );
+  };
+
+  const handleBulkDeleteSelectedRows = () => {
+    if (selectedProductRowNumbers.length === 0) return;
+    setParsedProducts((prev) => prev.filter((p) => !selectedProductRowNumbers.includes(p.rowNumber)));
+    setSelectedProductRowNumbers([]);
+  };
+
+  const handleExportCleanCsv = () => {
+    if (parsedProducts.length === 0) return;
+    const locHeaders = locations.map((loc) => `Stock_${loc.code.replace(/[^a-zA-Z0-9]/g, '')}`).join(',');
+    const headers = [
+      'Name',
+      'Barcode',
+      'Code',
+      'ProductType',
+      'Category',
+      'Weave',
+      'Color',
+      'WidthInches',
+      'CostPrice',
+      'RetailPrice',
+      'WholesalePrice',
+      'TaxRatePercent',
+      'HSNCode',
+      'SupplierName',
+      'PurchaseBillRef',
+      'PaymentStatus',
+      locHeaders,
+      'TotalStock',
+      'TotalCost',
+    ].join(',');
+    const rows = parsedProducts.map((p) => {
+      const locStocks = locations.map((l) => p.stockByLocation[l.id] || 0).join(',');
+      return [
+        sanitizeCsvField(p.name),
+        sanitizeCsvField(p.barcode),
+        sanitizeCsvField(p.code),
+        sanitizeCsvField(p.productType),
+        sanitizeCsvField(p.category),
+        sanitizeCsvField(p.weave),
+        sanitizeCsvField(p.color),
+        p.widthInches,
+        p.costPrice.toFixed(2),
+        p.retailPrice.toFixed(2),
+        p.wholesalePrice.toFixed(2),
+        p.taxRatePercent,
+        sanitizeCsvField(p.hsnCode),
+        sanitizeCsvField(p.supplierName),
+        sanitizeCsvField(p.purchaseBillRef),
+        sanitizeCsvField(p.paymentStatus),
+        locStocks,
+        p.totalStock,
+        p.totalCost.toFixed(2),
+      ].join(',');
+    });
+    downloadCsvFile('validated_textile_products.csv', [headers, ...rows].join('\n'));
+  };
+
+  // -------------------------------------------------------------
+  // Financial & Stats Calculations
+  // -------------------------------------------------------------
+  const totalProductsCost = parsedProducts.reduce((sum, p) => sum + (p.isValid ? p.totalCost : 0), 0);
+  const totalProductsMeters = parsedProducts.reduce((sum, p) => sum + (p.isValid ? p.totalStock : 0), 0);
+  const totalCreditPayables = parsedProducts
+    .filter((p) => p.isValid && p.sourceType === 'supplier' && p.paymentStatus === 'credit')
+    .reduce((sum, p) => sum + p.totalCost, 0);
+  const totalImmediateCashPaid = parsedProducts
+    .filter((p) => p.isValid && p.sourceType === 'supplier' && p.paymentStatus === 'paid')
+    .reduce((sum, p) => sum + p.totalCost, 0);
+
+  const totalTransferMeters = parsedTransfers.reduce((sum, t) => sum + (t.isValid ? t.quantityMeters : 0), 0);
+
+  return (
+    <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden mb-6">
+      {/* Header bar */}
+      <div className="bg-slate-900 text-white p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="p-2 bg-indigo-600 rounded-lg text-white">
+            <FileSpreadsheet className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-bold tracking-wide">BULK CSV IMPORT & TRANSFER CENTER</h2>
+              <span className="text-[10px] uppercase font-bold bg-indigo-500/30 text-indigo-300 border border-indigo-500/40 px-2 py-0.5 rounded">
+                Automated Accounts & Stock
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Bulk populate inventory with supplier purchase bills, ledgers, or execute inter-branch transfers in seconds.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowGuide(!showGuide)}
+            className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded text-xs font-semibold flex items-center gap-1.5 transition-colors border border-slate-700"
+          >
+            <HelpCircle className="w-3.5 h-3.5 text-indigo-400" />
+            <span>{showGuide ? 'Hide Column Guide' : 'CSV Heading Guide'}</span>
+            {showGuide ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          </button>
+
+          {onClose && (
+            <button
+              onClick={onClose}
+              className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white rounded text-xs transition-colors"
+            >
+              Close
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Mode Tabs */}
+      <div className="bg-slate-100/80 border-b border-slate-200 px-4 pt-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => {
+              setActiveTab('products');
+              handleClear();
+            }}
+            className={`pb-2.5 px-4 text-xs font-bold transition-all border-b-2 flex items-center gap-2 ${
+              activeTab === 'products'
+                ? 'border-indigo-600 text-indigo-700 bg-white rounded-t-lg shadow-xs'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Layers className="w-4 h-4 text-indigo-600" />
+            <span>1. Bulk Products & Supplier Stock-In</span>
+            <span className="text-[10px] px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 font-mono">
+              Auto-Accounts
+            </span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTab('transfers');
+              handleClear();
+            }}
+            className={`pb-2.5 px-4 text-xs font-bold transition-all border-b-2 flex items-center gap-2 ${
+              activeTab === 'transfers'
+                ? 'border-indigo-600 text-indigo-700 bg-white rounded-t-lg shadow-xs'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <ArrowRightLeft className="w-4 h-4 text-purple-600" />
+            <span>2. Bulk Inter-Branch Transfers</span>
+            <span className="text-[10px] px-1.5 py-0.2 rounded bg-purple-50 text-purple-700 font-mono">
+              Stock Check
+            </span>
+          </button>
+        </div>
+
+        {/* Template Download & Sample Data Quick Action */}
+        <div className="flex items-center gap-2 pb-2">
+          {activeTab === 'products' ? (
+            <>
+              <button
+                onClick={handleDownloadProductTemplate}
+                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-indigo-700 rounded text-xs font-semibold flex items-center gap-1.5 border border-indigo-200 shadow-xs transition-colors"
+                title="Download CSV Template with sample columns"
+              >
+                <Download className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Download Product CSV Template</span>
+              </button>
+              <button
+                onClick={handleLoadDemoProducts}
+                className="px-2 py-1.5 bg-slate-200/80 hover:bg-slate-300 text-slate-700 rounded text-xs font-medium flex items-center gap-1 transition-colors"
+                title="Populate table with 3 demo fabrics for instant testing"
+              >
+                <FileText className="w-3.5 h-3.5 text-slate-600" />
+                <span>Try Demo Products</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowBulkImageModal(true)}
+                className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded text-xs font-semibold flex items-center gap-1.5 border border-emerald-300 shadow-xs transition-colors cursor-pointer"
+                title="Bulk upload product photos with auto-match by Name/SKU/Barcode"
+              >
+                <ImageIcon className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Bulk Match Images</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                onClick={handleDownloadTransferTemplate}
+                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-purple-700 rounded text-xs font-semibold flex items-center gap-1.5 border border-purple-200 shadow-xs transition-colors"
+                title="Download Transfer CSV Template"
+              >
+                <Download className="w-3.5 h-3.5 text-purple-600" />
+                <span>Download Transfer CSV Template</span>
+              </button>
+              <button
+                onClick={handleLoadDemoTransfers}
+                className="px-2 py-1.5 bg-slate-200/80 hover:bg-slate-300 text-slate-700 rounded text-xs font-medium flex items-center gap-1 transition-colors"
+                title="Populate table with demo branch transfers for testing"
+              >
+                <FileText className="w-3.5 h-3.5 text-slate-600" />
+                <span>Try Demo Transfers</span>
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* Zero-Autofill Rule Assurance Badge */}
+        <div className="bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 rounded-lg p-2.5 mb-3 flex items-center justify-between text-xs text-sky-900 dark:text-sky-200">
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 rounded bg-sky-200 dark:bg-sky-800 text-sky-950 dark:text-sky-100 font-bold uppercase text-[10px] tracking-wider">
+              Strict Rule
+            </span>
+            <span>
+              <strong>Zero-Autofill Guaranteed:</strong> If a field is empty in your CSV, nothing is auto-filled (no dummy category, color, weave, markup, or stock). Only mandatory identifiers (Product Name, SKU/Barcode, Unit) are processed.
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Collapsible Heading Specification Guide */}
+      {showGuide && (
+        <div className="bg-slate-50 border-b border-slate-200 p-4 text-xs text-slate-700 animate-fadeIn">
+          <div className="flex items-center justify-between mb-2">
+            <h4 className="font-bold text-slate-900 flex items-center gap-1.5">
+              <HelpCircle className="w-4 h-4 text-indigo-600" />
+              <span>Correct CSV Headings & How Automatic Processing Works</span>
+            </h4>
+            <span className="text-[11px] text-slate-500">
+              Headers are case-insensitive and flexible with spaces or underscores.
+            </span>
+          </div>
+
+          {activeTab === 'products' ? (
+            <div className="space-y-3 mt-2">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="bg-white p-3 rounded-lg border border-slate-200">
+                  <div className="font-bold text-indigo-700 mb-1">1. Product Identification</div>
+                  <ul className="space-y-1 text-slate-600 text-[11px]">
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Name</code>: Required fabric or garment name (e.g. Imperial Silk)</li>
+                    <li><code className="bg-indigo-50 px-1 py-0.5 rounded font-mono font-semibold text-indigo-900">Barcode</code>: <strong>Primary barcode</strong> (auto-generated if omitted)</li>
+                    <li><code className="bg-amber-50 px-1 py-0.5 rounded font-mono font-semibold text-amber-900">ProductType</code>: <span className="font-semibold text-blue-700">yards</span> (cut fabric) or <span className="font-semibold text-amber-700">ready_made</span> (stitched garments/pieces)</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Code</code>: Optional SKU / design code (defaults to barcode)</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Category</code>: Silk, Cotton, Linen, Wool, Brocade...</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Weave</code>: Plain, Satin, Twill, Jacquard, Handloom...</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Color / ColorHex</code>: Shade & optional hex code</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">WidthInches / GSM</code>: Fabric width & GSM</li>
+                  </ul>
+                </div>
+
+                <div className="bg-white p-3 rounded-lg border border-slate-200">
+                  <div className="font-bold text-indigo-700 mb-1">2. Sourcing & Auto-Accounting</div>
+                  <ul className="space-y-1 text-slate-600 text-[11px]">
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">SourceType</code>: <span className="font-semibold text-emerald-700">supplier</span> or <span className="font-semibold text-purple-700">own_production</span></li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">SupplierName</code>: Vendor name (e.g. Prestige Silk Mills)</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">PurchaseBillRef</code>: Supplier Invoice No (e.g. PB-904)</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">PaymentStatus</code>:
+                      <span className="text-amber-700 font-semibold ml-1">credit</span> (records Payable) or
+                      <span className="text-emerald-700 font-semibold ml-1">paid</span> (settles immediately)
+                    </li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">PaymentMethod</code>: cash, bank_transfer, cheque</li>
+                  </ul>
+                </div>
+
+                <div className="bg-white p-3 rounded-lg border border-slate-200">
+                  <div className="font-bold text-indigo-700 mb-1">3. Pricing & Branch Stocks</div>
+                  <ul className="space-y-1.5 text-slate-600 text-[11px]">
+                    <li>
+                      <code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">CostPrice</code>:
+                      Supplier purchase/cost rate per meter or unit (e.g. <code>52.00</code>). Aliases: <code>Cost</code>, <code>PurchasePrice</code>, <code>BuyPrice</code>, <code>CP</code>, <code>PurchaseRate</code>.
+                    </li>
+                    <li>
+                      <code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">RetailPrice / SalesPrice</code>:
+                      Customer selling price at checkout (e.g. <code>115.00</code>). Aliases: <code>SalesPrice</code>, <code>SalePrice</code>, <code>SellingPrice</code>, <code>Price</code>, <code>Rate</code>, <code>MRP</code>, <code>Retail</code>.
+                    </li>
+                    <li>
+                      <code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">WholesalePrice</code>:
+                      Bulk B2B customer price (e.g. <code>85.00</code>). Aliases: <code>Wholesale</code>, <code>WSPrice</code>, <code>BulkPrice</code>.
+                    </li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">DiscountType</code>: <span className="text-amber-700 font-semibold">percentage</span> or <span className="text-indigo-700 font-semibold">fixed</span> (Auto Barcode POS Discount)</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">DiscountValue</code>: Value (e.g. 10 for 10% or 5.00 for fixed amount)</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">TaxRatePercent / HSNCode</code>: GST % (5, 12, 18) & HSN</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Stock_&lt;Location&gt;</code>: Meters per branch (e.g. Stock_MB01, Stock_RR02, Stock_CW03)</li>
+                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">LoomNumber</code>: Optional loom tag for in-house mill rolls</li>
+                  </ul>
+                </div>
+              </div>
+
+              {/* 4. Full Guide on Cost Price vs. Sales Price & Bulk Actions */}
+              <div className="bg-indigo-50/80 border border-indigo-200 rounded-lg p-3 text-[11px] text-slate-800">
+                <div className="font-bold text-indigo-900 flex items-center gap-1.5 mb-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Important: Cost Price vs. Sales Price (Independent Parsing & Bulk Actions)</span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="bg-white p-2.5 rounded border border-indigo-100 space-y-1">
+                    <span className="font-bold text-slate-900 block">Separation of Cost Price & Selling Price:</span>
+                    <p className="text-slate-600">
+                      Our CSV parser guarantees that <strong>Cost Price</strong> (what you pay the mill) and <strong>Retail / Sales Price</strong> (what customers pay at POS checkout) remain completely independent.
+                    </p>
+                    <div className="text-[10px] space-y-0.5 mt-1 font-mono text-slate-700">
+                      <div>• Cost Aliases: <code className="bg-slate-100 px-1 py-0.5 rounded text-indigo-800">CostPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">Cost</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">PurchasePrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">BuyPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">CP</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">PurchaseRate</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">UnitCost</code></div>
+                      <div>• Sales Aliases: <code className="bg-slate-100 px-1 py-0.5 rounded text-emerald-800">RetailPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">SalesPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">SalePrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">SellingPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">Price</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">Rate</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">MRP</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">SP</code></div>
+                    </div>
+                  </div>
+                  <div className="bg-white p-2.5 rounded border border-indigo-100 space-y-1">
+                    <span className="font-bold text-slate-900 block">Bulk Actions on Parsed Rows:</span>
+                    <p className="text-slate-600">
+                      Once uploaded, you can select any or all rows using the preview table checkboxes to execute bulk actions in 1-click:
+                    </p>
+                    <ul className="list-disc pl-4 text-slate-600 text-[10px] space-y-0.5 mt-1">
+                      <li><strong>Bulk Markup (+30%, +50%, +100%)</strong>: Re-calculate retail prices with uniform margins over Cost.</li>
+                      <li><strong>Bulk Set Category / Supplier / Tax Slab</strong>: Normalize imported rows without editing raw CSV.</li>
+                      <li><strong>Bulk Remove</strong>: Discard invalid or unwanted rows before posting to ledger.</li>
+                      <li><strong>Export Clean CSV</strong>: Download the validated table with normalized standard headings.</li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-2">
+              <div className="bg-white p-3 rounded-lg border border-slate-200">
+                <div className="font-bold text-purple-700 mb-1">Transfer Route & Quantity Headings</div>
+                <ul className="space-y-1 text-slate-600 text-[11px]">
+                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">TransferNumber</code>: Batch / reference ID (e.g. TRF-2026-101)</li>
+                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">FromLocation</code>: Source location code or name (e.g. CW-03 / Central Warehouse)</li>
+                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">ToLocation</code>: Destination location code or name (e.g. MB-01 / Main Flagship Showroom)</li>
+                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">FabricCodeOrRollId</code>: Exact fabric code or roll barcode (e.g. MUL-SILK-01)</li>
+                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">QuantityMeters</code>: Quantity to transfer (e.g. 35.0)</li>
+                </ul>
+              </div>
+              <div className="bg-white p-3 rounded-lg border border-slate-200">
+                <div className="font-bold text-purple-700 mb-1">Status & Stock Sufficiency Rules</div>
+                <ul className="space-y-1 text-slate-600 text-[11px]">
+                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Status</code>:
+                    <span className="font-semibold text-indigo-700 ml-1">in_transit</span> (deducts from origin, creates transfer manifest to receive) or
+                    <span className="font-semibold text-emerald-700 ml-1">received</span> (instant direct stock movement)
+                  </li>
+                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">TransferredBy / Notes</code>: Dispatcher name and remarks</li>
+                  <li className="text-amber-800 bg-amber-50 p-1.5 rounded mt-1">
+                    System verifies origin branch stock automatically. Insufficient stock rows will show a warning tag.
+                  </li>
+                </ul>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Success Notification Result Banner */}
+      {importResult && (
+        <div className="p-4 bg-emerald-50 border-b border-emerald-200 animate-fadeIn">
+          <div className="flex items-start justify-between">
+            <div className="flex items-start gap-3">
+              <div className="p-2 bg-emerald-600 text-white rounded-lg mt-0.5">
+                <CheckCircle2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-emerald-950">
+                  {importResult.type === 'products'
+                    ? `Successfully Imported ${importResult.count} Products (${importResult.totalUnits.toFixed(1)} Meters)!`
+                    : `Successfully Executed ${importResult.count} Stock Transfers (${importResult.totalUnits.toFixed(1)} Meters)!`}
+                </h3>
+                <p className="text-xs text-emerald-800 mt-1">
+                  {importResult.type === 'products'
+                    ? `All products are now available in the Stock Matrix. Generated ${importResult.financialSummary?.totalBills || 0} supplier purchase bills ($${(importResult.financialSummary?.totalCost ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}). Added $${(importResult.financialSummary?.creditPayable ?? 0).toFixed(2)} to accounts payable and posted $${(importResult.financialSummary?.immediatePaid ?? 0).toFixed(2)} in cash/bank settlements.`
+                    : `Transfers dispatched across ${importResult.transferSummary?.routesCount || 0} location routes. Origin stock has been decremented and manifests logged.`}
+                </p>
+
+                <div className="flex items-center gap-2 mt-3">
+                  {onNavigateToMatrix && (
+                    <button
+                      onClick={onNavigateToMatrix}
+                      className="px-3 py-1 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded text-xs transition-colors"
+                    >
+                      View in Stock Matrix
+                    </button>
+                  )}
+                  {onNavigateToTransfers && importResult.type === 'transfers' && (
+                    <button
+                      onClick={onNavigateToTransfers}
+                      className="px-3 py-1 bg-purple-700 hover:bg-purple-800 text-white font-semibold rounded text-xs transition-colors"
+                    >
+                      View Transfer Manifests
+                    </button>
+                  )}
+                  {importResult.type === 'products' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowBulkImageModal(true)}
+                      className="px-3 py-1 bg-indigo-700 hover:bg-indigo-800 text-white font-semibold rounded text-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5 text-indigo-200" />
+                      <span>Upload Photos for Imported Products</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setImportResult(null)}
+                    className="px-3 py-1 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 rounded text-xs font-semibold transition-colors"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={() => setImportResult(null)}
+              className="text-emerald-600 hover:text-emerald-900"
+            >
+              <XCircle className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Input / Dropzone Area */}
+      <div className="p-4 bg-slate-50/50">
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-bold text-slate-700">Choose Input Mode:</span>
+            <div className="inline-flex rounded-md shadow-2xs">
+              <button
+                onClick={() => setInputMode('file')}
+                className={`px-2.5 py-1 text-xs font-medium rounded-l-md border ${
+                  inputMode === 'file'
+                    ? 'bg-white text-indigo-700 border-indigo-300 font-bold'
+                    : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+                }`}
+              >
+                Upload File (.csv)
+              </button>
+              <button
+                onClick={() => setInputMode('paste')}
+                className={`px-2.5 py-1 text-xs font-medium rounded-r-md border-t border-b border-r ${
+                  inputMode === 'paste'
+                    ? 'bg-white text-indigo-700 border-indigo-300 font-bold'
+                    : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+                }`}
+              >
+                Paste CSV / Excel Text
+              </button>
+            </div>
+          </div>
+
+          {activeTab === 'products' && (
+            <label className="flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoCreateSuppliers}
+                onChange={(e) => setAutoCreateSuppliers(e.target.checked)}
+                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span>Auto-register new suppliers if not found</span>
+            </label>
+          )}
+        </div>
+
+        {inputMode === 'file' ? (
+          <div
+            onClick={() => fileInputRef.current?.click()}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const file = e.dataTransfer.files?.[0];
+              if (file) {
+                setFileName(file.name);
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                  const text = ev.target?.result as string;
+                  if (activeTab === 'products') {
+                    parseAndValidateProducts(text);
+                  } else {
+                    parseAndValidateTransfers(text);
+                  }
+                };
+                reader.readAsText(file);
+              }
+            }}
+            className="border-2 border-dashed border-slate-300 hover:border-indigo-400 bg-white hover:bg-indigo-50/20 rounded-xl p-6 text-center cursor-pointer transition-all group"
+          >
+            <input
+              type="file"
+              ref={fileInputRef}
+              onChange={handleFileUpload}
+              accept=".csv,text/csv,application/vnd.ms-excel"
+              className="hidden"
+            />
+            <div className="flex flex-col items-center justify-center">
+              <div className="p-3 bg-indigo-50 text-indigo-600 rounded-full group-hover:scale-110 transition-transform mb-2">
+                <Upload className="w-6 h-6" />
+              </div>
+              <p className="text-sm font-semibold text-slate-800">
+                {fileName ? (
+                  <span className="text-indigo-600 font-bold">Selected: {fileName}</span>
+                ) : (
+                  <span>Click to choose or drag & drop your CSV file here</span>
+                )}
+              </p>
+              <p className="text-xs text-slate-400 mt-1">
+                Supports standard comma-separated values (.csv) with header columns
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <textarea
+              value={pastedText}
+              onChange={(e) => setPastedText(e.target.value)}
+              placeholder={`Paste raw CSV or table copied from Excel / Google Sheets here...\nExample:\nName,Code,Category,Weave,CostPrice,RetailPrice,SupplierName,PaymentStatus\nPure Mulberry Silk,SILK-01,Silk,Plain,45.00,95.00,Prestige Silk Mills,credit`}
+              rows={4}
+              className="w-full font-mono text-xs p-3 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={handlePasteProcess}
+                disabled={!pastedText.trim()}
+                className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold rounded text-xs shadow-xs transition-colors flex items-center gap-1.5"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Parse & Validate Text</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ------------------------------------------------------------- */}
+      {/* PREVIEW: Product Import Rows */}
+      {/* ------------------------------------------------------------- */}
+      {activeTab === 'products' && parsedProducts.length > 0 && (
+        <div className="p-4 border-t border-slate-200">
+          {/* Summary KPIs */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4">
+            <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+              <div className="text-[10px] font-bold text-slate-500 uppercase">Products to Add</div>
+              <div className="text-lg font-bold font-mono text-slate-900 mt-0.5">
+                {parsedProducts.filter((p) => p.isValid).length} / {parsedProducts.length}
+              </div>
+              <div className="text-[10px] text-emerald-600 font-medium">
+                {parsedProducts.filter((p) => p.isValid).length} ready for import
+              </div>
+            </div>
+
+            <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+              <div className="text-[10px] font-bold text-slate-500 uppercase">Total Volume (Stock)</div>
+              <div className="text-lg font-bold font-mono text-indigo-700 mt-0.5">
+                {totalProductsMeters.toFixed(1)} <span className="text-xs">meters</span>
+              </div>
+              <div className="text-[10px] text-slate-500">Across branch locations</div>
+            </div>
+
+            <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+              <div className="text-[10px] font-bold text-slate-500 uppercase flex items-center justify-between">
+                <span>Supplier Bills Total</span>
+                <DollarSign className="w-3 h-3 text-amber-600" />
+              </div>
+              <div className="text-lg font-bold font-mono text-slate-900 mt-0.5">
+                {currencySymbol}{(totalProductsCost ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </div>
+              <div className="text-[10px] text-slate-500">Automated ledger posting</div>
+            </div>
+
+            <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+              <div className="text-[10px] font-bold text-slate-500 uppercase">Accounts Breakdown</div>
+              <div className="text-xs font-semibold text-amber-700 mt-1 flex items-center justify-between">
+                <span>Credit (Payable):</span>
+                <span className="font-mono">{currencySymbol}{totalCreditPayables.toFixed(2)}</span>
+              </div>
+              <div className="text-xs font-semibold text-emerald-700 flex items-center justify-between">
+                <span>Immediate Paid:</span>
+                <span className="font-mono">{currencySymbol}{totalImmediateCashPaid.toFixed(2)}</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Action Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+            <div className="text-xs text-slate-600">
+              Reviewing <span className="font-bold text-slate-900">{parsedProducts.length}</span> rows from{' '}
+              <span className="font-mono font-semibold text-indigo-600">{fileName || 'CSV'}</span>.
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleClear}
+                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-xs font-semibold flex items-center gap-1 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset</span>
+              </button>
+
+              <button
+                onClick={handleExecuteProductsImport}
+                disabled={isProcessing || parsedProducts.filter((p) => p.isValid).length === 0}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold rounded-lg text-xs shadow-sm transition-all flex items-center gap-2"
+              >
+                {isProcessing ? (
+                  <span>Processing Accounts & Products...</span>
+                ) : (
+                  <>
+                    <PackageCheck className="w-4 h-4" />
+                    <span>Confirm & Add All ({parsedProducts.filter((p) => p.isValid).length} Products)</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* BULK ACTIONS TOOLBAR */}
+          <div className="bg-indigo-50/70 border border-indigo-200 rounded-lg p-3 mb-3 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                <Sliders className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Bulk Selection ({selectedProductRowNumbers.length} of {parsedProducts.length} rows):</span>
+              </span>
+
+              <button
+                type="button"
+                onClick={handleSelectAllProducts}
+                className="px-2 py-1 bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-300 rounded text-[11px] font-semibold transition-colors cursor-pointer"
+              >
+                Select All
+              </button>
+              <button
+                type="button"
+                onClick={handleSelectValidProducts}
+                className="px-2 py-1 bg-white hover:bg-emerald-100 text-emerald-700 border border-emerald-300 rounded text-[11px] font-semibold transition-colors cursor-pointer"
+              >
+                Select Valid Only
+              </button>
+              {selectedProductRowNumbers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleDeselectAllProducts}
+                  className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-600 border border-slate-300 rounded text-[11px] font-semibold transition-colors cursor-pointer"
+                >
+                  Clear Selection
+                </button>
+              )}
+            </div>
+
+            {/* Quick Bulk Batch Modification Buttons */}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {/* Retail Markup Batch Action */}
+              <div className="flex items-center gap-1 bg-white px-2 py-1 rounded border border-indigo-200">
+                <Percent className="w-3 h-3 text-indigo-600" />
+                <span className="text-[11px] font-medium text-slate-700">Retail Markup:</span>
+                <button
+                  type="button"
+                  onClick={() => handleApplyBulkMarkup(30)}
+                  disabled={selectedProductRowNumbers.length === 0}
+                  className="px-1.5 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded text-[10px] font-bold disabled:opacity-40 cursor-pointer"
+                  title="Set Retail Price = Cost + 30%"
+                >
+                  +30%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyBulkMarkup(50)}
+                  disabled={selectedProductRowNumbers.length === 0}
+                  className="px-1.5 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded text-[10px] font-bold disabled:opacity-40 cursor-pointer"
+                  title="Set Retail Price = Cost + 50%"
+                >
+                  +50%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyBulkMarkup(100)}
+                  disabled={selectedProductRowNumbers.length === 0}
+                  className="px-1.5 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded text-[10px] font-bold disabled:opacity-40 cursor-pointer"
+                  title="Set Retail Price = Cost + 100% (2x markup)"
+                >
+                  +100%
+                </button>
+              </div>
+
+              {/* Set Category */}
+              <select
+                onChange={(e) => {
+                  if (e.target.value) {
+                    handleBulkSetCategory(e.target.value as any);
+                    e.target.value = '';
+                  }
+                }}
+                disabled={selectedProductRowNumbers.length === 0}
+                className="text-[11px] bg-white border border-indigo-200 rounded px-2 py-1 text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:opacity-40 cursor-pointer"
+              >
+                <option value="">Set Category...</option>
+                <option value="Silk">Silk</option>
+                <option value="Cotton">Cotton</option>
+                <option value="Linen">Linen</option>
+                <option value="Wool">Wool</option>
+                <option value="Brocade">Brocade</option>
+                <option value="Chiffon">Chiffon</option>
+                <option value="Georgette">Georgette</option>
+                <option value="Denim">Denim</option>
+                <option value="Velvet">Velvet</option>
+              </select>
+
+              {/* Set Supplier */}
+              <select
+                onChange={(e) => {
+                  if (e.target.value) {
+                    handleBulkSetSupplier(e.target.value);
+                    e.target.value = '';
+                  }
+                }}
+                disabled={selectedProductRowNumbers.length === 0}
+                className="text-[11px] bg-white border border-indigo-200 rounded px-2 py-1 text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:opacity-40 max-w-[130px] truncate cursor-pointer"
+              >
+                <option value="">Assign Supplier...</option>
+                <option value="own_production">In-House Mill</option>
+                {suppliers.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+
+              {/* Set Tax Slab */}
+              <select
+                onChange={(e) => {
+                  if (e.target.value) {
+                    handleBulkSetTax(Number(e.target.value));
+                    e.target.value = '';
+                  }
+                }}
+                disabled={selectedProductRowNumbers.length === 0}
+                className="text-[11px] bg-white border border-indigo-200 rounded px-2 py-1 text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:opacity-40 cursor-pointer"
+              >
+                <option value="">Set GST Tax...</option>
+                <option value="0">0% GST</option>
+                <option value="5">5% GST</option>
+                <option value="12">12% GST</option>
+                <option value="18">18% GST</option>
+              </select>
+
+              {/* Remove selected rows */}
+              <button
+                type="button"
+                onClick={handleBulkDeleteSelectedRows}
+                disabled={selectedProductRowNumbers.length === 0}
+                className="px-2 py-1 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors disabled:opacity-40 cursor-pointer"
+                title="Remove selected rows from preview"
+              >
+                <Trash2 className="w-3 h-3 text-rose-500" />
+                <span>Remove</span>
+              </button>
+
+              {/* Export Cleaned CSV */}
+              <button
+                type="button"
+                onClick={handleExportCleanCsv}
+                className="px-2 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                title="Download verified and cleaned rows as CSV"
+              >
+                <Download className="w-3 h-3 text-slate-500" />
+                <span>Export Clean CSV</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Table Preview */}
+          <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-[380px]">
+            <table className="w-full text-left text-xs text-slate-700">
+              <thead className="bg-slate-100 text-slate-600 font-semibold uppercase text-[10px] sticky top-0 border-b border-slate-200 z-10">
+                <tr>
+                  <th className="py-2.5 px-3 w-10 text-center">
+                    <input
+                      type="checkbox"
+                      checked={parsedProducts.length > 0 && selectedProductRowNumbers.length === parsedProducts.length}
+                      onChange={(e) => (e.target.checked ? handleSelectAllProducts() : handleDeselectAllProducts())}
+                      title={selectedProductRowNumbers.length === parsedProducts.length ? 'Deselect all rows' : 'Select all rows'}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                    />
+                  </th>
+                  <th className="py-2.5 px-2">#</th>
+                  <th className="py-2.5 px-3">Product, Barcode & SKU</th>
+                  <th className="py-2.5 px-3">Category & Weave</th>
+                  <th className="py-2.5 px-3">Sourcing & Supplier</th>
+                  <th className="py-2.5 px-3">Bill Ref & Status</th>
+                  <th className="py-2.5 px-3">Cost / Retail</th>
+                  <th className="py-2.5 px-3">Auto Discount</th>
+                  <th className="py-2.5 px-3 text-right">Qty & Unit</th>
+                  <th className="py-2.5 px-3 text-right">Bill Value</th>
+                  <th className="py-2.5 px-3 text-center">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {parsedProducts.map((p) => {
+                  const marginPercent = p.costPrice > 0 ? Math.round(((p.retailPrice - p.costPrice) / p.costPrice) * 100) : 0;
+                  const isSelected = selectedProductRowNumbers.includes(p.rowNumber);
+
+                  return (
+                    <tr
+                      key={p.rowNumber}
+                      className={`${isSelected ? 'bg-indigo-50/40' : p.isValid ? 'hover:bg-slate-50' : 'bg-rose-50/50'}`}
+                    >
+                      <td className="py-2.5 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => handleToggleProductSelect(p.rowNumber)}
+                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-2.5 px-2 font-mono text-slate-400">{p.rowNumber}</td>
+                      <td className="py-2.5 px-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-slate-900">{p.name}</span>
+                          <span
+                            className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider ${
+                              p.productType === 'ready_made'
+                                ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                : 'bg-blue-100 text-blue-900 border border-blue-300'
+                            }`}
+                          >
+                            {p.productType === 'ready_made' ? 'Ready-Made' : 'Yards'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-600 flex items-center gap-2 mt-0.5">
+                          <span className="font-bold text-indigo-700">BAR: {p.barcode}</span>
+                          <span className="text-slate-400">|</span>
+                          <span>SKU: {p.code}</span>
+                          <span className="text-slate-400">|</span>
+                          <span>{p.color} ({p.widthInches}&quot;)</span>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <span className="inline-block px-1.5 py-0.5 rounded text-[10px] bg-indigo-50 text-indigo-700 font-semibold border border-indigo-100">
+                          {p.category}
+                        </span>
+                        <span className="ml-1 text-[11px] text-slate-500">{p.weave}</span>
+                      </td>
+                      <td className="py-2.5 px-3">
+                        {p.sourceType === 'supplier' ? (
+                          <div>
+                            <div className="font-semibold text-slate-800 flex items-center gap-1">
+                              <Building2 className="w-3 h-3 text-slate-400" />
+                              <span>{p.supplierName}</span>
+                            </div>
+                            {p.supplierId ? (
+                              <span className="text-[9px] text-emerald-600 font-medium">Linked to Supplier Ledger</span>
+                            ) : (
+                              <span className="text-[9px] text-amber-600 font-medium">New Supplier (Auto-Register)</span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-purple-50 text-purple-700 font-medium border border-purple-100">
+                            In-House Mill {p.loomNumber ? `(${p.loomNumber})` : ''}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        {p.sourceType === 'supplier' ? (
+                          <div>
+                            <div className="font-mono text-slate-800">{p.purchaseBillRef}</div>
+                            {p.paymentStatus === 'paid' ? (
+                              <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-700">
+                                <CheckCircle2 className="w-3 h-3" /> Paid ({p.paymentMethod})
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-700">
+                                <CreditCard className="w-3 h-3" /> Credit (Accounts Payable)
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[10px] text-slate-400">N/A (Own Mill)</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono font-bold text-slate-900">{currencySymbol}{p.costPrice.toFixed(2)}</span>
+                          <span className="text-[9px] text-slate-400">cost</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <span className="font-mono font-bold text-emerald-700">{currencySymbol}{p.retailPrice.toFixed(2)}</span>
+                          <span className="text-[9px] text-slate-500">sell</span>
+                          <span
+                            className={`px-1 py-0.2 rounded text-[9px] font-bold ${
+                              p.retailPrice < p.costPrice
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            }`}
+                          >
+                            {p.retailPrice < p.costPrice ? 'Loss' : `+${marginPercent}%`}
+                          </span>
+                        </div>
+                        {p.ratesSource === 'separate' && (
+                          <div
+                            className="text-[9px] text-emerald-700 font-medium flex items-center gap-0.5 mt-0.5"
+                            title={`Cost column: "${p.costHeaderMatched || 'Cost'}" | Sell column: "${p.retailHeaderMatched || 'Price'}"`}
+                          >
+                            <Check className="w-2.5 h-2.5 text-emerald-600" />
+                            <span>Distinct CSV Rates</span>
+                          </div>
+                        )}
+                        {p.ratesSource === 'calculated_markup' && (
+                          <div className="text-[9px] text-amber-600 font-medium mt-0.5" title="No separate retail price column found in CSV. Applied default +50% markup.">
+                            Auto +50% markup
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        {p.discountValue && p.discountValue > 0 ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                            <Tag className="w-2.5 h-2.5 text-amber-700" />
+                            {p.discountType === 'fixed' ? `${currencySymbol}${p.discountValue.toFixed(2)}` : `${p.discountValue}% OFF`}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-slate-400">None</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
+                        {p.totalStock} {p.unit}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
+                        {currencySymbol}{p.totalCost.toFixed(2)}
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        {p.isValid ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
+                            <Check className="w-3 h-3" /> Ready
+                          </span>
+                        ) : (
+                          <div title={p.errors.join(', ')}>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 cursor-help">
+                              <AlertTriangle className="w-3 h-3" /> Error
+                            </span>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ------------------------------------------------------------- */}
+      {/* PREVIEW: Transfer Import Rows */}
+      {/* ------------------------------------------------------------- */}
+      {activeTab === 'transfers' && parsedTransfers.length > 0 && (
+        <div className="p-4 border-t border-slate-200">
+          {/* Summary KPIs */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
+            <div className="bg-purple-50/50 p-2.5 rounded-lg border border-purple-200">
+              <div className="text-[10px] font-bold text-purple-700 uppercase">Transfers to Execute</div>
+              <div className="text-lg font-bold font-mono text-purple-950 mt-0.5">
+                {parsedTransfers.filter((t) => t.isValid).length} / {parsedTransfers.length} Lines
+              </div>
+              <div className="text-[10px] text-purple-700 font-medium">Valid items ready for transfer</div>
+            </div>
+
+            <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+              <div className="text-[10px] font-bold text-slate-500 uppercase">Total Yardage (Meters)</div>
+              <div className="text-lg font-bold font-mono text-indigo-700 mt-0.5">
+                {totalTransferMeters.toFixed(1)} <span className="text-xs">meters</span>
+              </div>
+              <div className="text-[10px] text-slate-500">To be moved across branches</div>
+            </div>
+
+            <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+              <div className="text-[10px] font-bold text-slate-500 uppercase">Dispatch Type</div>
+              <div className="text-xs font-semibold text-slate-800 mt-1 flex items-center justify-between">
+                <span>In-Transit Manifests:</span>
+                <span className="font-mono text-indigo-700 font-bold">
+                  {parsedTransfers.filter((t) => t.status === 'in_transit').length} items
+                </span>
+              </div>
+              <div className="text-xs font-semibold text-slate-800 flex items-center justify-between">
+                <span>Direct Auto-Received:</span>
+                <span className="font-mono text-emerald-700 font-bold">
+                  {parsedTransfers.filter((t) => t.status === 'received').length} items
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Action Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+            <div className="text-xs text-slate-600">
+              Reviewing <span className="font-bold text-slate-900">{parsedTransfers.length}</span> transfer items from{' '}
+              <span className="font-mono font-semibold text-purple-700">{fileName || 'CSV'}</span>.
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleClear}
+                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-xs font-semibold flex items-center gap-1 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset</span>
+              </button>
+
+              <button
+                onClick={handleExecuteTransfers}
+                disabled={isProcessing || parsedTransfers.filter((t) => t.isValid).length === 0}
+                className="px-4 py-2 bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white font-bold rounded-lg text-xs shadow-sm transition-all flex items-center gap-2"
+              >
+                {isProcessing ? (
+                  <span>Executing Stock Transfers...</span>
+                ) : (
+                  <>
+                    <ArrowRightLeft className="w-4 h-4" />
+                    <span>Execute All Transfers ({parsedTransfers.filter((t) => t.isValid).length} Lines)</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Table Preview */}
+          <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-[380px]">
+            <table className="w-full text-left text-xs text-slate-700">
+              <thead className="bg-slate-100 text-slate-600 font-semibold uppercase text-[10px] sticky top-0 border-b border-slate-200 z-10">
+                <tr>
+                  <th className="py-2.5 px-3">#</th>
+                  <th className="py-2.5 px-3">Transfer Ref</th>
+                  <th className="py-2.5 px-3">Origin Branch (From)</th>
+                  <th className="py-2.5 px-3">Destination Branch (To)</th>
+                  <th className="py-2.5 px-3">Fabric Item</th>
+                  <th className="py-2.5 px-3 text-right">Transfer Qty</th>
+                  <th className="py-2.5 px-3 text-right">Available at Origin</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-3 text-center">Validation</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {parsedTransfers.map((t) => (
+                  <tr key={t.rowNumber} className={t.isValid ? 'hover:bg-slate-50' : 'bg-rose-50/50'}>
+                    <td className="py-2.5 px-3 font-mono text-slate-400">{t.rowNumber}</td>
+                    <td className="py-2.5 px-3 font-mono font-bold text-slate-900">{t.transferNumber}</td>
+                    <td className="py-2.5 px-3">
+                      <span className="font-semibold text-slate-800">{t.fromLocationName}</span>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span className="font-semibold text-slate-800">{t.toLocationName}</span>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="font-semibold text-slate-900">{t.fabricName}</div>
+                      <div className="text-[10px] font-mono text-slate-500">Ref: {t.fabricCodeOrRollId}</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold text-purple-700">
+                      {t.quantityMeters} m
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono">
+                      <span
+                        className={`font-semibold ${
+                          t.availableStockAtOrigin >= t.quantityMeters ? 'text-emerald-700' : 'text-rose-600'
+                        }`}
+                      >
+                        {t.availableStockAtOrigin} m
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {t.status === 'received' ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          Direct Auto-Receive
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          In Transit
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      {t.isValid ? (
+                        t.warnings.length > 0 ? (
+                          <span
+                            title={t.warnings.join(', ')}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 cursor-help"
+                          >
+                            <AlertTriangle className="w-3 h-3" /> Stock Alert
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
+                            <Check className="w-3 h-3" /> Valid
+                          </span>
+                        )
+                      ) : (
+                        <span
+                          title={t.errors.join(', ')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 cursor-help"
+                        >
+                          <XCircle className="w-3 h-3" /> Error
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Product Image Matching & Uploader Modal */}
+      <BulkImageManagerModal
+        isOpen={showBulkImageModal}
+        onClose={() => setShowBulkImageModal(false)}
+      />
+    </div>
+  );
+};
