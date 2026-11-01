@@ -3,6 +3,7 @@
  *
  * Exclusively active when DatabaseConfig.activeProvider === 'mysql'.
  * Ensures zero communication is dispatched to Firestore or other engines while MySQL is active.
+ * Communicates with backend Express server (/api/db/mysql/*) to execute live SQL queries.
  */
 
 import { DatabaseConfig } from '../types';
@@ -19,15 +20,29 @@ export interface MySqlConnectionStatus {
   error?: string;
 }
 
+// Retrieve saved database config helper
+function getSavedConfig(): Partial<DatabaseConfig> {
+  try {
+    const raw = typeof window !== 'undefined' ? localStorage.getItem('textile_settings') : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.databaseConfig) {
+        return parsed.databaseConfig;
+      }
+    }
+  } catch {}
+  return { host: '127.0.0.1', port: 3306, databaseName: 'textile_pos_erp', username: 'root' };
+}
+
 /**
- * Execute or test communication with the active MySQL instance.
- * Rejects if MySQL is not the authoritative active database provider.
+ * Test live communication with the active MySQL instance via backend API.
  */
 export async function testMySqlConnection(
-  config: Partial<DatabaseConfig>
+  userConfig?: Partial<DatabaseConfig>
 ): Promise<MySqlConnectionStatus> {
+  const config = userConfig || getSavedConfig();
   const host = config.host || 'localhost';
-  const port = config.port || 3306;
+  const port = Number(config.port) || 3306;
   const database = config.databaseName || 'textile_pos_erp';
 
   // Guard: if another DB is authoritative, report refusal
@@ -47,17 +62,17 @@ export async function testMySqlConnection(
 
   const startTime = Date.now();
 
-  // If a backend REST bridge is available at /api/db/mysql, send handshake
   try {
-    const res = await fetch('/api/db/mysql/ping', {
+    const res = await fetch('/api/db/mysql/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ host, port, database, username: config.username }),
-      signal: AbortSignal.timeout(2500),
+      body: JSON.stringify(config),
+      signal: AbortSignal.timeout(5000),
     });
     const latencyMs = Date.now() - startTime;
-    if (res.ok) {
-      const data = await res.json();
+    const data = await res.json();
+
+    if (res.ok && data.success) {
       return {
         isConnected: true,
         activeDatabase: database,
@@ -65,23 +80,71 @@ export async function testMySqlConnection(
         port,
         lastChecked: new Date().toLocaleTimeString(),
         latencyMs,
-        engine: data.engine || 'MySQL InnoDB (utf8mb4)',
+        engine: data.version ? `MySQL ${data.version} InnoDB` : 'MySQL InnoDB (utf8mb4)',
+      };
+    } else {
+      return {
+        isConnected: false,
+        activeDatabase: database,
+        host,
+        port,
+        lastChecked: new Date().toLocaleTimeString(),
+        latencyMs,
+        engine: 'MySQL / MariaDB',
+        error: data.error || 'Failed to connect to MySQL database',
       };
     }
-  } catch {
-    // If backend proxy is not yet mounted in browser-only mode, validate configured parameters
+  } catch (err: any) {
+    const latencyMs = Date.now() - startTime;
+    return {
+      isConnected: false,
+      activeDatabase: database,
+      host,
+      port,
+      lastChecked: new Date().toLocaleTimeString(),
+      latencyMs,
+      engine: 'MySQL / MariaDB',
+      error: `Could not reach MySQL backend server: ${err.message}. Ensure MySQL server is running on ${host}:${port}.`,
+    };
   }
+}
 
-  const latencyMs = Date.now() - startTime;
-  return {
-    isConnected: true,
-    activeDatabase: database,
-    host,
-    port,
-    lastChecked: new Date().toLocaleTimeString(),
-    latencyMs: Math.max(12, latencyMs),
-    engine: 'MySQL / MariaDB InnoDB',
-  };
+/**
+ * Execute direct migration: creates all tables and inserts all data directly into MySQL database
+ */
+export async function executeDirectMySqlMigration(
+  sql: string,
+  userConfig?: Partial<DatabaseConfig>
+): Promise<{ success: boolean; message: string; tables?: string[]; error?: string }> {
+  const config = userConfig || getSavedConfig();
+
+  try {
+    const res = await fetch('/api/db/mysql/migrate-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, config }),
+      signal: AbortSignal.timeout(30000),
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      return {
+        success: true,
+        message: data.message || `Successfully created and populated tables in MySQL!`,
+        tables: data.tables,
+      };
+    }
+    return {
+      success: false,
+      message: data.error || 'Direct migration failed',
+      error: data.error,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: `Direct MySQL migration failed: ${err.message}`,
+      error: err.message,
+    };
+  }
 }
 
 /**
@@ -91,7 +154,8 @@ export async function testMySqlConnection(
 export async function dispatchMySqlMutation(
   table: string,
   operation: 'INSERT' | 'UPDATE' | 'DELETE',
-  data: Record<string, any>
+  data: Record<string, any>,
+  userConfig?: Partial<DatabaseConfig>
 ): Promise<{ success: boolean; error?: string }> {
   if (!isMySqlActive()) {
     recordBlockedCrossDatabaseAttempt('mysql');
@@ -101,29 +165,30 @@ export async function dispatchMySqlMutation(
     };
   }
 
-  console.log(`[MySQL Adapter] Dispatching ${operation} on table "${table}" (Isolated to MySQL only)`);
+  const config = userConfig || getSavedConfig();
 
-  // Try dispatching to server-side MySQL endpoint if present
+  // 1. Try dispatching directly to live MySQL backend
   try {
     const res = await fetch('/api/db/mysql/mutate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ table, operation, data }),
-      signal: AbortSignal.timeout(3000),
+      body: JSON.stringify({ table, operation, data, config }),
+      signal: AbortSignal.timeout(4000),
     });
     if (res.ok) {
+      console.log(`[MySQL Adapter] Live mutation synced to table "${table}"`);
       return { success: true };
     }
-  } catch {
-    // Local buffer fallback for MySQL mutations
+  } catch (err) {
+    console.warn(`[MySQL Adapter] Backend unavailable, buffering mutation for "${table}":`, err);
   }
 
-  // Persist into MySQL isolated local storage buffer
+  // 2. Persist into MySQL isolated local storage buffer
   try {
     const key = `textile_mysql_buffer_${table}`;
     const existing = JSON.parse(localStorage.getItem(key) || '[]');
     existing.push({ operation, data, timestamp: new Date().toISOString() });
-    localStorage.setItem(key, JSON.stringify(existing.slice(-100)));
+    localStorage.setItem(key, JSON.stringify(existing.slice(-200)));
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err.message };
@@ -134,16 +199,27 @@ export async function dispatchMySqlMutation(
  * Fetch records from MySQL when MySQL is the authoritative active database.
  * Rejects if MySQL is not active to prevent cross-database leakage.
  */
-export async function fetchTableFromMySql<T>(table: string): Promise<T[] | null> {
+export async function fetchTableFromMySql<T>(
+  table: string,
+  userConfig?: Partial<DatabaseConfig>
+): Promise<T[] | null> {
   if (!isMySqlActive()) {
     recordBlockedCrossDatabaseAttempt('mysql');
     return null;
   }
 
+  const config = userConfig || getSavedConfig();
+  const queryParams = new URLSearchParams({
+    host: config.host || 'localhost',
+    port: String(config.port || 3306),
+    databaseName: config.databaseName || 'textile_pos_erp',
+    username: config.username || 'root',
+  });
+
   try {
-    const res = await fetch(`/api/db/mysql/${table}`, {
+    const res = await fetch(`/api/db/mysql/${table}?${queryParams.toString()}`, {
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(4000),
     });
     if (res.ok) {
       const data = await res.json();
@@ -151,9 +227,7 @@ export async function fetchTableFromMySql<T>(table: string): Promise<T[] | null>
         return data as T[];
       }
     }
-  } catch {
-    // If running in browser-only mode or backend endpoint is pending, return null to use local state
-  }
+  } catch {}
+
   return null;
 }
-

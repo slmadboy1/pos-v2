@@ -124,10 +124,13 @@ export function onDatabaseAuthorityChange(callback: Listener): () => void {
   };
 }
 
+import firebaseConfig from '../../firebase-applet-config.json';
+
 /**
  * Get comprehensive isolation state for UI status badges and diagnostics
  */
 export function getDatabaseAuthorityReport(): DatabaseAuthorityState {
+  const firestoreId = firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId || 'default';
   return {
     activeProvider: currentProvider,
     isFirestoreActive: currentProvider === 'firestore',
@@ -137,7 +140,7 @@ export function getDatabaseAuthorityReport(): DatabaseAuthorityState {
     switchedAt: new Date().toISOString(),
     activeConnectionUri:
       currentProvider === 'firestore'
-        ? 'firestore://cloud.google.com/project/ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93'
+        ? `firestore://cloud.google.com/project/${firestoreId}`
         : `${currentProvider}://localhost:${currentProvider === 'mysql' ? 3306 : currentProvider === 'postgresql' ? 5432 : 0}`,
     blockedAttemptsCount: { ...blockedAttempts },
   };

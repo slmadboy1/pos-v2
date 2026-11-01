@@ -29,12 +29,14 @@ import {
   Clock,
 } from 'lucide-react';
 import { DatabaseConfig } from '../../types';
+import firebaseConfig from '../../../firebase-applet-config.json';
 import {
   getDatabaseAuthorityReport,
   getActiveDatabaseProvider,
   isFirestoreActive,
   isMySqlActive,
 } from '../../lib/databaseRouter';
+import { executeDirectMySqlMigration } from '../../lib/mysqlAdapter';
 
 interface DatabaseMigrationTabProps {
   onSave?: () => void;
@@ -75,6 +77,8 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const [copiedCode, setCopiedCode] = useState(false);
   const [switchVerificationLog, setSwitchVerificationLog] = useState<string[] | null>(null);
   const [isVerifyingAllSwitches, setIsVerifyingAllSwitches] = useState(false);
+  const [isDirectMigrating, setIsDirectMigrating] = useState(false);
+  const [directMigrateStatus, setDirectMigrateStatus] = useState<{ success: boolean; message: string } | null>(null);
 
   // Directly switch and activate engine with Single Database Protocol
   const handleDirectSwitch = (provider: DatabaseConfig['activeProvider']) => {
@@ -95,7 +99,8 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       uri = `sqlite:///data/textile_pos_erp.sqlite`;
     } else if (provider === 'firestore') {
       port = 443;
-      uri = `firestore://cloud.google.com/project/ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93`;
+      const dbId = firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId || 'cloud-firestore';
+      uri = `firestore://cloud.google.com/project/${dbId}`;
     }
 
     const nextConfig: DatabaseConfig = {
@@ -127,7 +132,8 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       uri = `sqlite:///data/textile_pos_erp.sqlite`;
     } else if (provider === 'firestore') {
       port = 443;
-      uri = `firestore://cloud.google.com/project/ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93`;
+      const dbId = firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId || 'cloud-firestore';
+      uri = `firestore://cloud.google.com/project/${dbId}`;
     }
 
     setDbConfig((prev) => ({
@@ -170,9 +176,10 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       const res = await testCloudDbConnection();
       setTestingConnection(false);
       if (res.success) {
+        const activeDbId = firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId || 'cloud-firestore';
         setTestResult({
           success: true,
-          message: `Connected successfully to Google Cloud Firestore (Database ID: ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93). Latency: ${res.latencyMs}ms. Single-DB Protocol: 100% EXCLUSIVE TO FIRESTORE (MySQL and other engines are strictly disconnected).`,
+          message: `Connected successfully to Google Cloud Firestore (Database ID: ${activeDbId}). Latency: ${res.latencyMs}ms. Single-DB Protocol: 100% EXCLUSIVE TO FIRESTORE (MySQL and other engines are strictly disconnected).`,
         });
       } else {
         setTestResult({
@@ -245,6 +252,29 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     a.click();
     URL.revokeObjectURL(url);
     triggerSuccess('Downloaded complete JSON database snapshot');
+  };
+
+  const handleDirectMySqlMigration = async () => {
+    setIsDirectMigrating(true);
+    setDirectMigrateStatus(null);
+    try {
+      const { sql } = generateDatabaseExport('mysql');
+      const res = await executeDirectMySqlMigration(sql, dbConfig);
+      setDirectMigrateStatus({
+        success: res.success,
+        message: res.message,
+      });
+      if (res.success) {
+        triggerSuccess(`Direct MySQL migration succeeded! Tables and data are live in MySQL.`);
+      }
+    } catch (err: any) {
+      setDirectMigrateStatus({
+        success: false,
+        message: err.message || 'Direct migration failed',
+      });
+    } finally {
+      setIsDirectMigrating(false);
+    }
   };
 
   // Generate code snippet for switching database in backend code
@@ -708,6 +738,40 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
                 Click <strong>"Switch Engine"</strong> above to make {dbConfig.activeProvider.toUpperCase()} the sole active database. Firestore is automatically disconnected.
               </p>
             </div>
+          </div>
+        </div>
+
+        {/* Direct Live Migration into MySQL */}
+        <div className="p-4 rounded-xl border border-indigo-200 bg-indigo-50/60 flex flex-col justify-between space-y-3">
+          <div>
+            <div className="font-bold text-xs text-indigo-950 flex items-center gap-1.5 mb-1">
+              <Zap className="w-4 h-4 text-indigo-600" />
+              <span>Direct Push into MySQL Database (Instant Live Sync)</span>
+            </div>
+            <p className="text-xs text-indigo-800 leading-relaxed">
+              Directly connects to your MySQL instance at <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{dbConfig.host || 'localhost'}:{dbConfig.port || 3306}</code>, automatically creates the <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{dbConfig.databaseName || 'textile_pos_erp'}</code> database, creates all 12 tables, and populates all existing sales, inventory, and staff records without manual SQL imports.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={handleDirectMySqlMigration}
+              disabled={isDirectMigrating}
+              className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg text-xs flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-amber-300 ${isDirectMigrating ? 'animate-spin' : ''}`} />
+              <span>{isDirectMigrating ? 'Connecting & Migrating All Data into MySQL...' : 'Sync & Push All Records Directly into MySQL Database'}</span>
+            </button>
+
+            {directMigrateStatus && (
+              <div className={`p-2.5 rounded-lg text-xs flex items-start gap-2 ${
+                directMigrateStatus.success ? 'bg-emerald-100 border border-emerald-300 text-emerald-900' : 'bg-rose-100 border border-rose-300 text-rose-900'
+              }`}>
+                {directMigrateStatus.success ? <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" /> : <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />}
+                <span>{directMigrateStatus.message}</span>
+              </div>
+            )}
           </div>
         </div>
 

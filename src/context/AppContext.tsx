@@ -5495,6 +5495,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         locationId: newSale.locationId,
         cashierName: newSale.cashierName,
       }).then(() => refreshOfflineQueue());
+    } else if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
+      // Live sync to MySQL database
+      const mysqlItemsJson = (newSale.items || []).map((i) => ({ code: i.fabric?.code, qty: i.quantity, price: i.unitPrice }));
+      dispatchMySqlMutation(
+        'sales',
+        'INSERT',
+        {
+          id: newSale.id,
+          invoiceNumber: newSale.invoiceNumber,
+          locationId: newSale.locationId || '',
+          customerName: newSale.customerName || 'Walk-in Customer',
+          customerPhone: newSale.customerPhone || '',
+          date: newSale.date,
+          subtotal: newSale.subtotal || 0,
+          discountTotal: newSale.discountTotal || 0,
+          taxTotal: newSale.taxTotal || 0,
+          grandTotal: newSale.grandTotal || 0,
+          paymentStatus: newSale.paymentStatus,
+          cashierName: newSale.cashierName || 'Cashier',
+          items: mysqlItemsJson,
+        },
+        storeSettings.databaseConfig
+      );
     } else {
       saveSaleToFirestore(newSale).catch((e) => {
         console.warn('Firestore sale save failed, enqueuing to offline cache:', e);
