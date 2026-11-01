@@ -2918,6 +2918,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFabrics((prev) => [fabricItem, ...prev]);
     saveFabricToFirestore(fabricItem).catch((e) => console.warn('Firestore fabric save:', e));
 
+    if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
+      dispatchMySqlMutation(
+        'fabrics',
+        'INSERT',
+        {
+          id: fabricItem.id,
+          code: fabricItem.code,
+          barcode: fabricItem.barcode || '',
+          name: fabricItem.name,
+          category: fabricItem.category,
+          weave: fabricItem.weave || '',
+          color: fabricItem.color || '',
+          costPrice: fabricItem.costPrice || 0,
+          retailPrice: fabricItem.retailPrice || 0,
+          wholesalePrice: fabricItem.wholesalePrice || 0,
+          taxRatePercent: fabricItem.taxRatePercent || 0,
+          hsnCode: fabricItem.hsnCode || '',
+        },
+        storeSettings.databaseConfig
+      );
+    }
+
     // If sourced from a supplier and requested to record in supplier account
     if (newFabric.sourceType === 'supplier' && newFabric.supplierId && supplierBilling?.recordInAccount) {
       const supplier = suppliers.find((s) => s.id === newFabric.supplierId);
@@ -3136,6 +3158,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const target = updated.find((f) => f.id === id);
       if (target) {
         saveFabricToFirestore(target).catch((e) => console.warn('Firestore fabric update:', e));
+        if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
+          dispatchMySqlMutation(
+            'fabrics',
+            'UPDATE',
+            {
+              id: target.id,
+              code: target.code,
+              barcode: target.barcode || '',
+              name: target.name,
+              category: target.category,
+              weave: target.weave || '',
+              color: target.color || '',
+              costPrice: target.costPrice || 0,
+              retailPrice: target.retailPrice || 0,
+              wholesalePrice: target.wholesalePrice || 0,
+              taxRatePercent: target.taxRatePercent || 0,
+              hsnCode: target.hsnCode || '',
+            },
+            storeSettings.databaseConfig
+          );
+        }
       }
       return updated;
     });
@@ -5595,6 +5638,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCustomers((prev) => [newCust, ...prev]);
     saveCustomerToFirestore(newCust).catch(() => {});
 
+    if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
+      dispatchMySqlMutation(
+        'customers',
+        'INSERT',
+        {
+          id: newCust.id,
+          name: newCust.name,
+          phone: newCust.phone || '',
+          loyaltyPoints: newCust.loyaltyPoints || 0,
+          totalPurchases: newCust.totalPurchases || 0,
+        },
+        storeSettings.databaseConfig
+      );
+    }
+
     // Simultaneously initialize matching CustomerCreditAccount
     const newCreditAcc: CustomerCreditAccount = {
       customerId: newCust.id,
@@ -5619,6 +5677,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (c.id !== id) return c;
         const next = { ...c, ...updates };
         saveCustomerToFirestore(next).catch(() => {});
+        if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
+          dispatchMySqlMutation(
+            'customers',
+            'UPDATE',
+            {
+              id: next.id,
+              name: next.name,
+              phone: next.phone || '',
+              loyaltyPoints: next.loyaltyPoints || 0,
+              totalPurchases: next.totalPurchases || 0,
+            },
+            storeSettings.databaseConfig
+          );
+        }
         return next;
       })
     );
@@ -5787,6 +5859,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setCashTransactions((prev) => [newTx, ...prev]);
     saveCashTransactionToFirestore(newTx).catch(() => {});
+
+    if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
+      dispatchMySqlMutation(
+        'cash_transactions',
+        'INSERT',
+        {
+          id: newTx.id,
+          date: newTx.date,
+          type: newTx.type,
+          amount: newTx.amount,
+          category: newTx.category || '',
+          referenceId: newTx.referenceId || '',
+          description: newTx.description || '',
+          handledBy: newTx.handledBy || '',
+          locationId: newTx.locationId || '',
+        },
+        storeSettings.databaseConfig
+      );
+    }
 
     // Update active shift for non-sale cash movements (e.g. petty cash, operational expenses, manual cash-in)
     // Note: sales and returns update their shift line items directly to avoid double counting
