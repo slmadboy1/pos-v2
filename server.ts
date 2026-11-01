@@ -23,9 +23,46 @@ function getMysqlConfig(bodyConfig: any) {
   };
 }
 
+function checkRestrictedHost(host: string): string | null {
+  const h = (host || '').toLowerCase().trim();
+  if (h.includes('infinityfree.com') || h.includes('epizy.com') || h.includes('byetcluster') || h.includes('rf.gd') || h.includes('000webhost')) {
+    return 'InfinityFree Free Hosting strictly blocks external remote connections to port 3306 (they only allow internal PHP scripts running on their own servers). Remote web apps cannot open TCP connections to sql*.infinityfree.com.\n\nTo import your data into your InfinityFree MySQL database:\n1. Click "Download MySQL .SQL Dump" (or "Copy SQL") in the Migration tab.\n2. Open phpMyAdmin in your InfinityFree VistaPanel.\n3. Click your database name in the left sidebar.\n4. Click "Import" at the top and upload the .sql file (or open the "SQL" tab and paste the script).';
+  }
+  return null;
+}
+
+function formatMySqlError(err: any, config: any): string {
+  if (err.code === 'EAI_AGAIN' || err.code === 'ENOTFOUND') {
+    return `Cannot resolve host "${config.host}". The hostname does not exist on the public internet or DNS lookup timed out. (Note: InfinityFree hosts like sql*.infinityfree.com are private to InfinityFree servers and cannot be reached remotely).`;
+  }
+  if (err.code === 'ETIMEDOUT') {
+    return `Connection to ${config.host}:${config.port} timed out after 5 seconds. The host may be behind a firewall blocking port 3306, or external remote MySQL access is disabled.`;
+  }
+  if (err.code === 'ECONNREFUSED') {
+    return `Connection refused at ${config.host}:${config.port}. Ensure your MySQL server (mysqld/MariaDB/XAMPP/WAMP) is running and accessible on this port.`;
+  }
+  if (err.code === 'ER_ACCESS_DENIED_ERROR') {
+    return `Access denied for user "${config.user}". Please verify username and password.`;
+  }
+  if (err.code === 'ER_DBACCESS_DENIED_ERROR') {
+    return `Access denied for user "${config.user}" to database "${config.database}". Verify database permissions.`;
+  }
+  return err.message || 'MySQL database error occurred';
+}
+
 // 1. Test live MySQL connection
 app.post('/api/db/mysql/test', async (req, res) => {
   const config = getMysqlConfig(req.body);
+
+  const restrictedNotice = checkRestrictedHost(config.host);
+  if (restrictedNotice) {
+    return res.status(400).json({
+      success: false,
+      error: restrictedNotice,
+      isRestrictedHost: true,
+    });
+  }
+
   try {
     const conn = await mysql.createConnection({
       host: config.host,
@@ -33,7 +70,7 @@ app.post('/api/db/mysql/test', async (req, res) => {
       user: config.user,
       password: config.password,
       ssl: config.ssl,
-      connectTimeout: 4000,
+      connectTimeout: 5000,
     });
 
     const [rows]: any = await conn.query('SELECT VERSION() AS version');
@@ -57,15 +94,9 @@ app.post('/api/db/mysql/test', async (req, res) => {
       dbExists,
     });
   } catch (err: any) {
-    let friendlyError = err.message || 'Unknown connection error';
-    if (err.code === 'ECONNREFUSED') {
-      friendlyError = `Connection refused at ${config.host}:${config.port}. Ensure your MySQL server (mysqld/MariaDB/XAMPP/WAMP) is running and accessible on this port.`;
-    } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
-      friendlyError = `Access denied for user "${config.user}". Please verify username and password.`;
-    }
     res.status(400).json({
       success: false,
-      error: friendlyError,
+      error: formatMySqlError(err, config),
       code: err.code,
     });
   }
@@ -76,24 +107,51 @@ app.post('/api/db/mysql/migrate-now', async (req, res) => {
   const { sql, config: userConfig } = req.body;
   const config = getMysqlConfig(userConfig);
 
+  const restrictedNotice = checkRestrictedHost(config.host);
+  if (restrictedNotice) {
+    return res.status(400).json({
+      success: false,
+      error: restrictedNotice,
+      isRestrictedHost: true,
+    });
+  }
+
   if (!sql || typeof sql !== 'string') {
     return res.status(400).json({ success: false, error: 'No SQL script provided for migration' });
   }
 
+  let conn: any = null;
   try {
-    // Connect without database first in case database needs to be created
-    const conn = await mysql.createConnection({
-      host: config.host,
-      port: config.port,
-      user: config.user,
-      password: config.password,
-      ssl: config.ssl,
-      multipleStatements: true,
-    });
-
-    // Ensure database exists
-    await conn.query(`CREATE DATABASE IF NOT EXISTS \`${config.database}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
-    await conn.query(`USE \`${config.database}\``);
+    // Attempt connecting directly to the database first (supports shared hosting with pre-created DBs)
+    try {
+      conn = await mysql.createConnection({
+        host: config.host,
+        port: config.port,
+        user: config.user,
+        password: config.password,
+        database: config.database,
+        ssl: config.ssl,
+        multipleStatements: true,
+        connectTimeout: 6000,
+      });
+    } catch (directErr: any) {
+      if (directErr.code === 'ER_BAD_DB_ERROR') {
+        // If database does not exist, connect without database to create it
+        conn = await mysql.createConnection({
+          host: config.host,
+          port: config.port,
+          user: config.user,
+          password: config.password,
+          ssl: config.ssl,
+          multipleStatements: true,
+          connectTimeout: 6000,
+        });
+        await conn.query(`CREATE DATABASE IF NOT EXISTS \`${config.database}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+        await conn.query(`USE \`${config.database}\``);
+      } else {
+        throw directErr;
+      }
+    }
 
     // Execute the migration SQL script
     await conn.query(sql);
@@ -101,6 +159,7 @@ app.post('/api/db/mysql/migrate-now', async (req, res) => {
     // Verify created tables
     const [tables]: any = await conn.query('SHOW TABLES');
     await conn.end();
+    conn = null;
 
     const tableNames = tables.map((t: any) => Object.values(t)[0]);
 
@@ -110,10 +169,13 @@ app.post('/api/db/mysql/migrate-now', async (req, res) => {
       tables: tableNames,
     });
   } catch (err: any) {
+    if (conn) {
+      try { await conn.end(); } catch {}
+    }
     console.error('[MySQL Server] Migration error:', err);
-    res.status(500).json({
+    res.status(400).json({
       success: false,
-      error: err.message || 'MySQL migration execution failed',
+      error: formatMySqlError(err, config),
       code: err.code,
     });
   }
@@ -124,12 +186,21 @@ app.post('/api/db/mysql/mutate', async (req, res) => {
   const { table, operation, data, config: userConfig } = req.body;
   const config = getMysqlConfig(userConfig);
 
+  const restrictedNotice = checkRestrictedHost(config.host);
+  if (restrictedNotice) {
+    return res.status(400).json({ success: false, error: restrictedNotice });
+  }
+
   if (!table || !data) {
     return res.status(400).json({ success: false, error: 'Table name and data required' });
   }
 
+  let conn: any = null;
   try {
-    const conn = await mysql.createConnection(config);
+    conn = await mysql.createConnection({
+      ...config,
+      connectTimeout: 5000,
+    });
     if (operation === 'DELETE' && data.id) {
       await conn.query(`DELETE FROM \`${table}\` WHERE id = ?`, [data.id]);
     } else {
@@ -143,10 +214,14 @@ app.post('/api/db/mysql/mutate', async (req, res) => {
       await conn.query(query, values);
     }
     await conn.end();
+    conn = null;
     res.json({ success: true, message: `Successfully synced mutation to MySQL table "${table}"` });
   } catch (err: any) {
+    if (conn) {
+      try { await conn.end(); } catch {}
+    }
     console.error(`[MySQL Server] Mutation error on ${table}:`, err.message);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(400).json({ success: false, error: formatMySqlError(err, config), code: err.code });
   }
 });
 

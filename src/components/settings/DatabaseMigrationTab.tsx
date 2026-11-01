@@ -230,6 +230,16 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     triggerSuccess('Multi-Database switch verification passed across all 4 database engines!');
   };
 
+  const [copiedSql, setCopiedSql] = useState(false);
+
+  const handleCopySql = () => {
+    const { sql } = generateDatabaseExport(dbConfig.activeProvider);
+    navigator.clipboard.writeText(sql);
+    setCopiedSql(true);
+    setTimeout(() => setCopiedSql(false), 2500);
+    triggerSuccess(`Complete ${dbConfig.activeProvider.toUpperCase()} SQL migration script copied to clipboard!`);
+  };
+
   const handleDownloadSql = () => {
     const { sql } = generateDatabaseExport(dbConfig.activeProvider);
     const blob = new Blob([sql], { type: 'application/sql' });
@@ -741,6 +751,34 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
           </div>
         </div>
 
+        {/* InfinityFree Detection Callout */}
+        {((dbConfig.host || '').toLowerCase().includes('infinityfree') || (dbConfig.host || '').toLowerCase().includes('epizy')) && (
+          <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl space-y-2.5">
+            <div className="flex items-center gap-2 text-amber-950 font-bold text-xs">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>InfinityFree Hosting Notice: Remote Port 3306 Is Blocked by Free Plan</span>
+            </div>
+            <p className="text-xs text-amber-900 leading-relaxed">
+              InfinityFree Free Hosting configurations configure MySQL servers to accept internal connections only. External applications, desktop tools, and remote cloud web apps cannot connect directly to <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-amber-200 text-amber-950">{dbConfig.host}:{dbConfig.port || 3306}</code> over the public internet.
+            </p>
+            <div className="bg-white p-3 rounded-lg border border-amber-200 space-y-2 text-xs text-slate-700">
+              <p className="font-bold text-slate-900 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                <span>How to transfer your complete data into InfinityFree ({dbConfig.databaseName || 'if0_43327174_royal'}):</span>
+              </p>
+              <ol className="list-decimal list-inside space-y-1.5 text-[11px] text-slate-700 pl-1">
+                <li>Click the <strong className="text-indigo-700">"Copy SQL for phpMyAdmin"</strong> button below (or download the .SQL dump).</li>
+                <li>Log in to your <strong>InfinityFree VistaPanel / Client Area</strong> and click <strong>phpMyAdmin</strong>.</li>
+                <li>In phpMyAdmin's left sidebar, click your database: <code className="font-mono font-bold bg-slate-100 px-1 py-0.5 rounded">{dbConfig.databaseName || 'if0_43327174_royal'}</code>.</li>
+                <li>Click the <strong>"SQL"</strong> tab at the top, paste the copied SQL script, and click <strong>"Go"</strong> (bottom right).</li>
+              </ol>
+              <div className="p-2 bg-emerald-50 border border-emerald-200 rounded text-[11px] text-emerald-800 font-medium">
+                ✨ <strong>Zero Conflict:</strong> The generated script uses <code className="font-mono font-bold">REPLACE INTO</code> and safe table resets, eliminating the earlier <code className="font-mono text-rose-700">#1062 - Duplicate entry 'loc_main'</code> error completely.
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Direct Live Migration into MySQL */}
         <div className="p-4 rounded-xl border border-indigo-200 bg-indigo-50/60 flex flex-col justify-between space-y-3">
           <div>
@@ -749,7 +787,7 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
               <span>Direct Push into MySQL Database (Instant Live Sync)</span>
             </div>
             <p className="text-xs text-indigo-800 leading-relaxed">
-              Directly connects to your MySQL instance at <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{dbConfig.host || 'localhost'}:{dbConfig.port || 3306}</code>, automatically creates the <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{dbConfig.databaseName || 'textile_pos_erp'}</code> database, creates all 12 tables, and populates all existing sales, inventory, and staff records without manual SQL imports.
+              Directly connects to your MySQL instance at <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{dbConfig.host || 'localhost'}:{dbConfig.port || 3306}</code>, automatically connects to <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{dbConfig.databaseName || 'textile_pos_erp'}</code>, and synchronizes all tables and records. (Requires accessible external port 3306).
             </p>
           </div>
 
@@ -769,7 +807,7 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
                 directMigrateStatus.success ? 'bg-emerald-100 border border-emerald-300 text-emerald-900' : 'bg-rose-100 border border-rose-300 text-rose-900'
               }`}>
                 {directMigrateStatus.success ? <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" /> : <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />}
-                <span>{directMigrateStatus.message}</span>
+                <span className="whitespace-pre-line">{directMigrateStatus.message}</span>
               </div>
             )}
           </div>
@@ -786,14 +824,24 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
                 Ready-to-run DDL statements and data INSERT rows compatible with {dbConfig.activeProvider.toUpperCase()} / phpMyAdmin / DBeaver.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleDownloadSql}
-              className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download {dbConfig.activeProvider.toUpperCase()} .SQL Dump</span>
-            </button>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button
+                type="button"
+                onClick={handleCopySql}
+                className="flex-1 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                {copiedSql ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedSql ? 'SQL Script Copied!' : 'Copy SQL for phpMyAdmin'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadSql}
+                className="flex-1 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download .SQL Dump</span>
+              </button>
+            </div>
           </div>
 
           <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 flex flex-col justify-between space-y-3">

@@ -34,18 +34,49 @@ function getSavedConfig(): Partial<DatabaseConfig> {
   return { host: '127.0.0.1', port: 3306, databaseName: 'textile_pos_erp', username: 'root' };
 }
 
+async function safeParseResponse(res: Response): Promise<{ success: boolean; [key: string]: any }> {
+  try {
+    const text = await res.text();
+    if (!text || text.trim() === '') {
+      return {
+        success: false,
+        error: `Server responded with status ${res.status} (${res.statusText || 'No Content'}) with an empty response. Remote MySQL connection timed out or was dropped.`,
+      };
+    }
+    return JSON.parse(text);
+  } catch {
+    return {
+      success: false,
+      error: `Could not parse server response (Status: ${res.status}).`,
+    };
+  }
+}
+
 /**
  * Test live communication with the active MySQL instance via backend API.
  */
-export async function testMySqlConnection(
-  userConfig?: Partial<DatabaseConfig>
-): Promise<MySqlConnectionStatus> {
+export async function testMySqlConnection(userConfig?: Partial<DatabaseConfig>): Promise<MySqlConnectionStatus> {
   const config = userConfig || getSavedConfig();
   const host = config.host || 'localhost';
-  const port = Number(config.port) || 3306;
+  const port = config.port || 3306;
   const database = config.databaseName || 'textile_pos_erp';
 
-  // Guard: if another DB is authoritative, report refusal
+  // InfinityFree Free Hosting pre-check
+  const hostLower = host.toLowerCase();
+  if (hostLower.includes('infinityfree') || hostLower.includes('epizy') || hostLower.includes('byetcluster') || hostLower.includes('rf.gd')) {
+    return {
+      isConnected: false,
+      activeDatabase: database,
+      host,
+      port,
+      lastChecked: new Date().toLocaleTimeString(),
+      latencyMs: 0,
+      engine: 'InfinityFree MySQL (Firewalled)',
+      error: 'InfinityFree Free Hosting blocks external connections to port 3306. Remote apps cannot connect directly. Use phpMyAdmin to import your .sql migration file.',
+    };
+  }
+
+  // Enforce single database authority
   if (!isMySqlActive()) {
     recordBlockedCrossDatabaseAttempt('mysql');
     return {
@@ -67,10 +98,10 @@ export async function testMySqlConnection(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(6000),
     });
     const latencyMs = Date.now() - startTime;
-    const data = await res.json();
+    const data = await safeParseResponse(res);
 
     if (res.ok && data.success) {
       return {
@@ -104,7 +135,7 @@ export async function testMySqlConnection(
       lastChecked: new Date().toLocaleTimeString(),
       latencyMs,
       engine: 'MySQL / MariaDB',
-      error: `Could not reach MySQL backend server: ${err.message}. Ensure MySQL server is running on ${host}:${port}.`,
+      error: `Could not reach MySQL backend server: ${err.message}. Ensure MySQL server is running and accessible on ${host}:${port}.`,
     };
   }
 }
@@ -117,15 +148,24 @@ export async function executeDirectMySqlMigration(
   userConfig?: Partial<DatabaseConfig>
 ): Promise<{ success: boolean; message: string; tables?: string[]; error?: string }> {
   const config = userConfig || getSavedConfig();
+  const hostLower = (config.host || '').toLowerCase();
+
+  if (hostLower.includes('infinityfree') || hostLower.includes('epizy') || hostLower.includes('byetcluster') || hostLower.includes('rf.gd')) {
+    return {
+      success: false,
+      message: 'InfinityFree Free Hosting strictly blocks remote TCP connections on port 3306 from external web applications.\n\nTo import your data into InfinityFree MySQL:\n1. Click "Download MySQL .SQL Dump" (or "Copy SQL") below.\n2. Open phpMyAdmin in your InfinityFree VistaPanel.\n3. Select your database "' + (config.databaseName || 'if0_43327174_royal') + '".\n4. Click "Import" and upload the file.',
+      error: 'InfinityFree port 3306 external access blocked by hosting provider.',
+    };
+  }
 
   try {
     const res = await fetch('/api/db/mysql/migrate-now', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql, config }),
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(15000),
     });
-    const data = await res.json();
+    const data = await safeParseResponse(res);
     if (res.ok && data.success) {
       return {
         success: true,
