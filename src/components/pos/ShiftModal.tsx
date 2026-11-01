@@ -21,6 +21,7 @@ import {
   ShieldAlert,
   Monitor,
   Check,
+  Trash2,
 } from 'lucide-react';
 
 interface ShiftModalProps {
@@ -35,6 +36,7 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({ isOpen, onClose }) => {
     shifts,
     startShift,
     endShift,
+    clearAllShifts,
     getSuggestedOpeningFloat,
     getPreviousShiftForCounter,
     getRegisterBalance,
@@ -97,7 +99,7 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({ isOpen, onClose }) => {
   });
 
   const [openingFloat, setOpeningFloat] = useState<number>(() => {
-    return previousClosingFloat > 0 ? previousClosingFloat : (suggestedFloat > 0 ? suggestedFloat : 200);
+    return previousClosingFloat > 0 ? previousClosingFloat : (suggestedFloat > 0 ? suggestedFloat : 0);
   });
 
   // Auto-sync float when counter or previous closing cash changes
@@ -107,13 +109,15 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({ isOpen, onClose }) => {
       setOpeningFloat(previousClosingFloat);
     } else {
       setFloatSource('new_float');
-      setOpeningFloat(suggestedFloat > 0 ? suggestedFloat : 200);
+      setOpeningFloat(suggestedFloat > 0 ? suggestedFloat : 0);
     }
   }, [selectedCounter, previousClosingFloat]);
 
   const [showEditActiveShiftCounter, setShowEditActiveShiftCounter] = useState(false);
   const [newActiveCounterName, setNewActiveCounterName] = useState(currentShift?.counterName || '');
   const [startNotes, setStartNotes] = useState<string>('');
+  const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false);
+  const [isClearingShifts, setIsClearingShifts] = useState(false);
 
   // Shift End State
   const calculatedExpectedCash = currentShift
@@ -308,9 +312,78 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({ isOpen, onClose }) => {
             /* Shift History List */
             <div className="space-y-4">
               <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-                <h3 className="font-bold text-slate-800 text-sm">Recent POS Shifts</h3>
-                <span className="text-xs text-slate-500">{shifts.length} shifts recorded</span>
+                <div>
+                  <h3 className="font-bold text-slate-800 text-sm">Recent POS Shifts</h3>
+                  <span className="text-xs text-slate-500">{shifts.length} shift{shifts.length === 1 ? '' : 's'} recorded</span>
+                </div>
+                {shifts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowClearHistoryConfirm(true)}
+                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear Shift History</span>
+                  </button>
+                )}
               </div>
+
+              {/* Inline Confirmation for Clearing Shift History */}
+              {showClearHistoryConfirm && (
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-950 space-y-2 animate-in fade-in duration-150">
+                  <div className="flex items-start gap-2">
+                    <ShieldAlert className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                    <div>
+                      <h4 className="font-bold text-xs">Permanently Clear All Shift Data?</h4>
+                      <p className="text-[11px] text-rose-800 mt-0.5 leading-relaxed">
+                        This will permanently delete all {shifts.length} shift logs and any float discrepancy audit alerts from Cloud Firestore and local storage. Cash drawer history will reset to zero.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isClearingShifts}
+                      onClick={() => setShowClearHistoryConfirm(false)}
+                      className="px-3 py-1 bg-white hover:bg-slate-100 border border-rose-300 text-rose-900 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isClearingShifts}
+                      onClick={async () => {
+                        setIsClearingShifts(true);
+                        try {
+                          await clearAllShifts();
+                          setShowClearHistoryConfirm(false);
+                          setStatusMessage({
+                            type: 'success',
+                            text: 'All cashier shift records and drawer balance history have been cleared.',
+                          });
+                        } catch {
+                          setStatusMessage({
+                            type: 'error',
+                            text: 'Failed to clear shifts from database. Please check connection.',
+                          });
+                        } finally {
+                          setIsClearingShifts(false);
+                        }
+                      }}
+                      className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shadow-xs cursor-pointer"
+                    >
+                      {isClearingShifts ? (
+                        <span>Clearing...</span>
+                      ) : (
+                        <>
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Yes, Delete All</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {shifts.length === 0 ? (
                 <div className="py-12 text-center text-slate-400">
@@ -878,7 +951,7 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({ isOpen, onClose }) => {
                       onClick={() => {
                         setFloatSource('new_float');
                         if (openingFloat === previousClosingFloat) {
-                          setOpeningFloat(suggestedFloat > 0 ? suggestedFloat : 200);
+                          setOpeningFloat(suggestedFloat > 0 ? suggestedFloat : 0);
                         }
                       }}
                       className={`p-3 rounded-xl border-2 cursor-pointer transition-all ${
@@ -970,7 +1043,7 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({ isOpen, onClose }) => {
                     required
                     value={openingFloat}
                     onChange={(e) => setOpeningFloat(parseFloat(e.target.value) || 0)}
-                    placeholder="200.00"
+                    placeholder="0.00"
                     disabled={floatSource === 'carried_from_previous'}
                     className={`w-full pl-10 pr-4 py-2.5 border-2 rounded-xl text-slate-900 font-mono font-bold text-base focus:border-sky-500 focus:outline-none ${
                       floatSource === 'carried_from_previous'

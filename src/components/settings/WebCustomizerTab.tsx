@@ -22,6 +22,7 @@ import {
   Plus,
   Edit2,
   Check,
+  Database,
   Building2,
   X,
   PhoneCall,
@@ -29,6 +30,7 @@ import {
 import { StoreSettings, WebCustomizerSettings, BranchPhoneContact } from '../../types';
 import { DEFAULT_WEB_CUSTOMIZER, INITIAL_BRANCH_PHONE_CONTACTS } from '../../data/initialData';
 import { useApp } from '../../context/AppContext';
+import { optimizeLogoImage } from '../../utils/imageOptimizer';
 
 interface WebCustomizerTabProps {
   formSettings: StoreSettings;
@@ -74,38 +76,43 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
     };
     setFormSettings(nextSettings);
     updateStoreSettings(nextSettings);
-    triggerSuccess('Web page customization reset to initial defaults and saved.');
+    triggerSuccess('Web page customization reset to initial defaults and saved to Cloud DB.');
   };
 
   const [activeSection, setActiveSection] = useState<
     'announcement' | 'header' | 'branch_phones' | 'hero' | 'badges' | 'offers' | 'catalog' | 'footer'
   >('header');
 
-  // Handle image upload (Website Logo / Favicon)
-  const handleLogoUpload = (
+  // Handle image upload with canvas optimization and Cloud DB persistence
+  const handleLogoUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
     type: 'websiteLogoUrl' | 'faviconUrl'
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 3 * 1024 * 1024) {
-      alert('Selected file is too large! Please choose an image under 3MB.');
+    if (file.size > 8 * 1024 * 1024) {
+      alert('Selected file is too large! Please choose an image under 8MB.');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (uploadEvent) => {
-      const result = uploadEvent.target?.result as string;
-      if (result) {
-        updateWeb({ [type]: result });
-        triggerSuccess(
-          `${type === 'websiteLogoUrl' ? 'Website Header Logo' : 'Browser Tab Favicon'} uploaded & saved successfully!`
-        );
-      }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+    try {
+      const optimized = await optimizeLogoImage(file, {
+        maxWidth: type === 'faviconUrl' ? 64 : 600,
+        maxHeight: type === 'faviconUrl' ? 64 : 600,
+        quality: 0.85,
+      });
+
+      updateWeb({ [type]: optimized });
+      triggerSuccess(
+        `✅ ${type === 'websiteLogoUrl' ? 'Website Header Logo' : 'Browser Tab Favicon'} saved directly to Cloud Firestore Database!`
+      );
+    } catch (err) {
+      console.error('Error optimizing image:', err);
+      alert('Could not process image file. Please use a PNG, JPG, or WebP image.');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   // Branch Phone Contacts State & Handlers

@@ -48,6 +48,12 @@ export const AnalyseDashboard: React.FC = () => {
 
   const currency = getCurrencySymbol(storeSettings);
 
+  const formatNum = (val: any, decimals: number = 2): string => {
+    if (val === null || val === undefined) return (0).toFixed(decimals);
+    const n = Number(val);
+    return (isNaN(n) ? 0 : n).toFixed(decimals);
+  };
+
   const computeTotalStock = (stockMap?: Record<string, number>): number => {
     if (!stockMap) return 0;
     return Object.keys(stockMap).reduce((sum, key) => sum + (Number(stockMap[key]) || 0), 0);
@@ -506,7 +512,13 @@ export const AnalyseDashboard: React.FC = () => {
       }
     });
 
-    const list = Object.values(vMap).sort((a, b) => b.totalSuppliedSpend - a.totalSuppliedSpend);
+    const list = Object.values(vMap).map((item) => ({
+      ...item,
+      totalSuppliedSpend: Number(item.totalSuppliedSpend) || 0,
+      poCount: Number(item.poCount) || 0,
+      fabricCount: Number(item.fabricCount) || 0,
+      estimatedRetailValue: Number(item.estimatedRetailValue) || 0,
+    })).sort((a, b) => b.totalSuppliedSpend - a.totalSuppliedSpend);
     const topVendors = list.slice(0, 5);
     const lowVendors = [...list].reverse().slice(0, 5);
 
@@ -527,8 +539,9 @@ export const AnalyseDashboard: React.FC = () => {
     > = {};
 
     staffUsers.forEach((u) => {
-      if (!u || !u.id) return;
-      sMap[u.id] = {
+      if (!u) return;
+      const uid = u.id || `staff_${Math.random()}`;
+      sMap[uid] = {
         staff: u,
         salesCount: 0,
         totalRevenue: 0,
@@ -539,18 +552,34 @@ export const AnalyseDashboard: React.FC = () => {
 
     filteredSales.forEach((sale) => {
       if (!sale) return;
-      const staffId = sale.cashierId || staffUsers[0]?.id;
-      if (!staffId || !sMap[staffId]) return;
-      sMap[staffId].salesCount += 1;
-      sMap[staffId].totalRevenue += Number(sale.grandTotal) || 0;
+      const staffId = sale.cashierId || (staffUsers[0]?.id || 'staff_default');
+      if (!sMap[staffId]) {
+        sMap[staffId] = {
+          staff: staffUsers.find((u) => u.id === staffId) || ({
+            id: staffId,
+            name: sale.cashierName || 'Staff Member',
+            role: 'sales_clerk',
+            username: staffId,
+          } as any),
+          salesCount: 0,
+          totalRevenue: 0,
+          averageBillValue: 0,
+          metersCut: 0,
+        };
+      }
+      sMap[staffId].salesCount = (sMap[staffId].salesCount || 0) + 1;
+      sMap[staffId].totalRevenue = (sMap[staffId].totalRevenue || 0) + (Number(sale.grandTotal) || 0);
       if (Array.isArray(sale.items)) {
         sale.items.forEach((it) => {
-          sMap[staffId].metersCut += Number(it?.quantity) || 0;
+          sMap[staffId].metersCut = (sMap[staffId].metersCut || 0) + (Number(it?.quantity) || 0);
         });
       }
     });
 
     Object.values(sMap).forEach((st) => {
+      st.salesCount = Number(st.salesCount) || 0;
+      st.totalRevenue = Number(st.totalRevenue) || 0;
+      st.metersCut = Number(st.metersCut) || 0;
       st.averageBillValue = st.salesCount > 0 ? st.totalRevenue / st.salesCount : 0;
     });
 
@@ -567,11 +596,11 @@ export const AnalyseDashboard: React.FC = () => {
       'ANALYTICS SUMMARY EXPORT',
       `Generated,${sanitizeCsvField(new Date().toLocaleString())}`,
       `Preset,${sanitizeCsvField(datePreset)}`,
-      `Net Sales,${pnlMetrics.netSales.toFixed(2)}`,
-      `COGS,${pnlMetrics.costOfGoodsSold.toFixed(2)}`,
-      `Gross Profit,${pnlMetrics.grossProfit.toFixed(2)}`,
-      `Operating Expenses,${pnlMetrics.totalOperatingExpenses.toFixed(2)}`,
-      `Net Profit/Loss,${pnlMetrics.netProfitOrLoss.toFixed(2)}`,
+      `Net Sales,${formatNum(pnlMetrics.netSales, 2)}`,
+      `COGS,${formatNum(pnlMetrics.costOfGoodsSold, 2)}`,
+      `Gross Profit,${formatNum(pnlMetrics.grossProfit, 2)}`,
+      `Operating Expenses,${formatNum(pnlMetrics.totalOperatingExpenses, 2)}`,
+      `Net Profit/Loss,${formatNum(pnlMetrics.netProfitOrLoss, 2)}`,
       '',
       'TOP MOVING PRODUCTS',
       ['Name', 'Meters Sold', 'Revenue', 'Profit'].map(sanitizeCsvField).join(','),
@@ -581,9 +610,9 @@ export const AnalyseDashboard: React.FC = () => {
       lines.push(
         [
           sanitizeCsvField(p.fabric?.name || 'Item'),
-          p.metersSold || 0,
-          (p.revenue || 0).toFixed(2),
-          (p.profit || 0).toFixed(2),
+          formatNum(p.metersSold, 1),
+          formatNum(p.revenue, 2),
+          formatNum(p.profit, 2),
         ].join(',')
       );
     });
@@ -642,23 +671,23 @@ export const AnalyseDashboard: React.FC = () => {
         <div class="grid">
           <div class="card">
             <div class="card-label">Gross Sales</div>
-            <div class="card-value">${escapeHtml(currency)}${pnlMetrics.grossSales.toFixed(2)}</div>
+            <div class="card-value">${escapeHtml(currency)}${formatNum(pnlMetrics.grossSales, 2)}</div>
             <div class="card-sub">${filteredSales.length} Total Invoices</div>
           </div>
           <div class="card">
             <div class="card-label">Net Revenue</div>
-            <div class="card-value">${escapeHtml(currency)}${pnlMetrics.netSales.toFixed(2)}</div>
-            <div class="card-sub">Disc: ${escapeHtml(currency)}${pnlMetrics.totalDiscount.toFixed(2)}</div>
+            <div class="card-value">${escapeHtml(currency)}${formatNum(pnlMetrics.netSales, 2)}</div>
+            <div class="card-sub">Disc: ${escapeHtml(currency)}${formatNum(pnlMetrics.totalDiscount, 2)}</div>
           </div>
           <div class="card">
             <div class="card-label">Gross Profit</div>
-            <div class="card-value">${escapeHtml(currency)}${pnlMetrics.grossProfit.toFixed(2)}</div>
-            <div class="card-sub">${pnlMetrics.grossMarginPercent.toFixed(1)}% Gross Margin</div>
+            <div class="card-value">${escapeHtml(currency)}${formatNum(pnlMetrics.grossProfit, 2)}</div>
+            <div class="card-sub">${formatNum(pnlMetrics.grossMarginPercent, 1)}% Gross Margin</div>
           </div>
           <div class="card" style="background: ${pnlMetrics.netProfitOrLoss >= 0 ? '#ecfdf5' : '#fff1f2'}; border-color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#a7f3d0' : '#fecdd3'};">
             <div class="card-label" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#065f46' : '#9f1239'};">Net Operating Profit</div>
-            <div class="card-value" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#047857' : '#be123c'};">${escapeHtml(currency)}${pnlMetrics.netProfitOrLoss.toFixed(2)}</div>
-            <div class="card-sub" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#065f46' : '#9f1239'};">${pnlMetrics.netMarginPercent.toFixed(1)}% Net Margin</div>
+            <div class="card-value" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#047857' : '#be123c'};">${escapeHtml(currency)}${formatNum(pnlMetrics.netProfitOrLoss, 2)}</div>
+            <div class="card-sub" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#065f46' : '#9f1239'};">${formatNum(pnlMetrics.netMarginPercent, 1)}% Net Margin</div>
           </div>
         </div>
 
@@ -672,13 +701,13 @@ export const AnalyseDashboard: React.FC = () => {
             </tr>
           </thead>
           <tbody>
-            <tr><td>Total Gross Billed Sales</td><td>Operating Revenue</td><td class="text-right">${pnlMetrics.grossSales.toFixed(2)}</td></tr>
-            <tr><td>Promotional & Volume Discounts</td><td>Contra Revenue</td><td class="text-right">-${pnlMetrics.totalDiscount.toFixed(2)}</td></tr>
-            <tr style="font-weight: 700; background: #f8fafc;"><td>Net Sales Realization</td><td>Net Revenue</td><td class="text-right">${pnlMetrics.netSales.toFixed(2)}</td></tr>
-            <tr><td>Cost of Goods Sold (Fabric Purchase Cost)</td><td>Direct Cost</td><td class="text-right">-${pnlMetrics.costOfGoodsSold.toFixed(2)}</td></tr>
-            <tr style="font-weight: 700; background: #f8fafc;"><td>Gross Margin Contribution</td><td>Gross Profit</td><td class="text-right">${pnlMetrics.grossProfit.toFixed(2)}</td></tr>
-            <tr><td>Operating Expenses & Petty Cash</td><td>Indirect Expenses</td><td class="text-right">-${pnlMetrics.totalOperatingExpenses.toFixed(2)}</td></tr>
-            <tr style="font-weight: 800; background: #eef2ff;"><td>Final Bottom-Line Net Profit / (Loss)</td><td>Net Earnings</td><td class="text-right" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#047857' : '#be123c'};">${pnlMetrics.netProfitOrLoss.toFixed(2)}</td></tr>
+            <tr><td>Total Gross Billed Sales</td><td>Operating Revenue</td><td class="text-right">${formatNum(pnlMetrics.grossSales, 2)}</td></tr>
+            <tr><td>Promotional & Volume Discounts</td><td>Contra Revenue</td><td class="text-right">-${formatNum(pnlMetrics.totalDiscount, 2)}</td></tr>
+            <tr style="font-weight: 700; background: #f8fafc;"><td>Net Sales Realization</td><td>Net Revenue</td><td class="text-right">${formatNum(pnlMetrics.netSales, 2)}</td></tr>
+            <tr><td>Cost of Goods Sold (Fabric Purchase Cost)</td><td>Direct Cost</td><td class="text-right">-${formatNum(pnlMetrics.costOfGoodsSold, 2)}</td></tr>
+            <tr style="font-weight: 700; background: #f8fafc;"><td>Gross Margin Contribution</td><td>Gross Profit</td><td class="text-right">${formatNum(pnlMetrics.grossProfit, 2)}</td></tr>
+            <tr><td>Operating Expenses & Petty Cash</td><td>Indirect Expenses</td><td class="text-right">-${formatNum(pnlMetrics.totalOperatingExpenses, 2)}</td></tr>
+            <tr style="font-weight: 800; background: #eef2ff;"><td>Final Bottom-Line Net Profit / (Loss)</td><td>Net Earnings</td><td class="text-right" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#047857' : '#be123c'};">${formatNum(pnlMetrics.netProfitOrLoss, 2)}</td></tr>
           </tbody>
         </table>
 
@@ -698,9 +727,9 @@ export const AnalyseDashboard: React.FC = () => {
               <tr>
                 <td><strong>${escapeHtml(p.fabric?.name || 'Fabric Item')}</strong></td>
                 <td>${escapeHtml(p.fabric?.category || 'General')}</td>
-                <td class="text-right">${(p.metersSold || 0).toFixed(1)} ${escapeHtml(p.fabric?.unit || 'm')}</td>
-                <td class="text-right">${(p.revenue || 0).toFixed(2)}</td>
-                <td class="text-right" style="color: #047857; font-weight: 600;">${(p.profit || 0).toFixed(2)}</td>
+                <td class="text-right">${formatNum(p.metersSold, 1)} ${escapeHtml(p.fabric?.unit || 'm')}</td>
+                <td class="text-right">${formatNum(p.revenue, 2)}</td>
+                <td class="text-right" style="color: #047857; font-weight: 600;">${formatNum(p.profit, 2)}</td>
               </tr>
             `).join('')}
           </tbody>
@@ -996,10 +1025,10 @@ export const AnalyseDashboard: React.FC = () => {
               </div>
               <div className="mt-2">
                 <span className="text-2xl font-black text-slate-900">
-                  {currency}{pnlMetrics.netSales.toFixed(2)}
+                  {currency}{formatNum(pnlMetrics.netSales, 2)}
                 </span>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  Gross: {currency}{pnlMetrics.grossSales.toFixed(2)} • Disc: {currency}{pnlMetrics.totalDiscount.toFixed(2)}
+                  Gross: {currency}{formatNum(pnlMetrics.grossSales, 2)} • Disc: {currency}{formatNum(pnlMetrics.totalDiscount, 2)}
                 </div>
               </div>
             </div>
@@ -1011,7 +1040,7 @@ export const AnalyseDashboard: React.FC = () => {
               </div>
               <div className="mt-2">
                 <span className="text-2xl font-black text-slate-900">
-                  {currency}{pnlMetrics.costOfGoodsSold.toFixed(2)}
+                  {currency}{formatNum(pnlMetrics.costOfGoodsSold, 2)}
                 </span>
                 <div className="text-[11px] text-slate-500 mt-0.5">
                   Fabric procurement acquisition base
@@ -1026,10 +1055,10 @@ export const AnalyseDashboard: React.FC = () => {
               </div>
               <div className="mt-2">
                 <span className="text-2xl font-black text-emerald-700">
-                  {currency}{pnlMetrics.grossProfit.toFixed(2)}
+                  {currency}{formatNum(pnlMetrics.grossProfit, 2)}
                 </span>
                 <div className="text-[11px] font-bold text-emerald-600 mt-0.5">
-                  {pnlMetrics.grossMarginPercent.toFixed(1)}% Gross Margin
+                  {formatNum(pnlMetrics.grossMarginPercent, 1)}% Gross Margin
                 </div>
               </div>
             </div>
@@ -1037,7 +1066,7 @@ export const AnalyseDashboard: React.FC = () => {
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
               <div className="flex items-center justify-between text-slate-500 text-xs font-bold uppercase">
                 <span>Net Profit / (Loss)</span>
-                {pnlMetrics.netProfitOrLoss >= 0 ? (
+                {Number(pnlMetrics.netProfitOrLoss) >= 0 ? (
                   <ArrowUpRight className="w-4 h-4 text-emerald-600" />
                 ) : (
                   <ArrowDownRight className="w-4 h-4 text-rose-600" />
@@ -1046,13 +1075,13 @@ export const AnalyseDashboard: React.FC = () => {
               <div className="mt-2">
                 <span
                   className={`text-2xl font-black ${
-                    pnlMetrics.netProfitOrLoss >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                    Number(pnlMetrics.netProfitOrLoss) >= 0 ? 'text-emerald-700' : 'text-rose-700'
                   }`}
                 >
-                  {currency}{pnlMetrics.netProfitOrLoss.toFixed(2)}
+                  {currency}{formatNum(pnlMetrics.netProfitOrLoss, 2)}
                 </span>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  After {currency}{pnlMetrics.totalOperatingExpenses.toFixed(2)} expenses ({pnlMetrics.netMarginPercent.toFixed(1)}% Net)
+                  After {currency}{formatNum(pnlMetrics.totalOperatingExpenses, 2)} expenses ({formatNum(pnlMetrics.netMarginPercent, 1)}% Net)
                 </div>
               </div>
             </div>
@@ -1069,32 +1098,32 @@ export const AnalyseDashboard: React.FC = () => {
               <div className="space-y-2 text-xs divide-y divide-slate-100">
                 <div className="flex justify-between py-1.5 font-medium text-slate-700">
                   <span>Gross Retail Sales (Before Discounts)</span>
-                  <span className="font-mono font-bold text-slate-900">{currency}{pnlMetrics.grossSales.toFixed(2)}</span>
+                  <span className="font-mono font-bold text-slate-900">{currency}{formatNum(pnlMetrics.grossSales, 2)}</span>
                 </div>
                 <div className="flex justify-between py-1.5 text-rose-600">
                   <span>Less: Line & Bill Discounts + Loyalty</span>
-                  <span className="font-mono font-bold">-{currency}{pnlMetrics.totalDiscount.toFixed(2)}</span>
+                  <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.totalDiscount, 2)}</span>
                 </div>
                 <div className="flex justify-between py-1.5 font-bold text-slate-900 bg-slate-50/70 px-2 rounded">
                   <span>Net Revenue from Operations</span>
-                  <span className="font-mono">{currency}{pnlMetrics.netSales.toFixed(2)}</span>
+                  <span className="font-mono">{currency}{formatNum(pnlMetrics.netSales, 2)}</span>
                 </div>
                 <div className="flex justify-between py-1.5 text-amber-700">
                   <span>Less: Cost of Goods Sold (Fabric Mill Cost)</span>
-                  <span className="font-mono font-bold">-{currency}{pnlMetrics.costOfGoodsSold.toFixed(2)}</span>
+                  <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.costOfGoodsSold, 2)}</span>
                 </div>
                 <div className="flex justify-between py-1.5 font-bold text-emerald-800 bg-emerald-50/70 px-2 rounded">
                   <span>Gross Trading Margin</span>
-                  <span className="font-mono">{currency}{pnlMetrics.grossProfit.toFixed(2)} ({pnlMetrics.grossMarginPercent.toFixed(1)}%)</span>
+                  <span className="font-mono">{currency}{formatNum(pnlMetrics.grossProfit, 2)} ({formatNum(pnlMetrics.grossMarginPercent, 1)}%)</span>
                 </div>
                 <div className="flex justify-between py-1.5 text-slate-600">
                   <span>Less: Operating & Petty Cash Expenses</span>
-                  <span className="font-mono font-bold">-{currency}{pnlMetrics.totalOperatingExpenses.toFixed(2)}</span>
+                  <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.totalOperatingExpenses, 2)}</span>
                 </div>
                 <div className="flex justify-between py-2 font-black text-sm text-slate-900 border-t-2 border-slate-900">
                   <span>Final Net Accounting Profit</span>
-                  <span className={`font-mono ${pnlMetrics.netProfitOrLoss >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                    {currency}{pnlMetrics.netProfitOrLoss.toFixed(2)}
+                  <span className={`font-mono ${Number(pnlMetrics.netProfitOrLoss) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                    {currency}{formatNum(pnlMetrics.netProfitOrLoss, 2)}
                   </span>
                 </div>
               </div>
@@ -1105,7 +1134,7 @@ export const AnalyseDashboard: React.FC = () => {
               <h3 className="font-bold text-slate-900 text-sm border-b border-slate-100 pb-2 flex items-center justify-between">
                 <span>Operating Expense Allocation</span>
                 <span className="text-xs text-slate-500 font-normal">
-                  Total: {currency}{pnlMetrics.totalOperatingExpenses.toFixed(2)}
+                  Total: {currency}{formatNum(pnlMetrics.totalOperatingExpenses, 2)}
                 </span>
               </h3>
 
@@ -1127,11 +1156,11 @@ export const AnalyseDashboard: React.FC = () => {
                             {exp.category}
                           </span>
                           <span>•</span>
-                          <span>{new Date(exp.date).toLocaleDateString()}</span>
+                          <span>{parseDateSafe(exp.date)?.toLocaleDateString() || exp.date}</span>
                         </div>
                       </div>
                       <span className="font-mono font-bold text-rose-600 text-sm">
-                        -{currency}{exp.amount.toFixed(2)}
+                        -{currency}{formatNum(exp.amount, 2)}
                       </span>
                     </div>
                   ))}
@@ -1168,7 +1197,7 @@ export const AnalyseDashboard: React.FC = () => {
                 ) : (
                   productMovementStats.topMoving.map((item, idx) => (
                     <div
-                      key={item.fabric.id}
+                      key={item.fabric?.id || idx}
                       className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
                     >
                       <div className="flex items-center gap-3">
@@ -1176,25 +1205,25 @@ export const AnalyseDashboard: React.FC = () => {
                           {idx + 1}
                         </span>
                         <div>
-                          <div className="font-bold text-slate-900">{item.fabric.name}</div>
+                          <div className="font-bold text-slate-900">{item.fabric?.name || 'Fabric Item'}</div>
                           <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
                             <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-slate-200 text-slate-700">
-                              {item.fabric.code}
+                              {item.fabric?.code || 'FAB'}
                             </span>
                             <span>•</span>
-                            <span>{item.fabric.category}</span>
+                            <span>{item.fabric?.category || 'General'}</span>
                             <span>•</span>
-                            <span>{item.txCount} orders</span>
+                            <span>{item.txCount || 0} orders</span>
                           </div>
                         </div>
                       </div>
 
                       <div className="text-right">
                         <div className="font-black text-slate-900 text-sm">
-                          {item.metersSold.toFixed(1)} {item.fabric.unit}
+                          {formatNum(item.metersSold, 1)} {item.fabric?.unit || 'm'}
                         </div>
                         <div className="text-[11px] font-bold text-emerald-700">
-                          {currency}{item.revenue.toFixed(2)}
+                          {currency}{formatNum(item.revenue, 2)}
                         </div>
                       </div>
                     </div>
@@ -1222,10 +1251,10 @@ export const AnalyseDashboard: React.FC = () => {
                   <div className="text-center py-8 text-xs text-slate-400">All products have good velocity!</div>
                 ) : (
                   productMovementStats.lowMoving.map((item, idx) => {
-                    const currentStock = computeTotalStock(item.fabric.stockByLocation);
+                    const currentStock = computeTotalStock(item.fabric?.stockByLocation);
                     return (
                       <div
-                        key={item.fabric.id}
+                        key={item.fabric?.id || idx}
                         className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
                       >
                         <div className="flex items-center gap-3">
@@ -1233,20 +1262,20 @@ export const AnalyseDashboard: React.FC = () => {
                             {idx + 1}
                           </span>
                           <div>
-                            <div className="font-bold text-slate-900">{item.fabric.name}</div>
+                            <div className="font-bold text-slate-900">{item.fabric?.name || 'Fabric Item'}</div>
                             <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
                               <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-slate-200 text-slate-700">
-                                {item.fabric.code}
+                                {item.fabric?.code || 'FAB'}
                               </span>
                               <span>•</span>
-                              <span>Stock: {currentStock.toFixed(0)}m in racks</span>
+                              <span>Stock: {formatNum(currentStock, 0)}m in racks</span>
                             </div>
                           </div>
                         </div>
 
                         <div className="text-right">
                           <div className="font-bold text-slate-700 text-xs">
-                            {item.metersSold.toFixed(1)} {item.fabric.unit} sold
+                            {formatNum(item.metersSold, 1)} {item.fabric?.unit || 'm'} sold
                           </div>
                           <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold inline-block mt-0.5">
                             Slow Turnover
@@ -1289,32 +1318,32 @@ export const AnalyseDashboard: React.FC = () => {
                     All inventory stocks are healthy above reorder thresholds!
                   </div>
                 ) : (
-                  inventoryAlerts.lowStockItems.map(({ fabric, currentStock, threshold, reorderCost }) => (
+                  inventoryAlerts.lowStockItems.map(({ fabric, currentStock, threshold, reorderCost }, idx) => (
                     <div
-                      key={fabric.id}
+                      key={fabric?.id || idx}
                       className="p-3 rounded-xl border border-rose-200 bg-rose-50/40 flex items-center justify-between text-xs"
                     >
                       <div>
-                        <div className="font-bold text-slate-900">{fabric.name}</div>
+                        <div className="font-bold text-slate-900">{fabric?.name || 'Fabric Item'}</div>
                         <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
                           <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-rose-200 text-rose-900 font-bold">
-                            {fabric.code}
+                            {fabric?.code || 'FAB'}
                           </span>
                           <span>•</span>
-                          <span>{fabric.category}</span>
+                          <span>{fabric?.category || 'General'}</span>
                           <span>•</span>
                           <span className="font-semibold text-rose-700">
-                            Threshold: {threshold}{fabric.unit}
+                            Threshold: {threshold}{fabric?.unit || 'm'}
                           </span>
                         </div>
                       </div>
 
                       <div className="text-right">
                         <div className="font-black text-rose-700 text-sm">
-                          {currentStock.toFixed(1)} {fabric.unit} Left
+                          {formatNum(currentStock, 1)} {fabric?.unit || 'm'} Left
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          Est Reorder: {currency}{reorderCost.toFixed(2)}
+                          Est Reorder: {currency}{formatNum(reorderCost, 2)}
                         </div>
                       </div>
                     </div>
@@ -1347,25 +1376,25 @@ export const AnalyseDashboard: React.FC = () => {
                   </div>
                 ) : (
                   inventoryAlerts.longStayingItems.map(
-                    ({ fabric, currentStock, daysInStock, tiedUpCapital, suggestedDiscount }) => (
+                    ({ fabric, currentStock, daysInStock, tiedUpCapital, suggestedDiscount }, idx) => (
                       <div
-                        key={fabric.id}
+                        key={fabric?.id || idx}
                         className="p-3 rounded-xl border border-amber-200 bg-amber-50/40 flex items-center justify-between text-xs"
                       >
                         <div>
-                          <div className="font-bold text-slate-900">{fabric.name}</div>
+                          <div className="font-bold text-slate-900">{fabric?.name || 'Fabric Item'}</div>
                           <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
                             <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-amber-300 text-amber-900 font-bold">
                               {daysInStock} Days in Stock
                             </span>
                             <span>•</span>
-                            <span>{currentStock.toFixed(0)}m Available</span>
+                            <span>{formatNum(currentStock, 0)}m Available</span>
                           </div>
                         </div>
 
                         <div className="text-right">
                           <div className="font-black text-slate-900 text-xs">
-                            {currency}{tiedUpCapital.toFixed(2)} Tied Up
+                            {currency}{formatNum(tiedUpCapital, 2)} Tied Up
                           </div>
                           <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold inline-block mt-0.5">
                             {suggestedDiscount}
@@ -1410,16 +1439,16 @@ export const AnalyseDashboard: React.FC = () => {
                 {customerAnalytics.map((cust, idx) => (
                   <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
                     <td className="p-3 font-bold text-slate-500">#{idx + 1}</td>
-                    <td className="p-3 font-bold text-slate-900">{cust.name}</td>
-                    <td className="p-3 font-mono text-slate-600">{cust.phone}</td>
+                    <td className="p-3 font-bold text-slate-900">{cust.name || 'Customer'}</td>
+                    <td className="p-3 font-mono text-slate-600">{cust.phone || 'N/A'}</td>
                     <td className="p-3 text-center">
                       <span className="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 font-extrabold text-xs">
-                        {cust.visitCount} visits
+                        {cust.visitCount || 0} visits
                       </span>
                     </td>
-                    <td className="p-3 text-right font-medium text-slate-700">{cust.metersBought.toFixed(1)} m</td>
+                    <td className="p-3 text-right font-medium text-slate-700">{formatNum(cust.metersBought, 1)} m</td>
                     <td className="p-3 text-right font-black text-slate-900">
-                      {currency}{cust.totalSpent.toFixed(2)}
+                      {currency}{formatNum(cust.totalSpent, 2)}
                     </td>
                     <td className="p-3 text-center">
                       <span
@@ -1431,11 +1460,11 @@ export const AnalyseDashboard: React.FC = () => {
                             : 'bg-slate-100 text-slate-700 border border-slate-300'
                         }`}
                       >
-                        {cust.loyaltyTier}
+                        {cust.loyaltyTier || 'Standard'}
                       </span>
                     </td>
                     <td className="p-3 text-right text-slate-500 text-[11px]">
-                      {new Date(cust.lastVisit).toLocaleDateString()}
+                      {parseDateSafe(cust.lastVisit)?.toLocaleDateString() || 'Recent'}
                     </td>
                   </tr>
                 ))}
@@ -1466,7 +1495,7 @@ export const AnalyseDashboard: React.FC = () => {
               <div className="space-y-2.5">
                 {vendorPerformance.topVendors.map((item, idx) => (
                   <div
-                    key={item.supplier.id}
+                    key={item.supplier?.id || idx}
                     className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
                   >
                     <div className="flex items-center gap-3">
@@ -1474,25 +1503,25 @@ export const AnalyseDashboard: React.FC = () => {
                         {idx + 1}
                       </span>
                       <div>
-                        <div className="font-bold text-slate-900">{item.supplier.name}</div>
+                        <div className="font-bold text-slate-900">{item.supplier?.name || 'Vendor'}</div>
                         <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
                           <span className="px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-700">
-                            {item.supplier.category}
+                            {item.supplier?.category || 'General'}
                           </span>
                           <span>•</span>
-                          <span>{item.supplier.city}</span>
+                          <span>{item.supplier?.city || 'HQ'}</span>
                           <span>•</span>
-                          <span>{item.poCount} PO orders</span>
+                          <span>{item.poCount || 0} PO orders</span>
                         </div>
                       </div>
                     </div>
 
                     <div className="text-right">
                       <div className="font-black text-slate-900 text-sm">
-                        {currency}{item.totalSuppliedSpend.toFixed(2)}
+                        {currency}{formatNum(item.totalSuppliedSpend, 2)}
                       </div>
                       <div className="text-[10px] text-emerald-700 font-semibold">
-                        {item.fabricCount} linked items
+                        {item.fabricCount || 0} linked items
                       </div>
                     </div>
                   </div>
@@ -1517,7 +1546,7 @@ export const AnalyseDashboard: React.FC = () => {
               <div className="space-y-2.5">
                 {vendorPerformance.lowVendors.map((item, idx) => (
                   <div
-                    key={item.supplier.id}
+                    key={item.supplier?.id || idx}
                     className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
                   >
                     <div className="flex items-center gap-3">
@@ -1525,20 +1554,20 @@ export const AnalyseDashboard: React.FC = () => {
                         {idx + 1}
                       </span>
                       <div>
-                        <div className="font-bold text-slate-900">{item.supplier.name}</div>
+                        <div className="font-bold text-slate-900">{item.supplier?.name || 'Vendor'}</div>
                         <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
                           <span className="px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-700">
-                            {item.supplier.category}
+                            {item.supplier?.category || 'General'}
                           </span>
                           <span>•</span>
-                          <span>{item.poCount} POs completed</span>
+                          <span>{item.poCount || 0} POs completed</span>
                         </div>
                       </div>
                     </div>
 
                     <div className="text-right">
                       <div className="font-bold text-slate-700 text-xs">
-                        {currency}{item.totalSuppliedSpend.toFixed(2)}
+                        {currency}{formatNum(item.totalSuppliedSpend, 2)}
                       </div>
                       <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-semibold inline-block mt-0.5">
                         Low Procurement
@@ -1581,21 +1610,21 @@ export const AnalyseDashboard: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {staffPerformance.allStaff.map((st, idx) => (
-                  <tr key={st.staff.id} className="hover:bg-slate-50/80 transition-colors">
+                  <tr key={st.staff?.id || idx} className="hover:bg-slate-50/80 transition-colors">
                     <td className="p-3 font-bold text-slate-500">#{idx + 1}</td>
-                    <td className="p-3 font-bold text-slate-900">{st.staff.name}</td>
+                    <td className="p-3 font-bold text-slate-900">{st.staff?.name || 'Staff Member'}</td>
                     <td className="p-3">
                       <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-medium text-[10px]">
-                        {st.staff.role.replace('_', ' ')}
+                        {(st.staff?.role || 'staff').replace('_', ' ')}
                       </span>
                     </td>
-                    <td className="p-3 text-center font-bold text-slate-800">{st.salesCount}</td>
-                    <td className="p-3 text-right font-medium text-slate-700">{st.metersCut.toFixed(1)} m</td>
+                    <td className="p-3 text-center font-bold text-slate-800">{st.salesCount || 0}</td>
+                    <td className="p-3 text-right font-medium text-slate-700">{formatNum(st.metersCut, 1)} m</td>
                     <td className="p-3 text-right font-mono font-medium text-slate-700">
-                      {currency}{st.averageBillValue.toFixed(2)}
+                      {currency}{formatNum(st.averageBillValue, 2)}
                     </td>
                     <td className="p-3 text-right font-black text-slate-900">
-                      {currency}{st.totalRevenue.toFixed(2)}
+                      {currency}{formatNum(st.totalRevenue, 2)}
                     </td>
                     <td className="p-3 text-center">
                       <span

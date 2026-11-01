@@ -73,12 +73,12 @@ export const DayClosingManager: React.FC = () => {
       return todaysShifts[0].openingFloat || 0;
     }
     const sug = getSuggestedOpeningFloat(currentLocation.id);
-    return sug > 0 ? sug : 200;
+    return sug > 0 ? sug : 0;
   }, [todaysShifts, getSuggestedOpeningFloat, currentLocation.id]);
 
   const [openingCash, setOpeningCash] = useState(defaultOpeningFloat);
   const [varianceReason, setVarianceReason] = useState('');
-  const [managerSignoff, setManagerSignoff] = useState('Store Manager');
+  const [managerSignoff, setManagerSignoff] = useState(currentUser?.name || '');
 
   // Blind Count Settings & Mode
   const isBlindCountConfigured = storeSettings.featureModules?.enableBlindCashCount !== false;

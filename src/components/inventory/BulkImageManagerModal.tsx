@@ -18,6 +18,7 @@ import {
   Check,
   Eye,
   Info,
+  Cloud,
 } from 'lucide-react';
 import {
   findProductMatch,
@@ -39,7 +40,7 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
   initialFabrics,
   onSuccess,
 }) => {
-  const { fabrics, updateFabric, storeSettings, updateStoreSettings } = useApp();
+  const { fabrics, updateFabric, bulkUpdateFabricImages, storeSettings, updateStoreSettings } = useApp();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -338,6 +339,7 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
 
     setIsApplying(true);
     let updatedCount = 0;
+    const updatesToApply: { fabricId: string; featuredImage: string }[] = [];
 
     for (let i = 0; i < eligibleItems.length; i++) {
       const item = eligibleItems[i];
@@ -346,7 +348,7 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
       setApplyProgress({
         current: i + 1,
         total: eligibleItems.length,
-        currentName: fabric.name,
+        currentName: `${fabric.name} (processing & optimizing)`,
       });
 
       try {
@@ -368,8 +370,8 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
           });
         }
 
-        // Update fabric in AppContext
-        updateFabric(fabric.id, {
+        updatesToApply.push({
+          fabricId: fabric.id,
           featuredImage: finalImageUrl,
         });
 
@@ -377,6 +379,15 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
       } catch (err) {
         console.error(`Failed to process image for ${fabric.name}:`, err);
       }
+    }
+
+    if (updatesToApply.length > 0) {
+      setApplyProgress({
+        current: eligibleItems.length,
+        total: eligibleItems.length,
+        currentName: `Writing ${updatesToApply.length} images directly to Cloud Firestore Database...`,
+      });
+      await bulkUpdateFabricImages(updatesToApply);
     }
 
     setIsApplying(false);
@@ -432,9 +443,13 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold uppercase">
                   Auto-Sync
                 </span>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-bold uppercase flex items-center gap-1">
+                  <Cloud className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                  Firestore DB
+                </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Upload 10 to 200+ fabric photos. Automatically matched by Exact Name, SKU Code, or Barcode.
+                Upload 10 to 200+ fabric photos. Automatically matched & persisted directly to Cloud Firestore database.
               </p>
             </div>
           </div>
@@ -571,13 +586,13 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
             <div className="flex items-center gap-2 font-bold">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>
-                Successfully updated {appliedCount} fabric products with new featured images!
+                Successfully updated and saved {appliedCount} fabric product images directly to Cloud Firestore Database!
               </span>
             </div>
             <button
               type="button"
               onClick={() => setAppliedCount(null)}
-              className="text-xs font-semibold underline text-emerald-800 dark:text-emerald-300 hover:opacity-80"
+              className="text-xs font-semibold underline text-emerald-800 dark:text-emerald-300 hover:opacity-80 cursor-pointer"
             >
               Dismiss
             </button>

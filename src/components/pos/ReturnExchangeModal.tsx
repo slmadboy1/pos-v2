@@ -311,7 +311,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
                   <input
                     type="text"
-                    value={invoiceQuery}
+                    value={invoiceQuery || ''}
                     onChange={(e) => setInvoiceQuery(e.target.value)}
                     placeholder="Search by Receipt Number (e.g. 2608001), Customer Name, or Phone..."
                     className="w-full pl-9 pr-4 py-2.5 border-2 border-slate-300 rounded-xl text-sm focus:border-sky-500 focus:outline-none"
@@ -529,7 +529,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                               step="0.1"
                               min="0"
                               max={item.quantity}
-                              value={returnQty}
+                              value={returnQty ?? 0}
                               onChange={(e) => {
                                 const val = parseFloat(e.target.value) || 0;
                                 setReturnQtys((prev) => ({
@@ -743,7 +743,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                 <div>
                   <input
                     type="text"
-                    value={returnNotes}
+                    value={returnNotes || ''}
                     onChange={(e) => setReturnNotes(e.target.value)}
                     placeholder="Notes: e.g. Customer changed mind on shade, fabric in original uncut condition"
                     className="w-full p-2 text-xs border border-slate-300 rounded-lg bg-white"

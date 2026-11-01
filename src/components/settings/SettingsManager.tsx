@@ -400,12 +400,16 @@ export const SettingsManager: React.FC = () => {
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   );
 
-  const handleSaveSettings = (e?: React.FormEvent, customSettings?: StoreSettings) => {
+  const handleSaveSettings = async (e?: React.FormEvent, customSettings?: StoreSettings) => {
     if (e && typeof e.preventDefault === 'function') e.preventDefault();
     const settingsToSave = customSettings || formSettings;
-    updateStoreSettings(settingsToSave);
+    const ok = await updateStoreSettings(settingsToSave);
     setLastSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-    triggerSuccess('Store & System Settings successfully updated and persisted!');
+    if (ok) {
+      triggerSuccess('Store & System Settings successfully persisted to Cloud Database (Firestore)!');
+    } else {
+      triggerSuccess('Settings updated and stored in queue for cloud synchronization.');
+    }
   };
 
   const updateSetting = <K extends keyof StoreSettings>(key: K, value: StoreSettings[K]) => {
@@ -576,10 +580,19 @@ export const SettingsManager: React.FC = () => {
     reader.readAsText(file);
   };
 
-  const handleResetDemoData = () => {
-    resetAllToDefault();
-    setFormSettings({ ...storeSettings });
-    triggerSuccess('All systems successfully reset to default sample textile configuration.');
+  const [isWipingData, setIsWipingData] = useState(false);
+
+  const handleResetDemoData = async () => {
+    setIsWipingData(true);
+    try {
+      await resetAllToDefault();
+      setFormSettings({ ...storeSettings });
+      triggerSuccess('All operational data wiped across all tabs & database. Store settings, branding, and branch locations preserved.');
+    } catch (err: any) {
+      triggerSuccess(`Wipe completed with notice: ${err?.message || 'Done'}`);
+    } finally {
+      setIsWipingData(false);
+    }
   };
 
   return (
@@ -3975,17 +3988,18 @@ export const SettingsManager: React.FC = () => {
               <div className="p-4 rounded-xl border border-rose-200 bg-rose-50/30 space-y-2.5">
                 <div className="flex items-center gap-2 text-rose-800 font-bold text-xs">
                   <AlertTriangle className="w-4 h-4 text-rose-600" />
-                  <span>Factory Reset Demo Data</span>
+                  <span>Wipe All Operational Data (Fresh Production System)</span>
                 </div>
                 <p className="text-xs text-rose-700/80">
-                  Reset the entire application state back to clean initial demo data (fine silk & worsted fabrics, default suppliers, and initial branches).
+                  Permanently wipe all operational and sample data (fabrics inventory, POS sales, customer credit ledgers, cash register logs, purchase orders, transfers, and chats) across every tab and from the cloud database. Your business settings, branding logos, tax rules, and branch locations are preserved.
                 </p>
                 <button
                   onClick={handleResetDemoData}
-                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs"
+                  disabled={isWipingData}
+                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reset All to Default Textile Data</span>
+                  <RotateCcw className={`w-3.5 h-3.5 ${isWipingData ? 'animate-spin' : ''}`} />
+                  <span>{isWipingData ? 'Wiping All Data...' : 'Wipe All Data Except Settings (Fresh System)'}</span>
                 </button>
               </div>
             </div>

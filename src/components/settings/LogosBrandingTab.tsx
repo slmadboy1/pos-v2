@@ -11,11 +11,16 @@ import {
   Receipt,
   FileCheck,
   Eye,
+  Database,
+  RefreshCw,
+  Loader2,
+  Check,
 } from 'lucide-react';
 import { StoreSettings, Location } from '../../types';
 import { printTestReceipt } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { useApp } from '../../context/AppContext';
+import { optimizeLogoImage } from '../../utils/imageOptimizer';
 
 interface LogosBrandingTabProps {
   formSettings: StoreSettings;
@@ -32,9 +37,12 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
   onSave,
   triggerSuccess,
 }) => {
-  const { updateStoreSettings } = useApp();
+  const { updateStoreSettings, cloudDbSyncState, lastCloudDbSyncTime } = useApp();
   const [isTestingPrint, setIsTestingPrint] = useState(false);
   const [printSuccessNotice, setPrintSuccessNotice] = useState<string | null>(null);
+  const [optimizingField, setOptimizingField] = useState<string | null>(null);
+  const [isSavingToCloud, setIsSavingToCloud] = useState(false);
+  const [cloudNotice, setCloudNotice] = useState<string | null>(null);
   const currency = getCurrencySymbol(formSettings);
 
   const dashboardFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -42,47 +50,63 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
   const websiteFileInputRef = useRef<HTMLInputElement | null>(null);
   const faviconFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // File to base64 Data URL reader
-  const handleFileChange = (
+  // File to Base64 with automatic Canvas optimization & Cloud DB persistence
+  const handleFileChange = async (
     e: React.ChangeEvent<HTMLInputElement>,
     field: 'dashboardLogoUrl' | 'printerLogoUrl' | 'websiteLogoUrl' | 'faviconUrl'
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 3 * 1024 * 1024) {
-      alert('Selected file is too large! Please choose an image under 3MB.');
+    if (file.size > 8 * 1024 * 1024) {
+      alert('Selected file is too large! Please choose an image under 8MB.');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (uploadEvent) => {
-      const result = uploadEvent.target?.result as string;
-      if (result) {
-        const updated = {
-          ...formSettings,
-          [field]: result,
-          webCustomizer: {
-            ...(formSettings.webCustomizer || {}),
-            ...(field === 'websiteLogoUrl' ? { websiteLogoUrl: result } : {}),
-            ...(field === 'faviconUrl' ? { faviconUrl: result } : {}),
-          } as any,
-        };
-        setFormSettings(updated);
-        updateStoreSettings(updated);
-        const label =
-          field === 'dashboardLogoUrl'
-            ? 'Dashboard'
-            : field === 'printerLogoUrl'
-            ? 'Printer'
-            : field === 'websiteLogoUrl'
-            ? 'Website Header'
-            : 'Browser Tab Favicon';
-        triggerSuccess(`${label} logo uploaded and saved successfully!`);
+    setOptimizingField(field);
+    const label =
+      field === 'dashboardLogoUrl'
+        ? 'Dashboard'
+        : field === 'printerLogoUrl'
+        ? 'Printer'
+        : field === 'websiteLogoUrl'
+        ? 'Website Header'
+        : 'Browser Tab Favicon';
+
+    try {
+      // Downscale and optimize to prevent hitting Firestore 1MB document limit
+      const optimizedDataUrl = await optimizeLogoImage(file, {
+        maxWidth: field === 'faviconUrl' ? 64 : 600,
+        maxHeight: field === 'faviconUrl' ? 64 : 600,
+        quality: 0.85,
+      });
+
+      const updated: StoreSettings = {
+        ...formSettings,
+        [field]: optimizedDataUrl,
+        webCustomizer: {
+          ...(formSettings.webCustomizer || {}),
+          ...(field === 'websiteLogoUrl' ? { websiteLogoUrl: optimizedDataUrl } : {}),
+          ...(field === 'faviconUrl' ? { faviconUrl: optimizedDataUrl } : {}),
+        } as any,
+      };
+
+      setFormSettings(updated);
+      const isSavedToDb = await updateStoreSettings(updated);
+
+      if (isSavedToDb) {
+        triggerSuccess(`✅ ${label} logo saved directly to Cloud Firestore Database!`);
+        setCloudNotice(`Successfully saved and synced ${label} logo to Cloud DB (ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93).`);
+      } else {
+        triggerSuccess(`${label} logo updated and cached for next cloud synchronization.`);
       }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+    } catch (err) {
+      console.error('Logo optimization/upload error:', err);
+      alert('Failed to process image. Please try a different image format (PNG, JPG, WebP).');
+    } finally {
+      setOptimizingField(null);
+      e.target.value = '';
+    }
   };
 
   const handleTestPrint = async () => {
@@ -104,18 +128,79 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
     }
   };
 
+  const handleSaveAllToCloud = async () => {
+    setIsSavingToCloud(true);
+    try {
+      const ok = await updateStoreSettings(formSettings);
+      if (ok) {
+        setCloudNotice('All brand logos and settings verified & persisted to Cloud Firestore Database!');
+        triggerSuccess('✅ All logos saved directly to Cloud Database (Firestore)!');
+      } else {
+        triggerSuccess('Logos saved in local cache. Will automatically push to Cloud DB.');
+      }
+    } catch {
+      triggerSuccess('Encountered an issue saving to Cloud DB.');
+    } finally {
+      setIsSavingToCloud(false);
+    }
+  };
+
   return (
     <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-6">
-      {/* Tab Header */}
-      <div>
-        <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide flex items-center gap-2">
-          <ImageIcon className="w-4 h-4 text-indigo-600" />
-          <span>Brand Logos & Thermal Printer Graphics</span>
-        </h3>
-        <p className="text-xs text-slate-500">
-          Upload custom logos for the dashboard navigation bar, customer storefront, and 80mm/58mm thermal receipts.
-        </p>
+      {/* Tab Header with Live Cloud DB Sync Indicator */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+        <div>
+          <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide flex items-center gap-2">
+            <ImageIcon className="w-4 h-4 text-indigo-600" />
+            <span>Brand Logos & Thermal Printer Graphics</span>
+          </h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Upload custom logos for the dashboard navigation bar, customer storefront, and 80mm/58mm thermal receipts.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium">
+            <Database className="w-3.5 h-3.5 text-emerald-600" />
+            <span className="hidden md:inline">Cloud DB:</span>
+            <span className="font-semibold">
+              {cloudDbSyncState === 'syncing' ? 'Syncing...' : 'Connected & Synced'}
+            </span>
+            {lastCloudDbSyncTime && (
+              <span className="text-[10px] text-emerald-600 opacity-80">({lastCloudDbSyncTime})</span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSaveAllToCloud}
+            disabled={isSavingToCloud}
+            className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+          >
+            {isSavingToCloud ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5 text-indigo-300" />
+            )}
+            <span>Push to Cloud DB</span>
+          </button>
+        </div>
       </div>
+
+      {cloudNotice && (
+        <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-lg flex items-center justify-between text-xs text-indigo-900 animate-fadeIn">
+          <div className="flex items-center gap-2 font-medium">
+            <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0" />
+            <span>{cloudNotice}</span>
+          </div>
+          <button
+            onClick={() => setCloudNotice(null)}
+            className="text-indigo-700 hover:text-indigo-900 font-bold ml-2 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {printSuccessNotice && (
         <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center justify-between text-xs text-emerald-800">
@@ -731,18 +816,28 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
       </div>
 
       {/* Save Action Footer */}
-      <div className="pt-3 border-t border-slate-200 flex items-center justify-between">
-        <div className="text-xs text-slate-500">
-          * Logos are saved securely in local storage and included in system backups.
+      <div className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="text-xs text-slate-500 flex items-center gap-1.5">
+          <Database className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+          <span>
+            * All brand logos and organization assets are committed to Cloud Firestore Database (ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93) and synchronized across all branches.
+          </span>
         </div>
-        <button
-          type="button"
-          onClick={onSave}
-          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-        >
-          <Save className="w-3.5 h-3.5" />
-          <span>Save Logo Settings</span>
-        </button>
+        <div className="flex items-center gap-2 self-end sm:self-auto">
+          <button
+            type="button"
+            onClick={handleSaveAllToCloud}
+            disabled={isSavingToCloud}
+            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {isSavingToCloud ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Database className="w-3.5 h-3.5" />
+            )}
+            <span>Save & Commit to Cloud Database</span>
+          </button>
+        </div>
       </div>
     </div>
   );

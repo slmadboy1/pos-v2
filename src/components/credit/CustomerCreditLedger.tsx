@@ -8,6 +8,7 @@ import {
   Plus,
   ArrowDownLeft,
   ArrowUpRight,
+  ArrowRight,
   Clock,
   AlertTriangle,
   CheckCircle2,
@@ -20,6 +21,8 @@ import {
   X,
   History,
   ShieldAlert,
+  ShieldCheck,
+  Building2,
   Printer,
   Edit3,
   Sliders,
@@ -33,6 +36,8 @@ export const CustomerCreditLedger: React.FC = () => {
     customerCreditAccounts,
     customerCreditTxs,
     customers,
+    bankAccounts,
+    currentLocation,
     recordCustomerCreditPayment,
     updateCustomerCreditLimit,
     addCustomer,
@@ -50,16 +55,22 @@ export const CustomerCreditLedger: React.FC = () => {
   const [editTermsAccount, setEditTermsAccount] = useState<CustomerCreditAccount | null>(null);
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
 
-  // Payment Form State
+  // Payment Form State with Accounting Destination (From -> To)
   const [paymentAmount, setPaymentAmount] = useState<number>(0);
   const [paymentMode, setPaymentMode] = useState<'cash' | 'upi' | 'card' | 'bank_transfer' | 'cheque'>('cash');
+  const [destinationType, setDestinationType] = useState<'cash_drawer' | 'bank_account'>('cash_drawer');
+  const [selectedBankId, setSelectedBankId] = useState<string>('');
   const [receiptNumber, setReceiptNumber] = useState('');
   const [paymentNotes, setPaymentNotes] = useState('');
   const [sendWhatsAppReceipt, setSendWhatsAppReceipt] = useState(true);
 
   // Edit Terms Form State
-  const [newCreditLimit, setNewCreditLimit] = useState<number>(15000);
-  const [newCreditPeriodDays, setNewCreditPeriodDays] = useState<number>(30);
+  const [newCreditLimit, setNewCreditLimit] = useState<number>(
+    storeSettings.featureModules?.defaultCustomerCreditLimit || 15000
+  );
+  const [newCreditPeriodDays, setNewCreditPeriodDays] = useState<number>(
+    storeSettings.featureModules?.defaultCreditPeriodDays || 30
+  );
 
   // Add Customer Form State
   const [newCustName, setNewCustName] = useState('');
@@ -77,21 +88,50 @@ export const CustomerCreditLedger: React.FC = () => {
 
   // Build unified account list combining customers with their credit ledger info
   const allAccounts: CustomerCreditAccount[] = useMemo(() => {
-    return customers.map((c) => {
+    const custIdSet = new Set<string>();
+    const list: CustomerCreditAccount[] = customers.map((c) => {
+      custIdSet.add(c.id);
       const existing = customerCreditAccounts.find((a) => a.customerId === c.id);
-      if (existing) return existing;
+      const outstanding = Number(c.outstandingBalance !== undefined ? c.outstandingBalance : (existing?.outstandingBalance || 0));
+      const payments = Number(existing?.totalPaymentsReceived || 0);
+      const invoiced = Math.max(Number(existing?.totalCreditSales || 0), outstanding + payments);
       return {
         customerId: c.id,
         customerName: c.name,
         customerPhone: c.phone,
-        creditLimit: storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
-        creditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
-        totalCreditSales: 0,
-        totalPaymentsReceived: 0,
-        outstandingBalance: 0,
-        isBlocked: false,
+        creditLimit: c.creditLimit || existing?.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+        creditPeriodDays: existing?.creditPeriodDays || storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+        totalCreditSales: invoiced,
+        totalPaymentsReceived: payments,
+        outstandingBalance: outstanding,
+        isBlocked: existing?.isBlocked || false,
+        lastPaymentDate: existing?.lastPaymentDate,
+        lastPaymentAmount: existing?.lastPaymentAmount,
       };
     });
+
+    customerCreditAccounts.forEach((cca) => {
+      if (!custIdSet.has(cca.customerId)) {
+        const outstanding = Number(cca.outstandingBalance || 0);
+        const payments = Number(cca.totalPaymentsReceived || 0);
+        const invoiced = Math.max(Number(cca.totalCreditSales || 0), outstanding + payments);
+        list.push({
+          customerId: cca.customerId,
+          customerName: cca.customerName,
+          customerPhone: cca.customerPhone,
+          creditLimit: cca.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+          creditPeriodDays: cca.creditPeriodDays || storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+          totalCreditSales: invoiced,
+          totalPaymentsReceived: payments,
+          outstandingBalance: outstanding,
+          isBlocked: cca.isBlocked || false,
+          lastPaymentDate: cca.lastPaymentDate,
+          lastPaymentAmount: cca.lastPaymentAmount,
+        });
+      }
+    });
+
+    return list;
   }, [customers, customerCreditAccounts, storeSettings.featureModules]);
 
   // Determine aging / overdue status for accounts
@@ -134,16 +174,34 @@ export const CustomerCreditLedger: React.FC = () => {
     return matchesQuery;
   });
 
-  const totalOutstanding = allAccounts.reduce((sum, a) => sum + a.outstandingBalance, 0);
-  const customersWithDues = allAccounts.filter((a) => a.outstandingBalance > 0).length;
-  const overdueCount = accountsWithAging.filter((a) => a.isOverdue && a.outstandingBalance > 0).length;
-  const totalCollections = allAccounts.reduce((sum, a) => sum + a.totalPaymentsReceived, 0);
+  const totalOutstanding = useMemo(
+    () => allAccounts.reduce((sum, a) => sum + Number(a.outstandingBalance || 0), 0),
+    [allAccounts]
+  );
+  const totalCreditInvoiced = useMemo(
+    () => allAccounts.reduce((sum, a) => sum + Number(a.totalCreditSales || 0), 0),
+    [allAccounts]
+  );
+  const totalCollections = useMemo(
+    () => allAccounts.reduce((sum, a) => sum + Number(a.totalPaymentsReceived || 0), 0),
+    [allAccounts]
+  );
+  const customersWithDues = useMemo(
+    () => allAccounts.filter((a) => Number(a.outstandingBalance || 0) > 0).length,
+    [allAccounts]
+  );
+  const overdueCount = useMemo(
+    () => accountsWithAging.filter((a) => a.isOverdue && Number(a.outstandingBalance || 0) > 0).length,
+    [accountsWithAging]
+  );
 
   // Open Payment Collection Modal
   const handleOpenPayment = (acc: CustomerCreditAccount) => {
     setPaymentModalAccount(acc);
     setPaymentAmount(acc.outstandingBalance);
     setPaymentMode('cash');
+    setDestinationType('cash_drawer');
+    setSelectedBankId(bankAccounts[0]?.id || '');
     setReceiptNumber(`REC-${Date.now().toString().slice(-5)}`);
     setPaymentNotes('Balance settlement');
   };
@@ -153,17 +211,32 @@ export const CustomerCreditLedger: React.FC = () => {
     e.preventDefault();
     if (!paymentModalAccount || paymentAmount <= 0) return;
 
+    const selectedBank = bankAccounts.find((b) => b.id === selectedBankId);
+    const fromDetails = `${paymentModalAccount.customerName} (${paymentModalAccount.customerPhone || 'Credit Account'})`;
+    const toDetails =
+      destinationType === 'bank_account' && selectedBank
+        ? `${selectedBank.bankName} - A/C ...${selectedBank.accountNumber.slice(-4)}`
+        : `POS Cash Drawer (${currentLocation?.name || 'Primary Store'})`;
+
     recordCustomerCreditPayment(
       paymentModalAccount.customerId,
       paymentAmount,
       paymentMode,
       receiptNumber,
-      paymentNotes
+      paymentNotes,
+      destinationType,
+      destinationType === 'bank_account' ? selectedBankId : undefined,
+      fromDetails,
+      toDetails
     );
 
     if (sendWhatsAppReceipt && paymentModalAccount.customerPhone) {
       const remaining = Math.max(0, paymentModalAccount.outstandingBalance - paymentAmount);
-      const msg = `*PAYMENT RECEIPT*\nDear ${paymentModalAccount.customerName},\nWe gratefully acknowledge payment of ${currency}${paymentAmount.toFixed(2)} via ${paymentMode.toUpperCase()} (Ref: ${receiptNumber}) for your account at ${(storeSettings.businessName || 'Store')}.\n*Remaining Balance:* ${currency}${remaining.toFixed(2)}\nThank you for your business!`;
+      const destLabel =
+        destinationType === 'bank_account' && selectedBank
+          ? `${selectedBank.bankName}`
+          : 'Store Cash Register';
+      const msg = `*PAYMENT RECEIPT*\nDear ${paymentModalAccount.customerName},\nWe gratefully acknowledge settlement of ${currency}${paymentAmount.toFixed(2)} via ${paymentMode.toUpperCase()} (${destLabel}, Ref: ${receiptNumber}) for your account at ${(storeSettings.businessName || 'Store')}.\n*Remaining Balance:* ${currency}${remaining.toFixed(2)}\nThank you for your business!`;
       sendWhatsAppNotification(
         paymentModalAccount.customerName,
         paymentModalAccount.customerPhone,
@@ -174,7 +247,9 @@ export const CustomerCreditLedger: React.FC = () => {
       );
     }
 
-    setActionSuccess(`Recorded ${currency}${paymentAmount.toFixed(2)} payment from ${paymentModalAccount.customerName}!`);
+    setActionSuccess(
+      `Recorded ${currency}${paymentAmount.toFixed(2)} payment from ${paymentModalAccount.customerName} (From: ${paymentModalAccount.customerName} ➔ To: ${destinationType === 'bank_account' ? selectedBank?.bankName || 'Bank' : 'Cash Drawer'})!`
+    );
     setTimeout(() => setActionSuccess(null), 4000);
     setPaymentModalAccount(null);
   };
@@ -273,11 +348,25 @@ export const CustomerCreditLedger: React.FC = () => {
       return;
     }
 
-    const rows = customerTxsWithRunningBalance.map((t) => `
+    const rows = customerTxsWithRunningBalance.map((t) => {
+      const fromStr =
+        t.fromDetails ||
+        (t.type === 'payment_received' ? selectedCustomerForHistory.customerName : 'Store Sales');
+      const toStr =
+        t.toDetails ||
+        (t.type === 'payment_received'
+          ? t.paymentMode === 'cash'
+            ? 'Cash Drawer'
+            : 'Bank Account'
+          : selectedCustomerForHistory.customerName);
+      const routingStr = `${fromStr} ➔ ${toStr}`;
+
+      return `
       <tr style="border-bottom: 1px solid #e2e8f0; font-size: 11px;">
         <td style="padding: 6px 8px;">${t.date.slice(0, 10)}</td>
         <td style="padding: 6px 8px;">${t.receiptNumber || t.invoiceNumber || '-'}</td>
         <td style="padding: 6px 8px;">${t.type === 'payment_received' ? 'Payment Received' : 'Credit Sale'}</td>
+        <td style="padding: 6px 8px; color: #334155; font-weight: 600;">${routingStr}</td>
         <td style="padding: 6px 8px; color: #555;">${t.notes || ''}</td>
         <td style="padding: 6px 8px; text-align: right; color: ${t.type === 'sale_credit' ? '#b91c1c' : '#555'}; font-weight: ${t.type === 'sale_credit' ? 'bold' : 'normal'};">
           ${t.type === 'sale_credit' ? `${currency}${t.amount.toFixed(2)}` : '-'}
@@ -287,7 +376,8 @@ export const CustomerCreditLedger: React.FC = () => {
         </td>
         <td style="padding: 6px 8px; text-align: right; font-weight: bold;">${currency}${t.computedRunningBalance.toFixed(2)}</td>
       </tr>
-    `).join('');
+      `;
+    }).join('');
 
     printWindow.document.write(`
       <!DOCTYPE html>
@@ -310,7 +400,7 @@ export const CustomerCreditLedger: React.FC = () => {
             <div>
               <h1 style="margin: 0; font-size: 20px; font-weight: 800;">${storeSettings.businessName || 'TAKKUFY TEXTILES'}</h1>
               <div style="font-size: 12px; color: #64748b; margin-top: 3px;">${storeSettings.address || ''} | Ph: ${storeSettings.phone || ''}</div>
-              <div style="font-size: 12px; color: #64748b;">STATEMENT OF CUSTOMER CREDIT ACCOUNT</div>
+              <div style="font-size: 12px; color: #64748b;">STATEMENT OF CUSTOMER CREDIT ACCOUNT & AUDIT TRAIL</div>
             </div>
             <div style="text-align: right;">
               <div style="font-size: 11px; color: #64748b;">DATE: ${new Date().toLocaleDateString()}</div>
@@ -325,6 +415,7 @@ export const CustomerCreditLedger: React.FC = () => {
                 <th>Date</th>
                 <th>Ref #</th>
                 <th>Type</th>
+                <th>Routing (From ➔ To)</th>
                 <th>Description</th>
                 <th style="text-align: right;">Debit (+)</th>
                 <th style="text-align: right;">Credit (-)</th>
@@ -417,7 +508,10 @@ export const CustomerCreditLedger: React.FC = () => {
           <div className="text-2xl font-black text-rose-600 dark:text-rose-400 mt-1.5 font-mono">
             {currency}{(totalOutstanding ?? 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
-          <div className="text-xs text-slate-500 dark:text-slate-400 mt-2 flex items-center gap-1.5">
+          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-1">
+            {currency}{(totalCreditInvoiced ?? 0).toFixed(2)} invoiced - {currency}{(totalCollections ?? 0).toFixed(2)} repaid
+          </div>
+          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1.5">
             <User className="w-3.5 h-3.5 text-slate-400" />
             <span>{customersWithDues} accounts with active dues</span>
           </div>
@@ -606,14 +700,14 @@ export const CustomerCreditLedger: React.FC = () => {
         </div>
       </div>
 
-      {/* Collect Payment Modal */}
+      {/* Collect Payment Modal with FROM -> TO Destination Routing */}
       {paymentModalAccount && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-5 animate-scale-in">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-4 animate-scale-in my-8">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
               <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-bold text-base">
                 <DollarSign className="w-5 h-5 text-emerald-600" />
-                <span>Collect Customer Payment</span>
+                <span>Customer Credit Settlement (From ➔ To Routing)</span>
               </div>
               <button
                 onClick={() => setPaymentModalAccount(null)}
@@ -624,19 +718,45 @@ export const CustomerCreditLedger: React.FC = () => {
             </div>
 
             <form onSubmit={handlePaymentSubmit} className="space-y-4">
-              <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700">
-                <div className="text-xs text-slate-500 font-medium">Customer:</div>
-                <div className="font-bold text-slate-900 dark:text-slate-100 text-base">{paymentModalAccount.customerName}</div>
-                <div className="text-xs text-slate-500 font-mono">{paymentModalAccount.customerPhone}</div>
-                <div className="text-xs text-rose-600 dark:text-rose-400 font-bold mt-1.5 flex items-center justify-between">
-                  <span>Current Outstanding Due:</span>
-                  <span className="font-mono text-sm">{currency}{paymentModalAccount.outstandingBalance.toFixed(2)}</span>
+              {/* FROM / SOURCE PARTY (Customer Debt Account) */}
+              <div className="p-3.5 bg-rose-50/70 dark:bg-rose-950/30 rounded-xl border border-rose-200 dark:border-rose-900/60 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-bold text-rose-700 dark:text-rose-400 uppercase tracking-wider flex items-center gap-1">
+                    <User className="w-3.5 h-3.5" />
+                    FROM (Payer / Customer Account):
+                  </span>
+                  <span className="text-[10px] font-bold text-rose-600 bg-rose-100 dark:bg-rose-900/60 px-2 py-0.5 rounded-full font-mono">
+                    Receivable Asset
+                  </span>
                 </div>
+                <div className="font-bold text-slate-900 dark:text-slate-100 text-base">
+                  {paymentModalAccount.customerName}
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 font-mono flex items-center gap-2">
+                  <span>{paymentModalAccount.customerPhone}</span>
+                  <span>•</span>
+                  <span>Credit Limit: {currency}{(paymentModalAccount.creditLimit || 0).toLocaleString()}</span>
+                </div>
+                <div className="pt-1.5 border-t border-rose-200/60 dark:border-rose-900/40 flex items-center justify-between text-xs font-mono">
+                  <span className="text-slate-600 dark:text-slate-400">Current Outstanding Due:</span>
+                  <span className="font-bold text-rose-600 dark:text-rose-400 text-sm">
+                    {currency}{paymentModalAccount.outstandingBalance.toFixed(2)}
+                  </span>
+                </div>
+                {paymentAmount > 0 && (
+                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-0.5">
+                    <span>Balance After This Settlement:</span>
+                    <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                      {currency}{Math.max(0, paymentModalAccount.outstandingBalance - paymentAmount).toFixed(2)}
+                    </span>
+                  </div>
+                )}
               </div>
 
+              {/* SETTLEMENT AMOUNT */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase mb-1">
-                  Amount Received ({currency}) *
+                  Settlement Amount Received ({currency}) *
                 </label>
                 <div className="relative">
                   <input
@@ -644,7 +764,7 @@ export const CustomerCreditLedger: React.FC = () => {
                     step="0.01"
                     min="0.01"
                     max={paymentModalAccount.outstandingBalance}
-                    value={paymentAmount}
+                    value={paymentAmount ?? ''}
                     onChange={(e) => setPaymentAmount(parseFloat(e.target.value) || 0)}
                     className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-lg font-black text-emerald-600 dark:text-emerald-400 focus:ring-2 focus:ring-emerald-500"
                     required
@@ -652,54 +772,177 @@ export const CustomerCreditLedger: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setPaymentAmount(paymentModalAccount.outstandingBalance)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-0.5 text-[10px] font-bold bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-slate-600 dark:text-slate-300 rounded cursor-pointer"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 px-2.5 py-1 text-[10px] font-bold bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-slate-700 dark:text-slate-300 rounded-lg cursor-pointer transition-colors"
                   >
-                    Full Balance
+                    Clear Full Dues
                   </button>
                 </div>
               </div>
 
+              {/* PAYMENT MODE */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase mb-1">
-                  Payment Mode *
+                  Payment Collection Mode *
                 </label>
                 <select
-                  value={paymentMode}
-                  onChange={(e) => setPaymentMode(e.target.value as any)}
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 text-slate-800 dark:text-slate-100"
+                  value={paymentMode || 'cash'}
+                  onChange={(e) => {
+                    const newMode = e.target.value as any;
+                    setPaymentMode(newMode);
+                    if (newMode === 'cash') {
+                      setDestinationType('cash_drawer');
+                    } else {
+                      setDestinationType('bank_account');
+                    }
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 text-slate-800 dark:text-slate-100 font-medium"
                 >
-                  <option value="cash">Cash in Register (Auto Drawer Inflow)</option>
+                  <option value="cash">Cash in Register (Auto Cash Drawer Float)</option>
                   <option value="upi">Instant UPI / QR / Digital Wallet</option>
-                  <option value="card">Debit / Credit Card</option>
-                  <option value="bank_transfer">Direct Bank Transfer / Wire</option>
-                  <option value="cheque">Bank Cheque</option>
+                  <option value="card">Debit / Credit Card POS Terminal</option>
+                  <option value="bank_transfer">Direct Bank Transfer / NEFT / RTGS</option>
+                  <option value="cheque">Bank Cheque Deposit</option>
                 </select>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase mb-1">
-                  Receipt / Reference #
-                </label>
-                <input
-                  type="text"
-                  value={receiptNumber}
-                  onChange={(e) => setReceiptNumber(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm font-mono focus:ring-2 focus:ring-emerald-500 text-slate-800 dark:text-slate-100"
-                  required
-                />
+              {/* TO / DESTINATION ROUTING (Cash Drawer vs Bank Account) */}
+              <div className="p-3.5 bg-emerald-50/70 dark:bg-emerald-950/30 rounded-xl border border-emerald-200 dark:border-emerald-900/60 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-bold text-emerald-800 dark:text-emerald-300 uppercase tracking-wider flex items-center gap-1">
+                    <ArrowRight className="w-3.5 h-3.5 text-emerald-600" />
+                    TO (Settlement Destination Asset Account):
+                  </span>
+                  <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 dark:bg-emerald-900/60 px-2 py-0.5 rounded-full font-mono">
+                    Asset Debit Inflow
+                  </span>
+                </div>
+
+                {/* Destination Toggle */}
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setDestinationType('cash_drawer')}
+                    className={`p-2.5 rounded-xl border font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      destinationType === 'cash_drawer'
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <DollarSign className="w-4 h-4" />
+                    <span>Store Cash Drawer</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDestinationType('bank_account');
+                      if (!selectedBankId && bankAccounts.length > 0) {
+                        setSelectedBankId(bankAccounts[0].id);
+                      }
+                    }}
+                    className={`p-2.5 rounded-xl border font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      destinationType === 'bank_account'
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Building2 className="w-4 h-4" />
+                    <span>Bank Account ({bankAccounts.length})</span>
+                  </button>
+                </div>
+
+                {/* Bank Account Selector when destination is bank */}
+                {destinationType === 'bank_account' && (
+                  <div className="pt-1 space-y-1">
+                    <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                      Select Destination Bank Account:
+                    </label>
+                    {bankAccounts.length === 0 ? (
+                      <div className="text-xs text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 p-2 rounded-lg border border-amber-200">
+                        No bank accounts configured. Funds will route to primary cash register.
+                      </div>
+                    ) : (
+                      <select
+                        value={selectedBankId || ''}
+                        onChange={(e) => setSelectedBankId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 rounded-lg text-xs font-semibold text-slate-900 dark:text-slate-100"
+                      >
+                        {bankAccounts.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.bankName} - A/C ...{b.accountNumber.slice(-4)} (Bal: {currency}{Number(b.currentBalance || 0).toFixed(2)})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                )}
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase mb-1">
-                  Payment Notes / Memo
-                </label>
-                <input
-                  type="text"
-                  value={paymentNotes}
-                  onChange={(e) => setPaymentNotes(e.target.value)}
-                  placeholder="Optional settlement notes"
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm text-slate-800 dark:text-slate-100"
-                />
+              {/* DOUBLE-ENTRY ACCOUNTING IMPACT PREVIEW CARD */}
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-700 dark:text-slate-200 uppercase tracking-wider text-[10px] flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-indigo-600" />
+                    Double-Entry Ledger Impact (Preview)
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-100 dark:bg-emerald-950/60 px-2 py-0.5 rounded-full">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    Balanced Entry
+                  </span>
+                </div>
+
+                <div className="space-y-1.5 font-mono text-[11px]">
+                  <div className="flex items-center justify-between p-1.5 bg-white dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800">
+                    <span className="text-emerald-700 dark:text-emerald-400 font-bold flex items-center gap-1">
+                      <Plus className="w-3 h-3" />
+                      DEBIT (+Asset):
+                    </span>
+                    <span className="text-slate-700 dark:text-slate-300 text-right">
+                      {destinationType === 'bank_account'
+                        ? `Bank Asset (${bankAccounts.find((b) => b.id === selectedBankId)?.bankName || 'Bank'})`
+                        : `Cash Float (${currentLocation?.name || 'Cash Drawer'})`}{' '}
+                      <strong className="text-emerald-600">+{currency}{paymentAmount.toFixed(2)}</strong>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between p-1.5 bg-white dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800">
+                    <span className="text-rose-700 dark:text-rose-400 font-bold flex items-center gap-1">
+                      <X className="w-3 h-3" />
+                      CREDIT (-Asset):
+                    </span>
+                    <span className="text-slate-700 dark:text-slate-300 text-right">
+                      Accounts Receivable ({paymentModalAccount.customerName}){' '}
+                      <strong className="text-rose-600">-{currency}{paymentAmount.toFixed(2)}</strong>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* RECEIPT NUMBER & NOTES */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase mb-1">
+                    Receipt / Voucher #
+                  </label>
+                  <input
+                    type="text"
+                    value={receiptNumber || ''}
+                    onChange={(e) => setReceiptNumber(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm font-mono focus:ring-2 focus:ring-emerald-500 text-slate-800 dark:text-slate-100"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase mb-1">
+                    Settlement Notes
+                  </label>
+                  <input
+                    type="text"
+                    value={paymentNotes || ''}
+                    onChange={(e) => setPaymentNotes(e.target.value)}
+                    placeholder="e.g. Account settlement"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm text-slate-800 dark:text-slate-100"
+                  />
+                </div>
               </div>
 
               <div className="flex items-center gap-2 pt-1">
@@ -725,9 +968,10 @@ export const CustomerCreditLedger: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-xs cursor-pointer"
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-xs cursor-pointer flex items-center gap-2"
                 >
-                  Confirm & Update Ledger
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Confirm Settlement & Route Funds</span>
                 </button>
               </div>
             </form>
@@ -767,7 +1011,7 @@ export const CustomerCreditLedger: React.FC = () => {
                   type="number"
                   step="1000"
                   min="0"
-                  value={newCreditLimit}
+                  value={newCreditLimit ?? 15000}
                   onChange={(e) => setNewCreditLimit(parseFloat(e.target.value) || 0)}
                   className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-base font-bold text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-indigo-500"
                   required
@@ -785,7 +1029,7 @@ export const CustomerCreditLedger: React.FC = () => {
                   type="number"
                   min="1"
                   max="365"
-                  value={newCreditPeriodDays}
+                  value={newCreditPeriodDays ?? 30}
                   onChange={(e) => setNewCreditPeriodDays(parseInt(e.target.value, 10) || 30)}
                   className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-base font-bold text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-indigo-500"
                   required
@@ -839,7 +1083,7 @@ export const CustomerCreditLedger: React.FC = () => {
                 </label>
                 <input
                   type="text"
-                  value={newCustName}
+                  value={newCustName || ''}
                   onChange={(e) => setNewCustName(e.target.value)}
                   placeholder="e.g. Ramesh Kumar Textiles"
                   className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm text-slate-900 dark:text-slate-100"
@@ -853,7 +1097,7 @@ export const CustomerCreditLedger: React.FC = () => {
                 </label>
                 <input
                   type="text"
-                  value={newCustPhone}
+                  value={newCustPhone || ''}
                   onChange={(e) => setNewCustPhone(e.target.value)}
                   placeholder="+91 98765 43210"
                   className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm font-mono text-slate-900 dark:text-slate-100"
@@ -870,7 +1114,7 @@ export const CustomerCreditLedger: React.FC = () => {
                     type="number"
                     step="1000"
                     min="0"
-                    value={newCustCreditLimit}
+                    value={newCustCreditLimit ?? 15000}
                     onChange={(e) => setNewCustCreditLimit(parseFloat(e.target.value) || 0)}
                     className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm font-bold text-slate-900 dark:text-slate-100"
                   />
@@ -884,7 +1128,7 @@ export const CustomerCreditLedger: React.FC = () => {
                     type="number"
                     min="1"
                     max="180"
-                    value={newCustCreditDays}
+                    value={newCustCreditDays ?? 30}
                     onChange={(e) => setNewCustCreditDays(parseInt(e.target.value, 10) || 30)}
                     className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm font-bold text-slate-900 dark:text-slate-100"
                   />
@@ -897,7 +1141,7 @@ export const CustomerCreditLedger: React.FC = () => {
                 </label>
                 <input
                   type="text"
-                  value={newCustAddress}
+                  value={newCustAddress || ''}
                   onChange={(e) => setNewCustAddress(e.target.value)}
                   placeholder="Street / City / Market location"
                   className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm text-slate-900 dark:text-slate-100"
@@ -1014,7 +1258,24 @@ export const CustomerCreditLedger: React.FC = () => {
                         <div className="text-[11px] text-slate-400 font-mono">
                           {tx.date} | Ref: {tx.receiptNumber || tx.invoiceNumber || 'N/A'} {tx.paymentMode ? `(${tx.paymentMode.toUpperCase()})` : ''}
                         </div>
-                        {tx.notes && <div className="text-[11px] text-slate-500 italic mt-0.5">{tx.notes}</div>}
+                        {/* Routing (From ➔ To) Badges */}
+                        <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                          <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider">Route:</span>
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                            <span className="text-slate-400 text-[9px]">FROM:</span>
+                            <span>{tx.fromDetails || (tx.type === 'payment_received' ? selectedCustomerForHistory.customerName : 'Store Goods')}</span>
+                          </span>
+                          <ArrowRight className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                            tx.type === 'payment_received'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                              : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                          }`}>
+                            <span className="text-[9px] opacity-75">TO:</span>
+                            <span>{tx.toDetails || (tx.type === 'payment_received' ? (tx.paymentMode === 'cash' ? 'Cash Drawer' : 'Bank Account') : selectedCustomerForHistory.customerName)}</span>
+                          </span>
+                        </div>
+                        {tx.notes && <div className="text-[11px] text-slate-500 italic mt-1">{tx.notes}</div>}
                       </div>
                     </div>
 

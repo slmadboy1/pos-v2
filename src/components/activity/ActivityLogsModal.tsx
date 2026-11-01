@@ -19,6 +19,7 @@ import {
   RefreshCw,
   KeyRound,
   FileText,
+  Cloud,
 } from 'lucide-react';
 import { sanitizeCsvField } from '../../utils/securityUtils';
 
@@ -294,6 +295,9 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
                     <Lock className="w-3 h-3 text-slate-400" /> Read-Only Operator
                   </span>
                 )}
+                <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold flex items-center gap-1">
+                  <Cloud className="w-3 h-3 text-indigo-400" /> Cloud DB Synced
+                </span>
               </div>
               <p className="text-xs text-slate-400">
                 Live audit trail of all operational events. Deleted actions are highlighted in red, edited actions in amber. Only Super Admin can delete logs with triple confirmation.
@@ -598,8 +602,14 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
           {filteredLogs.length === 0 ? (
             <div className="py-16 text-center text-slate-400">
               <ListChecks className="w-12 h-12 mx-auto stroke-1 text-slate-300 mb-2" />
-              <p className="text-sm font-medium">No activity logs matching criteria.</p>
-              <p className="text-xs text-slate-400 mt-1">Try resetting filters or adjusting search terms.</p>
+              <p className="text-sm font-semibold text-slate-700">
+                {activityLogs.length === 0 ? 'No activity logs in Cloud Database' : 'No activity logs matching criteria'}
+              </p>
+              <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
+                {activityLogs.length === 0
+                  ? 'System is clean and fresh. All upcoming actions (sales, inventory adjustments, register drawer moves) will be audited in Cloud Firestore in real-time.'
+                  : 'Try resetting filters or adjusting search terms.'}
+              </p>
             </div>
           ) : (
             filteredLogs.map((log) => {

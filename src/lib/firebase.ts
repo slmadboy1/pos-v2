@@ -11,9 +11,46 @@ import {
   writeBatch,
   onSnapshot,
   setLogLevel,
+  runTransaction,
+  increment,
 } from 'firebase/firestore';
+import { getAuth, signInAnonymously } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { FabricItem, StaffUser, StoreSettings, SaleTransaction, PosShift, FloatDiscrepancyAlert, BranchChatInquiry } from '../types';
+import {
+  isFirestoreActive,
+  recordBlockedCrossDatabaseAttempt,
+  getActiveDatabaseProvider,
+} from './databaseRouter';
+import {
+  FabricItem,
+  StaffUser,
+  StoreSettings,
+  SaleTransaction,
+  PosShift,
+  FloatDiscrepancyAlert,
+  BranchChatInquiry,
+  CustomerCreditAccount,
+  CustomerCreditTransaction,
+  BankAccount,
+  CashTransaction,
+  Customer,
+  Supplier,
+  FabricRemnant,
+  TailoringOrder,
+  ChequeRecord,
+  HandExchange,
+  WholesaleOrder,
+  PurchaseOrder,
+  InwardPurchaseOrder,
+  GoodsReceivedNote,
+  StockTransfer,
+  StockTransferNote,
+  ReturnExchangeRecord,
+  DayClosingZReport,
+  InterBranchSettlementEntry,
+  SupplierTransaction,
+  ActivityLog,
+} from '../types';
 
 // Silence internal Firestore SDK retry and transient connection warnings so browser stays clean
 setLogLevel('silent');
@@ -43,6 +80,15 @@ function initFirestore() {
 
 export const db = initFirestore();
 
+// Initialize Firebase Auth for secure authenticated rules verification
+export const auth = getAuth(app);
+signInAnonymously(auth).catch((err) => {
+  // Silent fallback for offline or restricted network environments
+  if (process.env.NODE_ENV !== 'production') {
+    console.debug('[Firebase Auth] Anonymous sign-in note:', err);
+  }
+});
+
 // Collection References
 const FABRICS_COLLECTION = 'fabrics';
 const STAFF_COLLECTION = 'staffUsers';
@@ -51,9 +97,38 @@ const SALES_COLLECTION = 'sales';
 const SHIFTS_COLLECTION = 'posShifts';
 const DISCREPANCY_ALERTS_COLLECTION = 'floatDiscrepancyAlerts';
 const BRANCH_CHATS_COLLECTION = 'branchChats';
+const CUSTOMER_CREDIT_ACCOUNTS_COLLECTION = 'customerCreditAccounts';
+const CUSTOMER_CREDIT_TXS_COLLECTION = 'customerCreditTxs';
+const BANK_ACCOUNTS_COLLECTION = 'bankAccounts';
+const CASH_TRANSACTIONS_COLLECTION = 'cashTransactions';
+const CUSTOMERS_COLLECTION = 'customers';
+const SUPPLIERS_COLLECTION = 'suppliers';
+const REMNANTS_COLLECTION = 'fabricRemnants';
+const TAILORING_COLLECTION = 'tailoringOrders';
+const CHEQUES_COLLECTION = 'cheques';
+const HAND_EXCHANGES_COLLECTION = 'handExchanges';
+const WHOLESALE_COLLECTION = 'wholesaleOrders';
+const PURCHASE_ORDERS_COLLECTION = 'purchaseOrders';
+const INWARD_PO_COLLECTION = 'inwardPurchaseOrders';
+const GRN_COLLECTION = 'goodsReceivedNotes';
+const STOCK_TRANSFERS_COLLECTION = 'stockTransfers';
+const STOCK_TRANSFER_NOTES_COLLECTION = 'stockTransferNotes';
+const RETURNS_COLLECTION = 'returns';
+const DAY_CLOSING_COLLECTION = 'dayClosingReports';
+const INTER_BRANCH_COLLECTION = 'interBranchSettlements';
+const SUPPLIER_TXS_COLLECTION = 'supplierTransactions';
+const ACTIVITY_LOGS_COLLECTION = 'activityLogs';
 
-// Timeout helper for graceful offline fallback (4s timeout)
+// Timeout helper for graceful offline fallback (4s timeout) with Single-DB Isolation Guard
 function withTimeout<T>(promise: Promise<T>, timeoutMs = 4000): Promise<T> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return Promise.reject(
+      new Error(
+        `[Single DB Protocol] Firestore communication blocked. Active database authority is strictly ${getActiveDatabaseProvider().toUpperCase()}.`
+      )
+    );
+  }
   return Promise.race([
     promise,
     new Promise<never>((_, reject) =>
@@ -207,9 +282,34 @@ export function sanitizeFirestorePayload<T>(obj: T): T {
 export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings | null> {
   try {
     const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
-    const snap = await withTimeout(getDoc(docRef), 4000);
+    const snap = await withTimeout(getDoc(docRef), 8000);
     if (!snap.exists()) return null;
-    return snap.data() as StoreSettings;
+    const settings = snap.data() as StoreSettings;
+
+    // Check if dedicated branding assets doc has newer or extra logos
+    try {
+      const brandingDocRef = doc(db, SETTINGS_COLLECTION, 'branding_assets');
+      const brandingSnap = await withTimeout(getDoc(brandingDocRef), 3000);
+      if (brandingSnap.exists()) {
+        const brandingData = brandingSnap.data() as Partial<StoreSettings>;
+        if (brandingData.dashboardLogoUrl && !settings.dashboardLogoUrl) {
+          settings.dashboardLogoUrl = brandingData.dashboardLogoUrl;
+        }
+        if (brandingData.printerLogoUrl && !settings.printerLogoUrl) {
+          settings.printerLogoUrl = brandingData.printerLogoUrl;
+        }
+        if (brandingData.websiteLogoUrl && !settings.websiteLogoUrl) {
+          settings.websiteLogoUrl = brandingData.websiteLogoUrl;
+        }
+        if (brandingData.faviconUrl && !settings.faviconUrl) {
+          settings.faviconUrl = brandingData.faviconUrl;
+        }
+      }
+    } catch {
+      // Non-critical supplementary check
+    }
+
+    return settings;
   } catch (err) {
     console.warn('[Firestore DB] Failed to fetch settings from DB:', err);
     return null;
@@ -226,7 +326,36 @@ export async function saveStoreSettingsToFirestore(settings: StoreSettings): Pro
       lastSavedToDbAt: new Date().toISOString(),
     });
     const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
-    await withTimeout(setDoc(docRef, cleanSettings, { merge: true }), 4000);
+    await withTimeout(setDoc(docRef, cleanSettings, { merge: true }), 10000);
+
+    // Also persist dedicated branding assets document in Firestore DB
+    if (
+      settings.dashboardLogoUrl !== undefined ||
+      settings.printerLogoUrl !== undefined ||
+      settings.websiteLogoUrl !== undefined ||
+      settings.faviconUrl !== undefined
+    ) {
+      try {
+        const brandingDocRef = doc(db, SETTINGS_COLLECTION, 'branding_assets');
+        await withTimeout(
+          setDoc(
+            brandingDocRef,
+            sanitizeFirestorePayload({
+              dashboardLogoUrl: settings.dashboardLogoUrl || '',
+              printerLogoUrl: settings.printerLogoUrl || '',
+              websiteLogoUrl: settings.websiteLogoUrl || '',
+              faviconUrl: settings.faviconUrl || '',
+              updatedAt: new Date().toISOString(),
+            }),
+            { merge: true }
+          ),
+          5000
+        );
+      } catch (brandingErr) {
+        console.warn('[Firestore DB] Secondary branding assets doc notice:', brandingErr);
+      }
+    }
+
     return true;
   } catch (err) {
     console.warn('[Firestore DB] Failed to save settings to DB:', err);
@@ -241,6 +370,10 @@ export function subscribeStoreSettingsFromFirestore(
   onUpdate: (settings: StoreSettings) => void,
   onError?: (err: unknown) => void
 ): () => void {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return () => {};
+  }
   try {
     const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
     const unsubscribe = onSnapshot(
@@ -267,6 +400,14 @@ export function subscribeStoreSettingsFromFirestore(
  * Ping Firestore DB to test connection health and latency
  */
 export async function testFirestoreConnection(): Promise<{ success: boolean; latencyMs: number; error?: string }> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return {
+      success: false,
+      latencyMs: 0,
+      error: `Firestore communication is deactivated. Active database authority is strictly set to ${getActiveDatabaseProvider().toUpperCase()}.`,
+    };
+  }
   const start = Date.now();
   try {
     const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
@@ -291,6 +432,21 @@ export async function saveSaleToFirestore(sale: SaleTransaction): Promise<boolea
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Load all sales invoices from Firestore DB
+ */
+export async function fetchSalesFromFirestore(): Promise<SaleTransaction[] | null> {
+  try {
+    const colRef = collection(db, SALES_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 5000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as SaleTransaction);
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to fetch sales:', err);
+    return null;
   }
 }
 
@@ -331,6 +487,10 @@ export function subscribeShiftsFromFirestore(
   onUpdate: (shifts: PosShift[]) => void,
   onError?: (err: unknown) => void
 ): () => void {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return () => {};
+  }
   try {
     const colRef = collection(db, SHIFTS_COLLECTION);
     const unsubscribe = onSnapshot(
@@ -348,6 +508,42 @@ export function subscribeShiftsFromFirestore(
   } catch (err) {
     console.warn('[Firestore DB] Subscribe shifts error:', err);
     return () => {};
+  }
+}
+
+/**
+ * Delete a POS shift from Firestore DB
+ */
+export async function deleteShiftFromFirestore(id: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, SHIFTS_COLLECTION, id);
+    await withTimeout(deleteDoc(docRef), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to delete shift from DB:', err);
+    return false;
+  }
+}
+
+/**
+ * Purge/clear all POS shifts and float discrepancy alerts from Firestore DB
+ */
+export async function clearAllShiftsFromFirestore(): Promise<boolean> {
+  try {
+    const shiftsRef = collection(db, SHIFTS_COLLECTION);
+    const snap = await withTimeout(getDocs(shiftsRef), 4000);
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.delete(d.ref));
+
+    const alertsRef = collection(db, DISCREPANCY_ALERTS_COLLECTION);
+    const alertSnap = await withTimeout(getDocs(alertsRef), 4000);
+    alertSnap.docs.forEach((d) => batch.delete(d.ref));
+
+    await withTimeout(batch.commit(), 5000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to clear all shifts from DB:', err);
+    return false;
   }
 }
 
@@ -388,6 +584,10 @@ export function subscribeFloatDiscrepancyAlertsFromFirestore(
   onUpdate: (alerts: FloatDiscrepancyAlert[]) => void,
   onError?: (err: unknown) => void
 ): () => void {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return () => {};
+  }
   try {
     const colRef = collection(db, DISCREPANCY_ALERTS_COLLECTION);
     const unsubscribe = onSnapshot(
@@ -479,6 +679,10 @@ export function subscribeBranchChatsFromFirestore(
   onUpdate: (chats: BranchChatInquiry[]) => void,
   onError?: (err: unknown) => void
 ): () => void {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return () => {};
+  }
   try {
     const colRef = collection(db, BRANCH_CHATS_COLLECTION);
     const unsubscribe = onSnapshot(
@@ -501,3 +705,1005 @@ export function subscribeBranchChatsFromFirestore(
   }
 }
 
+// ============================================================================
+// CUSTOMER CREDIT ACCOUNTS & CREDIT TRANSACTIONS
+// ============================================================================
+
+/**
+ * Fetch all customer credit accounts from Firestore DB
+ */
+export async function fetchCustomerCreditAccountsFromFirestore(): Promise<CustomerCreditAccount[] | null> {
+  try {
+    const colRef = collection(db, CUSTOMER_CREDIT_ACCOUNTS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as CustomerCreditAccount);
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to fetch customerCreditAccounts:', err);
+    return null;
+  }
+}
+
+/**
+ * Save or update a customer credit account in Firestore DB
+ */
+export async function saveCustomerCreditAccountToFirestore(account: CustomerCreditAccount): Promise<boolean> {
+  try {
+    const clean = sanitizeFirestorePayload(account);
+    const docRef = doc(db, CUSTOMER_CREDIT_ACCOUNTS_COLLECTION, account.customerId);
+    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to save customerCreditAccount:', err);
+    return false;
+  }
+}
+
+/**
+ * Fetch all customer credit transactions from Firestore DB
+ */
+export async function fetchCustomerCreditTxsFromFirestore(): Promise<CustomerCreditTransaction[] | null> {
+  try {
+    const colRef = collection(db, CUSTOMER_CREDIT_TXS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as CustomerCreditTransaction);
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to fetch customerCreditTxs:', err);
+    return null;
+  }
+}
+
+/**
+ * Save a customer credit transaction to Firestore DB
+ */
+export async function saveCustomerCreditTxToFirestore(tx: CustomerCreditTransaction): Promise<boolean> {
+  try {
+    const clean = sanitizeFirestorePayload(tx);
+    const docRef = doc(db, CUSTOMER_CREDIT_TXS_COLLECTION, tx.id);
+    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to save customerCreditTx:', err);
+    return false;
+  }
+}
+
+// ============================================================================
+// BANK ACCOUNTS & CASH MOVEMENTS
+// ============================================================================
+
+/**
+ * Fetch all bank accounts from Firestore DB
+ */
+export async function fetchBankAccountsFromFirestore(): Promise<BankAccount[] | null> {
+  try {
+    const colRef = collection(db, BANK_ACCOUNTS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as BankAccount);
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to fetch bankAccounts:', err);
+    return null;
+  }
+}
+
+/**
+ * Save or update a bank account in Firestore DB
+ */
+export async function saveBankAccountToFirestore(account: BankAccount): Promise<boolean> {
+  try {
+    const clean = sanitizeFirestorePayload(account);
+    const docRef = doc(db, BANK_ACCOUNTS_COLLECTION, account.id);
+    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to save bankAccount:', err);
+    return false;
+  }
+}
+
+/**
+ * Fetch all cash transactions from Firestore DB
+ */
+export async function fetchCashTransactionsFromFirestore(): Promise<CashTransaction[] | null> {
+  try {
+    const colRef = collection(db, CASH_TRANSACTIONS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as CashTransaction);
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to fetch cashTransactions:', err);
+    return null;
+  }
+}
+
+/**
+ * Save a cash transaction to Firestore DB
+ */
+export async function saveCashTransactionToFirestore(tx: CashTransaction): Promise<boolean> {
+  try {
+    const clean = sanitizeFirestorePayload(tx);
+    const docRef = doc(db, CASH_TRANSACTIONS_COLLECTION, tx.id);
+    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to save cashTransaction:', err);
+    return false;
+  }
+}
+
+// ============================================================================
+// CUSTOMERS & SUPPLIERS
+// ============================================================================
+
+/**
+ * Fetch all customers from Firestore DB
+ */
+export async function fetchCustomersFromFirestore(): Promise<Customer[] | null> {
+  try {
+    const colRef = collection(db, CUSTOMERS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as Customer);
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to fetch customers:', err);
+    return null;
+  }
+}
+
+/**
+ * Save or update a customer in Firestore DB
+ */
+export async function saveCustomerToFirestore(cust: Customer): Promise<boolean> {
+  try {
+    const clean = sanitizeFirestorePayload(cust);
+    const docRef = doc(db, CUSTOMERS_COLLECTION, cust.id);
+    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to save customer:', err);
+    return false;
+  }
+}
+
+/**
+ * Fetch all suppliers from Firestore DB
+ */
+export async function fetchSuppliersFromFirestore(): Promise<Supplier[] | null> {
+  try {
+    const colRef = collection(db, SUPPLIERS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as Supplier);
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to fetch suppliers:', err);
+    return null;
+  }
+}
+
+/**
+ * Save or update a supplier in Firestore DB
+ */
+export async function saveSupplierToFirestore(sup: Supplier): Promise<boolean> {
+  try {
+    const clean = sanitizeFirestorePayload(sup);
+    const docRef = doc(db, SUPPLIERS_COLLECTION, sup.id);
+    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to save supplier:', err);
+    return false;
+  }
+}
+
+/**
+ * Seed customers to Firestore DB on first initialization
+ */
+export async function seedCustomersToFirestore(custs: Customer[]): Promise<boolean> {
+  try {
+    for (const c of custs) {
+      await saveCustomerToFirestore(c);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to seed customers:', err);
+    return false;
+  }
+}
+
+/**
+ * Seed suppliers to Firestore DB on first initialization
+ */
+export async function seedSuppliersToFirestore(sups: Supplier[]): Promise<boolean> {
+  try {
+    for (const s of sups) {
+      await saveSupplierToFirestore(s);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to seed suppliers:', err);
+    return false;
+  }
+}
+
+/**
+ * Seed bank accounts to Firestore DB on first initialization
+ */
+export async function seedBankAccountsToFirestore(banks: BankAccount[]): Promise<boolean> {
+  try {
+    for (const b of banks) {
+      await saveBankAccountToFirestore(b);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to seed bank accounts:', err);
+    return false;
+  }
+}
+
+// ============================================================================
+// OPERATIONAL MODULES (REMNANTS, TAILORING, CHEQUES, TRANSFERS, INWARD, ETC.)
+// ============================================================================
+
+export async function fetchFabricRemnantsFromFirestore(): Promise<FabricRemnant[] | null> {
+  try {
+    const colRef = collection(db, REMNANTS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as FabricRemnant);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchFabricRemnants error:', err);
+    return null;
+  }
+}
+
+export async function saveFabricRemnantToFirestore(remnant: FabricRemnant): Promise<boolean> {
+  try {
+    const docRef = doc(db, REMNANTS_COLLECTION, remnant.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(remnant), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveFabricRemnant error:', err);
+    return false;
+  }
+}
+
+export async function deleteFabricRemnantFromFirestore(id: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, REMNANTS_COLLECTION, id);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] deleteFabricRemnant error:', err);
+    return false;
+  }
+}
+
+export async function fetchTailoringOrdersFromFirestore(): Promise<TailoringOrder[] | null> {
+  try {
+    const colRef = collection(db, TAILORING_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as TailoringOrder);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchTailoringOrders error:', err);
+    return null;
+  }
+}
+
+export async function saveTailoringOrderToFirestore(order: TailoringOrder): Promise<boolean> {
+  try {
+    const docRef = doc(db, TAILORING_COLLECTION, order.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveTailoringOrder error:', err);
+    return false;
+  }
+}
+
+export async function deleteTailoringOrderFromFirestore(id: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, TAILORING_COLLECTION, id);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] deleteTailoringOrder error:', err);
+    return false;
+  }
+}
+
+export async function fetchChequesFromFirestore(): Promise<ChequeRecord[] | null> {
+  try {
+    const colRef = collection(db, CHEQUES_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as ChequeRecord);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchCheques error:', err);
+    return null;
+  }
+}
+
+export async function saveChequeToFirestore(cheque: ChequeRecord): Promise<boolean> {
+  try {
+    const docRef = doc(db, CHEQUES_COLLECTION, cheque.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(cheque), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveCheque error:', err);
+    return false;
+  }
+}
+
+export async function deleteChequeFromFirestore(id: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, CHEQUES_COLLECTION, id);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] deleteCheque error:', err);
+    return false;
+  }
+}
+
+export async function fetchHandExchangesFromFirestore(): Promise<HandExchange[] | null> {
+  try {
+    const colRef = collection(db, HAND_EXCHANGES_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as HandExchange);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchHandExchanges error:', err);
+    return null;
+  }
+}
+
+export async function saveHandExchangeToFirestore(exchange: HandExchange): Promise<boolean> {
+  try {
+    const docRef = doc(db, HAND_EXCHANGES_COLLECTION, exchange.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(exchange), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveHandExchange error:', err);
+    return false;
+  }
+}
+
+export async function fetchWholesaleOrdersFromFirestore(): Promise<WholesaleOrder[] | null> {
+  try {
+    const colRef = collection(db, WHOLESALE_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as WholesaleOrder);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchWholesaleOrders error:', err);
+    return null;
+  }
+}
+
+export async function saveWholesaleOrderToFirestore(order: WholesaleOrder): Promise<boolean> {
+  try {
+    const docRef = doc(db, WHOLESALE_COLLECTION, order.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveWholesaleOrder error:', err);
+    return false;
+  }
+}
+
+export async function fetchPurchaseOrdersFromFirestore(): Promise<PurchaseOrder[] | null> {
+  try {
+    const colRef = collection(db, PURCHASE_ORDERS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as PurchaseOrder);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchPurchaseOrders error:', err);
+    return null;
+  }
+}
+
+export async function savePurchaseOrderToFirestore(order: PurchaseOrder): Promise<boolean> {
+  try {
+    const docRef = doc(db, PURCHASE_ORDERS_COLLECTION, order.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] savePurchaseOrder error:', err);
+    return false;
+  }
+}
+
+export async function fetchInwardPurchaseOrdersFromFirestore(): Promise<InwardPurchaseOrder[] | null> {
+  try {
+    const colRef = collection(db, INWARD_PO_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as InwardPurchaseOrder);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchInwardPurchaseOrders error:', err);
+    return null;
+  }
+}
+
+export async function saveInwardPurchaseOrderToFirestore(order: InwardPurchaseOrder): Promise<boolean> {
+  try {
+    const docRef = doc(db, INWARD_PO_COLLECTION, order.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveInwardPurchaseOrder error:', err);
+    return false;
+  }
+}
+
+export async function fetchGoodsReceivedNotesFromFirestore(): Promise<GoodsReceivedNote[] | null> {
+  try {
+    const colRef = collection(db, GRN_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as GoodsReceivedNote);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchGoodsReceivedNotes error:', err);
+    return null;
+  }
+}
+
+export async function saveGoodsReceivedNoteToFirestore(grn: GoodsReceivedNote): Promise<boolean> {
+  try {
+    const docRef = doc(db, GRN_COLLECTION, grn.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(grn), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveGoodsReceivedNote error:', err);
+    return false;
+  }
+}
+
+export async function fetchStockTransfersFromFirestore(): Promise<StockTransfer[] | null> {
+  try {
+    const colRef = collection(db, STOCK_TRANSFERS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as StockTransfer);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchStockTransfers error:', err);
+    return null;
+  }
+}
+
+export async function saveStockTransferToFirestore(transfer: StockTransfer): Promise<boolean> {
+  try {
+    const docRef = doc(db, STOCK_TRANSFERS_COLLECTION, transfer.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(transfer), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveStockTransfer error:', err);
+    return false;
+  }
+}
+
+export async function fetchStockTransferNotesFromFirestore(): Promise<StockTransferNote[] | null> {
+  try {
+    const colRef = collection(db, STOCK_TRANSFER_NOTES_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as StockTransferNote);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchStockTransferNotes error:', err);
+    return null;
+  }
+}
+
+export async function saveStockTransferNoteToFirestore(note: StockTransferNote): Promise<boolean> {
+  try {
+    const docRef = doc(db, STOCK_TRANSFER_NOTES_COLLECTION, note.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(note), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveStockTransferNote error:', err);
+    return false;
+  }
+}
+
+export async function fetchReturnsFromFirestore(): Promise<ReturnExchangeRecord[] | null> {
+  try {
+    const colRef = collection(db, RETURNS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as ReturnExchangeRecord);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchReturns error:', err);
+    return null;
+  }
+}
+
+export async function saveReturnToFirestore(returnRec: ReturnExchangeRecord): Promise<boolean> {
+  try {
+    const docRef = doc(db, RETURNS_COLLECTION, returnRec.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(returnRec), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveReturn error:', err);
+    return false;
+  }
+}
+
+export async function fetchDayClosingReportsFromFirestore(): Promise<DayClosingZReport[] | null> {
+  try {
+    const colRef = collection(db, DAY_CLOSING_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as DayClosingZReport);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchDayClosingReports error:', err);
+    return null;
+  }
+}
+
+export async function saveDayClosingReportToFirestore(report: DayClosingZReport): Promise<boolean> {
+  try {
+    const docRef = doc(db, DAY_CLOSING_COLLECTION, report.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(report), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveDayClosingReport error:', err);
+    return false;
+  }
+}
+
+export async function fetchInterBranchSettlementsFromFirestore(): Promise<InterBranchSettlementEntry[] | null> {
+  try {
+    const colRef = collection(db, INTER_BRANCH_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as InterBranchSettlementEntry);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchInterBranchSettlements error:', err);
+    return null;
+  }
+}
+
+export async function saveInterBranchSettlementToFirestore(entry: InterBranchSettlementEntry): Promise<boolean> {
+  try {
+    const docRef = doc(db, INTER_BRANCH_COLLECTION, entry.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(entry), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveInterBranchSettlement error:', err);
+    return false;
+  }
+}
+
+export async function fetchSupplierTransactionsFromFirestore(): Promise<SupplierTransaction[] | null> {
+  try {
+    const colRef = collection(db, SUPPLIER_TXS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as SupplierTransaction);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchSupplierTransactions error:', err);
+    return null;
+  }
+}
+
+export async function saveSupplierTransactionToFirestore(tx: SupplierTransaction): Promise<boolean> {
+  try {
+    const docRef = doc(db, SUPPLIER_TXS_COLLECTION, tx.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(tx), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveSupplierTransaction error:', err);
+    return false;
+  }
+}
+
+export async function deleteSupplierTransactionFromFirestore(id: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, SUPPLIER_TXS_COLLECTION, id);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] deleteSupplierTransaction error:', err);
+    return false;
+  }
+}
+
+export async function clearAllSupplierTransactionsFromFirestore(): Promise<boolean> {
+  try {
+    const colRef = collection(db, SUPPLIER_TXS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 6000);
+    if (!snap.empty) {
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await withTimeout(batch.commit(), 8000);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] clearAllSupplierTransactions error:', err);
+    return false;
+  }
+}
+
+export async function fetchActivityLogsFromFirestore(): Promise<ActivityLog[] | null> {
+  try {
+    const colRef = collection(db, ACTIVITY_LOGS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 5000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as ActivityLog);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchActivityLogs error:', err);
+    return null;
+  }
+}
+
+export async function saveActivityLogToFirestore(log: ActivityLog): Promise<boolean> {
+  try {
+    const docRef = doc(db, ACTIVITY_LOGS_COLLECTION, log.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(log), { merge: true }), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveActivityLog error:', err);
+    return false;
+  }
+}
+
+export async function deleteActivityLogFromFirestore(id: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, ACTIVITY_LOGS_COLLECTION, id);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] deleteActivityLog error:', err);
+    return false;
+  }
+}
+
+export async function clearAllActivityLogsFromFirestore(): Promise<boolean> {
+  try {
+    const colRef = collection(db, ACTIVITY_LOGS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 6000);
+    if (!snap.empty) {
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await withTimeout(batch.commit(), 8000);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] clearAllActivityLogs error:', err);
+    return false;
+  }
+}
+
+export async function bulkSaveFabricsToFirestore(fabricsList: FabricItem[]): Promise<boolean> {
+  try {
+    const batch = writeBatch(db);
+    fabricsList.forEach((f) => {
+      const docRef = doc(db, FABRICS_COLLECTION, f.id);
+      batch.set(docRef, sanitizeFirestorePayload(f), { merge: true });
+    });
+    await withTimeout(batch.commit(), 10000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] bulkSaveFabrics error:', err);
+    return false;
+  }
+}
+
+// ============================================================================
+// ATOMIC MULTI-DOCUMENT FINANCIAL TRANSACTIONS
+// ============================================================================
+
+export interface AtomicCreditSettlementPayload {
+  customerId: string;
+  amount: number;
+  paymentMode: 'cash' | 'upi' | 'card' | 'bank_transfer' | 'cheque';
+  receiptNumber: string;
+  notes?: string;
+  handledBy: string;
+  destinationType?: 'cash_drawer' | 'bank_account';
+  bankAccountId?: string;
+  shiftId?: string;
+  locationId?: string;
+  fromDetails?: string;
+  toDetails?: string;
+  creditTxId?: string;
+  cashTxId?: string;
+}
+
+export interface AtomicCreditSettlementResult {
+  success: boolean;
+  error?: string;
+  remainingBalance?: number;
+  creditTx?: CustomerCreditTransaction;
+  cashTx?: CashTransaction;
+}
+
+/**
+ * Atomically records a customer credit payment across all impacted ledgers:
+ * 1. CustomerCreditAccount (subtraction of outstanding balance & increase of total payments)
+ * 2. Customer record (outstandingBalance update)
+ * 3. CustomerCreditTransaction (audit receipt record)
+ * 4. Active POS Shift (inflow to drawer if cash_drawer)
+ * 5. BankAccount (inflow to bank if bank_account)
+ * 6. CashTransaction (synchronized accounting cash/bank entry)
+ * All executed inside a strict Firestore runTransaction() to prevent race conditions & out-of-sync drawers.
+ */
+export async function executeAtomicCreditSettlement(
+  payload: AtomicCreditSettlementPayload
+): Promise<AtomicCreditSettlementResult> {
+  const {
+    customerId,
+    amount,
+    paymentMode,
+    receiptNumber,
+    notes,
+    handledBy,
+    destinationType = 'cash_drawer',
+    bankAccountId,
+    shiftId,
+    locationId,
+    fromDetails,
+    toDetails,
+  } = payload;
+
+  const nowIso = new Date().toISOString();
+  const dateStr = nowIso.replace('T', ' ').slice(0, 19);
+  const creditTxId = payload.creditTxId || `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const cashTxId = payload.cashTxId || `csh_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+
+  try {
+    const result = await runTransaction(db, async (transaction) => {
+      // Step 1: All reads must happen before any writes
+      const accountRef = doc(db, CUSTOMER_CREDIT_ACCOUNTS_COLLECTION, customerId);
+      const custRef = doc(db, CUSTOMERS_COLLECTION, customerId);
+      const shiftRef = shiftId ? doc(db, SHIFTS_COLLECTION, shiftId) : null;
+      const bankRef = bankAccountId ? doc(db, BANK_ACCOUNTS_COLLECTION, bankAccountId) : null;
+
+      const [accountSnap, custSnap, shiftSnap, bankSnap] = await Promise.all([
+        transaction.get(accountRef),
+        transaction.get(custRef),
+        shiftRef ? transaction.get(shiftRef) : Promise.resolve(null),
+        bankRef ? transaction.get(bankRef) : Promise.resolve(null),
+      ]);
+
+      const existingAccount = accountSnap.exists()
+        ? (accountSnap.data() as CustomerCreditAccount)
+        : null;
+      const existingCustomer = custSnap.exists()
+        ? (custSnap.data() as Customer)
+        : null;
+
+      const currentOutstanding = existingAccount
+        ? Number(existingAccount.outstandingBalance || 0)
+        : existingCustomer
+        ? Number(existingCustomer.outstandingBalance || 0)
+        : 0;
+
+      const newOutstanding = Math.max(0, currentOutstanding - amount);
+      const currentPaymentsRec = existingAccount ? Number(existingAccount.totalPaymentsReceived || 0) : 0;
+      const newTotalPaymentsRec = currentPaymentsRec + amount;
+      const currentSales = existingAccount ? Number(existingAccount.totalCreditSales || 0) : currentOutstanding;
+      const totalCreditSales = Math.max(currentSales, newOutstanding + newTotalPaymentsRec);
+
+      // Prepare updated CustomerCreditAccount
+      const updatedAccount: CustomerCreditAccount = {
+        customerId,
+        customerName: existingAccount?.customerName || existingCustomer?.name || 'Customer',
+        customerPhone: existingAccount?.customerPhone || existingCustomer?.phone || '',
+        creditLimit: existingAccount?.creditLimit || existingCustomer?.creditLimit || 15000,
+        creditPeriodDays: existingAccount?.creditPeriodDays || 30,
+        totalCreditSales,
+        totalPaymentsReceived: newTotalPaymentsRec,
+        outstandingBalance: newOutstanding,
+        isBlocked: existingAccount?.isBlocked || false,
+        lastPaymentDate: dateStr.slice(0, 10),
+        lastPaymentAmount: amount,
+      };
+
+      // Prepare CustomerCreditTransaction
+      const resolvedFrom = fromDetails || `${updatedAccount.customerName} (${updatedAccount.customerPhone || 'Credit'})`;
+      const resolvedTo = toDetails || (destinationType === 'bank_account' ? 'Bank Account' : 'Store Cash Drawer');
+      const newCreditTx: CustomerCreditTransaction = {
+        id: creditTxId,
+        customerId,
+        date: dateStr,
+        type: 'payment_received',
+        amount,
+        balanceAfter: newOutstanding,
+        receiptNumber,
+        paymentMode,
+        notes: notes || `Customer credit settlement via ${paymentMode.toUpperCase()}`,
+        handledBy,
+        fromType: 'customer',
+        fromDetails: resolvedFrom,
+        toType: destinationType,
+        toDetails: resolvedTo,
+        bankAccountId,
+      };
+
+      // Prepare CashTransaction
+      const newCashTx: CashTransaction = {
+        id: cashTxId,
+        locationId: locationId || 'loc_main',
+        date: dateStr.slice(0, 10),
+        type: 'cash_in',
+        category: 'customer_payment',
+        amount,
+        description: `Customer credit settlement from ${updatedAccount.customerName} (Ref: ${receiptNumber})`,
+        handledBy,
+        referenceId: receiptNumber,
+        fromType: 'customer',
+        fromName: resolvedFrom,
+        toType: destinationType === 'bank_account' ? 'bank' : 'cash_drawer',
+        toName: resolvedTo,
+        toBankId: bankAccountId,
+        shiftId,
+      };
+
+      // Step 2: Perform atomic writes
+      // A. Write customer credit account
+      transaction.set(accountRef, sanitizeFirestorePayload(updatedAccount), { merge: true });
+
+      // B. Write customer outstanding balance
+      if (existingCustomer) {
+        transaction.update(custRef, {
+          outstandingBalance: newOutstanding,
+        });
+      }
+
+      // C. Write customer credit transaction
+      const creditTxRef = doc(db, CUSTOMER_CREDIT_TXS_COLLECTION, creditTxId);
+      transaction.set(creditTxRef, sanitizeFirestorePayload(newCreditTx));
+
+      // D. Update shift expectedCashAtClose & nonSaleCashIn if cash drawer was recipient
+      if (shiftRef && shiftSnap && shiftSnap.exists() && destinationType === 'cash_drawer') {
+        const sData = shiftSnap.data() as PosShift;
+        const nextCashIn = parseFloat((((sData as any).nonSaleCashIn || 0) + amount).toFixed(2));
+        const nextExpected = parseFloat(
+          ((sData.openingFloat || 0) + (sData.cashSales || 0) + nextCashIn - (sData.cashRefunds || 0) - (sData.cashExpenses || 0)).toFixed(2)
+        );
+        transaction.update(shiftRef, {
+          nonSaleCashIn: nextCashIn,
+          expectedCashAtClose: nextExpected,
+        });
+      }
+
+      // E. Update bank account balance if bank was recipient
+      if (bankRef && bankSnap && bankSnap.exists() && destinationType === 'bank_account') {
+        const bData = bankSnap.data() as BankAccount;
+        transaction.update(bankRef, {
+          currentBalance: Number(bData.currentBalance || 0) + amount,
+        });
+      }
+
+      // F. Write cash movement record
+      const cashTxRef = doc(db, CASH_TRANSACTIONS_COLLECTION, cashTxId);
+      transaction.set(cashTxRef, sanitizeFirestorePayload(newCashTx));
+
+      return {
+        remainingBalance: newOutstanding,
+        creditTx: newCreditTx,
+        cashTx: newCashTx,
+      };
+    });
+
+    return {
+      success: true,
+      remainingBalance: result.remainingBalance,
+      creditTx: result.creditTx,
+      cashTx: result.cashTx,
+    };
+  } catch (err: any) {
+    console.warn('[Firestore Transaction] executeAtomicCreditSettlement failed:', err);
+    return {
+      success: false,
+      error: err?.message || 'Transaction failed',
+    };
+  }
+}
+
+/**
+ * Atomically increments shift drawer balance using Firestore transaction
+ */
+export async function atomicIncrementShiftDrawer(shiftId: string, cashDelta: number): Promise<boolean> {
+  try {
+    const shiftRef = doc(db, SHIFTS_COLLECTION, shiftId);
+    await runTransaction(db, async (transaction) => {
+      const snap = await transaction.get(shiftRef);
+      if (!snap.exists()) return;
+      const data = snap.data() as PosShift;
+      const curExpected = Number(data.expectedCashAtClose || 0);
+      transaction.update(shiftRef, {
+        expectedCashAtClose: parseFloat((curExpected + cashDelta).toFixed(2)),
+      });
+    });
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] atomicIncrementShiftDrawer failed:', err);
+    return false;
+  }
+}
+
+/**
+ * Permanently purge all transactional and sample records from Firestore collections,
+ * leaving store settings, branding, locations, and superadmin account intact.
+ */
+export async function wipeFirestoreCollectionsExceptSettings(): Promise<{
+  success: boolean;
+  deletedCount: number;
+  errors: string[];
+}> {
+  const collectionsToWipe = [
+    FABRICS_COLLECTION,
+    SALES_COLLECTION,
+    SHIFTS_COLLECTION,
+    DISCREPANCY_ALERTS_COLLECTION,
+    BRANCH_CHATS_COLLECTION,
+    CUSTOMER_CREDIT_ACCOUNTS_COLLECTION,
+    CUSTOMER_CREDIT_TXS_COLLECTION,
+    BANK_ACCOUNTS_COLLECTION,
+    CASH_TRANSACTIONS_COLLECTION,
+    CUSTOMERS_COLLECTION,
+    SUPPLIERS_COLLECTION,
+    'cheques',
+    'handExchanges',
+    'wholesaleOrders',
+    'purchaseOrders',
+    'tailoringOrders',
+    'inwardPurchaseOrders',
+    'goodsReceivedNotes',
+    'stockTransferNotes',
+    'stockTransfers',
+    'dayClosingReports',
+    'returns',
+    'activityLogs',
+  ];
+
+  let deletedCount = 0;
+  const errors: string[] = [];
+
+  for (const colName of collectionsToWipe) {
+    try {
+      const colRef = collection(db, colName);
+      const snap = await withTimeout(getDocs(colRef), 6000);
+      if (!snap.empty) {
+        const batch = writeBatch(db);
+        snap.docs.forEach((d) => {
+          batch.delete(d.ref);
+          deletedCount++;
+        });
+        await withTimeout(batch.commit(), 8000);
+      }
+    } catch (err: any) {
+      errors.push(`Error wiping ${colName}: ${err?.message || String(err)}`);
+    }
+  }
+
+  // Purge all staff users except usr_superadmin
+  try {
+    const staffRef = collection(db, STAFF_COLLECTION);
+    const snap = await withTimeout(getDocs(staffRef), 6000);
+    if (!snap.empty) {
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => {
+        if (d.id !== 'usr_superadmin') {
+          batch.delete(d.ref);
+          deletedCount++;
+        }
+      });
+      await withTimeout(batch.commit(), 8000);
+    }
+  } catch (err: any) {
+    errors.push(`Error cleaning staff: ${err?.message || String(err)}`);
+  }
+
+  return {
+    success: errors.length === 0,
+    deletedCount,
+    errors,
+  };
+}

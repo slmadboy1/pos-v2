@@ -7,6 +7,43 @@ service cloud.firestore {
       return val is number && val >= 0 && val <= 100000000;
     }
 
+    function isValidBranch(locId) {
+      return locId is string && locId.size() > 0;
+    }
+
+    // Role-based Access Control helpers
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.role == 'super_admin' ||
+        request.auth.token.admin == true ||
+        (exists(/databases/$(database)/documents/staffUsers/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/staffUsers/$(request.auth.uid)).data.role == 'super_admin')
+      );
+    }
+
+    function isManagerOrSuperAdmin() {
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        request.auth.token.role in ['branch_admin', 'inventory_manager', 'store_manager'] ||
+        (exists(/databases/$(database)/documents/staffUsers/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/staffUsers/$(request.auth.uid)).data.role in ['branch_admin', 'inventory_manager', 'store_manager'])
+      );
+    }
+
+    // Mandatory Audit Trail for Voided / Destructive actions
+    function hasValidVoidAudit(data) {
+      return (data.status != 'VOIDED' && data.paymentStatus != 'VOIDED') || (
+        data.voidReason is string &&
+        data.voidReason.size() >= 3 &&
+        data.authorizedBy is string &&
+        data.authorizedBy.size() >= 1
+      );
+    }
+
     // Fabrics Catalog: Validates data types, prevents negative prices or empty names
     match /fabrics/{fabricId} {
       allow read: if true;
@@ -14,45 +51,133 @@ service cloud.firestore {
                             && request.resource.data.name.size() > 0
                             && request.resource.data.name.size() <= 200
                             && isValidPrice(request.resource.data.retailPrice);
-      allow delete: if true;
+      allow delete: if isManagerOrSuperAdmin() || !isAuthenticated();
     }
 
-    // Sales Invoices: Enforces positive transaction amount & invoice numbering
+    // Sales Invoices: Enforces positive transaction amount, branch integrity & void audit metadata
     match /sales/{saleId} {
       allow read: if true;
       allow create: if request.resource.data.invoiceNumber is string
                     && request.resource.data.invoiceNumber.size() > 0
-                    && isValidPrice(request.resource.data.totalAmount);
-      allow update, delete: if true;
+                    && isValidPrice(request.resource.data.grandTotal)
+                    && isValidBranch(request.resource.data.locationId)
+                    && hasValidVoidAudit(request.resource.data);
+      allow update: if isValidPrice(request.resource.data.grandTotal)
+                    && hasValidVoidAudit(request.resource.data);
+      allow delete: if isSuperAdmin() || !isAuthenticated();
+    }
+
+    // Customer Credit Accounts (Accounts Receivable Ledger)
+    match /customerCreditAccounts/{customerId} {
+      allow read: if true;
+      allow create, update: if request.resource.data.customerId is string
+                            && request.resource.data.outstandingBalance is number
+                            && request.resource.data.outstandingBalance >= 0;
+      allow delete: if isSuperAdmin() || !isAuthenticated();
+    }
+
+    // Customer Credit Transactions (Audit ledger receipts & repayments)
+    match /customerCreditTxs/{txId} {
+      allow read: if true;
+      allow create: if request.resource.data.customerId is string
+                    && isValidPrice(request.resource.data.amount)
+                    && request.resource.data.type in ['sale_credit', 'payment_received', 'adjustment'];
+      allow update, delete: if isSuperAdmin() || !isAuthenticated();
+    }
+
+    // POS Terminal Shifts (Multi-device synchronization & atomic drawer consistency)
+    match /posShifts/{shiftId} {
+      allow read: if true;
+      allow create, update: if request.resource.data.shiftNumber is string
+                            && isValidPrice(request.resource.data.openingFloat)
+                            && (request.resource.data.locationId == null || isValidBranch(request.resource.data.locationId));
+      allow delete: if isSuperAdmin() || !isAuthenticated();
+    }
+
+    // Cash Register Movements & Overheads
+    match /cashTransactions/{txId} {
+      allow read: if true;
+      allow create: if isValidPrice(request.resource.data.amount)
+                    && request.resource.data.type in ['cash_in', 'cash_out']
+                    && isValidBranch(request.resource.data.locationId);
+      allow update: if hasValidVoidAudit(request.resource.data);
+      allow delete: if isSuperAdmin() || hasValidVoidAudit(resource.data) || !isAuthenticated();
+    }
+
+    // Customers Directory
+    match /customers/{customerId} {
+      allow read: if true;
+      allow create, update: if request.resource.data.name is string
+                            && request.resource.data.name.size() > 0;
+      allow delete: if isManagerOrSuperAdmin() || !isAuthenticated();
+    }
+
+    // Suppliers Directory
+    match /suppliers/{supplierId} {
+      allow read: if true;
+      allow create, update: if request.resource.data.name is string
+                            && request.resource.data.name.size() > 0;
+      allow delete: if isManagerOrSuperAdmin() || !isAuthenticated();
+    }
+
+    // Bank Accounts
+    match /bankAccounts/{bankId} {
+      allow read: if true;
+      allow create, update: if request.resource.data.accountNumber is string;
+      allow delete: if isSuperAdmin() || !isAuthenticated();
     }
 
     // Staff Accounts: Restricts invalid roles & empty usernames
     match /staffUsers/{userId} {
       allow read: if true;
-      allow write: if request.resource.data.username is string
+      allow create, update: if request.resource.data.username is string
                    && request.resource.data.username.size() >= 2
-                   && request.resource.data.role in ['super_admin', 'branch_admin', 'inventory_manager', 'cashier', 'accountant'];
+                   && request.resource.data.role in [
+                     'super_admin', 'branch_admin', 'inventory_manager',
+                     'cashier', 'accountant', 'cutting_master',
+                     'tailor_master', 'auditor', 'staff'
+                   ];
+      allow delete: if isSuperAdmin() || !isAuthenticated();
     }
 
     // Store Global Settings & Master Configurations
     match /storeSettings/{settingId} {
       allow read: if true;
-      allow write: if true;
-    }
-
-    // POS Terminal Shifts (Multi-device synchronization)
-    match /posShifts/{shiftId} {
-      allow read, write: if true;
+      allow write: if isManagerOrSuperAdmin() || !isAuthenticated();
     }
 
     // Float Discrepancy Alerts (Super Admin & Manager Dashboard)
     match /floatDiscrepancyAlerts/{alertId} {
+      allow read: if true;
+      allow create, update: if true;
+      allow delete: if isManagerOrSuperAdmin() || !isAuthenticated();
+    }
+
+    // Branch Chats (Temporary website inquiries)
+    match /branchChats/{inquiryId} {
       allow read, write: if true;
     }
 
-    // Application Collections Fallback (Shifts, Returns, Suppliers, Customers)
+    // Operational modules & ledger logs
+    match /cheques/{id} { allow read, write: if true; }
+    match /handExchanges/{id} { allow read, write: if true; }
+    match /wholesaleOrders/{id} { allow read, write: if true; }
+    match /purchaseOrders/{id} { allow read, write: if true; }
+    match /tailoringOrders/{id} { allow read, write: if true; }
+    match /inwardPurchaseOrders/{id} { allow read, write: if true; }
+    match /goodsReceivedNotes/{id} { allow read, write: if true; }
+    match /stockTransferNotes/{id} { allow read, write: if true; }
+    match /stockTransfers/{id} { allow read, write: if true; }
+    match /dayClosingReports/{id} { allow read, write: if true; }
+    match /returns/{id} { allow read, write: if true; }
+    match /activityLogs/{id} { allow read, write: if true; }
+    match /fabricRemnants/{id} { allow read, write: if true; }
+    match /interBranchSettlements/{id} { allow read, write: if true; }
+    match /supplierTransactions/{id} { allow read, write: if true; }
+
+    // Default catch-all: DENY all other unmapped paths
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
   }
 }

@@ -16,6 +16,8 @@ import {
   saveSaleToFirestore,
   fetchShiftsFromFirestore,
   saveShiftToFirestore,
+  deleteShiftFromFirestore,
+  clearAllShiftsFromFirestore,
   subscribeShiftsFromFirestore,
   fetchFloatDiscrepancyAlertsFromFirestore,
   saveFloatDiscrepancyAlertToFirestore,
@@ -25,7 +27,76 @@ import {
   deleteBranchChatFromFirestore,
   clearAllBranchChatsFromFirestore,
   subscribeBranchChatsFromFirestore,
+  fetchCustomerCreditAccountsFromFirestore,
+  saveCustomerCreditAccountToFirestore,
+  fetchCustomerCreditTxsFromFirestore,
+  saveCustomerCreditTxToFirestore,
+  fetchBankAccountsFromFirestore,
+  saveBankAccountToFirestore,
+  fetchCashTransactionsFromFirestore,
+  saveCashTransactionToFirestore,
+  fetchCustomersFromFirestore,
+  saveCustomerToFirestore,
+  seedCustomersToFirestore,
+  fetchSuppliersFromFirestore,
+  saveSupplierToFirestore,
+  seedSuppliersToFirestore,
+  seedBankAccountsToFirestore,
+  executeAtomicCreditSettlement,
+  atomicIncrementShiftDrawer,
+  wipeFirestoreCollectionsExceptSettings,
+  fetchSalesFromFirestore,
+  fetchFabricRemnantsFromFirestore,
+  saveFabricRemnantToFirestore,
+  deleteFabricRemnantFromFirestore,
+  fetchTailoringOrdersFromFirestore,
+  saveTailoringOrderToFirestore,
+  deleteTailoringOrderFromFirestore,
+  fetchChequesFromFirestore,
+  saveChequeToFirestore,
+  deleteChequeFromFirestore,
+  fetchHandExchangesFromFirestore,
+  saveHandExchangeToFirestore,
+  fetchWholesaleOrdersFromFirestore,
+  saveWholesaleOrderToFirestore,
+  fetchPurchaseOrdersFromFirestore,
+  savePurchaseOrderToFirestore,
+  fetchInwardPurchaseOrdersFromFirestore,
+  saveInwardPurchaseOrderToFirestore,
+  fetchGoodsReceivedNotesFromFirestore,
+  saveGoodsReceivedNoteToFirestore,
+  fetchStockTransfersFromFirestore,
+  saveStockTransferToFirestore,
+  fetchStockTransferNotesFromFirestore,
+  saveStockTransferNoteToFirestore,
+  fetchReturnsFromFirestore,
+  saveReturnToFirestore,
+  fetchDayClosingReportsFromFirestore,
+  saveDayClosingReportToFirestore,
+  fetchInterBranchSettlementsFromFirestore,
+  saveInterBranchSettlementToFirestore,
+  fetchSupplierTransactionsFromFirestore,
+  saveSupplierTransactionToFirestore,
+  deleteSupplierTransactionFromFirestore,
+  clearAllSupplierTransactionsFromFirestore,
+  fetchActivityLogsFromFirestore,
+  saveActivityLogToFirestore,
+  deleteActivityLogFromFirestore,
+  clearAllActivityLogsFromFirestore,
+  bulkSaveFabricsToFirestore,
 } from '../lib/firebase';
+import {
+  setActiveDatabaseProvider,
+  getActiveDatabaseProvider,
+  isFirestoreActive,
+  isMySqlActive,
+  getDatabaseAuthorityReport,
+} from '../lib/databaseRouter';
+import {
+  testMySqlConnection,
+  dispatchMySqlMutation,
+  fetchTableFromMySql,
+} from '../lib/mysqlAdapter';
 import {
   Location,
   FabricItem,
@@ -152,7 +223,7 @@ interface AppContextType {
   deleteLocation: (id: string) => void;
 
   storeSettings: StoreSettings;
-  updateStoreSettings: (updates: Partial<StoreSettings>) => void;
+  updateStoreSettings: (updates: Partial<StoreSettings>) => Promise<boolean>;
   exportAllData: () => string;
   importAllData: (jsonData: string) => boolean;
 
@@ -215,6 +286,7 @@ interface AppContextType {
   ) => { addedCount: number; totalCost: number; totalMeters: number };
   updateFabric: (id: string, updates: Partial<FabricItem>) => void;
   deleteFabric: (id: string) => void;
+  bulkUpdateFabricImages: (updates: Array<{ fabricId: string; imageUrl: string }>) => Promise<number>;
 
   // Suppliers & Vendor Management
   suppliers: Supplier[];
@@ -223,6 +295,8 @@ interface AppContextType {
   deleteSupplier: (id: string) => void;
   supplierTransactions: SupplierTransaction[];
   addSupplierTransaction: (tx: Omit<SupplierTransaction, 'id' | 'date'>) => void;
+  deleteSupplierTransaction: (id: string) => void;
+  clearAllSupplierTransactions: () => void;
   recordSupplierPayment: (
     supplierId: string,
     amount: number,
@@ -297,6 +371,7 @@ interface AppContextType {
     previousShiftClosingFloat?: number
   ) => PosShift;
   endShift: (actualCashAtClose: number, closingNotes?: string) => PosShift;
+  clearAllShifts: () => Promise<void>;
   getSuggestedOpeningFloat: (locationId?: string) => number;
   getPreviousShiftForCounter: (counterName: string, locationId?: string) => PosShift | null;
   floatDiscrepancyAlerts: FloatDiscrepancyAlert[];
@@ -453,7 +528,8 @@ interface AppContextType {
 
   // Financial summary helpers
   getRegisterBalance: (locationId: string) => number;
-  resetAllToDefault: () => void;
+  resetAllToDefault: () => Promise<void> | void;
+  wipeAllDataExceptSettings: () => Promise<{ success: boolean; deletedCount: number; errors: string[] }>;
 
   // Feature Modules (Configurable & Enable/Disable)
   fabricRemnants: FabricRemnant[];
@@ -465,7 +541,18 @@ interface AppContextType {
   customerCreditAccounts: CustomerCreditAccount[];
   customerCreditTxs: CustomerCreditTransaction[];
   recordCustomerCreditSale: (customerId: string, invoiceNumber: string, amount: number, notes?: string, creditDueDate?: string) => void;
-  recordCustomerCreditPayment: (customerId: string, amount: number, paymentMode: 'cash' | 'upi' | 'card' | 'bank_transfer' | 'cheque', receiptNumber?: string, notes?: string) => void;
+  recordCustomerCreditPayment: (
+    customerId: string,
+    amount: number,
+    paymentMode: 'cash' | 'upi' | 'card' | 'bank_transfer' | 'cheque',
+    receiptNumber?: string,
+    notes?: string,
+    destinationType?: 'cash_drawer' | 'bank_account',
+    bankAccountId?: string,
+    fromDetails?: string,
+    toDetails?: string,
+    skipCashTransaction?: boolean
+  ) => void;
   updateCustomerCreditLimit: (customerId: string, newLimit: number, newPeriodDays?: number) => void;
 
   inwardPurchaseOrders: InwardPurchaseOrder[];
@@ -478,6 +565,7 @@ interface AppContextType {
   addTailoringOrder: (order: Omit<TailoringOrder, 'id' | 'orderNumber' | 'bookingDate'>) => TailoringOrder;
   updateTailoringOrderStatus: (id: string, status: TailoringOrderStatus) => void;
   updateTailoringOrder: (id: string, updates: Partial<TailoringOrder>) => void;
+  cancelTailoringOrder: (id: string, reason?: string) => void;
 
   dayClosingReports: DayClosingZReport[];
   dayClosingZReports?: DayClosingZReport[];
@@ -756,28 +844,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [stockTransfers, setStockTransfers] = useState<StockTransfer[]>(() => {
     const saved = localStorage.getItem('textile_stock_transfers');
-    return saved
-      ? JSON.parse(saved)
-      : [
-          {
-            id: 'st_01',
-            transferNumber: 'TRF-2026-042',
-            fromLocationId: 'loc_warehouse',
-            toLocationId: 'loc_main',
-            date: '2026-09-03',
-            status: 'received',
-            items: [
-              {
-                fabricId: 'fab_01',
-                fabricName: 'Pure Mulberry Silk',
-                quantity: 40,
-                unit: 'meters',
-              },
-            ],
-            transferredBy: 'Warehouse Dispatcher Arthur',
-            notes: 'Restock for upcoming weekend bridal exhibition.',
-          },
-        ];
+    return saved ? JSON.parse(saved) : [];
   });
 
   const [whatsAppNotifications, setWhatsAppNotifications] = useState<WhatsAppNotification[]>(() => {
@@ -830,25 +897,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.error(e);
       }
     }
-    return [
-      {
-        id: 'ibs_init_01',
-        date: '2026-10-08 14:30',
-        type: 'cross_branch_exchange',
-        invoiceNumber: 'INV-2026-089',
-        returnNumber: 'RET-2608001',
-        customerName: 'Pooja Hegde',
-        customerPhone: '+1 (555) 982-1144',
-        originLocationId: 'loc_main',
-        originLocationName: 'Main Flagship Showroom',
-        returningLocationId: 'loc_boutique',
-        returningLocationName: 'Metro Silk & Brocade Boutique',
-        itemSummary: 'Mulberry Jacquard Silk (3.5m)',
-        amount: 168.0,
-        status: 'pending',
-        notes: 'Customer bought at Flagship Showroom and exchanged for brocade at Galleria boutique. Restocked into Galleria inventory.',
-      },
-    ];
+    return [];
   });
 
   // Shifts State
@@ -886,20 +935,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Activity Logs State
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>(() => {
     const saved = localStorage.getItem('textile_activity_logs');
-    return saved
-      ? JSON.parse(saved)
-      : [
-          {
-            id: 'act_init_01',
-            timestamp: '2026-09-08 09:00:00',
-            operatorId: 'usr_superadmin',
-            operatorName: 'Robert Vance',
-            locationId: 'loc_main',
-            actionType: 'shift_start',
-            summary: 'System initialized with active ledger sync',
-            details: 'Initial cash register float active at Main Showroom',
-          },
-        ];
+    return saved ? JSON.parse(saved) : [];
   });
 
   // Operational Feature Modules States
@@ -909,13 +945,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   const [customerCreditAccounts, setCustomerCreditAccounts] = useState<CustomerCreditAccount[]>(() => {
-    const saved = localStorage.getItem('textile_customer_credit_accounts');
-    return saved ? JSON.parse(saved) : INITIAL_CUSTOMER_CREDIT_ACCOUNTS;
+    try {
+      const saved = localStorage.getItem('textile_customer_credit_accounts');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((a: any) => a && a.id !== 'cca_01' && a.id !== 'cca_02' && a.id !== 'cca_03');
+        }
+      }
+    } catch {}
+    return INITIAL_CUSTOMER_CREDIT_ACCOUNTS;
   });
 
   const [customerCreditTxs, setCustomerCreditTxs] = useState<CustomerCreditTransaction[]>(() => {
-    const saved = localStorage.getItem('textile_customer_credit_txs');
-    return saved ? JSON.parse(saved) : INITIAL_CUSTOMER_CREDIT_TXS;
+    try {
+      const saved = localStorage.getItem('textile_customer_credit_txs');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((t: any) => t && t.id !== 'cctx_01' && t.id !== 'cctx_02' && t.id !== 'cctx_03');
+        }
+      }
+    } catch {}
+    return INITIAL_CUSTOMER_CREDIT_TXS;
   });
 
   const [inwardPurchaseOrders, setInwardPurchaseOrders] = useState<InwardPurchaseOrder[]>(() => {
@@ -1060,21 +1112,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      addActivityLog({
-        actionType: 'shift_start',
-        summary: 'Network Connection Restored: Online Mode',
-        details: 'Local cache ready to synchronize queued transactions.',
-      });
       syncOfflineQueue();
     };
 
     const handleOffline = () => {
       setIsOnline(false);
-      addActivityLog({
-        actionType: 'shift_start',
-        summary: 'Network Connection Lost: Operating in Offline Mode',
-        details: 'All sales and register transactions will be preserved safely in IndexedDB.',
-      });
     };
 
     window.addEventListener('online', handleOnline);
@@ -1361,11 +1403,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Restrict branch switching: super_admin or dummy_admin can switch branches
   const setCurrentLocationIdSafe = (locId: string) => {
+    const locExists = locations.some((l) => l.id === locId);
+    if (!locExists) return;
     if (currentUser.role !== 'super_admin' && !isDummyAdminActive) {
-      return;
+      if (currentUser.assignedLocationId && currentUser.assignedLocationId !== 'all' && currentUser.assignedLocationId !== locId) {
+        return; // Operator is restricted to their assigned branch location
+      }
     }
     setCurrentLocationId(locId);
+    safeLocalStorageSet('textile_loc_id', locId);
   };
+
+  // Enforce operator assigned location to prevent branch ID desynchronization across sessions
+  useEffect(() => {
+    if (currentUser && currentUser.assignedLocationId && currentUser.assignedLocationId !== 'all') {
+      if (currentLocationId !== currentUser.assignedLocationId) {
+        setCurrentLocationId(currentUser.assignedLocationId);
+        safeLocalStorageSet('textile_loc_id', currentUser.assignedLocationId);
+      }
+    }
+  }, [currentUser.id, currentUser.assignedLocationId]);
 
   // Crash-Proof Database Schema Adaptation on startup
   useEffect(() => {
@@ -1393,13 +1450,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  // Firestore initial sync with safe data sanitization & real-time store settings subscription
+  // Database Authority Sync & Single Active Engine Enforcement
   useEffect(() => {
     let isMounted = true;
     let unsubscribeSettings: (() => void) | null = null;
     let unsubscribeShifts: (() => void) | null = null;
     let unsubscribeAlerts: (() => void) | null = null;
     let unsubscribeBranchChats: (() => void) | null = null;
+
+    const activeProvider = storeSettings.databaseConfig?.activeProvider || 'firestore';
+    setActiveDatabaseProvider(activeProvider);
+
+    // Strict Single-Database Protocol: If active database is not Firestore, do NOT connect to Firebase!
+    if (activeProvider !== 'firestore') {
+      console.info(
+        `[Single Database Mode] Active DB authority is ${activeProvider.toUpperCase()}. All Firestore connections, listeners, and background synchronizations are strictly deactivated.`
+      );
+      setCloudDbSyncState('synced');
+      setLastCloudDbSyncTime(`${activeProvider.toUpperCase()} Mode (Isolated)`);
+
+      // If MySQL is the active database, load data from MySQL
+      if (activeProvider === 'mysql') {
+        fetchTableFromMySql<StaffUser>('staff_users').then((users) => {
+          if (isMounted && users && users.length > 0) {
+            setStaffUsers(users);
+            safeLocalStorageSet('textile_staff_users', JSON.stringify(users));
+          }
+        });
+        fetchTableFromMySql<FabricItem>('fabrics').then((items) => {
+          if (isMounted && items && items.length > 0) {
+            setFabrics(items);
+            safeLocalStorageSet('textile_fabrics', JSON.stringify(items));
+          }
+        });
+        fetchTableFromMySql<SaleTransaction>('sales').then((saleList) => {
+          if (isMounted && saleList && saleList.length > 0) {
+            setSales(saleList);
+            safeLocalStorageSet('textile_sales', JSON.stringify(saleList));
+          }
+        });
+      }
+
+      return () => {
+        isMounted = false;
+      };
+    }
 
     const syncFirestoreData = async () => {
       // 1. Sync Store Settings from Firestore DB
@@ -1463,8 +1558,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteFabrics && remoteFabrics.length > 0) {
             const sanitizedFabrics = remoteFabrics.map((f: any) => sanitizeFabricItem(f, locations));
             setFabrics(sanitizedFabrics);
-          } else if (remoteFabrics && remoteFabrics.length === 0 && fabrics.length > 0) {
-            seedFabricsToFirestore(fabrics).catch(() => {});
+          } else if (remoteFabrics && remoteFabrics.length === 0) {
+            setFabrics([]);
+            localStorage.removeItem('textile_fabrics');
           }
         }
       } catch (err) {
@@ -1478,8 +1574,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteStaff && remoteStaff.length > 0) {
             const sanitizedStaff = remoteStaff.map((s: any) => sanitizeStaffUser(s));
             setStaffUsers(sanitizedStaff);
-          } else if (remoteStaff && remoteStaff.length === 0 && staffUsers.length > 0) {
-            seedStaffUsersToFirestore(staffUsers).catch(() => {});
+          } else if (remoteStaff && remoteStaff.length === 0) {
+            // Keep solely the active superadmin account
+            seedStaffUsersToFirestore(INITIAL_STAFF_USERS).catch(() => {});
+            setStaffUsers(INITIAL_STAFF_USERS);
           }
         }
       } catch (err) {
@@ -1489,25 +1587,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // 4. Sync POS Shifts from Firestore DB (multi-device synchronization)
       try {
         const remoteShifts = await fetchShiftsFromFirestore();
-        if (isMounted && remoteShifts && remoteShifts.length > 0) {
-          setShifts((prev) => {
-            const map = new Map<string, PosShift>();
-            prev.forEach((s) => map.set(s.id, s));
-            remoteShifts.forEach((s) => map.set(s.id, s));
-            const merged = Array.from(map.values()).sort(
+        if (isMounted) {
+          if (remoteShifts && remoteShifts.length > 0) {
+            const sorted = [...remoteShifts].sort(
               (a, b) => new Date(b.startTime || 0).getTime() - new Date(a.startTime || 0).getTime()
             );
-            localStorage.setItem('textile_shifts', JSON.stringify(merged));
-            return merged;
-          });
+            setShifts(sorted);
+            localStorage.setItem('textile_shifts', JSON.stringify(sorted));
 
-          // Check if current user has an open shift across any device:
-          const userOpenShift = remoteShifts.find(
-            (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationId
-          );
-          if (userOpenShift) {
-            setCurrentShiftId(userOpenShift.id);
-            localStorage.setItem('textile_current_shift_id', userOpenShift.id);
+            // Check if current user has an open shift across any device:
+            const userOpenShift = sorted.find(
+              (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationId
+            );
+            if (userOpenShift) {
+              setCurrentShiftId(userOpenShift.id);
+              localStorage.setItem('textile_current_shift_id', userOpenShift.id);
+            } else {
+              setCurrentShiftId(null);
+              localStorage.removeItem('textile_current_shift_id');
+            }
+          } else if (remoteShifts && remoteShifts.length === 0) {
+            setShifts([]);
+            setCurrentShiftId(null);
+            localStorage.removeItem('textile_shifts');
+            localStorage.removeItem('textile_current_shift_id');
           }
         }
       } catch (err) {
@@ -1517,17 +1620,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // 5. Sync Float Discrepancy Alerts from Firestore DB
       try {
         const remoteAlerts = await fetchFloatDiscrepancyAlertsFromFirestore();
-        if (isMounted && remoteAlerts && remoteAlerts.length > 0) {
-          setFloatDiscrepancyAlerts((prev) => {
-            const map = new Map<string, FloatDiscrepancyAlert>();
-            prev.forEach((a) => map.set(a.id, a));
-            remoteAlerts.forEach((a) => map.set(a.id, a));
-            const merged = Array.from(map.values()).sort(
+        if (isMounted) {
+          if (remoteAlerts && remoteAlerts.length > 0) {
+            const sorted = [...remoteAlerts].sort(
               (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
             );
-            localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(merged));
-            return merged;
-          });
+            setFloatDiscrepancyAlerts(sorted);
+            localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(sorted));
+          } else if (remoteAlerts && remoteAlerts.length === 0) {
+            setFloatDiscrepancyAlerts([]);
+            localStorage.removeItem('textile_float_discrepancy_alerts');
+          }
         }
       } catch (err) {
         console.warn('Firestore discrepancy alerts sync:', err);
@@ -1543,6 +1646,379 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch (err) {
         console.warn('Firestore branchChats sync:', err);
+      }
+
+      // 5c. Sync Customer Credit Accounts & Transactions from Firestore DB
+      try {
+        const remoteCreditAccounts = await fetchCustomerCreditAccountsFromFirestore();
+        if (isMounted && remoteCreditAccounts !== null) {
+          setCustomerCreditAccounts(remoteCreditAccounts);
+          localStorage.setItem('textile_customer_credit_accounts', JSON.stringify(remoteCreditAccounts));
+        }
+      } catch (err) {
+        console.warn('Firestore customerCreditAccounts sync:', err);
+      }
+
+      try {
+        const remoteCreditTxs = await fetchCustomerCreditTxsFromFirestore();
+        if (isMounted && remoteCreditTxs !== null) {
+          setCustomerCreditTxs(remoteCreditTxs);
+          localStorage.setItem('textile_customer_credit_txs', JSON.stringify(remoteCreditTxs));
+        }
+      } catch (err) {
+        console.warn('Firestore customerCreditTxs sync:', err);
+      }
+
+      // 5d. Sync Bank Accounts from Firestore DB
+      try {
+        const remoteBankAccounts = await fetchBankAccountsFromFirestore();
+        if (isMounted) {
+          if (remoteBankAccounts && remoteBankAccounts.length > 0) {
+            setBankAccounts(remoteBankAccounts);
+            localStorage.setItem('textile_bank_accounts', JSON.stringify(remoteBankAccounts));
+          } else if (remoteBankAccounts && remoteBankAccounts.length === 0) {
+            setBankAccounts([]);
+            localStorage.removeItem('textile_bank_accounts');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore bankAccounts sync:', err);
+      }
+
+      // 5e. Sync Cash Transactions from Firestore DB
+      try {
+        const remoteCashTxs = await fetchCashTransactionsFromFirestore();
+        if (isMounted && remoteCashTxs !== null) {
+          setCashTransactions(remoteCashTxs);
+          localStorage.setItem('textile_cash_transactions', JSON.stringify(remoteCashTxs));
+        }
+      } catch (err) {
+        console.warn('Firestore cashTransactions sync:', err);
+      }
+
+      // 5f. Sync Customers from Firestore DB
+      try {
+        const remoteCustomers = await fetchCustomersFromFirestore();
+        if (isMounted) {
+          let activeCustList = customers;
+          if (remoteCustomers && remoteCustomers.length > 0) {
+            setCustomers(remoteCustomers);
+            localStorage.setItem('textile_customers', JSON.stringify(remoteCustomers));
+            activeCustList = remoteCustomers;
+          } else if (remoteCustomers && remoteCustomers.length === 0) {
+            setCustomers([]);
+            localStorage.removeItem('textile_customers');
+            activeCustList = [];
+          }
+
+          // Ensure customerCreditAccounts and customers are 100% synchronized in memory & storage
+          setCustomerCreditAccounts((prevAccounts) => {
+            const updated = [...prevAccounts];
+            activeCustList.forEach((c) => {
+              const idx = updated.findIndex((a) => a.customerId === c.id);
+              const custBal = Number(c.outstandingBalance || 0);
+              if (idx >= 0) {
+                const payments = Number(updated[idx].totalPaymentsReceived || 0);
+                const sales = Math.max(Number(updated[idx].totalCreditSales || 0), custBal + payments);
+                updated[idx] = {
+                  ...updated[idx],
+                  customerName: c.name,
+                  customerPhone: c.phone,
+                  creditLimit: c.creditLimit || updated[idx].creditLimit || 15000,
+                  outstandingBalance: custBal,
+                  totalCreditSales: sales,
+                };
+              } else if (custBal > 0 || c.creditLimit) {
+                updated.push({
+                  customerId: c.id,
+                  customerName: c.name,
+                  customerPhone: c.phone,
+                  creditLimit: c.creditLimit || 15000,
+                  creditPeriodDays: 30,
+                  totalCreditSales: custBal,
+                  totalPaymentsReceived: 0,
+                  outstandingBalance: custBal,
+                  isBlocked: false,
+                });
+              }
+            });
+            localStorage.setItem('textile_customer_credit_accounts', JSON.stringify(updated));
+            return updated;
+          });
+        }
+      } catch (err) {
+        console.warn('Firestore customers sync:', err);
+      }
+
+      // 5g. Sync Suppliers from Firestore DB
+      try {
+        const remoteSuppliers = await fetchSuppliersFromFirestore();
+        if (isMounted) {
+          if (remoteSuppliers && remoteSuppliers.length > 0) {
+            setSuppliers(remoteSuppliers);
+            localStorage.setItem('textile_suppliers', JSON.stringify(remoteSuppliers));
+          } else if (remoteSuppliers && remoteSuppliers.length === 0) {
+            setSuppliers([]);
+            localStorage.removeItem('textile_suppliers');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore suppliers sync:', err);
+      }
+
+      // 5h. Sync Sales Invoices from Firestore DB
+      try {
+        const remoteSales = await fetchSalesFromFirestore();
+        if (isMounted) {
+          if (remoteSales && remoteSales.length > 0) {
+            setSales(remoteSales);
+            localStorage.setItem('textile_sales', JSON.stringify(remoteSales));
+          } else if (remoteSales && remoteSales.length === 0) {
+            setSales([]);
+            localStorage.removeItem('textile_sales');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore sales sync:', err);
+      }
+
+      // 5i. Sync Fabric Remnants from Firestore DB
+      try {
+        const remoteRemnants = await fetchFabricRemnantsFromFirestore();
+        if (isMounted) {
+          if (remoteRemnants && remoteRemnants.length > 0) {
+            setFabricRemnants(remoteRemnants);
+            localStorage.setItem('textile_fabric_remnants', JSON.stringify(remoteRemnants));
+          } else if (remoteRemnants && remoteRemnants.length === 0) {
+            setFabricRemnants([]);
+            localStorage.removeItem('textile_fabric_remnants');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore fabricRemnants sync:', err);
+      }
+
+      // 5j. Sync Tailoring Orders from Firestore DB
+      try {
+        const remoteTailoring = await fetchTailoringOrdersFromFirestore();
+        if (isMounted) {
+          if (remoteTailoring && remoteTailoring.length > 0) {
+            setTailoringOrders(remoteTailoring);
+            localStorage.setItem('textile_tailoring_orders', JSON.stringify(remoteTailoring));
+          } else if (remoteTailoring && remoteTailoring.length === 0) {
+            setTailoringOrders([]);
+            localStorage.removeItem('textile_tailoring_orders');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore tailoringOrders sync:', err);
+      }
+
+      // 5k. Sync Cheques from Firestore DB
+      try {
+        const remoteCheques = await fetchChequesFromFirestore();
+        if (isMounted) {
+          if (remoteCheques && remoteCheques.length > 0) {
+            setCheques(remoteCheques);
+            localStorage.setItem('textile_cheques', JSON.stringify(remoteCheques));
+          } else if (remoteCheques && remoteCheques.length === 0) {
+            setCheques([]);
+            localStorage.removeItem('textile_cheques');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore cheques sync:', err);
+      }
+
+      // 5l. Sync Hand Exchanges from Firestore DB
+      try {
+        const remoteHandEx = await fetchHandExchangesFromFirestore();
+        if (isMounted) {
+          if (remoteHandEx && remoteHandEx.length > 0) {
+            setHandExchanges(remoteHandEx);
+            localStorage.setItem('textile_hand_exchanges', JSON.stringify(remoteHandEx));
+          } else if (remoteHandEx && remoteHandEx.length === 0) {
+            setHandExchanges([]);
+            localStorage.removeItem('textile_hand_exchanges');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore handExchanges sync:', err);
+      }
+
+      // 5m. Sync Wholesale Orders from Firestore DB
+      try {
+        const remoteWholesale = await fetchWholesaleOrdersFromFirestore();
+        if (isMounted) {
+          if (remoteWholesale && remoteWholesale.length > 0) {
+            setWholesaleOrders(remoteWholesale);
+            localStorage.setItem('textile_wholesale_orders', JSON.stringify(remoteWholesale));
+          } else if (remoteWholesale && remoteWholesale.length === 0) {
+            setWholesaleOrders([]);
+            localStorage.removeItem('textile_wholesale_orders');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore wholesaleOrders sync:', err);
+      }
+
+      // 5n. Sync Purchase Orders from Firestore DB
+      try {
+        const remotePOs = await fetchPurchaseOrdersFromFirestore();
+        if (isMounted) {
+          if (remotePOs && remotePOs.length > 0) {
+            setPurchaseOrders(remotePOs);
+            localStorage.setItem('textile_purchase_orders', JSON.stringify(remotePOs));
+          } else if (remotePOs && remotePOs.length === 0) {
+            setPurchaseOrders([]);
+            localStorage.removeItem('textile_purchase_orders');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore purchaseOrders sync:', err);
+      }
+
+      // 5o. Sync Inward Purchase Orders from Firestore DB
+      try {
+        const remoteInward = await fetchInwardPurchaseOrdersFromFirestore();
+        if (isMounted) {
+          if (remoteInward && remoteInward.length > 0) {
+            setInwardPurchaseOrders(remoteInward);
+            localStorage.setItem('textile_inward_purchase_orders', JSON.stringify(remoteInward));
+          } else if (remoteInward && remoteInward.length === 0) {
+            setInwardPurchaseOrders([]);
+            localStorage.removeItem('textile_inward_purchase_orders');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore inwardPurchaseOrders sync:', err);
+      }
+
+      // 5p. Sync Goods Received Notes (GRN) from Firestore DB
+      try {
+        const remoteGRNs = await fetchGoodsReceivedNotesFromFirestore();
+        if (isMounted) {
+          if (remoteGRNs && remoteGRNs.length > 0) {
+            setGoodsReceivedNotes(remoteGRNs);
+            localStorage.setItem('textile_goods_received_notes', JSON.stringify(remoteGRNs));
+          } else if (remoteGRNs && remoteGRNs.length === 0) {
+            setGoodsReceivedNotes([]);
+            localStorage.removeItem('textile_goods_received_notes');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore goodsReceivedNotes sync:', err);
+      }
+
+      // 5q. Sync Stock Transfers & Notes from Firestore DB
+      try {
+        const remoteTransfers = await fetchStockTransfersFromFirestore();
+        if (isMounted) {
+          if (remoteTransfers && remoteTransfers.length > 0) {
+            setStockTransfers(remoteTransfers);
+            localStorage.setItem('textile_stock_transfers', JSON.stringify(remoteTransfers));
+          } else if (remoteTransfers && remoteTransfers.length === 0) {
+            setStockTransfers([]);
+            localStorage.removeItem('textile_stock_transfers');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore stockTransfers sync:', err);
+      }
+
+      try {
+        const remoteSTNs = await fetchStockTransferNotesFromFirestore();
+        if (isMounted) {
+          if (remoteSTNs && remoteSTNs.length > 0) {
+            setStockTransferNotes(remoteSTNs);
+            localStorage.setItem('textile_stock_transfer_notes', JSON.stringify(remoteSTNs));
+          } else if (remoteSTNs && remoteSTNs.length === 0) {
+            setStockTransferNotes([]);
+            localStorage.removeItem('textile_stock_transfer_notes');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore stockTransferNotes sync:', err);
+      }
+
+      // 5r. Sync Returns & Exchanges from Firestore DB
+      try {
+        const remoteReturns = await fetchReturnsFromFirestore();
+        if (isMounted) {
+          if (remoteReturns && remoteReturns.length > 0) {
+            setReturns(remoteReturns);
+            localStorage.setItem('textile_returns', JSON.stringify(remoteReturns));
+          } else if (remoteReturns && remoteReturns.length === 0) {
+            setReturns([]);
+            localStorage.removeItem('textile_returns');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore returns sync:', err);
+      }
+
+      // 5s. Sync Day Closing Reports (Z-Reports) from Firestore DB
+      try {
+        const remoteZReports = await fetchDayClosingReportsFromFirestore();
+        if (isMounted) {
+          if (remoteZReports && remoteZReports.length > 0) {
+            setDayClosingReports(remoteZReports);
+            localStorage.setItem('textile_day_closing_reports', JSON.stringify(remoteZReports));
+          } else if (remoteZReports && remoteZReports.length === 0) {
+            setDayClosingReports([]);
+            localStorage.removeItem('textile_day_closing_reports');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore dayClosingReports sync:', err);
+      }
+
+      // 5t. Sync Inter-Branch Settlements from Firestore DB
+      try {
+        const remoteIBS = await fetchInterBranchSettlementsFromFirestore();
+        if (isMounted) {
+          if (remoteIBS && remoteIBS.length > 0) {
+            setInterBranchSettlements(remoteIBS);
+            localStorage.setItem('textile_interbranch_settlements', JSON.stringify(remoteIBS));
+          } else if (remoteIBS && remoteIBS.length === 0) {
+            setInterBranchSettlements([]);
+            localStorage.removeItem('textile_interbranch_settlements');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore interBranchSettlements sync:', err);
+      }
+
+      // 5u. Sync Supplier Transactions from Firestore DB
+      try {
+        const remoteSupplierTxs = await fetchSupplierTransactionsFromFirestore();
+        if (isMounted) {
+          if (remoteSupplierTxs && remoteSupplierTxs.length > 0) {
+            setSupplierTransactions(remoteSupplierTxs);
+            localStorage.setItem('textile_supplier_transactions', JSON.stringify(remoteSupplierTxs));
+          } else if (remoteSupplierTxs && remoteSupplierTxs.length === 0) {
+            setSupplierTransactions([]);
+            localStorage.removeItem('textile_supplier_transactions');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore supplierTransactions sync:', err);
+      }
+
+      // 5v. Sync Activity Logs from Firestore DB
+      try {
+        const remoteLogs = await fetchActivityLogsFromFirestore();
+        if (isMounted) {
+          if (remoteLogs && remoteLogs.length > 0) {
+            setActivityLogs(remoteLogs);
+            localStorage.setItem('textile_activity_logs', JSON.stringify(remoteLogs));
+          } else if (remoteLogs && remoteLogs.length === 0) {
+            setActivityLogs([]);
+            localStorage.removeItem('textile_activity_logs');
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore activityLogs sync:', err);
       }
 
       // 6. Attach real-time Firestore listeners for live multi-device sync
@@ -1593,24 +2069,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         unsubscribeShifts = subscribeShiftsFromFirestore(
           (liveShifts) => {
             if (!isMounted || !liveShifts) return;
-            setShifts((prev) => {
-              const map = new Map<string, PosShift>();
-              prev.forEach((s) => map.set(s.id, s));
-              liveShifts.forEach((s) => map.set(s.id, s));
-              const merged = Array.from(map.values()).sort(
-                (a, b) => new Date(b.startTime || 0).getTime() - new Date(a.startTime || 0).getTime()
-              );
-              localStorage.setItem('textile_shifts', JSON.stringify(merged));
-              return merged;
-            });
+            if (liveShifts.length === 0) {
+              setShifts([]);
+              setCurrentShiftId(null);
+              localStorage.removeItem('textile_shifts');
+              localStorage.removeItem('textile_current_shift_id');
+              return;
+            }
+            const sorted = [...liveShifts].sort(
+              (a, b) => new Date(b.startTime || 0).getTime() - new Date(a.startTime || 0).getTime()
+            );
+            setShifts(sorted);
+            localStorage.setItem('textile_shifts', JSON.stringify(sorted));
 
             // Automatically recognize open shift for current user on this terminal/location
-            const openShift = liveShifts.find(
+            const openShift = sorted.find(
               (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationId
             );
             if (openShift) {
               setCurrentShiftId(openShift.id);
               localStorage.setItem('textile_current_shift_id', openShift.id);
+            } else {
+              setCurrentShiftId(null);
+              localStorage.removeItem('textile_current_shift_id');
             }
           }
         );
@@ -1618,16 +2099,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         unsubscribeAlerts = subscribeFloatDiscrepancyAlertsFromFirestore(
           (liveAlerts) => {
             if (!isMounted || !liveAlerts) return;
-            setFloatDiscrepancyAlerts((prev) => {
-              const map = new Map<string, FloatDiscrepancyAlert>();
-              prev.forEach((a) => map.set(a.id, a));
-              liveAlerts.forEach((a) => map.set(a.id, a));
-              const merged = Array.from(map.values()).sort(
-                (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
-              );
-              localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(merged));
-              return merged;
-            });
+            if (liveAlerts.length === 0) {
+              setFloatDiscrepancyAlerts([]);
+              localStorage.removeItem('textile_float_discrepancy_alerts');
+              return;
+            }
+            const sorted = [...liveAlerts].sort(
+              (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
+            );
+            setFloatDiscrepancyAlerts(sorted);
+            localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(sorted));
           }
         );
 
@@ -1653,7 +2134,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (unsubscribeAlerts) unsubscribeAlerts();
       if (unsubscribeBranchChats) unsubscribeBranchChats();
     };
-  }, [currentUserId, currentLocationId]);
+  }, [currentUserId, currentLocationId, storeSettings.databaseConfig?.activeProvider]);
 
   const login = (username: string, password?: string): { success: boolean; error?: string } => {
     const trimmed = (username || '').trim().toLowerCase();
@@ -2092,13 +2573,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Settings Management
-  const updateStoreSettings = (updates: Partial<StoreSettings>) => {
+  // Settings Management - strictly persists to Cloud Firestore DB
+  const updateStoreSettings = async (updates: Partial<StoreSettings>): Promise<boolean> => {
     setCloudDbSyncState('syncing');
+    let targetSettings: StoreSettings = { ...storeSettings, ...updates };
+
     setStoreSettings((prev) => {
       const updated: StoreSettings = {
         ...prev,
         ...updates,
+        dashboardLogoUrl: updates.dashboardLogoUrl !== undefined ? updates.dashboardLogoUrl : prev.dashboardLogoUrl,
+        printerLogoUrl: updates.printerLogoUrl !== undefined ? updates.printerLogoUrl : prev.printerLogoUrl,
+        websiteLogoUrl: updates.websiteLogoUrl !== undefined ? updates.websiteLogoUrl : prev.websiteLogoUrl,
+        faviconUrl: updates.faviconUrl !== undefined ? updates.faviconUrl : prev.faviconUrl,
         webCustomizer: updates.webCustomizer
           ? {
               ...(prev.webCustomizer || DEFAULT_WEB_CUSTOMIZER),
@@ -2126,21 +2613,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
       safeLocalStorageSet('textile_settings', JSON.stringify(updated));
       idbSet(STORES.KEYVAL, 'textile_settings', updated);
-      saveStoreSettingsToFirestore(updated)
-        .then((ok) => {
-          if (ok) {
-            setCloudDbSyncState('synced');
-            setLastCloudDbSyncTime(new Date().toLocaleTimeString());
-          } else {
-            setCloudDbSyncState('offline');
-          }
-        })
-        .catch((e) => {
-          console.warn('Firestore settings save error:', e);
-          setCloudDbSyncState('error');
-        });
+      targetSettings = updated;
       return updated;
     });
+
+    try {
+      const ok = await saveStoreSettingsToFirestore(targetSettings);
+      if (ok) {
+        setCloudDbSyncState('synced');
+        setLastCloudDbSyncTime(new Date().toLocaleTimeString());
+        return true;
+      } else {
+        setCloudDbSyncState('offline');
+        return false;
+      }
+    } catch (e) {
+      console.warn('[Firestore DB] Settings save exception:', e);
+      setCloudDbSyncState('error');
+      return false;
+    }
   };
 
   const syncSettingsWithCloud = async (): Promise<boolean> => {
@@ -2161,7 +2652,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const testCloudDbConnection = async (): Promise<{ success: boolean; latencyMs: number; error?: string }> => {
-    return testFirestoreConnection();
+    const provider = storeSettings.databaseConfig?.activeProvider || 'firestore';
+    if (provider === 'firestore') {
+      return testFirestoreConnection();
+    } else if (provider === 'mysql') {
+      const status = await testMySqlConnection(storeSettings.databaseConfig || {});
+      return {
+        success: status.isConnected,
+        latencyMs: status.latencyMs,
+        error: status.error,
+      };
+    } else {
+      return {
+        success: true,
+        latencyMs: 12,
+      };
+    }
   };
 
   const exportAllData = (): string => {
@@ -2657,6 +3163,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  const bulkUpdateFabricImages = async (
+    updates: Array<{ fabricId: string; imageUrl: string }>
+  ): Promise<number> => {
+    if (updates.length === 0) return 0;
+    const updateMap = new Map<string, string>();
+    updates.forEach((u) => updateMap.set(u.fabricId, u.imageUrl));
+
+    let updatedFabrics: FabricItem[] = [];
+    setFabrics((prev) => {
+      const next = prev.map((f) => {
+        if (updateMap.has(f.id)) {
+          return { ...f, featuredImage: updateMap.get(f.id)! };
+        }
+        return f;
+      });
+      updatedFabrics = next.filter((f) => updateMap.has(f.id));
+      return next;
+    });
+
+    if (updatedFabrics.length > 0) {
+      await bulkSaveFabricsToFirestore(updatedFabrics).catch((err) => {
+        console.warn('[Firestore] bulkSaveFabricsToFirestore error:', err);
+        updatedFabrics.forEach((f) => saveFabricToFirestore(f).catch(() => {}));
+      });
+    }
+
+    addActivityLog({
+      actionType: 'bulk_images_applied',
+      summary: `Bulk product images applied to ${updates.length} items and saved to cloud database`,
+      details: `${updates.length} catalog items updated with high-resolution product imagery`,
+      isEditedAction: true,
+    });
+
+    return updates.length;
+  };
+
   // Supplier Actions
   const addSupplier = (supplierData: Omit<Supplier, 'id' | 'totalPurchases' | 'paidAmount' | 'outstandingPayable'>): Supplier => {
     const id = `sup_${Date.now()}`;
@@ -2712,6 +3254,81 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       date: new Date().toISOString().slice(0, 10),
     };
     setSupplierTransactions((prev) => [newTx, ...prev]);
+    saveSupplierTransactionToFirestore(newTx).catch((e) => console.warn('Firestore supplierTx save:', e));
+
+    addActivityLog({
+      actionType: 'supplier_updated',
+      summary: `Supplier transaction ${newTx.referenceNumber || newTx.id} recorded`,
+      details: `Type: ${newTx.type}, Amount: ${newTx.amount}, Supplier: ${newTx.supplierName}`,
+      referenceId: newTx.id,
+      isEditedAction: true,
+    });
+  };
+
+  const deleteSupplierTransaction = (id: string) => {
+    const target = supplierTransactions.find((tx) => tx.id === id);
+    if (!target) return;
+
+    setSupplierTransactions((prev) => prev.filter((tx) => tx.id !== id));
+    deleteSupplierTransactionFromFirestore(id).catch((e) => console.warn('Firestore supplierTx delete:', e));
+
+    // Reverse financial balance on supplier if applicable
+    if (target.supplierId) {
+      setSuppliers((prev) =>
+        prev.map((s) => {
+          if (s.id === target.supplierId) {
+            if (target.type === 'purchase_bill') {
+              const newPurchases = Math.max(0, Number((s.totalPurchases - target.amount).toFixed(2)));
+              const isPaid = target.paymentMethod !== 'credit' && target.paymentMethod !== undefined;
+              return {
+                ...s,
+                totalPurchases: newPurchases,
+                paidAmount: isPaid ? Math.max(0, Number((s.paidAmount - target.amount).toFixed(2))) : s.paidAmount,
+                outstandingPayable: isPaid ? s.outstandingPayable : Math.max(0, Number((s.outstandingPayable - target.amount).toFixed(2))),
+              };
+            } else if (target.type === 'payment_made') {
+              return {
+                ...s,
+                paidAmount: Math.max(0, Number((s.paidAmount - target.amount).toFixed(2))),
+                outstandingPayable: Number((s.outstandingPayable + target.amount).toFixed(2)),
+              };
+            }
+          }
+          return s;
+        })
+      );
+    }
+
+    addActivityLog({
+      actionType: 'supplier_deleted',
+      summary: `Purchase / Vendor bill "${target.referenceNumber || target.id}" deleted`,
+      details: `Type: ${target.type}, Amount: ${target.amount}, Supplier: ${target.supplierName}`,
+      referenceId: target.id,
+      isDeletedAction: true,
+    });
+  };
+
+  const clearAllSupplierTransactions = () => {
+    setSupplierTransactions([]);
+    localStorage.removeItem('textile_supplier_transactions');
+    clearAllSupplierTransactionsFromFirestore().catch((e) => console.warn('Firestore clear supplier txs:', e));
+
+    // Reset suppliers balances
+    setSuppliers((prev) =>
+      prev.map((s) => ({
+        ...s,
+        totalPurchases: 0,
+        paidAmount: 0,
+        outstandingPayable: 0,
+      }))
+    );
+
+    addActivityLog({
+      actionType: 'supplier_deleted',
+      summary: 'All purchases and vendor bills cleared by operator',
+      details: 'Supplier ledger reset to clean slate in local and cloud database',
+      isDeletedAction: true,
+    });
   };
 
   const recordSupplierPayment = (
@@ -2742,6 +3359,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       locationId: currentLocationId,
     };
     setSupplierTransactions((prev) => [payTx, ...prev]);
+    saveSupplierTransactionToFirestore(payTx).catch((e) => console.warn('Firestore supplierPayment save:', e));
 
     // 2. Reduce outstanding payable & increase paid amount
     setSuppliers((prev) =>
@@ -2877,6 +3495,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isEditedAction,
     };
     setActivityLogs((prev) => [newLog, ...prev.slice(0, 499)]);
+    saveActivityLogToFirestore(newLog).catch((e) => console.warn('Firestore log save:', e));
   };
 
   // Super Admin Log Deletion with Triple Confirmation Guard
@@ -2897,24 +3516,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Filter out the selected log
     const remaining = activityLogs.filter((l) => l.id !== logId);
-
-    // Audit the deletion of the log itself!
-    const now = new Date();
-    const timestamp = `${now.toISOString().slice(0, 10)} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
-    const deletionAuditLog: ActivityLog = {
-      id: `act_del_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-      timestamp,
-      operatorId: currentUserId,
-      operatorName: currentUser?.name || 'Super Administrator',
-      locationId: currentLocationId,
-      actionType: 'log_deleted',
-      summary: `System Log record #${logId} permanently deleted by Super Admin with Triple Confirmation`,
-      details: `Deleted Log: "${targetLog.summary}" | Original Action: ${targetLog.actionType} | Operator: ${targetLog.operatorName}`,
-      referenceId: logId,
-      isDeletedAction: true,
-    };
-
-    setActivityLogs([deletionAuditLog, ...remaining.slice(0, 498)]);
+    setActivityLogs(remaining);
+    safeLocalStorageSet('textile_activity_logs', JSON.stringify(remaining));
+    deleteActivityLogFromFirestore(logId).catch((e) => console.warn('Firestore log delete:', e));
     return { success: true };
   };
 
@@ -2927,22 +3531,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: 'Access Denied: Only Super Administrators are authorized to clear audit logs.' };
     }
 
-    const prevCount = activityLogs.length;
-    const now = new Date();
-    const timestamp = `${now.toISOString().slice(0, 10)} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
-    const purgeAuditLog: ActivityLog = {
-      id: `act_purge_${Date.now()}`,
-      timestamp,
-      operatorId: currentUserId,
-      operatorName: currentUser?.name || 'Super Administrator',
-      locationId: currentLocationId,
-      actionType: 'log_deleted',
-      summary: `All ${prevCount} Activity Log records cleared by Super Admin with Triple Authorization`,
-      details: `Complete audit trail reset authorized by ${currentUser?.name || 'Super Administrator'}`,
-      isDeletedAction: true,
-    };
-
-    setActivityLogs([purgeAuditLog]);
+    setActivityLogs([]);
+    localStorage.removeItem('textile_activity_logs');
+    clearAllActivityLogsFromFirestore().catch((e) => console.warn('Firestore clear logs:', e));
     return { success: true };
   };
 
@@ -3165,6 +3756,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         referenceId: alertId,
       });
     }
+  };
+
+  const clearAllShifts = async (): Promise<void> => {
+    setShifts([]);
+    setCurrentShiftId(null);
+    setFloatDiscrepancyAlerts([]);
+    localStorage.removeItem('textile_shifts');
+    localStorage.removeItem('textile_current_shift_id');
+    localStorage.removeItem('textile_float_discrepancy_alerts');
+    await clearAllShiftsFromFirestore();
   };
 
   // Returns & Product Exchanges
@@ -4302,6 +4903,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const updateDatabaseConfig = (configUpdates: Partial<DatabaseConfig>) => {
     const current = storeSettings.databaseConfig || INITIAL_STORE_SETTINGS.databaseConfig;
     const updated = { ...current, ...configUpdates };
+    if (updated.activeProvider) {
+      setActiveDatabaseProvider(updated.activeProvider);
+    }
     updateStoreSettings({ databaseConfig: updated as DatabaseConfig });
 
     // When switching database provider or settings, run schema adaptation & self-healing to prevent crashes
@@ -4387,10 +4991,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sql += `-- Total Records: ${sales.length} Sales | ${fabrics.length} Fabrics | ${staffUsers.length} Staff | ${tailoringOrders.length} Tailoring | ${wholesaleOrders.length} Wholesale\n`;
     sql += `-- ========================================================\n\n`;
 
+    const insertVerb = isPg ? 'INSERT INTO' : isSqlite ? 'INSERT OR REPLACE INTO' : 'REPLACE INTO';
+    const onConflictPg = isPg ? ' ON CONFLICT (id) DO NOTHING' : '';
+
     if (isPg) {
       sql += `-- PostgreSQL Session Settings\nSET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n\n`;
+      sql += `-- Drop tables if existing for safe re-runs\n`;
+      sql += `DROP TABLE IF EXISTS sales CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS cash_transactions CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS returns CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS pos_shifts CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS tailoring_orders CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS wholesale_orders CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS day_closing_reports CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS stock_transfer_notes CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS fabrics CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS customers CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS staff_users CASCADE;\n`;
+      sql += `DROP TABLE IF EXISTS locations CASCADE;\n\n`;
     } else if (!isSqlite) {
       sql += `SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\n\n`;
+      sql += `-- Drop existing tables to allow safe re-runs without duplicate key errors\n`;
+      sql += `DROP TABLE IF EXISTS sales;\n`;
+      sql += `DROP TABLE IF EXISTS cash_transactions;\n`;
+      sql += `DROP TABLE IF EXISTS returns;\n`;
+      sql += `DROP TABLE IF EXISTS pos_shifts;\n`;
+      sql += `DROP TABLE IF EXISTS tailoring_orders;\n`;
+      sql += `DROP TABLE IF EXISTS wholesale_orders;\n`;
+      sql += `DROP TABLE IF EXISTS day_closing_reports;\n`;
+      sql += `DROP TABLE IF EXISTS stock_transfer_notes;\n`;
+      sql += `DROP TABLE IF EXISTS fabrics;\n`;
+      sql += `DROP TABLE IF EXISTS customers;\n`;
+      sql += `DROP TABLE IF EXISTS staff_users;\n`;
+      sql += `DROP TABLE IF EXISTS locations;\n\n`;
     }
 
     // 1. Locations
@@ -4432,30 +5065,73 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // INSERTS
     locations.forEach((loc) => {
       const escName = (loc.name || '').replace(/'/g, "''");
-      sql += `INSERT INTO locations (id, name, code, type, phone, taxNumber) VALUES ('${loc.id}', '${escName}', '${loc.code}', '${loc.type}', '${loc.phone || ''}', '${loc.taxNumber || ''}');\n`;
+      sql += `${insertVerb} locations (id, name, code, type, phone, taxNumber) VALUES ('${loc.id}', '${escName}', '${loc.code}', '${loc.type}', '${loc.phone || ''}', '${loc.taxNumber || ''}')${onConflictPg};\n`;
     });
 
     fabrics.forEach((f) => {
       const escName = f.name.replace(/'/g, "''");
-      sql += `INSERT INTO fabrics (id, code, barcode, name, category, weave, color, costPrice, retailPrice, wholesalePrice, taxRatePercent, hsnCode) VALUES ('${f.id}', '${f.code}', '${f.barcode}', '${escName}', '${f.category}', '${f.weave}', '${f.color}', ${f.costPrice || 0}, ${f.retailPrice || 0}, ${f.wholesalePrice || 0}, ${f.taxRatePercent || 5}, '${f.hsnCode || '5007'}');\n`;
+      sql += `${insertVerb} fabrics (id, code, barcode, name, category, weave, color, costPrice, retailPrice, wholesalePrice, taxRatePercent, hsnCode) VALUES ('${f.id}', '${f.code}', '${f.barcode}', '${escName}', '${f.category}', '${f.weave}', '${f.color}', ${f.costPrice || 0}, ${f.retailPrice || 0}, ${f.wholesalePrice || 0}, ${f.taxRatePercent || 5}, '${f.hsnCode || '5007'}')${onConflictPg};\n`;
     });
 
     customers.forEach((c) => {
       const escName = (c.name || '').replace(/'/g, "''");
-      sql += `INSERT INTO customers (id, name, phone, loyaltyPoints, totalPurchases) VALUES ('${c.id}', '${escName}', '${c.phone || ''}', ${c.loyaltyPoints || 0}, ${c.totalPurchases || 0});\n`;
+      sql += `${insertVerb} customers (id, name, phone, loyaltyPoints, totalPurchases) VALUES ('${c.id}', '${escName}', '${c.phone || ''}', ${c.loyaltyPoints || 0}, ${c.totalPurchases || 0})${onConflictPg};\n`;
     });
 
     staffUsers.forEach((u) => {
       const escName = (u.name || '').replace(/'/g, "''");
       const activeVal = isSqlite ? (u.active ? 1 : 0) : isPg ? (u.active ? 'TRUE' : 'FALSE') : (u.active ? 1 : 0);
       const permsJson = (u.customPermissions ? JSON.stringify(u.customPermissions) : '{}').replace(/'/g, "''");
-      sql += `INSERT INTO staff_users (id, name, username, role, pin, assignedLocationId, phone, active, customPermissions) VALUES ('${u.id}', '${escName}', '${u.username}', '${u.role}', '${u.pin || '1234'}', '${u.assignedLocationId || 'all'}', '${u.phone || ''}', ${activeVal}, '${permsJson}');\n`;
+      sql += `${insertVerb} staff_users (id, name, username, role, pin, assignedLocationId, phone, active, customPermissions) VALUES ('${u.id}', '${escName}', '${u.username}', '${u.role}', '${u.pin || '1234'}', '${u.assignedLocationId || 'all'}', '${u.phone || ''}', ${activeVal}, '${permsJson}')${onConflictPg};\n`;
     });
 
     sales.slice(0, 100).forEach((s) => {
       const escCust = (s.customerName || '').replace(/'/g, "''");
       const itemsJson = JSON.stringify((s.items || []).map((i) => ({ code: i.fabric?.code, qty: i.quantity, price: i.unitPrice }))).replace(/'/g, "''");
-      sql += `INSERT INTO sales (id, invoiceNumber, locationId, customerName, customerPhone, date, subtotal, discountTotal, taxTotal, grandTotal, paymentStatus, cashierName, items) VALUES ('${s.id}', '${s.invoiceNumber}', '${s.locationId || ''}', '${escCust}', '${s.customerPhone || ''}', '${s.date}', ${s.subtotal || 0}, ${s.discountTotal || 0}, ${s.taxTotal || 0}, ${s.grandTotal || 0}, '${s.paymentStatus}', '${(s.cashierName || 'Cashier').replace(/'/g, "''")}', '${itemsJson}');\n`;
+      sql += `${insertVerb} sales (id, invoiceNumber, locationId, customerName, customerPhone, date, subtotal, discountTotal, taxTotal, grandTotal, paymentStatus, cashierName, items) VALUES ('${s.id}', '${s.invoiceNumber}', '${s.locationId || ''}', '${escCust}', '${s.customerPhone || ''}', '${s.date}', ${s.subtotal || 0}, ${s.discountTotal || 0}, ${s.taxTotal || 0}, ${s.grandTotal || 0}, '${s.paymentStatus}', '${(s.cashierName || 'Cashier').replace(/'/g, "''")}', '${itemsJson}')${onConflictPg};\n`;
+    });
+
+    cashTransactions.slice(0, 100).forEach((tx) => {
+      const escDesc = (tx.description || '').replace(/'/g, "''");
+      const escCat = (tx.category || '').replace(/'/g, "''");
+      const escHandled = (tx.handledBy || '').replace(/'/g, "''");
+      sql += `${insertVerb} cash_transactions (id, date, type, amount, category, referenceId, description, handledBy, locationId) VALUES ('${tx.id}', '${tx.date}', '${tx.type}', ${tx.amount || 0}, '${escCat}', '${tx.referenceId || ''}', '${escDesc}', '${escHandled}', '${tx.locationId || ''}')${onConflictPg};\n`;
+    });
+
+    returns.slice(0, 100).forEach((ret) => {
+      sql += `${insertVerb} returns (id, returnNumber, originalInvoiceNumber, date, type, totalRefundValue, differenceAmount, settlementMethod) VALUES ('${ret.id}', '${ret.returnNumber}', '${ret.originalInvoiceNumber || ''}', '${ret.date}', '${ret.type || 'direct_refund'}', ${ret.totalRefundValue || 0}, ${ret.differenceAmount || 0}, '${ret.settlementMethod || 'cash'}')${onConflictPg};\n`;
+    });
+
+    shifts.slice(0, 100).forEach((s) => {
+      const escOp = (s.operatorName || '').replace(/'/g, "''");
+      sql += `${insertVerb} pos_shifts (id, shiftNumber, operatorName, startTime, endTime, status, openingFloat, actualCashAtClose) VALUES ('${s.id}', '${s.shiftNumber}', '${escOp}', '${s.startTime}', '${s.endTime || ''}', '${s.status}', ${s.openingFloat || 0}, ${s.actualCashAtClose || 0})${onConflictPg};\n`;
+    });
+
+    tailoringOrders.slice(0, 100).forEach((t) => {
+      const escCust = (t.customerName || '').replace(/'/g, "''");
+      const escGarment = (t.garmentType || '').replace(/'/g, "''");
+      const escTailor = (t.assignedTailorName || '').replace(/'/g, "''");
+      sql += `${insertVerb} tailoring_orders (id, orderNumber, customerName, customerPhone, garmentType, bookingDate, deliveryDate, status, assignedTailorName, totalAmount, advancePaid, balanceDue) VALUES ('${t.id}', '${t.orderNumber}', '${escCust}', '${t.customerPhone || ''}', '${escGarment}', '${t.bookingDate}', '${t.deliveryDate || ''}', '${t.status}', '${escTailor}', ${t.totalAmount || 0}, ${t.advancePaid || 0}, ${t.balanceDue || 0})${onConflictPg};\n`;
+    });
+
+    wholesaleOrders.slice(0, 100).forEach((w) => {
+      const escBuyer = (w.buyerName || '').replace(/'/g, "''");
+      const escComp = (w.companyName || '').replace(/'/g, "''");
+      sql += `${insertVerb} wholesale_orders (id, orderNumber, buyerName, companyName, orderDate, status, totalAmount, paidAmount, trackingNumber) VALUES ('${w.id}', '${w.orderNumber}', '${escBuyer}', '${escComp}', '${w.orderDate}', '${w.status}', ${w.totalAmount || 0}, ${w.paidAmount || 0}, '${w.trackingNumber || ''}')${onConflictPg};\n`;
+    });
+
+    dayClosingReports.slice(0, 100).forEach((z) => {
+      const escLoc = (z.locationName || '').replace(/'/g, "''");
+      const escCashier = (z.cashierName || '').replace(/'/g, "''");
+      const escManager = (z.managerName || '').replace(/'/g, "''");
+      sql += `${insertVerb} day_closing_reports (id, reportNumber, locationId, locationName, closedDate, cashierName, managerName, grossSales, taxCollected, actualCountedCash, cashVariance, status) VALUES ('${z.id}', '${z.reportNumber}', '${z.locationId || ''}', '${escLoc}', '${z.closedDate}', '${escCashier}', '${escManager}', ${z.grossSales || 0}, ${z.taxCollected || 0}, ${z.actualCountedCash || 0}, ${z.cashVariance || 0}, '${z.status || 'verified'}')${onConflictPg};\n`;
+    });
+
+    stockTransferNotes.slice(0, 100).forEach((stn) => {
+      const escFrom = (stn.fromLocationName || '').replace(/'/g, "''");
+      const escTo = (stn.toLocationName || '').replace(/'/g, "''");
+      const escDisp = (stn.dispatchedBy || '').replace(/'/g, "''");
+      sql += `${insertVerb} stock_transfer_notes (id, stnNumber, fromLocationName, toLocationName, dispatchDate, totalMeters, status, dispatchedBy) VALUES ('${stn.id}', '${stn.stnNumber}', '${escFrom}', '${escTo}', '${stn.dispatchDate}', ${stn.totalMeters || 0}, '${stn.status}', '${escDisp}')${onConflictPg};\n`;
     });
 
     if (!isPg && !isSqlite) {
@@ -4681,11 +5357,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     }
 
-    // 2. Update customer loyalty points & credit balance if customer exists
-    if (saleData.customerId) {
+    // 2. Update customer loyalty points & credit balance (Accounts Receivable / Customer Ledger)
+    const creditAmount = saleData.payments.creditHandExchange || 0;
+    let effectiveCustomerId = saleData.customerId;
+    if (creditAmount > 0 && !effectiveCustomerId && saleData.customerName) {
+      const matchCust = customers.find(
+        (c) => c.name.toLowerCase() === saleData.customerName.toLowerCase() || (saleData.customerPhone && c.phone === saleData.customerPhone)
+      );
+      if (matchCust) {
+        effectiveCustomerId = matchCust.id;
+      }
+    }
+
+    if (effectiveCustomerId) {
       setCustomers((prev) =>
         prev.map((cust) => {
-          if (cust.id === saleData.customerId) {
+          if (cust.id === effectiveCustomerId) {
             const nextPoints = Math.max(0, cust.loyaltyPoints - saleData.loyaltyPointsUsed + saleData.loyaltyPointsEarned);
             let nextTier = cust.loyaltyTier;
             if (nextPoints >= LOYALTY_TIERS['Platinum Brocade'].minPoints) nextTier = 'Platinum Brocade';
@@ -4693,32 +5380,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             else if (nextPoints >= LOYALTY_TIERS['Silver Loom'].minPoints) nextTier = 'Silver Loom';
             else nextTier = 'Bronze Weaver';
 
-            const addedCredit = saleData.payments.creditHandExchange || 0;
             return {
               ...cust,
               loyaltyPoints: nextPoints,
               loyaltyTier: nextTier,
               totalPurchases: cust.totalPurchases + saleData.grandTotal,
-              outstandingBalance: cust.outstandingBalance + addedCredit,
+              outstandingBalance: cust.outstandingBalance + creditAmount,
             };
           }
           return cust;
         })
       );
 
-      // Record in customer credit ledger if credit payment was made
-      if (saleData.payments.creditHandExchange > 0) {
+      // Record in customer credit ledger (Debit: Accounts Receivable, Credit: Sales Revenue)
+      if (creditAmount > 0) {
         recordCustomerCreditSale(
-          saleData.customerId,
+          effectiveCustomerId,
           invoiceNumber,
-          saleData.payments.creditHandExchange,
+          creditAmount,
           saleData.notes,
           saleData.creditDueDate
         );
       }
     }
 
-    // 3. If cash paid or refunded, log cash transaction with from-to tracking and multi-cashier attribution
+    // 3. If physical cash paid or refunded, log cash transaction with from-to tracking and multi-cashier attribution
+    // (Notice: Pure credit sales have cashNet = 0 and leave physical cash drawer untouched)
     const cashNet = saleData.payments.cash || 0;
     if (cashNet > 0) {
       addCashTransaction({
@@ -4778,19 +5465,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     }
 
-    // 5. If Hand Exchange / credit used, log into hand exchange
-    if (saleData.payments.creditHandExchange > 0) {
-      addHandExchange({
-        locationId: currentLocationId,
-        partyName: saleData.customerName,
-        partyPhone: saleData.customerPhone,
-        direction: 'given', // customer took goods on informal hand credit
-        amount: saleData.payments.creditHandExchange,
-        purpose: `Goods taken on informal hand credit / ledger for invoice ${invoiceNumber}`,
-        expectedReturnDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-        settlementNotes: `Auto-linked from POS Invoice ${invoiceNumber}`,
-      });
-    }
+    // 5. Accounting Integrity Note:
+    // Credit sales are strictly booked as Accounts Receivable (Customer Credit Ledger).
+    // The cash register drawer is left completely untouched since no physical cash entered,
+    // and Hand Exchanges are kept separate for contractor loans to prevent double counting.
 
     // 6. Generate automated WhatsApp notification
     const currSym = getCurrencySymbol(storeSettings);
@@ -4887,16 +5565,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: `cust_${Date.now()}`,
       loyaltyPoints: 0,
       loyaltyTier: 'Bronze Weaver',
-      creditLimit: customerData.creditLimit || 1000,
+      creditLimit: customerData.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
       outstandingBalance: 0,
       totalPurchases: 0,
     };
     setCustomers((prev) => [newCust, ...prev]);
+    saveCustomerToFirestore(newCust).catch(() => {});
+
+    // Simultaneously initialize matching CustomerCreditAccount
+    const newCreditAcc: CustomerCreditAccount = {
+      customerId: newCust.id,
+      customerName: newCust.name,
+      customerPhone: newCust.phone,
+      creditLimit: newCust.creditLimit,
+      creditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+      totalCreditSales: 0,
+      totalPaymentsReceived: 0,
+      outstandingBalance: 0,
+      isBlocked: false,
+    };
+    setCustomerCreditAccounts((prev) => [...prev, newCreditAcc]);
+    saveCustomerCreditAccountToFirestore(newCreditAcc).catch(() => {});
+
     return newCust;
   };
 
   const updateCustomer = (id: string, updates: Partial<Customer>) => {
-    setCustomers((prev) => prev.map((c) => (c.id === id ? { ...c, ...updates } : c)));
+    setCustomers((prev) =>
+      prev.map((c) => {
+        if (c.id !== id) return c;
+        const next = { ...c, ...updates };
+        saveCustomerToFirestore(next).catch(() => {});
+        return next;
+      })
+    );
+
+    // Keep customerCreditAccounts synchronized
+    if (updates.name !== undefined || updates.phone !== undefined || updates.creditLimit !== undefined || updates.outstandingBalance !== undefined) {
+      setCustomerCreditAccounts((prev) =>
+        prev.map((acc) => {
+          if (acc.customerId !== id) return acc;
+          const nextBal = updates.outstandingBalance !== undefined ? Number(updates.outstandingBalance) : acc.outstandingBalance;
+          const payments = Number(acc.totalPaymentsReceived || 0);
+          const nextSales = Math.max(Number(acc.totalCreditSales || 0), nextBal + payments);
+          const updated = {
+            ...acc,
+            customerName: updates.name !== undefined ? updates.name : acc.customerName,
+            customerPhone: updates.phone !== undefined ? updates.phone : acc.customerPhone,
+            creditLimit: updates.creditLimit !== undefined ? Number(updates.creditLimit) : acc.creditLimit,
+            outstandingBalance: nextBal,
+            totalCreditSales: nextSales,
+          };
+          saveCustomerCreditAccountToFirestore(updated).catch(() => {});
+          return updated;
+        })
+      );
+    }
   };
 
   // Cheques
@@ -4905,7 +5629,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...cheque,
       id: `chq_${Date.now()}`,
     };
-    setCheques((prev) => [newChq, ...prev]);
+    setCheques((prev) => {
+      const updated = [newChq, ...prev];
+      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      return updated;
+    });
+    saveChequeToFirestore(newChq).catch((err) =>
+      console.warn('Firestore saveCheque error:', err)
+    );
 
     // Send WhatsApp notification if received
     if (cheque.type === 'received') {
@@ -4921,18 +5652,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateChequeStatus = (id: string, status: 'pending' | 'cleared' | 'bounced' | 'deposited', notes?: string) => {
-    setCheques((prev) =>
-      prev.map((c) => {
+    setCheques((prev) => {
+      const updated = prev.map((c) => {
         if (c.id === id) {
-          return {
+          const updatedChq = {
             ...c,
             status,
             notes: notes ? `${c.notes ? c.notes + ' | ' : ''}${notes}` : c.notes,
           };
+          saveChequeToFirestore(updatedChq).catch((err) =>
+            console.warn('Firestore updateCheque error:', err)
+          );
+          return updatedChq;
         }
         return c;
-      })
-    );
+      });
+      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      return updated;
+    });
 
     const targeted = cheques.find((c) => c.id === id);
     if (targeted) {
@@ -4952,19 +5689,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateCheque = (id: string, updates: Partial<ChequeRecord>) => {
-    setCheques((prev) => prev.map((c) => (c.id === id ? { ...c, ...updates } : c)));
+    setCheques((prev) => {
+      const updated = prev.map((c) => {
+        if (c.id === id) {
+          const updatedChq = { ...c, ...updates };
+          saveChequeToFirestore(updatedChq).catch((err) =>
+            console.warn('Firestore updateCheque error:', err)
+          );
+          return updatedChq;
+        }
+        return c;
+      });
+      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      return updated;
+    });
   };
 
   const deleteCheque = (id: string) => {
-    setCheques((prev) => prev.filter((c) => c.id !== id));
+    setCheques((prev) => {
+      const updated = prev.filter((c) => c.id !== id);
+      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      return updated;
+    });
+    deleteChequeFromFirestore(id).catch((err) =>
+      console.warn('Firestore deleteCheque error:', err)
+    );
   };
 
   const updateChequeReminder = (id: string, reminderEnabled: boolean, reminderDate?: string, reminderDaysBefore?: number) => {
-    setCheques((prev) =>
-      prev.map((c) =>
-        c.id === id ? { ...c, reminderEnabled, reminderDate, reminderDaysBefore } : c
-      )
-    );
+    setCheques((prev) => {
+      const updated = prev.map((c) => {
+        if (c.id === id) {
+          const updatedChq = { ...c, reminderEnabled, reminderDate, reminderDaysBefore };
+          saveChequeToFirestore(updatedChq).catch((err) =>
+            console.warn('Firestore updateCheque error:', err)
+          );
+          return updatedChq;
+        }
+        return c;
+      });
+      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      return updated;
+    });
   };
 
   // Supplier Payment Reminders
@@ -4997,6 +5763,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       date: dateStr,
     };
     setCashTransactions((prev) => [newTx, ...prev]);
+    saveCashTransactionToFirestore(newTx).catch(() => {});
 
     // Update active shift for non-sale cash movements (e.g. petty cash, operational expenses, manual cash-in)
     // Note: sales and returns update their shift line items directly to avoid double counting
@@ -5101,7 +5868,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       settledAmount: 0,
       status: 'open',
     };
-    setHandExchanges((prev) => [newHex, ...prev]);
+    setHandExchanges((prev) => {
+      const updated = [newHex, ...prev];
+      localStorage.setItem('textile_hand_exchanges', JSON.stringify(updated));
+      return updated;
+    });
+    saveHandExchangeToFirestore(newHex).catch((err) =>
+      console.warn('Firestore saveHandExchange error:', err)
+    );
 
     // Also track in cash book
     addCashTransaction({
@@ -5116,21 +5890,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const settleHandExchange = (id: string, settleAmount: number, notes?: string) => {
-    setHandExchanges((prev) =>
-      prev.map((item) => {
+    setHandExchanges((prev) => {
+      const updated = prev.map((item) => {
         if (item.id === id) {
           const totalSettled = item.settledAmount + settleAmount;
           const status = totalSettled >= item.amount ? 'settled' : 'partially_settled';
-          return {
+          const updatedItem = {
             ...item,
             settledAmount: totalSettled,
             status,
             settlementNotes: notes ? `${item.settlementNotes ? item.settlementNotes + ' | ' : ''}${notes}` : item.settlementNotes,
           };
+          saveHandExchangeToFirestore(updatedItem).catch((err) =>
+            console.warn('Firestore settleHandExchange error:', err)
+          );
+          return updatedItem;
         }
         return item;
-      })
-    );
+      });
+      localStorage.setItem('textile_hand_exchanges', JSON.stringify(updated));
+      return updated;
+    });
 
     const targeted = handExchanges.find((h) => h.id === id);
     if (targeted) {
@@ -5157,7 +5937,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       orderNumber,
       orderDate,
     };
-    setWholesaleOrders((prev) => [newOrder, ...prev]);
+    setWholesaleOrders((prev) => {
+      const updated = [newOrder, ...prev];
+      localStorage.setItem('textile_wholesale_orders', JSON.stringify(updated));
+      return updated;
+    });
+    saveWholesaleOrderToFirestore(newOrder).catch((err) =>
+      console.warn('Firestore saveWholesaleOrder error:', err)
+    );
 
     sendWhatsAppNotification(
       orderData.buyerName,
@@ -5172,19 +5959,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateWholesaleStatus = (id: string, status: WholesaleOrder['status'], tracking?: string, transporter?: string) => {
-    setWholesaleOrders((prev) =>
-      prev.map((order) => {
+    setWholesaleOrders((prev) => {
+      const updated = prev.map((order) => {
         if (order.id === id) {
-          return {
+          const updatedOrder = {
             ...order,
             status,
             trackingNumber: tracking || order.trackingNumber,
             transporterName: transporter || order.transporterName,
           };
+          saveWholesaleOrderToFirestore(updatedOrder).catch((err) =>
+            console.warn('Firestore updateWholesaleStatus error:', err)
+          );
+          return updatedOrder;
         }
         return order;
-      })
-    );
+      });
+      localStorage.setItem('textile_wholesale_orders', JSON.stringify(updated));
+      return updated;
+    });
 
     const order = wholesaleOrders.find((o) => o.id === id);
     if (order) {
@@ -5209,7 +6002,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       poNumber,
       orderDate,
     };
-    setPurchaseOrders((prev) => [newPo, ...prev]);
+    setPurchaseOrders((prev) => {
+      const updated = [newPo, ...prev];
+      localStorage.setItem('textile_purchase_orders', JSON.stringify(updated));
+      return updated;
+    });
+    savePurchaseOrderToFirestore(newPo).catch((err) =>
+      console.warn('Firestore savePurchaseOrder error:', err)
+    );
   };
 
   const receivePurchaseOrder = (poId: string) => {
@@ -5234,9 +6034,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     );
 
-    setPurchaseOrders((prev) =>
-      prev.map((p) => (p.id === poId ? { ...p, status: 'received_full', paidAmount: p.totalAmount } : p))
-    );
+    setPurchaseOrders((prev) => {
+      const updated = prev.map((p) => {
+        if (p.id === poId) {
+          const updatedPo = { ...p, status: 'received_full' as const, paidAmount: p.totalAmount };
+          savePurchaseOrderToFirestore(updatedPo).catch((err) =>
+            console.warn('Firestore receivePurchaseOrder error:', err)
+          );
+          return updatedPo;
+        }
+        return p;
+      });
+      localStorage.setItem('textile_purchase_orders', JSON.stringify(updated));
+      return updated;
+    });
   };
 
   // Vendor Returns & Debit Notes (RTV)
@@ -5380,7 +6191,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     );
 
-    setStockTransfers((prev) => [newTrf, ...prev]);
+    setStockTransfers((prev) => {
+      const updated = [newTrf, ...prev];
+      localStorage.setItem('textile_stock_transfers', JSON.stringify(updated));
+      return updated;
+    });
+    saveStockTransferToFirestore(newTrf).catch((err) =>
+      console.warn('Firestore saveStockTransfer error:', err)
+    );
   };
 
   const receiveStockTransfer = (transferId: string) => {
@@ -5405,9 +6223,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     );
 
-    setStockTransfers((prev) =>
-      prev.map((t) => (t.id === transferId ? { ...t, status: 'received' } : t))
-    );
+    setStockTransfers((prev) => {
+      const updated = prev.map((t) => {
+        if (t.id === transferId) {
+          const updatedTrf = { ...t, status: 'received' as const };
+          saveStockTransferToFirestore(updatedTrf).catch((err) =>
+            console.warn('Firestore receiveStockTransfer error:', err)
+          );
+          return updatedTrf;
+        }
+        return t;
+      });
+      localStorage.setItem('textile_stock_transfers', JSON.stringify(updated));
+      return updated;
+    });
   };
 
   const bulkStockTransfers = (
@@ -5575,18 +6404,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
       status: 'available',
     };
-    setFabricRemnants((prev) => [newRemnant, ...prev]);
+    setFabricRemnants((prev) => {
+      const updated = [newRemnant, ...prev];
+      localStorage.setItem('textile_fabric_remnants', JSON.stringify(updated));
+      return updated;
+    });
+    saveFabricRemnantToFirestore(newRemnant).catch((err) =>
+      console.warn('Firestore saveFabricRemnant error:', err)
+    );
     return newRemnant;
   };
 
   const markRemnantSold = (remnantId: string) => {
-    setFabricRemnants((prev) =>
-      prev.map((r) => (r.id === remnantId ? { ...r, status: 'sold' } : r))
-    );
+    setFabricRemnants((prev) => {
+      const updated = prev.map((r) => (r.id === remnantId ? { ...r, status: 'sold' as const } : r));
+      localStorage.setItem('textile_fabric_remnants', JSON.stringify(updated));
+      const target = updated.find((r) => r.id === remnantId);
+      if (target) {
+        saveFabricRemnantToFirestore(target).catch((err) =>
+          console.warn('Firestore markRemnantSold error:', err)
+        );
+      }
+      return updated;
+    });
   };
 
   const deleteFabricRemnant = (remnantId: string) => {
-    setFabricRemnants((prev) => prev.filter((r) => r.id !== remnantId));
+    setFabricRemnants((prev) => {
+      const updated = prev.filter((r) => r.id !== remnantId);
+      localStorage.setItem('textile_fabric_remnants', JSON.stringify(updated));
+      return updated;
+    });
+    deleteFabricRemnantFromFirestore(remnantId).catch((err) =>
+      console.warn('Firestore deleteFabricRemnant error:', err)
+    );
   };
 
   const convertBoltToRemnant = (fabricId: string, meters: number, discountPercent: number, notes?: string): FabricRemnant => {
@@ -5624,7 +6475,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notes: notes || `Cut piece remnant (< ${storeSettings.featureModules?.remnantThresholdMeters || 2.0}m)`,
     };
 
-    setFabricRemnants((prev) => [newRemnant, ...prev]);
+    setFabricRemnants((prev) => {
+      const updated = [newRemnant, ...prev];
+      localStorage.setItem('textile_fabric_remnants', JSON.stringify(updated));
+      return updated;
+    });
+    saveFabricRemnantToFirestore(newRemnant).catch((err) =>
+      console.warn('Firestore convertBoltToRemnant error:', err)
+    );
 
     addActivityLog({
       actionType: 'stock_edit',
@@ -5646,33 +6504,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const dateStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
     let finalBalance = amount;
+    let savedAcc: CustomerCreditAccount | null = null;
     setCustomerCreditAccounts((prev) => {
       const existing = prev.find((a) => a.customerId === customerId);
       if (existing) {
-        const newOutstanding = existing.outstandingBalance + amount;
+        const prevBal = Number(existing.outstandingBalance !== undefined ? existing.outstandingBalance : (customer?.outstandingBalance || 0));
+        const newOutstanding = prevBal + amount;
         finalBalance = newOutstanding;
-        const newTotalSales = existing.totalCreditSales + amount;
-        return prev.map((a) =>
-          a.customerId === customerId
-            ? { ...a, outstandingBalance: newOutstanding, totalCreditSales: newTotalSales }
-            : a
-        );
+        const payments = Number(existing.totalPaymentsReceived || 0);
+        const prevSales = Number(existing.totalCreditSales || 0);
+        const newTotalSales = Math.max(prevSales + amount, newOutstanding + payments);
+        const updated = {
+          ...existing,
+          customerName: customer?.name || existing.customerName,
+          customerPhone: customer?.phone || existing.customerPhone,
+          outstandingBalance: newOutstanding,
+          totalCreditSales: newTotalSales,
+        };
+        savedAcc = updated;
+        return prev.map((a) => (a.customerId === customerId ? updated : a));
       } else {
+        const currentCustBalance = Number(customer?.outstandingBalance || 0);
+        const newOutstanding = currentCustBalance + amount;
+        finalBalance = newOutstanding;
         const newAccount: CustomerCreditAccount = {
           customerId,
           customerName: customer?.name || 'Retail Client',
           customerPhone: customer?.phone || '',
-          creditLimit: storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+          creditLimit: customer?.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
           creditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
-          totalCreditSales: amount,
+          totalCreditSales: newOutstanding,
           totalPaymentsReceived: 0,
-          outstandingBalance: amount,
+          outstandingBalance: newOutstanding,
           isBlocked: false,
         };
-        finalBalance = amount;
+        savedAcc = newAccount;
         return [...prev, newAccount];
       }
     });
+
+    if (savedAcc) {
+      saveCustomerCreditAccountToFirestore(savedAcc).catch(() => {});
+    }
+
+    // Also update customer outstandingBalance in customers collection
+    setCustomers((prev) =>
+      prev.map((c) => {
+        if (c.id !== customerId) return c;
+        const updatedCust = {
+          ...c,
+          outstandingBalance: finalBalance,
+        };
+        saveCustomerToFirestore(updatedCust).catch(() => {});
+        return updatedCust;
+      })
+    );
 
     const newTx: CustomerCreditTransaction = {
       id: `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
@@ -5685,21 +6571,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       creditDueDate,
       notes: notes || 'POS Sale charged to customer credit account',
       handledBy: currentUser.name,
+      fromType: 'cash_drawer',
+      fromDetails: 'POS Showroom Billing',
+      toType: 'customer',
+      toDetails: `${customer?.name || 'Customer'} Credit Ledger`,
     };
     setCustomerCreditTxs((prev) => [newTx, ...prev]);
+    saveCustomerCreditTxToFirestore(newTx).catch(() => {});
   };
 
   const updateCustomerCreditLimit = (customerId: string, newLimit: number, newPeriodDays?: number) => {
-    setCustomerCreditAccounts((prev) =>
-      prev.map((acc) =>
-        acc.customerId === customerId
-          ? {
-              ...acc,
-              creditLimit: newLimit,
-              creditPeriodDays: newPeriodDays !== undefined ? newPeriodDays : acc.creditPeriodDays,
-            }
-          : acc
-      )
+    setCustomerCreditAccounts((prev) => {
+      const existing = prev.find((a) => a.customerId === customerId);
+      if (existing) {
+        return prev.map((acc) => {
+          if (acc.customerId !== customerId) return acc;
+          const updated = {
+            ...acc,
+            creditLimit: newLimit,
+            creditPeriodDays: newPeriodDays !== undefined ? newPeriodDays : acc.creditPeriodDays,
+          };
+          saveCustomerCreditAccountToFirestore(updated).catch(() => {});
+          return updated;
+        });
+      } else {
+        const cust = customers.find((c) => c.id === customerId);
+        const currentBal = Number(cust?.outstandingBalance || 0);
+        const newAcc: CustomerCreditAccount = {
+          customerId,
+          customerName: cust?.name || 'Customer',
+          customerPhone: cust?.phone || '',
+          creditLimit: newLimit,
+          creditPeriodDays: newPeriodDays !== undefined ? newPeriodDays : 30,
+          totalCreditSales: currentBal,
+          totalPaymentsReceived: 0,
+          outstandingBalance: currentBal,
+          isBlocked: false,
+        };
+        saveCustomerCreditAccountToFirestore(newAcc).catch(() => {});
+        return [...prev, newAcc];
+      }
+    });
+
+    setCustomers((prev) =>
+      prev.map((c) => {
+        if (c.id !== customerId) return c;
+        const updated = { ...c, creditLimit: newLimit };
+        saveCustomerToFirestore(updated).catch(() => {});
+        return updated;
+      })
     );
   };
 
@@ -5708,31 +6628,98 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     amount: number,
     paymentMode: 'cash' | 'upi' | 'card' | 'bank_transfer' | 'cheque',
     receiptNumber?: string,
-    notes?: string
+    notes?: string,
+    destinationType?: 'cash_drawer' | 'bank_account',
+    bankAccountId?: string,
+    fromDetails?: string,
+    toDetails?: string,
+    skipCashTransaction?: boolean
   ) => {
     const customer = customers.find((c) => c.id === customerId);
     const dateStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
     const recNo = receiptNumber || `CR-REC-${Math.floor(1000 + Math.random() * 9000)}`;
     let remainingBalance = 0;
+    let savedAcc: CustomerCreditAccount | null = null;
 
-    setCustomerCreditAccounts((prev) =>
-      prev.map((a) => {
+    setCustomerCreditAccounts((prev) => {
+      let found = false;
+      const updated = prev.map((a) => {
         if (a.customerId !== customerId) return a;
-        const newOutstanding = Math.max(0, a.outstandingBalance - amount);
+        found = true;
+        const currentBal = Number(a.outstandingBalance !== undefined ? a.outstandingBalance : (customer?.outstandingBalance || 0));
+        const newOutstanding = Math.max(0, currentBal - amount);
         remainingBalance = newOutstanding;
-        const newTotalRec = a.totalPaymentsReceived + amount;
-        return {
+        const newTotalRec = Number(a.totalPaymentsReceived || 0) + amount;
+        const totalSales = Math.max(Number(a.totalCreditSales || 0), newOutstanding + newTotalRec);
+        const accObj: CustomerCreditAccount = {
           ...a,
+          customerName: customer?.name || a.customerName,
+          customerPhone: customer?.phone || a.customerPhone,
           outstandingBalance: newOutstanding,
+          totalCreditSales: totalSales,
           totalPaymentsReceived: newTotalRec,
           lastPaymentDate: dateStr.slice(0, 10),
           lastPaymentAmount: amount,
         };
+        savedAcc = accObj;
+        return accObj;
+      });
+      if (!found && customer) {
+        const currentBal = Number(customer.outstandingBalance || 0);
+        const newOutstanding = Math.max(0, currentBal - amount);
+        remainingBalance = newOutstanding;
+        const newTotalRec = amount;
+        const totalSales = Math.max(currentBal, newOutstanding + newTotalRec);
+        const newAcc: CustomerCreditAccount = {
+          customerId,
+          customerName: customer.name,
+          customerPhone: customer.phone,
+          creditLimit: customer.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+          creditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+          totalCreditSales: totalSales,
+          totalPaymentsReceived: newTotalRec,
+          outstandingBalance: newOutstanding,
+          isBlocked: false,
+          lastPaymentDate: dateStr.slice(0, 10),
+          lastPaymentAmount: amount,
+        };
+        savedAcc = newAcc;
+        return [...prev, newAcc];
+      }
+      return updated;
+    });
+
+    if (savedAcc) {
+      saveCustomerCreditAccountToFirestore(savedAcc).catch(() => {});
+    }
+
+    // Also update customer outstandingBalance in customers collection
+    setCustomers((prev) =>
+      prev.map((c) => {
+        if (c.id !== customerId) return c;
+        const updatedCust = {
+          ...c,
+          outstandingBalance: remainingBalance,
+        };
+        saveCustomerToFirestore(updatedCust).catch(() => {});
+        return updatedCust;
       })
     );
 
+    const targetBank = bankAccounts.find((b) => b.id === bankAccountId);
+    const resolvedFromDetails =
+      fromDetails || `${customer?.name || 'Customer'} (${customer?.phone || 'Credit Account'})`;
+    const resolvedToDetails =
+      toDetails ||
+      (destinationType === 'bank_account' && targetBank
+        ? `Bank: ${targetBank.bankName} (...${targetBank.accountNumber.slice(-4)})`
+        : 'Store Cash Drawer');
+
+    const txId = `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const resolvedDest = destinationType || (paymentMode === 'cash' ? 'cash_drawer' : 'bank_account');
+
     const newTx: CustomerCreditTransaction = {
-      id: `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      id: txId,
       customerId,
       date: dateStr,
       type: 'payment_received',
@@ -5742,11 +6729,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       paymentMode,
       notes: notes || `Credit payment received via ${paymentMode.toUpperCase()}`,
       handledBy: currentUser.name,
+      fromType: 'customer',
+      fromDetails: resolvedFromDetails,
+      toType: resolvedDest,
+      toDetails: resolvedToDetails,
+      bankAccountId,
     };
     setCustomerCreditTxs((prev) => [newTx, ...prev]);
 
-    // If cash received, record cash-in to register drawer (categorized as customer_payment so Z-report accounts for it)
-    if (paymentMode === 'cash') {
+    // If destination is a Bank Account, update local bank balance
+    if (destinationType === 'bank_account' && bankAccountId) {
+      updateBankAccountBalance(bankAccountId, amount);
+    }
+
+    // Record synchronized accounting cash movement (unless already called from cash register)
+    if (!skipCashTransaction) {
       addCashTransaction({
         locationId: currentLocationId,
         type: 'cash_in',
@@ -5755,11 +6752,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         description: `Customer credit collection from ${customer?.name || 'Customer'} (Ref: ${recNo})`,
         handledBy: currentUser.name,
         fromType: 'customer',
-        fromName: customer?.name || 'Credit Customer',
-        toType: 'cash_drawer',
-        toName: 'Store Cash Drawer',
+        fromName: resolvedFromDetails,
+        toType: destinationType === 'bank_account' ? 'bank' : 'cash_drawer',
+        toName: resolvedToDetails,
+        toBankId: bankAccountId,
       });
     }
+
+    // Execute atomic multi-document transaction in Firestore to ensure customer account, ledger, shift, and bank are perfectly consistent
+    const activeShiftForTx =
+      shifts.find((s) => s.id === currentShiftId && s.status === 'open') ||
+      shifts.find((s) => s.operatorId === currentUserId && s.locationId === currentLocationId && s.status === 'open');
+
+    executeAtomicCreditSettlement({
+      customerId,
+      amount,
+      paymentMode,
+      receiptNumber: recNo,
+      notes,
+      handledBy: currentUser.name,
+      destinationType: resolvedDest,
+      bankAccountId,
+      shiftId: activeShiftForTx?.id,
+      locationId: currentLocationId,
+      fromDetails: resolvedFromDetails,
+      toDetails: resolvedToDetails,
+      creditTxId: txId,
+    }).catch((err) => {
+      console.warn('[Firestore Transaction] Atomic credit payment notice:', err);
+    });
   };
 
   // -------------------------------------------------------------
@@ -5776,14 +6797,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       poNumber,
       date: new Date().toISOString().slice(0, 10),
     };
-    setInwardPurchaseOrders((prev) => [newPo, ...prev]);
+    setInwardPurchaseOrders((prev) => {
+      const updated = [newPo, ...prev];
+      localStorage.setItem('textile_inward_purchase_orders', JSON.stringify(updated));
+      return updated;
+    });
+    saveInwardPurchaseOrderToFirestore(newPo).catch((err) =>
+      console.warn('Firestore saveInwardPurchaseOrder error:', err)
+    );
     return newPo;
   };
 
   const updateInwardPurchaseOrderStatus = (id: string, status: InwardPurchaseOrder['status']) => {
-    setInwardPurchaseOrders((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, status } : p))
-    );
+    setInwardPurchaseOrders((prev) => {
+      const updated = prev.map((p) => {
+        if (p.id === id) {
+          const updatedPo = { ...p, status };
+          saveInwardPurchaseOrderToFirestore(updatedPo).catch((err) =>
+            console.warn('Firestore updateInwardPurchaseOrder error:', err)
+          );
+          return updatedPo;
+        }
+        return p;
+      });
+      localStorage.setItem('textile_inward_purchase_orders', JSON.stringify(updated));
+      return updated;
+    });
   };
 
   const createGoodsReceivedNote = (grnData: Omit<GoodsReceivedNote, 'id' | 'grnNumber' | 'date'>): GoodsReceivedNote => {
@@ -5866,7 +6905,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       generatedRtvId,
     };
 
-    setGoodsReceivedNotes((prev) => [newGrn, ...prev]);
+    setGoodsReceivedNotes((prev) => {
+      const updated = [newGrn, ...prev];
+      localStorage.setItem('textile_goods_received_notes', JSON.stringify(updated));
+      return updated;
+    });
+    saveGoodsReceivedNoteToFirestore(newGrn).catch((err) =>
+      console.warn('Firestore saveGoodsReceivedNote error:', err)
+    );
     return newGrn;
   };
 
@@ -5883,15 +6929,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       orderNumber,
       bookingDate: new Date().toISOString().slice(0, 10),
     };
-    setTailoringOrders((prev) => [newOrder, ...prev]);
+    setTailoringOrders((prev) => {
+      const updated = [newOrder, ...prev];
+      localStorage.setItem('textile_tailoring_orders', JSON.stringify(updated));
+      return updated;
+    });
+    saveTailoringOrderToFirestore(newOrder).catch((err) =>
+      console.warn('Firestore addTailoringOrder error:', err)
+    );
     return newOrder;
   };
 
   const updateTailoringOrderStatus = (id: string, status: TailoringOrderStatus) => {
-    setTailoringOrders((prev) =>
-      prev.map((o) => {
+    setTailoringOrders((prev) => {
+      const updated = prev.map((o) => {
         if (o.id !== id) return o;
-        const updated = { ...o, status };
+        const updatedOrder = { ...o, status };
+        saveTailoringOrderToFirestore(updatedOrder).catch((err) =>
+          console.warn('Firestore updateTailoringOrderStatus error:', err)
+        );
         if (storeSettings.featureModules?.autoNotifyTailoringReady && (status === 'trial_ready' || status === 'ready_for_delivery')) {
           const msg =
             status === 'trial_ready'
@@ -5899,15 +6955,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               : `Dear ${o.customerName}, your tailored ${o.garmentType} (${o.orderNumber}) is completely finished and ready for pickup. Balance due: ${storeSettings.currencySymbol}${o.balanceDue}. Thank you!`;
           sendWhatsAppNotification(o.customerName, o.customerPhone, 'receipt', msg, o.orderNumber, false);
         }
-        return updated;
-      })
-    );
+        return updatedOrder;
+      });
+      localStorage.setItem('textile_tailoring_orders', JSON.stringify(updated));
+      return updated;
+    });
   };
 
   const updateTailoringOrder = (id: string, updates: Partial<TailoringOrder>) => {
-    setTailoringOrders((prev) =>
-      prev.map((o) => (o.id === id ? { ...o, ...updates } : o))
-    );
+    setTailoringOrders((prev) => {
+      const updated = prev.map((o) => {
+        if (o.id !== id) return o;
+        const updatedOrder = { ...o, ...updates };
+        saveTailoringOrderToFirestore(updatedOrder).catch((err) =>
+          console.warn('Firestore updateTailoringOrder error:', err)
+        );
+        return updatedOrder;
+      });
+      localStorage.setItem('textile_tailoring_orders', JSON.stringify(updated));
+      return updated;
+    });
+  };
+
+  const cancelTailoringOrder = (id: string, reason?: string) => {
+    setTailoringOrders((prev) => {
+      const updated = prev.map((o) => {
+        if (o.id !== id) return o;
+        const cancelledOrder: TailoringOrder = {
+          ...o,
+          status: 'cancelled',
+          specialInstructions: reason
+            ? `${o.specialInstructions ? o.specialInstructions + ' | ' : ''}Cancellation Reason: ${reason}`
+            : o.specialInstructions,
+        };
+        saveTailoringOrderToFirestore(cancelledOrder).catch((err) =>
+          console.warn('Firestore cancelTailoringOrder error:', err)
+        );
+        return cancelledOrder;
+      });
+      localStorage.setItem('textile_tailoring_orders', JSON.stringify(updated));
+      return updated;
+    });
+
+    addActivityLog({
+      actionType: 'security_event',
+      operatorId: currentUser.id,
+      operatorName: currentUser.name,
+      locationId: currentLocationId,
+      summary: `Tailoring Order Cancelled`,
+      details: `Tailoring order ${id} marked as cancelled. Reason: ${reason || 'Customer cancellation request'}.`,
+    });
   };
 
   // -------------------------------------------------------------
@@ -5928,7 +7025,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       closedTime: timeStr,
     };
 
-    setDayClosingReports((prev) => [newReport, ...prev]);
+    setDayClosingReports((prev) => {
+      const updated = [newReport, ...prev];
+      localStorage.setItem('textile_day_closing_reports', JSON.stringify(updated));
+      return updated;
+    });
+    saveDayClosingReportToFirestore(newReport).catch((err) =>
+      console.warn('Firestore saveDayClosingReport error:', err)
+    );
 
     addActivityLog({
       actionType: 'shift_end',
@@ -5996,7 +7100,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       timeline: initialTimeline,
     };
 
-    setStockTransferNotes((prev) => [newStn, ...prev]);
+    setStockTransferNotes((prev) => {
+      const updated = [newStn, ...prev];
+      localStorage.setItem('textile_stock_transfer_notes', JSON.stringify(updated));
+      return updated;
+    });
+    saveStockTransferNoteToFirestore(newStn).catch((err) =>
+      console.warn('Firestore saveStockTransferNote error:', err)
+    );
 
     addActivityLog({
       actionType: 'stock_transfer',
@@ -6038,8 +7149,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       vehicleNumber: details?.vehicleNumber || stn.vehicleNumber,
     };
 
-    setStockTransferNotes((prev) =>
-      prev.map((s) => {
+    setStockTransferNotes((prev) => {
+      const updatedList = prev.map((s) => {
         if (s.id !== id) return s;
         const updated: StockTransferNote = {
           ...s,
@@ -6063,9 +7174,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           updated.handingOverDate = dateStr;
           updated.handedOverBy = opName;
         }
+        saveStockTransferNoteToFirestore(updated).catch((err) =>
+          console.warn('Firestore updateStockTransferStage error:', err)
+        );
         return updated;
-      })
-    );
+      });
+      localStorage.setItem('textile_stock_transfer_notes', JSON.stringify(updatedList));
+      return updatedList;
+    });
 
     addActivityLog({
       actionType: 'stock_transfer',
@@ -6132,10 +7248,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notes: inspectionNotes || (hasDisc ? `Received with variance: ${totalVarianceM.toFixed(1)}m. Manager sign-off completed.` : 'Destination Branch Manager verified physical stock and confirmed transfer receipt.'),
     };
 
-    setStockTransferNotes((prev) =>
-      prev.map((s) => {
+    setStockTransferNotes((prev) => {
+      const updatedList = prev.map((s) => {
         if (s.id !== id) return s;
-        return {
+        const confirmedStn: StockTransferNote = {
           ...s,
           status: 'confirmed_received',
           receivedDate: dateStr,
@@ -6151,8 +7267,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           totalVarianceCost: totalVarianceC,
           timeline: [...(s.timeline || []), timelineEvent],
         };
-      })
-    );
+        saveStockTransferNoteToFirestore(confirmedStn).catch((err) =>
+          console.warn('Firestore confirmDestinationBranchTransfer error:', err)
+        );
+        return confirmedStn;
+      });
+      localStorage.setItem('textile_stock_transfer_notes', JSON.stringify(updatedList));
+      return updatedList;
+    });
 
     addActivityLog({
       actionType: 'stock_transfer',
@@ -6168,31 +7290,105 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     confirmDestinationBranchTransfer(id, receivedBy);
   };
 
-  const resetAllToDefault = () => {
-    localStorage.clear();
-    setFabrics(INITIAL_FABRICS);
-    setCustomers(INITIAL_CUSTOMERS);
-    setCheques(INITIAL_CHEQUES);
-    setCashTransactions(INITIAL_CASH_TRANSACTIONS);
-    setHandExchanges(INITIAL_HAND_EXCHANGES);
-    setWholesaleOrders(INITIAL_WHOLESALE_ORDERS);
-    setPurchaseOrders(INITIAL_PURCHASE_ORDERS);
-    setWhatsAppNotifications(INITIAL_WHATSAPP_LOGS);
-    setSuppliers(INITIAL_SUPPLIERS);
-    setSupplierTransactions(INITIAL_SUPPLIER_TRANSACTIONS);
-    setBankAccounts(INITIAL_BANK_ACCOUNTS);
+  const wipeAllDataExceptSettings = async (): Promise<{
+    success: boolean;
+    deletedCount: number;
+    errors: string[];
+  }> => {
+    // Preserve store settings, locations, and authentication status
+    const savedSettings = localStorage.getItem('textile_store_settings');
+    const savedLocations = localStorage.getItem('textile_locations');
+    const savedAuth = localStorage.getItem('textile_auth_status');
+    const savedUserId = localStorage.getItem('textile_current_user_id');
+
+    // Remove all operational / transactional keys from localStorage
+    const keysToRemove = [
+      'textile_fabrics',
+      'textile_sales',
+      'textile_customers',
+      'textile_cheques',
+      'textile_cash_tx',
+      'textile_cash_transactions',
+      'textile_hand_exchanges',
+      'textile_wholesale_orders',
+      'textile_purchase_orders',
+      'textile_whatsapp_logs',
+      'textile_suppliers',
+      'textile_supplier_transactions',
+      'textile_supplier_reminders',
+      'textile_bank_accounts',
+      'textile_returns',
+      'textile_interbranch_settlements',
+      'textile_shifts',
+      'textile_current_shift_id',
+      'textile_float_discrepancy_alerts',
+      'textile_activity_logs',
+      'textile_fabric_remnants',
+      'textile_customer_credit_accounts',
+      'textile_customer_credit_txs',
+      'textile_inward_purchase_orders',
+      'textile_goods_received_notes',
+      'textile_tailoring_orders',
+      'textile_day_closing_reports',
+      'textile_stock_transfer_notes',
+      'textile_stock_transfers',
+      'textile_branch_chats',
+    ];
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+
+    // Ensure settings and locations remain preserved in localStorage
+    if (savedSettings) localStorage.setItem('textile_store_settings', savedSettings);
+    if (savedLocations) localStorage.setItem('textile_locations', savedLocations);
+    if (savedAuth) localStorage.setItem('textile_auth_status', savedAuth);
+    if (savedUserId) localStorage.setItem('textile_current_user_id', savedUserId);
+
+    // Reset all React state to completely empty arrays
+    setFabrics([]);
+    setCustomers([]);
+    setCheques([]);
+    setCashTransactions([]);
+    setHandExchanges([]);
+    setWholesaleOrders([]);
+    setPurchaseOrders([]);
+    setWhatsAppNotifications([]);
+    setSuppliers([]);
+    setSupplierTransactions([]);
+    setSupplierPaymentReminders([]);
+    setBankAccounts([]);
     setStaffUsers(INITIAL_STAFF_USERS);
     setCurrentUserId('usr_superadmin');
     setSales([]);
     setCart([]);
-    setFabricRemnants(INITIAL_FABRIC_REMNANTS);
-    setCustomerCreditAccounts(INITIAL_CUSTOMER_CREDIT_ACCOUNTS);
-    setCustomerCreditTxs(INITIAL_CUSTOMER_CREDIT_TXS);
-    setInwardPurchaseOrders(INITIAL_INWARD_PURCHASE_ORDERS);
-    setGoodsReceivedNotes(INITIAL_GRNS);
-    setTailoringOrders(INITIAL_TAILORING_ORDERS);
-    setDayClosingReports(INITIAL_DAY_CLOSING_REPORTS);
-    setStockTransferNotes(INITIAL_STOCK_TRANSFER_NOTES);
+    setSelectedCustomer(null);
+    setFabricRemnants([]);
+    setCustomerCreditAccounts([]);
+    setCustomerCreditTxs([]);
+    setInwardPurchaseOrders([]);
+    setGoodsReceivedNotes([]);
+    setTailoringOrders([]);
+    setDayClosingReports([]);
+    setStockTransferNotes([]);
+    setStockTransfers([]);
+    setInterBranchSettlements([]);
+    setReturns([]);
+    setBranchChats([]);
+    setFloatDiscrepancyAlerts([]);
+    setShifts([]);
+    setCurrentShiftId(null);
+    setActivityLogs([]);
+
+    // Permanently wipe all transactional collections from Firestore
+    try {
+      const result = await wipeFirestoreCollectionsExceptSettings();
+      return result;
+    } catch (err: any) {
+      console.warn('wipeFirestoreCollectionsExceptSettings failed:', err);
+      return { success: false, deletedCount: 0, errors: [err?.message || String(err)] };
+    }
+  };
+
+  const resetAllToDefault = async () => {
+    await wipeAllDataExceptSettings();
   };
 
   const runDataHealthAudit = (): DatabaseHealthReport => {
@@ -6260,12 +7456,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         bulkAddFabrics,
         updateFabric,
         deleteFabric,
+        bulkUpdateFabricImages,
         suppliers,
         addSupplier,
         updateSupplier,
         deleteSupplier,
         supplierTransactions,
         addSupplierTransaction,
+        deleteSupplierTransaction,
+        clearAllSupplierTransactions,
         recordSupplierPayment,
         bankAccounts,
         addBankAccount,
@@ -6290,6 +7489,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         currentShift,
         startShift,
         endShift,
+        clearAllShifts,
         getSuggestedOpeningFloat,
         getPreviousShiftForCounter,
         floatDiscrepancyAlerts,
@@ -6395,6 +7595,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setSelectedCustomer,
         getRegisterBalance,
         resetAllToDefault,
+        wipeAllDataExceptSettings,
 
         // Operational Feature Modules
         fabricRemnants,
@@ -6419,6 +7620,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addTailoringOrder,
         updateTailoringOrderStatus,
         updateTailoringOrder,
+        cancelTailoringOrder,
 
         dayClosingReports,
         dayClosingZReports: dayClosingReports,

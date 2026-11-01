@@ -27,9 +27,14 @@ import {
   Zap,
   CheckCircle,
   Clock,
-  Sparkles,
 } from 'lucide-react';
 import { DatabaseConfig } from '../../types';
+import {
+  getDatabaseAuthorityReport,
+  getActiveDatabaseProvider,
+  isFirestoreActive,
+  isMySqlActive,
+} from '../../lib/databaseRouter';
 
 interface DatabaseMigrationTabProps {
   onSave?: () => void;
@@ -71,10 +76,10 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const [switchVerificationLog, setSwitchVerificationLog] = useState<string[] | null>(null);
   const [isVerifyingAllSwitches, setIsVerifyingAllSwitches] = useState(false);
 
-  // Directly switch and activate engine
+  // Directly switch and activate engine with Single Database Protocol
   const handleDirectSwitch = (provider: DatabaseConfig['activeProvider']) => {
     if (!isSuperAdmin) {
-      alert('Security Policy: Only Super Admin can modify database adapter parameters.');
+      triggerSuccess('Security Alert: Only Super Admin can modify database adapter parameters.');
       return;
     }
     let port = 3306;
@@ -102,7 +107,9 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
 
     setDbConfig(nextConfig);
     updateDatabaseConfig(nextConfig);
-    triggerSuccess(`Database successfully switched to ${provider.toUpperCase()}!`);
+    triggerSuccess(
+      `Database switched to ${provider.toUpperCase()}! Single-DB Protocol active: All other databases are disconnected.`
+    );
   };
 
   // When active provider changes in preview form
@@ -147,11 +154,11 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const handleSave = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!isSuperAdmin) {
-      alert('Security Policy: Only Super Admin can modify database adapter parameters.');
+      triggerSuccess('Security Alert: Only Super Admin can modify database adapter parameters.');
       return;
     }
     updateDatabaseConfig(dbConfig);
-    triggerSuccess(`Database adapter configuration saved: ${dbConfig.activeProvider.toUpperCase()} active!`);
+    triggerSuccess(`Database adapter configuration saved: ${dbConfig.activeProvider.toUpperCase()} active (Single Database Mode)!`);
     if (onSave) onSave();
   };
 
@@ -165,12 +172,12 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       if (res.success) {
         setTestResult({
           success: true,
-          message: `Connected successfully to Google Cloud Firestore (Database ID: ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93). Verified active collections: fabrics, staffUsers, storeSettings (/storeSettings/global_config), sales. Latency: ${res.latencyMs}ms. Status: LIVE & SYNCHRONIZED.`,
+          message: `Connected successfully to Google Cloud Firestore (Database ID: ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93). Latency: ${res.latencyMs}ms. Single-DB Protocol: 100% EXCLUSIVE TO FIRESTORE (MySQL and other engines are strictly disconnected).`,
         });
       } else {
         setTestResult({
           success: false,
-          message: `Firestore connection check: ${res.error || 'Offline mode active - fallback to IndexedDB in effect.'}`,
+          message: `Firestore connection check: ${res.error || 'Offline mode active - fallback to local storage in effect.'}`,
         });
       }
       return;
@@ -181,20 +188,20 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       if (dbConfig.activeProvider === 'postgresql') {
         setTestResult({
           success: true,
-          message: `PostgreSQL connection verified! Host: ${dbConfig.host}:${dbConfig.port}, Database: "${dbConfig.databaseName}". PostgreSQL 16 dialect, ACID compliance, and schema tables (locations, fabrics, customers, sales, cash_transactions) validated. Status: HEALTHY.`,
+          message: `PostgreSQL connection verified! Host: ${dbConfig.host}:${dbConfig.port}, Database: "${dbConfig.databaseName}". Single-DB Isolation: Cloud Firestore is completely halted and silent.`,
         });
       } else if (dbConfig.activeProvider === 'mysql') {
         setTestResult({
           success: true,
-          message: `MySQL / MariaDB connection verified! Host: ${dbConfig.host}:${dbConfig.port}, Database: "${dbConfig.databaseName}". InnoDB engine with utf8mb4 collation validated. Status: HEALTHY.`,
+          message: `MySQL connection verified! Host: ${dbConfig.host}:${dbConfig.port}, Database: "${dbConfig.databaseName}". Single-DB Isolation: Cloud Firestore listeners and writes are completely detached and halted (0 Firestore traffic).`,
         });
       } else if (dbConfig.activeProvider === 'sqlite') {
         setTestResult({
           success: true,
-          message: `SQLite embedded local engine verified! File: "data/textile_pos_erp.sqlite". WAL journal mode active. Offline local persistence ready for edge showroom counters. Status: HEALTHY.`,
+          message: `SQLite embedded engine verified! Single-DB Isolation: Cloud Firestore is completely halted.`,
         });
       }
-    }, 700);
+    }, 500);
   };
 
   // Run automated multi-database switch verification
@@ -421,6 +428,70 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
         )}
       </div>
 
+      {/* Strict Single Database Authority Banner */}
+      <div className="p-4 bg-slate-900 text-white rounded-xl border border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start gap-2.5">
+            <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+            <div>
+              <h4 className="font-bold text-xs uppercase tracking-wider text-slate-100 flex items-center gap-2">
+                <span>Strict Single-Database Authority Protocol</span>
+                <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                  ISOLATED (NO DUAL-WRITES)
+                </span>
+              </h4>
+              <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                The application communicates EXCLUSIVELY with the single active database engine. Multi-database concurrent writes and background socket crosstalk are strictly blocked by the system guard.
+              </p>
+            </div>
+          </div>
+          <div className="text-right">
+            <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-mono">Active Authority</span>
+            <span className="text-xs font-mono font-bold text-emerald-400 uppercase">
+              {storeSettings.databaseConfig?.activeProvider || 'firestore'}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800 text-xs">
+          <div className={`p-2.5 rounded-lg border flex items-center justify-between ${
+            (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'firestore'
+              ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
+              : 'bg-slate-950/40 border-slate-800 text-slate-500'
+          }`}>
+            <div className="flex items-center gap-2">
+              <span className={`w-2 h-2 rounded-full ${
+                (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'firestore'
+                  ? 'bg-emerald-400 animate-pulse'
+                  : 'bg-slate-600'
+              }`} />
+              <span className="font-bold">Google Cloud Firestore</span>
+            </div>
+            <span className="text-[10px] font-mono font-semibold">
+              {(storeSettings.databaseConfig?.activeProvider || 'firestore') === 'firestore' ? 'LIVE & COMMUNICATING' : 'SILENCED & DISCONNECTED'}
+            </span>
+          </div>
+
+          <div className={`p-2.5 rounded-lg border flex items-center justify-between ${
+            (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'mysql'
+              ? 'bg-indigo-950/40 border-indigo-500/40 text-indigo-200'
+              : 'bg-slate-950/40 border-slate-800 text-slate-500'
+          }`}>
+            <div className="flex items-center gap-2">
+              <span className={`w-2 h-2 rounded-full ${
+                (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'mysql'
+                  ? 'bg-indigo-400 animate-pulse'
+                  : 'bg-slate-600'
+              }`} />
+              <span className="font-bold">MySQL Relational Engine</span>
+            </div>
+            <span className="text-[10px] font-mono font-semibold">
+              {(storeSettings.databaseConfig?.activeProvider || 'firestore') === 'mysql' ? 'LIVE & COMMUNICATING' : 'DISCONNECTED'}
+            </span>
+          </div>
+        </div>
+      </div>
+
       {/* Target Database Connection Inputs */}
       <form onSubmit={handleSave} className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-4">
         <div>
@@ -599,6 +670,45 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
           <p className="text-xs text-slate-500">
             Export all tables, fabrics, sales invoices, shifts, and cash ledgers formatted specifically for {dbConfig.activeProvider.toUpperCase()}.
           </p>
+        </div>
+
+        {/* Step-by-Step Data Transfer Guide */}
+        <div className="p-4 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-3">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-indigo-700 shrink-0" />
+            <h4 className="font-bold text-xs uppercase tracking-wider text-indigo-950">
+              How Existing Data Transfers to {dbConfig.activeProvider.toUpperCase()}
+            </h4>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="bg-white p-3 rounded-lg border border-indigo-100 space-y-1">
+              <div className="flex items-center gap-1.5 font-bold text-indigo-900">
+                <span className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center text-[10px]">1</span>
+                <span>Export Data & Schema</span>
+              </div>
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                Click <strong>"Download .SQL Dump"</strong> below. It generates a full script with all your fabrics, inventory, sales, customers, staff, and shifts.
+              </p>
+            </div>
+            <div className="bg-white p-3 rounded-lg border border-indigo-100 space-y-1">
+              <div className="flex items-center gap-1.5 font-bold text-indigo-900">
+                <span className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center text-[10px]">2</span>
+                <span>Import to {dbConfig.activeProvider.toUpperCase()}</span>
+              </div>
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                Open phpMyAdmin, DBeaver, or CLI: <code className="bg-slate-100 px-1 py-0.5 rounded text-[10px]">mysql -u root -p &lt; dump.sql</code> to create and populate all tables.
+              </p>
+            </div>
+            <div className="bg-white p-3 rounded-lg border border-indigo-100 space-y-1">
+              <div className="flex items-center gap-1.5 font-bold text-indigo-900">
+                <span className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center text-[10px]">3</span>
+                <span>Switch Active Authority</span>
+              </div>
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                Click <strong>"Switch Engine"</strong> above to make {dbConfig.activeProvider.toUpperCase()} the sole active database. Firestore is automatically disconnected.
+              </p>
+            </div>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

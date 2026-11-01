@@ -19,6 +19,8 @@ import {
   Sparkles,
   AlertCircle,
   FileText,
+  Ban,
+  XCircle,
 } from 'lucide-react';
 
 const GARMENT_TYPES = [
@@ -42,6 +44,7 @@ const STATUS_FLOW: { key: TailoringOrderStatus; label: string; color: string }[]
   { key: 'finishing', label: 'Finishing & Pressing', color: 'bg-blue-50 text-blue-700 border-blue-200' },
   { key: 'ready_for_delivery', label: 'Ready for Delivery', color: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   { key: 'delivered', label: 'Delivered', color: 'bg-emerald-600 text-white border-emerald-600' },
+  { key: 'cancelled', label: 'Cancelled', color: 'bg-rose-50 text-rose-700 border-rose-200' },
 ];
 
 export const TailoringManager: React.FC = () => {
@@ -49,6 +52,7 @@ export const TailoringManager: React.FC = () => {
     tailoringOrders,
     addTailoringOrder,
     updateTailoringOrderStatus,
+    cancelTailoringOrder,
     sendWhatsAppNotification,
     storeSettings,
     currentLocation,
@@ -60,11 +64,16 @@ export const TailoringManager: React.FC = () => {
   const [selectedOrderForJobCard, setSelectedOrderForJobCard] = useState<TailoringOrder | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
+  // Cancellation State
+  const [orderToCancel, setOrderToCancel] = useState<TailoringOrder | null>(null);
+  const [cancellationReason, setCancellationReason] = useState('');
+  const [notifyWhatsAppOnCancel, setNotifyWhatsAppOnCancel] = useState(true);
+
   // New Order State
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [garmentType, setGarmentType] = useState(GARMENT_TYPES[0]);
-  const [masterTailor, setMasterTailor] = useState('Master Tailor Edward');
+  const [masterTailor, setMasterTailor] = useState('');
   const [deliveryDate, setDeliveryDate] = useState(
     new Date(Date.now() + (storeSettings.featureModules?.defaultTailoringDeliveryDays || 5) * 86400000)
       .toISOString()
@@ -76,21 +85,21 @@ export const TailoringManager: React.FC = () => {
 
   // Measurements
   const [measurements, setMeasurements] = useState<TailoringMeasurement>({
-    chest: 40,
-    waist: 34,
-    hips: 41,
-    length: 42,
-    shoulder: 18,
-    sleeve: 25,
-    neck: 16,
-    inseam: 31,
+    chest: 0,
+    waist: 0,
+    hips: 0,
+    length: 0,
+    shoulder: 0,
+    sleeve: 0,
+    neck: 0,
+    inseam: 0,
   });
 
   // Financials
-  const [stitchingCharge, setStitchingCharge] = useState(850);
-  const [liningCharge, setLiningCharge] = useState(150);
-  const [advancePaid, setAdvancePaid] = useState(500);
-  const [specialInstructions, setSpecialInstructions] = useState('Slim fit cut with contrast piping along collar');
+  const [stitchingCharge, setStitchingCharge] = useState(0);
+  const [liningCharge, setLiningCharge] = useState(0);
+  const [advancePaid, setAdvancePaid] = useState(0);
+  const [specialInstructions, setSpecialInstructions] = useState('');
 
   const filteredOrders = tailoringOrders.filter((o) => {
     const sQuery = searchQuery.toLowerCase();
@@ -105,6 +114,7 @@ export const TailoringManager: React.FC = () => {
   const activeOrdersCount = tailoringOrders.filter((o) => o.status !== 'delivered' && o.status !== 'cancelled').length;
   const readyForTrialCount = tailoringOrders.filter((o) => o.status === 'trial_ready').length;
   const readyForDeliveryCount = tailoringOrders.filter((o) => o.status === 'ready_for_delivery').length;
+  const cancelledOrdersCount = tailoringOrders.filter((o) => o.status === 'cancelled').length;
 
   const handleCreateOrderSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -233,7 +243,7 @@ export const TailoringManager: React.FC = () => {
 
         <div className="flex items-center gap-2 overflow-x-auto w-full md:w-auto">
           <span className="text-xs font-medium text-slate-500 shrink-0">Stage:</span>
-          {['all', 'order_placed', 'stitching', 'trial_ready', 'ready_for_delivery', 'delivered'].map((st) => (
+          {['all', 'order_placed', 'stitching', 'trial_ready', 'ready_for_delivery', 'delivered', 'cancelled'].map((st) => (
             <button
               key={st}
               onClick={() => setFilterStatus(st)}
@@ -301,6 +311,20 @@ export const TailoringManager: React.FC = () => {
                       <Send className="w-3 h-3" />
                       <span>WhatsApp</span>
                     </button>
+
+                    {order.status !== 'delivered' && order.status !== 'cancelled' && (
+                      <button
+                        onClick={() => {
+                          setOrderToCancel(order);
+                          setCancellationReason('');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-md text-xs font-semibold transition-all border border-rose-200"
+                        title="Cancel Tailoring Order"
+                      >
+                        <Ban className="w-3 h-3" />
+                        <span>Cancel</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -342,25 +366,42 @@ export const TailoringManager: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Progress Step Selector */}
-                <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-500">Update Workflow Stage:</span>
-                  <div className="flex items-center gap-1 overflow-x-auto">
-                    {STATUS_FLOW.map((step) => (
-                      <button
-                        key={step.key}
-                        onClick={() => updateTailoringOrderStatus(order.id, step.key)}
-                        className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-all ${
-                          order.status === step.key
-                            ? 'bg-indigo-600 text-white shadow-xs'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        {step.label}
-                      </button>
-                    ))}
+                {/* Progress Step Selector or Cancelled Notice */}
+                {order.status === 'cancelled' ? (
+                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs bg-rose-50/80 p-3 rounded-lg border border-rose-200 text-rose-800">
+                    <div className="flex items-center gap-2">
+                      <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>
+                        <strong>Order Cancelled:</strong>{' '}
+                        {order.specialInstructions?.includes('[CANCELLED]')
+                          ? order.specialInstructions.replace(/^.*\[CANCELLED\]\s*/, '')
+                          : 'Order was cancelled and job-work discontinued.'}
+                      </span>
+                    </div>
+                    <span className="font-semibold text-rose-600 uppercase text-[10px] tracking-wider px-2 py-0.5 bg-rose-100 rounded border border-rose-200">
+                      Discontinued
+                    </span>
                   </div>
-                </div>
+                ) : (
+                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-500">Update Workflow Stage:</span>
+                    <div className="flex items-center gap-1 overflow-x-auto">
+                      {STATUS_FLOW.filter((s) => s.key !== 'cancelled').map((step) => (
+                        <button
+                          key={step.key}
+                          onClick={() => updateTailoringOrderStatus(order.id, step.key)}
+                          className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-all ${
+                            order.status === step.key
+                              ? 'bg-indigo-600 text-white shadow-xs'
+                              : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                          }`}
+                        >
+                          {step.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })
@@ -633,6 +674,117 @@ export const TailoringManager: React.FC = () => {
               >
                 <Printer className="w-3.5 h-3.5" />
                 Print Card
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cancel Tailoring Order Confirmation Modal */}
+      {orderToCancel && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center justify-between border-b pb-3">
+              <div className="flex items-center gap-2 text-rose-600">
+                <Ban className="w-5 h-5" />
+                <h3 className="font-bold text-slate-900 text-base">Cancel Tailoring Order</h3>
+              </div>
+              <button
+                onClick={() => setOrderToCancel(null)}
+                className="text-slate-400 hover:text-slate-600 text-lg font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="text-xs text-slate-600 space-y-2">
+              <p>
+                Are you sure you want to cancel order <strong className="text-slate-900">{orderToCancel.orderNumber}</strong> for{' '}
+                <strong className="text-slate-900">{orderToCancel.customerName}</strong> ({orderToCancel.garmentType})?
+              </p>
+              <p className="text-slate-500">
+                This will record the cancellation in the database and audit trail, halting further stitching work.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-700 uppercase">
+                Cancellation Reason
+              </label>
+              <input
+                type="text"
+                value={cancellationReason}
+                onChange={(e) => setCancellationReason(e.target.value)}
+                placeholder="e.g. Customer change of mind, fabric shortage, measurement sizing dispute"
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-rose-500 focus:outline-hidden"
+              />
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {[
+                  'Customer requested cancellation',
+                  'Fabric damaged / shortage',
+                  'Measurement sizing mismatch',
+                  'Order replaced with readymade',
+                ].map((quick) => (
+                  <button
+                    key={quick}
+                    type="button"
+                    onClick={() => setCancellationReason(quick)}
+                    className="text-[10px] px-2 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded transition-colors"
+                  >
+                    {quick}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-2 flex items-center gap-2">
+              <input
+                type="checkbox"
+                id="notifyCustomerWhatsApp"
+                checked={notifyWhatsAppOnCancel}
+                onChange={(e) => setNotifyWhatsAppOnCancel(e.target.checked)}
+                className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+              />
+              <label htmlFor="notifyCustomerWhatsApp" className="text-xs text-slate-700">
+                Send cancellation update to customer via WhatsApp
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t">
+              <button
+                type="button"
+                onClick={() => setOrderToCancel(null)}
+                className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Keep Order
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const finalReason = cancellationReason.trim() || 'Order cancelled by store operator';
+                  cancelTailoringOrder(orderToCancel.id, finalReason);
+
+                  if (notifyWhatsAppOnCancel && orderToCancel.customerPhone) {
+                    const msg = `Dear ${orderToCancel.customerName}, your tailoring order (${orderToCancel.orderNumber}) for ${orderToCancel.garmentType} has been cancelled. Reason: ${finalReason}. Please visit or call ${storeSettings.storeName} for further assistance.`;
+                    sendWhatsAppNotification(
+                      orderToCancel.customerName,
+                      orderToCancel.customerPhone,
+                      'receipt',
+                      msg,
+                      orderToCancel.orderNumber,
+                      false
+                    );
+                  }
+
+                  setActionSuccess(`Tailoring Order ${orderToCancel.orderNumber} successfully cancelled.`);
+                  setOrderToCancel(null);
+                  setCancellationReason('');
+                  setTimeout(() => setActionSuccess(null), 4000);
+                }}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>Confirm Cancellation</span>
               </button>
             </div>
           </div>

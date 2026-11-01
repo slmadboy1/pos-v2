@@ -47,8 +47,10 @@ export const FabricRemnantsManager: React.FC = () => {
   const [discountPercent, setDiscountPercent] = useState(
     storeSettings.featureModules?.remnantDiscountPercent || 35
   );
-  const [notes, setNotes] = useState('End-of-bolt cut piece clearance');
+  const [notes, setNotes] = useState('');
+  const [remnantToDelete, setRemnantToDelete] = useState<FabricRemnant | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const selectedFabric = fabrics.find((f) => f.id === selectedFabricId) || fabrics[0];
 
@@ -75,12 +77,14 @@ export const FabricRemnantsManager: React.FC = () => {
     if (!selectedFabric) return;
 
     try {
+      setActionError(null);
       const created = convertBoltToRemnant(selectedFabricId, remnantMeters, discountPercent, notes);
       setIsConvertModalOpen(false);
       setActionSuccess(`Successfully generated remnant sticker ${created.barcode} with ${discountPercent}% discount!`);
       setTimeout(() => setActionSuccess(null), 4000);
     } catch (err: any) {
-      alert(err.message || 'Error creating remnant');
+      setActionError(err.message || 'Error creating remnant');
+      setTimeout(() => setActionError(null), 5000);
     }
   };
 
@@ -136,6 +140,13 @@ export const FabricRemnantsManager: React.FC = () => {
         <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-3 text-emerald-800 text-sm animate-fade-in">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
           <span>{actionSuccess}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-3 text-rose-800 text-sm animate-fade-in">
+          <Info className="w-5 h-5 text-rose-600 shrink-0" />
+          <span>{actionError}</span>
         </div>
       )}
 
@@ -283,11 +294,7 @@ export const FabricRemnantsManager: React.FC = () => {
                       </button>
 
                       <button
-                        onClick={() => {
-                          if (confirm(`Remove remnant ${remnant.barcode}?`)) {
-                            deleteFabricRemnant(remnant.id);
-                          }
-                        }}
+                        onClick={() => setRemnantToDelete(remnant)}
                         className="p-1.5 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50"
                         title="Delete Remnant"
                       >
@@ -494,6 +501,63 @@ export const FabricRemnantsManager: React.FC = () => {
               >
                 <Printer className="w-3.5 h-3.5" />
                 Print Sticker
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Delete Confirmation Modal (Iframe-safe) */}
+      {remnantToDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-100 animate-scale-in space-y-4">
+            <div className="flex items-center gap-3 text-rose-600">
+              <div className="p-2.5 bg-rose-50 rounded-xl">
+                <Trash2 className="w-6 h-6 text-rose-600" />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">Remove Fabric Remnant</h3>
+                <p className="text-xs text-slate-500">This action will delete the remnant from inventory and database.</p>
+              </div>
+            </div>
+
+            <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs space-y-1 text-slate-700">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Barcode Tag:</span>
+                <span className="font-mono font-bold text-slate-900">{remnantToDelete.barcode}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Fabric Item:</span>
+                <span className="font-bold text-slate-900">{remnantToDelete.fabricName}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Length:</span>
+                <span className="font-bold text-indigo-700">{remnantToDelete.lengthMeters} meters</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Clearance Price:</span>
+                <span className="font-bold text-emerald-700">{storeSettings.currencySymbol}{remnantToDelete.totalDiscountedPrice}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                onClick={() => setRemnantToDelete(null)}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg transition-all"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  deleteFabricRemnant(remnantToDelete.id);
+                  setActionSuccess(`Remnant ${remnantToDelete.barcode} removed successfully.`);
+                  setRemnantToDelete(null);
+                  setTimeout(() => setActionSuccess(null), 3000);
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-xs transition-all flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Confirm Delete</span>
               </button>
             </div>
           </div>

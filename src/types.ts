@@ -1483,6 +1483,12 @@ export interface CustomerCreditTransaction {
   creditDueDate?: string; // Cash return date
   notes?: string;
   handledBy: string;
+  // From - To Accounting Settlement Routing
+  fromType?: string;
+  fromDetails?: string;
+  toType?: string;
+  toDetails?: string;
+  bankAccountId?: string;
 }
 
 export interface CustomerCreditAccount {

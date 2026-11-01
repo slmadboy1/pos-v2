@@ -63,40 +63,18 @@ export const InwardPOManager: React.FC = () => {
   const [poExpectedDate, setPoExpectedDate] = useState(
     new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
   );
-  const [poNotes, setPoNotes] = useState('Festival stock inward consignment');
+  const [poNotes, setPoNotes] = useState('');
   const [poItems, setPoItems] = useState<
     Array<{ fabricId: string; fabricName: string; fabricCode: string; orderedMeters: number; unitCostRate: number }>
-  >([
-    {
-      fabricId: fabrics[0]?.id || '',
-      fabricName: fabrics[0]?.name || 'Silk Fabric',
-      fabricCode: fabrics[0]?.code || 'FAB-01',
-      orderedMeters: 50,
-      unitCostRate: fabrics[0]?.costPricePerMeter || 450,
-    },
-  ]);
+  >([]);
 
   // New GRN State
   const [grnSupplierId, setGrnSupplierId] = useState(suppliers[0]?.id || '');
   const [grnPoNumber, setGrnPoNumber] = useState('');
   const [grnVendorInvoice, setGrnVendorInvoice] = useState('');
-  const [grnTransporter, setGrnTransporter] = useState('VRL Logistics');
-  const [grnLrNumber, setGrnLrNumber] = useState(`LR-${Math.floor(10000 + Math.random() * 90000)}`);
-  const [grnItems, setGrnItems] = useState<GoodsReceivedNoteItem[]>([
-    {
-      id: `item_1`,
-      fabricName: fabrics[0]?.name || 'Cotton Fabric',
-      fabricIdTarget: fabrics[0]?.id || '',
-      billedMeters: 50,
-      actualMetersReceived: 48.5,
-      shortageMeters: 1.5,
-      acceptedMeters: 48.5,
-      rejectedMeters: 0,
-      unitCostRate: fabrics[0]?.costPricePerMeter || 450,
-      shortageDebitAmount: 1.5 * (fabrics[0]?.costPricePerMeter || 450),
-      rollBarcodeList: ['RLL-001', 'RLL-002'],
-    },
-  ]);
+  const [grnTransporter, setGrnTransporter] = useState('');
+  const [grnLrNumber, setGrnLrNumber] = useState('');
+  const [grnItems, setGrnItems] = useState<GoodsReceivedNoteItem[]>([]);
 
   // PO creation helpers
   const handleAddPoItem = () => {

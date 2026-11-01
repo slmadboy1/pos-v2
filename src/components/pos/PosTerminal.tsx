@@ -249,15 +249,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
 
   // Cheque print modal state
   const [showChequeModal, setShowChequeModal] = useState(false);
-  const [chequeNumber, setChequeNumber] = useState('CHQ-9102');
-  const [chequeBank, setChequeBank] = useState('Commercial Bank');
+  const [chequeNumber, setChequeNumber] = useState('');
+  const [chequeBank, setChequeBank] = useState('');
   const [chequePayee, setChequePayee] = useState('');
   const [chequeAmount, setChequeAmount] = useState<number>(0);
   const [chequeMemo, setChequeMemo] = useState('');
 
   const handleOpenChequeModal = () => {
     setChequePayee(selectedCustomer ? selectedCustomer.name : 'Walk-In Customer');
-    setChequeAmount(totalAmount > 0 ? totalAmount : (completedInvoice ? completedInvoice.grandTotal : 1500));
+    setChequeAmount(totalAmount > 0 ? totalAmount : (completedInvoice ? completedInvoice.grandTotal : 0));
     setChequeMemo(completedInvoice ? `Invoice ${completedInvoice.invoiceNumber}` : `POS Settlement`);
     setShowChequeModal(true);
   };

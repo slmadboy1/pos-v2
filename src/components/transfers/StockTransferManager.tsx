@@ -94,8 +94,8 @@ export const StockTransferManager: React.FC = () => {
   const [advanceVehicleNumber, setAdvanceVehicleNumber] = useState('');
 
   // Manager Confirmation Form State
-  const [managerName, setManagerName] = useState(currentUser.name || 'Branch Manager');
-  const [managerNotes, setManagerNotes] = useState('All rolls inspected, quantities and cloth quality confirmed.');
+  const [managerName, setManagerName] = useState(currentUser.name || '');
+  const [managerNotes, setManagerNotes] = useState('');
   const [managerPin, setManagerPin] = useState('');
   const [barcodeScanQuery, setBarcodeScanQuery] = useState('');
   const [itemConditions, setItemConditions] = useState<Record<string, 'good' | 'damaged' | 'shortage' | 'excess'>>({});
@@ -106,22 +106,12 @@ export const StockTransferManager: React.FC = () => {
   const [destinationLocationId, setDestinationLocationId] = useState(
     locations.find((l) => l.id !== currentLocation.id)?.id || locations[0]?.id || ''
   );
-  const [driverName, setDriverName] = useState('Internal Logistics Driver');
-  const [driverPhone, setDriverPhone] = useState('+91 (984) 102-3990');
-  const [vehicleNumber, setVehicleNumber] = useState('KA-04-MK-8821');
-  const [notes, setNotes] = useState('Weekend branch stock replenishment');
+  const [driverName, setDriverName] = useState('');
+  const [driverPhone, setDriverPhone] = useState('');
+  const [vehicleNumber, setVehicleNumber] = useState('');
+  const [notes, setNotes] = useState('');
   const [initialStage, setInitialStage] = useState<StockTransferStatus>('packed');
-  const [items, setItems] = useState<StockTransferItem[]>([
-    {
-      id: 'st_item_1',
-      fabricId: fabrics[0]?.id || '',
-      fabricName: fabrics[0]?.name || 'Cotton Fabric',
-      fabricCode: fabrics[0]?.code || 'FAB-01',
-      metersTransferred: 20,
-      rollsTransferredCount: 1,
-      unitCostPrice: fabrics[0]?.costPricePerMeter || 12,
-    },
-  ]);
+  const [items, setItems] = useState<StockTransferItem[]>([]);
 
   const sourceLoc = locations.find((l) => l.id === sourceLocationId) || currentLocation;
   const destLoc = locations.find((l) => l.id === destinationLocationId) || locations[0];
