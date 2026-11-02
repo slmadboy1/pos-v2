@@ -27,6 +27,11 @@ import {
   Zap,
   CheckCircle,
   Clock,
+  Eye,
+  EyeOff,
+  Cloud,
+  HardDrive,
+  Info,
 } from 'lucide-react';
 import { DatabaseConfig } from '../../types';
 import firebaseConfig from '../../../firebase-applet-config.json';
@@ -37,10 +42,16 @@ import {
   isMySqlActive,
 } from '../../lib/databaseRouter';
 import { executeDirectMySqlMigration, testMySqlConnection } from '../../lib/mysqlAdapter';
+import { pushAllLocalDataToFirestore } from '../../lib/firebase';
 
 interface DatabaseMigrationTabProps {
   onSave?: () => void;
   triggerSuccess: (msg: string) => void;
+}
+
+function maskUriPassword(uri: string, showPlain = false): string {
+  if (showPlain || !uri) return uri;
+  return uri.replace(/:([^/@:]+)@/, ':••••••••@');
 }
 
 export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
@@ -55,6 +66,13 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     addActivityLog,
     testCloudDbConnection,
     syncSettingsWithCloud,
+    fabrics,
+    staffUsers,
+    customers,
+    suppliers,
+    sales,
+    cloudDbSyncState,
+    lastCloudDbSyncTime,
   } = useApp();
 
   const isSuperAdmin = currentUser.role === 'super_admin';
@@ -79,6 +97,48 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const [isVerifyingAllSwitches, setIsVerifyingAllSwitches] = useState(false);
   const [isDirectMigrating, setIsDirectMigrating] = useState(false);
   const [directMigrateStatus, setDirectMigrateStatus] = useState<{ success: boolean; message: string } | null>(null);
+  const [showSnippetCredentials, setShowSnippetCredentials] = useState(false);
+  const [isPushingToFirestore, setIsPushingToFirestore] = useState(false);
+  const [firestorePushStatus, setFirestorePushStatus] = useState<{ success: boolean; message: string } | null>(null);
+
+  const handlePushAllToFirestore = async () => {
+    if (!isSuperAdmin) {
+      triggerSuccess('Security Alert: Only Super Admin can push data to Firestore.');
+      return;
+    }
+    setIsPushingToFirestore(true);
+    setFirestorePushStatus(null);
+    try {
+      const result = await pushAllLocalDataToFirestore({
+        storeSettings,
+        fabrics,
+        staffUsers,
+        customers,
+        suppliers,
+        sales,
+      });
+
+      if (result.success) {
+        setFirestorePushStatus({
+          success: true,
+          message: `Successfully synchronized ${result.pushedCount} records into Cloud Firestore (${firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId})!`,
+        });
+        triggerSuccess(`Uploaded ${result.pushedCount} records to Firestore!`);
+      } else {
+        setFirestorePushStatus({
+          success: false,
+          message: `Push completed with notices (${result.pushedCount} items pushed). ${result.errors.join('; ')}`,
+        });
+      }
+    } catch (err: any) {
+      setFirestorePushStatus({
+        success: false,
+        message: `Firestore sync failed: ${err.message || String(err)}`,
+      });
+    } finally {
+      setIsPushingToFirestore(false);
+    }
+  };
 
   // Directly switch and activate engine with Single Database Protocol
   const handleDirectSwitch = (provider: DatabaseConfig['activeProvider']) => {
@@ -299,7 +359,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     }
   };
 
-  // Generate code snippet for switching database in backend code
+  // Generate code snippet for switching database in backend code (Credentials masked by default for security)
   const generatedCodeSnippet = `// Database Migration Adapter Configuration
 // Apply these parameters in your server-side database connection script (e.g. server/db.ts or drizzle.config.ts)
 
@@ -310,10 +370,10 @@ export const dbConfig = {
   host: '${dbConfig.host || 'localhost'}',
   port: ${dbConfig.port || (dbConfig.activeProvider === 'postgresql' ? 5432 : 3306)},
   user: '${dbConfig.username || 'root'}',
-  password: '${dbConfig.password ? '••••••••' : ''}',
+  password: ${showSnippetCredentials ? `'${dbConfig.password || ''}'` : "process.env.DB_PASSWORD || '••••••••'"},
   database: '${dbConfig.databaseName || 'textile_pos_erp'}',
   ssl: ${dbConfig.sslMode ? 'true' : 'false'},
-  connectionUri: '${dbConfig.connectionUri || ''}',
+  connectionUri: '${maskUriPassword(dbConfig.connectionUri || '', showSnippetCredentials)}',
 };
 
 console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', dbConfig.database);`;
@@ -579,9 +639,14 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
               required
               value={dbConfig.host || ''}
               onChange={(e) => handleInputChange('host', e.target.value)}
-              placeholder="e.g. 127.0.0.1 or db.internal.cloud"
+              placeholder="e.g. 127.0.0.1 or 0.tcp.ngrok.io"
               className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
             />
+            {(dbConfig.host === '127.0.0.1' || dbConfig.host === 'localhost' || !dbConfig.host) && dbConfig.activeProvider === 'mysql' && (
+              <p className="mt-1 text-[11px] text-amber-700 leading-tight">
+                Tip: If running XAMPP/WAMP on your laptop, forward port 3306 via ngrok (<code>ngrok tcp 3306</code>) and enter the ngrok host here.
+              </p>
+            )}
           </div>
 
           {/* Port */}
@@ -698,27 +763,162 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
         </div>
       </form>
 
+      {/* Data Storage Diagnostic & Cloud Sync Hub */}
+      <div className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <HardDrive className="w-5 h-5 text-indigo-600" />
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide">
+                Data Storage Diagnostic & Synchronization Hub
+              </h3>
+              <p className="text-xs text-slate-500">
+                Transparent breakdown of where your sales, inventory, and ledger records are stored across devices.
+              </p>
+            </div>
+          </div>
+          <span className="text-[10px] font-mono font-bold px-2.5 py-1 rounded bg-slate-100 text-slate-700 border border-slate-200">
+            ACTIVE: {(storeSettings.databaseConfig?.activeProvider || 'firestore').toUpperCase()}
+          </span>
+        </div>
+
+        {/* Breakdown of Current Storage Layers */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          {/* Layer 1: LocalStorage & IndexedDB */}
+          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                <HardDrive className="w-4 h-4 text-emerald-600" />
+                <span>Local Persistent Storage (Client Engine)</span>
+              </span>
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-100 text-emerald-800 font-bold">
+                ALWAYS ACTIVE
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 leading-relaxed">
+              Every sale, new product, and setting is immediately cached in your browser's IndexedDB and LocalStorage (<code className="font-mono text-slate-800">textile_*</code> keys). You never lose data, even when remote MySQL is firewalled or offline.
+            </p>
+            <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between font-mono text-[11px] text-slate-500">
+              <span>Local Records:</span>
+              <span className="font-bold text-slate-800">
+                {fabrics.length} fabrics • {sales.length} sales • {customers.length} customers
+              </span>
+            </div>
+          </div>
+
+          {/* Layer 2: Remote Cloud Database */}
+          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                <Cloud className="w-4 h-4 text-indigo-600" />
+                <span>Cloud Storage: {firebaseConfig.projectId}</span>
+              </span>
+              <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'firestore'
+                  ? 'bg-indigo-100 text-indigo-800'
+                  : 'bg-amber-100 text-amber-800'
+              }`}>
+                {(storeSettings.databaseConfig?.activeProvider || 'firestore') === 'firestore' ? 'LIVE SYNC' : 'STANDBY (SILENCED)'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 leading-relaxed">
+              Target Database: <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200 text-indigo-900 font-bold">{firebaseConfig.firestoreDatabaseId || '(default)'}</code>.
+              {(storeSettings.databaseConfig?.activeProvider || 'firestore') !== 'firestore' && (
+                <span className="text-amber-800 block mt-1">
+                  ⚠️ Cloud Firestore synchronization is currently muted because active authority is set to <strong>{(storeSettings.databaseConfig?.activeProvider || '').toUpperCase()}</strong>.
+                </span>
+              )}
+            </p>
+            <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between font-mono text-[11px] text-slate-500">
+              <span>Sync State:</span>
+              <span className="font-bold text-slate-800">{cloudDbSyncState} ({lastCloudDbSyncTime || 'Ready'})</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Cloud Sync Actions */}
+        <div className="p-3.5 bg-indigo-50/60 rounded-xl border border-indigo-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="space-y-0.5">
+            <div className="font-bold text-indigo-950 flex items-center gap-1.5">
+              <Zap className="w-4 h-4 text-indigo-600" />
+              <span>Push All Local Records into Cloud Firestore</span>
+            </div>
+            <p className="text-[11px] text-indigo-800">
+              Changed <code className="font-mono bg-white px-1 rounded">firebase-applet-config.json</code> to a new database? Click here to upload all local inventory, customers, suppliers, and sales into the new Firestore instance.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {(storeSettings.databaseConfig?.activeProvider || 'firestore') !== 'firestore' && (
+              <button
+                type="button"
+                onClick={() => handleDirectSwitch('firestore')}
+                className="px-3 py-1.5 bg-white hover:bg-slate-100 text-indigo-700 font-bold rounded-lg border border-indigo-300 text-xs transition-colors cursor-pointer"
+              >
+                Switch to Firestore
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handlePushAllToFirestore}
+              disabled={isPushingToFirestore}
+              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isPushingToFirestore ? 'animate-spin' : ''}`} />
+              <span>{isPushingToFirestore ? 'Pushing Data...' : 'Sync / Push All to Firestore'}</span>
+            </button>
+          </div>
+        </div>
+
+        {firestorePushStatus && (
+          <div className={`p-3 rounded-lg text-xs flex items-start gap-2 ${
+            firestorePushStatus.success ? 'bg-emerald-100 border border-emerald-300 text-emerald-900' : 'bg-rose-100 border border-rose-300 text-rose-900'
+          }`}>
+            {firestorePushStatus.success ? <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" /> : <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />}
+            <span>{firestorePushStatus.message}</span>
+          </div>
+        )}
+      </div>
+
       {/* Generated Code Snippet for Developers / Admins */}
       <div className="bg-slate-900 rounded-xl p-5 border border-slate-800 text-white space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Terminal className="w-4 h-4 text-emerald-400" />
             <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
               Generated Code for {dbConfig.activeProvider.toUpperCase()} Adapter
             </h4>
           </div>
-          <button
-            type="button"
-            onClick={handleCopyCode}
-            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-xs font-mono flex items-center gap-1 transition-colors cursor-pointer"
-          >
-            {copiedCode ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-            <span>{copiedCode ? 'Copied!' : 'Copy Code'}</span>
-          </button>
+
+          <div className="flex items-center gap-2">
+            {/* Reveal/Hide Credentials Toggle */}
+            <button
+              type="button"
+              onClick={() => setShowSnippetCredentials(!showSnippetCredentials)}
+              className={`px-2.5 py-1 rounded text-xs font-mono flex items-center gap-1 transition-colors cursor-pointer ${
+                showSnippetCredentials
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'
+              }`}
+              title={showSnippetCredentials ? 'Mask credentials' : 'Show unmasked password in snippet'}
+            >
+              {showSnippetCredentials ? <EyeOff className="w-3.5 h-3.5 text-amber-300" /> : <Eye className="w-3.5 h-3.5 text-slate-400" />}
+              <span>{showSnippetCredentials ? 'Mask Passwords' : 'Show Password'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyCode}
+              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-xs font-mono flex items-center gap-1 transition-colors cursor-pointer border border-slate-700"
+            >
+              {copiedCode ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              <span>{copiedCode ? 'Copied!' : 'Copy Code'}</span>
+            </button>
+          </div>
         </div>
 
         <p className="text-[11px] text-slate-400">
-          Super Admins can copy this snippet into server code to switch persistent storage from Firestore to {dbConfig.activeProvider.toUpperCase()}.
+          Super Admins can copy this snippet into server code to configure persistent storage. Passwords are automatically masked with <code className="text-emerald-300 font-mono">••••••••</code> and <code className="text-emerald-300 font-mono">process.env.DB_PASSWORD</code> for security.
         </p>
 
         <pre className="bg-slate-950 p-3 rounded-lg text-[11px] font-mono text-emerald-300 overflow-x-auto border border-slate-800 leading-relaxed">

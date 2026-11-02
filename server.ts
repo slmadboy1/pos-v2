@@ -39,6 +39,9 @@ function formatMySqlError(err: any, config: any): string {
     return `Connection to ${config.host}:${config.port} timed out after 5 seconds. The host may be behind a firewall blocking port 3306, or external remote MySQL access is disabled.`;
   }
   if (err.code === 'ECONNREFUSED') {
+    if (config.host === '127.0.0.1' || config.host === 'localhost') {
+      return `Connection refused at ${config.host}:${config.port}. Note: This app is running in a cloud container environment where no local MySQL server is running on 127.0.0.1. To connect to XAMPP/WAMP on your computer, forward port 3306 using ngrok (e.g. "ngrok tcp 3306") and set the host to your ngrok domain (e.g. 0.tcp.ngrok.io) and port, or use a cloud-hosted MySQL database.`;
+    }
     return `Connection refused at ${config.host}:${config.port}. Ensure your MySQL server (mysqld/MariaDB/XAMPP/WAMP) is running and accessible on this port.`;
   }
   if (err.code === 'ER_ACCESS_DENIED_ERROR') {
@@ -172,9 +175,15 @@ app.post('/api/db/mysql/migrate-now', async (req, res) => {
     if (conn) {
       try { await conn.end(); } catch {}
     }
-    console.error('[MySQL Server] Migration error:', err);
+    const isConnRefused = ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'PROTOCOL_CONNECTION_LOST'].includes(err.code);
+    if (isConnRefused) {
+      console.warn(`[MySQL Server] Notice: Could not connect to MySQL host ${config.host}:${config.port} (${err.code}). Remote MySQL server is currently offline or unreachable.`);
+    } else {
+      console.warn(`[MySQL Server] Migration notice:`, err.message || err);
+    }
     res.status(400).json({
       success: false,
+      isUnreachable: isConnRefused,
       error: formatMySqlError(err, config),
       code: err.code,
     });
@@ -220,7 +229,12 @@ app.post('/api/db/mysql/mutate', async (req, res) => {
     if (conn) {
       try { await conn.end(); } catch {}
     }
-    console.error(`[MySQL Server] Mutation error on ${table}:`, err.message);
+    const isConnRefused = ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'PROTOCOL_CONNECTION_LOST'].includes(err.code);
+    if (isConnRefused) {
+      console.warn(`[MySQL Server] Notice: Could not sync mutation to "${table}" because MySQL host ${config.host}:${config.port} is unreachable (${err.code}). Mutation buffered locally.`);
+      return res.json({ success: false, bufferedLocally: true, isUnreachable: true, error: formatMySqlError(err, config), code: err.code });
+    }
+    console.warn(`[MySQL Server] Mutation warning on ${table}:`, err.message);
     res.status(400).json({ success: false, error: formatMySqlError(err, config), code: err.code });
   }
 });
@@ -232,7 +246,7 @@ app.post('/api/db/mysql/fetch-table', async (req, res) => {
 
   const restrictedNotice = checkRestrictedHost(config.host);
   if (restrictedNotice) {
-    return res.status(400).json({ success: false, error: restrictedNotice, isRestrictedHost: true });
+    return res.json({ success: false, data: [], error: restrictedNotice, isRestrictedHost: true });
   }
 
   if (!table) {
@@ -271,7 +285,12 @@ app.post('/api/db/mysql/fetch-table', async (req, res) => {
     if (err.code === 'ER_NO_SUCH_TABLE') {
       return res.json({ success: true, data: [] });
     }
-    console.error(`[MySQL Server] Fetch table error on ${table}:`, err.message);
+    const isConnRefused = ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'PROTOCOL_CONNECTION_LOST'].includes(err.code);
+    if (isConnRefused) {
+      console.warn(`[MySQL Server] Notice: MySQL host ${config.host}:${config.port} is currently offline/unreachable (${err.code}). Table "${table}" returning fallback.`);
+      return res.json({ success: false, data: [], isUnreachable: true, error: formatMySqlError(err, config), code: err.code });
+    }
+    console.warn(`[MySQL Server] Fetch table warning on ${table}:`, err.message);
     res.status(400).json({ success: false, error: formatMySqlError(err, config), code: err.code });
   }
 });
@@ -305,7 +324,8 @@ app.get('/api/db/mysql/:table', async (req, res) => {
     if (conn) {
       try { await conn.end(); } catch {}
     }
-    res.status(500).json({ success: false, error: err.message });
+    console.warn(`[MySQL Server] Legacy GET /api/db/mysql/${table} notice:`, err.message);
+    res.json([]);
   }
 });
 

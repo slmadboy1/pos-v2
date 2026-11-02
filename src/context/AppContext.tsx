@@ -1471,19 +1471,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // If MySQL is the active database, load data from MySQL
       if (activeProvider === 'mysql') {
-        fetchTableFromMySql<StaffUser>('staff_users').then((users) => {
+        const dbCfg = storeSettings.databaseConfig;
+        fetchTableFromMySql<StaffUser>('staff_users', dbCfg).then((users) => {
           if (isMounted && users && users.length > 0) {
             setStaffUsers(users);
             safeLocalStorageSet('textile_staff_users', JSON.stringify(users));
           }
         });
-        fetchTableFromMySql<FabricItem>('fabrics').then((items) => {
+        fetchTableFromMySql<FabricItem>('fabrics', dbCfg).then((items) => {
           if (isMounted && items && items.length > 0) {
             setFabrics(items);
             safeLocalStorageSet('textile_fabrics', JSON.stringify(items));
           }
         });
-        fetchTableFromMySql<SaleTransaction>('sales').then((saleList) => {
+        fetchTableFromMySql<SaleTransaction>('sales', dbCfg).then((saleList) => {
           if (isMounted && saleList && saleList.length > 0) {
             setSales(saleList);
             safeLocalStorageSet('textile_sales', JSON.stringify(saleList));
@@ -1559,8 +1560,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const sanitizedFabrics = remoteFabrics.map((f: any) => sanitizeFabricItem(f, locations));
             setFabrics(sanitizedFabrics);
           } else if (remoteFabrics && remoteFabrics.length === 0) {
-            setFabrics([]);
-            localStorage.removeItem('textile_fabrics');
+            // If remote database is fresh/empty, seed current fabrics to populate the new DB
+            if (fabrics && fabrics.length > 0) {
+              seedFabricsToFirestore(fabrics).catch(() => {});
+            }
           }
         }
       } catch (err) {
@@ -1575,9 +1578,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const sanitizedStaff = remoteStaff.map((s: any) => sanitizeStaffUser(s));
             setStaffUsers(sanitizedStaff);
           } else if (remoteStaff && remoteStaff.length === 0) {
-            // Keep solely the active superadmin account
-            seedStaffUsersToFirestore(INITIAL_STAFF_USERS).catch(() => {});
-            setStaffUsers(INITIAL_STAFF_USERS);
+            const staffToSeed = staffUsers && staffUsers.length > 0 ? staffUsers : INITIAL_STAFF_USERS;
+            seedStaffUsersToFirestore(staffToSeed).catch(() => {});
+            setStaffUsers(staffToSeed);
           }
         }
       } catch (err) {
@@ -1606,11 +1609,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               setCurrentShiftId(null);
               localStorage.removeItem('textile_current_shift_id');
             }
-          } else if (remoteShifts && remoteShifts.length === 0) {
-            setShifts([]);
-            setCurrentShiftId(null);
-            localStorage.removeItem('textile_shifts');
-            localStorage.removeItem('textile_current_shift_id');
           }
         }
       } catch (err) {
@@ -1627,9 +1625,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             );
             setFloatDiscrepancyAlerts(sorted);
             localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(sorted));
-          } else if (remoteAlerts && remoteAlerts.length === 0) {
-            setFloatDiscrepancyAlerts([]);
-            localStorage.removeItem('textile_float_discrepancy_alerts');
           }
         }
       } catch (err) {
@@ -1639,7 +1634,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // 5b. Sync Website Customer Inquiries / Branch Chats from Firestore DB
       try {
         const remoteChats = await fetchBranchChatsFromFirestore();
-        if (isMounted && remoteChats !== null) {
+        if (isMounted && remoteChats !== null && remoteChats.length > 0) {
           const cleaned = remoteChats.filter((c) => c && c.id !== 'chat_sample_1' && c.id !== 'chat_sample_2');
           setBranchChats(cleaned);
           localStorage.setItem('textile_branch_chats', JSON.stringify(cleaned));
@@ -1651,7 +1646,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // 5c. Sync Customer Credit Accounts & Transactions from Firestore DB
       try {
         const remoteCreditAccounts = await fetchCustomerCreditAccountsFromFirestore();
-        if (isMounted && remoteCreditAccounts !== null) {
+        if (isMounted && remoteCreditAccounts !== null && remoteCreditAccounts.length > 0) {
           setCustomerCreditAccounts(remoteCreditAccounts);
           localStorage.setItem('textile_customer_credit_accounts', JSON.stringify(remoteCreditAccounts));
         }
@@ -1661,7 +1656,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       try {
         const remoteCreditTxs = await fetchCustomerCreditTxsFromFirestore();
-        if (isMounted && remoteCreditTxs !== null) {
+        if (isMounted && remoteCreditTxs !== null && remoteCreditTxs.length > 0) {
           setCustomerCreditTxs(remoteCreditTxs);
           localStorage.setItem('textile_customer_credit_txs', JSON.stringify(remoteCreditTxs));
         }
@@ -1677,8 +1672,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setBankAccounts(remoteBankAccounts);
             localStorage.setItem('textile_bank_accounts', JSON.stringify(remoteBankAccounts));
           } else if (remoteBankAccounts && remoteBankAccounts.length === 0) {
-            setBankAccounts([]);
-            localStorage.removeItem('textile_bank_accounts');
+            if (bankAccounts && bankAccounts.length > 0) {
+              seedBankAccountsToFirestore(bankAccounts).catch(() => {});
+            }
           }
         }
       } catch (err) {
@@ -1688,7 +1684,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // 5e. Sync Cash Transactions from Firestore DB
       try {
         const remoteCashTxs = await fetchCashTransactionsFromFirestore();
-        if (isMounted && remoteCashTxs !== null) {
+        if (isMounted && remoteCashTxs !== null && remoteCashTxs.length > 0) {
           setCashTransactions(remoteCashTxs);
           localStorage.setItem('textile_cash_transactions', JSON.stringify(remoteCashTxs));
         }
@@ -1706,9 +1702,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             localStorage.setItem('textile_customers', JSON.stringify(remoteCustomers));
             activeCustList = remoteCustomers;
           } else if (remoteCustomers && remoteCustomers.length === 0) {
-            setCustomers([]);
-            localStorage.removeItem('textile_customers');
-            activeCustList = [];
+            if (customers && customers.length > 0) {
+              seedCustomersToFirestore(customers).catch(() => {});
+            }
           }
 
           // Ensure customerCreditAccounts and customers are 100% synchronized in memory & storage
@@ -1758,8 +1754,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setSuppliers(remoteSuppliers);
             localStorage.setItem('textile_suppliers', JSON.stringify(remoteSuppliers));
           } else if (remoteSuppliers && remoteSuppliers.length === 0) {
-            setSuppliers([]);
-            localStorage.removeItem('textile_suppliers');
+            if (suppliers && suppliers.length > 0) {
+              seedSuppliersToFirestore(suppliers).catch(() => {});
+            }
           }
         }
       } catch (err) {
@@ -1773,9 +1770,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteSales && remoteSales.length > 0) {
             setSales(remoteSales);
             localStorage.setItem('textile_sales', JSON.stringify(remoteSales));
-          } else if (remoteSales && remoteSales.length === 0) {
-            setSales([]);
-            localStorage.removeItem('textile_sales');
           }
         }
       } catch (err) {
@@ -1789,9 +1783,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteRemnants && remoteRemnants.length > 0) {
             setFabricRemnants(remoteRemnants);
             localStorage.setItem('textile_fabric_remnants', JSON.stringify(remoteRemnants));
-          } else if (remoteRemnants && remoteRemnants.length === 0) {
-            setFabricRemnants([]);
-            localStorage.removeItem('textile_fabric_remnants');
           }
         }
       } catch (err) {
@@ -1805,9 +1796,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteTailoring && remoteTailoring.length > 0) {
             setTailoringOrders(remoteTailoring);
             localStorage.setItem('textile_tailoring_orders', JSON.stringify(remoteTailoring));
-          } else if (remoteTailoring && remoteTailoring.length === 0) {
-            setTailoringOrders([]);
-            localStorage.removeItem('textile_tailoring_orders');
           }
         }
       } catch (err) {
@@ -1821,9 +1809,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteCheques && remoteCheques.length > 0) {
             setCheques(remoteCheques);
             localStorage.setItem('textile_cheques', JSON.stringify(remoteCheques));
-          } else if (remoteCheques && remoteCheques.length === 0) {
-            setCheques([]);
-            localStorage.removeItem('textile_cheques');
           }
         }
       } catch (err) {
@@ -1837,9 +1822,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteHandEx && remoteHandEx.length > 0) {
             setHandExchanges(remoteHandEx);
             localStorage.setItem('textile_hand_exchanges', JSON.stringify(remoteHandEx));
-          } else if (remoteHandEx && remoteHandEx.length === 0) {
-            setHandExchanges([]);
-            localStorage.removeItem('textile_hand_exchanges');
           }
         }
       } catch (err) {
@@ -1853,9 +1835,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteWholesale && remoteWholesale.length > 0) {
             setWholesaleOrders(remoteWholesale);
             localStorage.setItem('textile_wholesale_orders', JSON.stringify(remoteWholesale));
-          } else if (remoteWholesale && remoteWholesale.length === 0) {
-            setWholesaleOrders([]);
-            localStorage.removeItem('textile_wholesale_orders');
           }
         }
       } catch (err) {
@@ -1869,9 +1848,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remotePOs && remotePOs.length > 0) {
             setPurchaseOrders(remotePOs);
             localStorage.setItem('textile_purchase_orders', JSON.stringify(remotePOs));
-          } else if (remotePOs && remotePOs.length === 0) {
-            setPurchaseOrders([]);
-            localStorage.removeItem('textile_purchase_orders');
           }
         }
       } catch (err) {
@@ -1885,9 +1861,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteInward && remoteInward.length > 0) {
             setInwardPurchaseOrders(remoteInward);
             localStorage.setItem('textile_inward_purchase_orders', JSON.stringify(remoteInward));
-          } else if (remoteInward && remoteInward.length === 0) {
-            setInwardPurchaseOrders([]);
-            localStorage.removeItem('textile_inward_purchase_orders');
           }
         }
       } catch (err) {
@@ -1901,9 +1874,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteGRNs && remoteGRNs.length > 0) {
             setGoodsReceivedNotes(remoteGRNs);
             localStorage.setItem('textile_goods_received_notes', JSON.stringify(remoteGRNs));
-          } else if (remoteGRNs && remoteGRNs.length === 0) {
-            setGoodsReceivedNotes([]);
-            localStorage.removeItem('textile_goods_received_notes');
           }
         }
       } catch (err) {
@@ -1917,9 +1887,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteTransfers && remoteTransfers.length > 0) {
             setStockTransfers(remoteTransfers);
             localStorage.setItem('textile_stock_transfers', JSON.stringify(remoteTransfers));
-          } else if (remoteTransfers && remoteTransfers.length === 0) {
-            setStockTransfers([]);
-            localStorage.removeItem('textile_stock_transfers');
           }
         }
       } catch (err) {
@@ -1932,9 +1899,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteSTNs && remoteSTNs.length > 0) {
             setStockTransferNotes(remoteSTNs);
             localStorage.setItem('textile_stock_transfer_notes', JSON.stringify(remoteSTNs));
-          } else if (remoteSTNs && remoteSTNs.length === 0) {
-            setStockTransferNotes([]);
-            localStorage.removeItem('textile_stock_transfer_notes');
           }
         }
       } catch (err) {
@@ -1948,9 +1912,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteReturns && remoteReturns.length > 0) {
             setReturns(remoteReturns);
             localStorage.setItem('textile_returns', JSON.stringify(remoteReturns));
-          } else if (remoteReturns && remoteReturns.length === 0) {
-            setReturns([]);
-            localStorage.removeItem('textile_returns');
           }
         }
       } catch (err) {
@@ -1964,9 +1925,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteZReports && remoteZReports.length > 0) {
             setDayClosingReports(remoteZReports);
             localStorage.setItem('textile_day_closing_reports', JSON.stringify(remoteZReports));
-          } else if (remoteZReports && remoteZReports.length === 0) {
-            setDayClosingReports([]);
-            localStorage.removeItem('textile_day_closing_reports');
           }
         }
       } catch (err) {
@@ -1980,9 +1938,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteIBS && remoteIBS.length > 0) {
             setInterBranchSettlements(remoteIBS);
             localStorage.setItem('textile_interbranch_settlements', JSON.stringify(remoteIBS));
-          } else if (remoteIBS && remoteIBS.length === 0) {
-            setInterBranchSettlements([]);
-            localStorage.removeItem('textile_interbranch_settlements');
           }
         }
       } catch (err) {
@@ -1996,9 +1951,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteSupplierTxs && remoteSupplierTxs.length > 0) {
             setSupplierTransactions(remoteSupplierTxs);
             localStorage.setItem('textile_supplier_transactions', JSON.stringify(remoteSupplierTxs));
-          } else if (remoteSupplierTxs && remoteSupplierTxs.length === 0) {
-            setSupplierTransactions([]);
-            localStorage.removeItem('textile_supplier_transactions');
           }
         }
       } catch (err) {
@@ -2012,9 +1964,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (remoteLogs && remoteLogs.length > 0) {
             setActivityLogs(remoteLogs);
             localStorage.setItem('textile_activity_logs', JSON.stringify(remoteLogs));
-          } else if (remoteLogs && remoteLogs.length === 0) {
-            setActivityLogs([]);
-            localStorage.removeItem('textile_activity_logs');
           }
         }
       } catch (err) {

@@ -1707,3 +1707,62 @@ export async function wipeFirestoreCollectionsExceptSettings(): Promise<{
     errors,
   };
 }
+
+/**
+ * Push all local application datasets to Firestore collections.
+ * Ideal when migrating to a new Firestore database or initializing a fresh project.
+ */
+export async function pushAllLocalDataToFirestore(data: {
+  storeSettings?: StoreSettings;
+  fabrics?: FabricItem[];
+  staffUsers?: StaffUser[];
+  customers?: Customer[];
+  suppliers?: Supplier[];
+  sales?: SaleTransaction[];
+}): Promise<{ success: boolean; pushedCount: number; errors: string[] }> {
+  const errors: string[] = [];
+  let pushedCount = 0;
+
+  // 1. Settings
+  if (data.storeSettings) {
+    try {
+      const ok = await saveStoreSettingsToFirestore(data.storeSettings);
+      if (ok) pushedCount++;
+      else errors.push('Failed to save store settings to Firestore');
+    } catch (err: any) {
+      errors.push(`StoreSettings error: ${err.message || String(err)}`);
+    }
+  }
+
+  // Helper for batch writes in chunks of 400
+  async function commitChunked<T extends { id: string }>(colName: string, items?: T[]) {
+    if (!items || items.length === 0) return;
+    const chunkSize = 400;
+    for (let i = 0; i < items.length; i += chunkSize) {
+      const chunk = items.slice(i, i + chunkSize);
+      try {
+        const batch = writeBatch(db);
+        chunk.forEach((item) => {
+          const docRef = doc(db, colName, item.id);
+          batch.set(docRef, sanitizeFirestorePayload(item), { merge: true });
+        });
+        await withTimeout(batch.commit(), 12000);
+        pushedCount += chunk.length;
+      } catch (err: any) {
+        errors.push(`Batch error on ${colName} (offset ${i}): ${err.message || String(err)}`);
+      }
+    }
+  }
+
+  await commitChunked(FABRICS_COLLECTION, data.fabrics);
+  await commitChunked(STAFF_COLLECTION, data.staffUsers);
+  await commitChunked(CUSTOMERS_COLLECTION, data.customers);
+  await commitChunked(SUPPLIERS_COLLECTION, data.suppliers);
+  await commitChunked(SALES_COLLECTION, data.sales);
+
+  return {
+    success: errors.length === 0,
+    pushedCount,
+    errors,
+  };
+}

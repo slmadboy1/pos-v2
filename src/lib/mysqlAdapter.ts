@@ -251,8 +251,12 @@ export async function fetchTableFromMySql<T>(
     if (res.ok && parsed.success && Array.isArray(parsed.data)) {
       return parsed.data as T[];
     }
+    if (parsed.isUnreachable) {
+      console.info(`[MySQL Adapter] Table "${table}": MySQL server at ${config.host || '127.0.0.1'}:${config.port || 3306} is currently offline/unreachable. Retaining local cached records.`);
+      return null;
+    }
   } catch (err) {
-    console.warn(`[MySQL Adapter] Error fetching table "${table}" from MySQL:`, err);
+    console.info(`[MySQL Adapter] Notice: Could not reach MySQL server for table "${table}":`, err);
   }
 
   return null;
