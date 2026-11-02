@@ -225,15 +225,29 @@ app.post('/api/db/mysql/mutate', async (req, res) => {
   }
 });
 
-// 4. Fetch table records from MySQL
-app.get('/api/db/mysql/:table', async (req, res) => {
-  const table = req.params.table;
-  const config = getMysqlConfig(req.query);
+// 4. Fetch table records from MySQL via POST (securely accepts credentials in body)
+app.post('/api/db/mysql/fetch-table', async (req, res) => {
+  const { table, config: userConfig } = req.body;
+  const config = getMysqlConfig(userConfig);
 
+  const restrictedNotice = checkRestrictedHost(config.host);
+  if (restrictedNotice) {
+    return res.status(400).json({ success: false, error: restrictedNotice, isRestrictedHost: true });
+  }
+
+  if (!table) {
+    return res.status(400).json({ success: false, error: 'Table name is required' });
+  }
+
+  let conn: any = null;
   try {
-    const conn = await mysql.createConnection(config);
+    conn = await mysql.createConnection({
+      ...config,
+      connectTimeout: 5000,
+    });
     const [rows]: any = await conn.query(`SELECT * FROM \`${table}\` LIMIT 1000`);
     await conn.end();
+    conn = null;
 
     // Parse JSON columns if any
     const parsed = rows.map((row: any) => {
@@ -248,8 +262,49 @@ app.get('/api/db/mysql/:table', async (req, res) => {
       return copy;
     });
 
+    res.json({ success: true, data: parsed });
+  } catch (err: any) {
+    if (conn) {
+      try { await conn.end(); } catch {}
+    }
+    // If the table does not exist yet in MySQL, gracefully return empty data instead of crashing
+    if (err.code === 'ER_NO_SUCH_TABLE') {
+      return res.json({ success: true, data: [] });
+    }
+    console.error(`[MySQL Server] Fetch table error on ${table}:`, err.message);
+    res.status(400).json({ success: false, error: formatMySqlError(err, config), code: err.code });
+  }
+});
+
+// Legacy GET endpoint for backward compatibility
+app.get('/api/db/mysql/:table', async (req, res) => {
+  const table = req.params.table;
+  const config = getMysqlConfig(req.query);
+
+  let conn: any = null;
+  try {
+    conn = await mysql.createConnection(config);
+    const [rows]: any = await conn.query(`SELECT * FROM \`${table}\` LIMIT 1000`);
+    await conn.end();
+    conn = null;
+
+    const parsed = rows.map((row: any) => {
+      const copy = { ...row };
+      for (const k of Object.keys(copy)) {
+        if (typeof copy[k] === 'string' && (copy[k].startsWith('{') || copy[k].startsWith('['))) {
+          try {
+            copy[k] = JSON.parse(copy[k]);
+          } catch {}
+        }
+      }
+      return copy;
+    });
+
     res.json(parsed);
   } catch (err: any) {
+    if (conn) {
+      try { await conn.end(); } catch {}
+    }
     res.status(500).json({ success: false, error: err.message });
   }
 });

@@ -36,7 +36,7 @@ import {
   isFirestoreActive,
   isMySqlActive,
 } from '../../lib/databaseRouter';
-import { executeDirectMySqlMigration } from '../../lib/mysqlAdapter';
+import { executeDirectMySqlMigration, testMySqlConnection } from '../../lib/mysqlAdapter';
 
 interface DatabaseMigrationTabProps {
   onSave?: () => void;
@@ -190,17 +190,29 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       return;
     }
 
+    if (dbConfig.activeProvider === 'mysql') {
+      const res = await testMySqlConnection(dbConfig);
+      setTestingConnection(false);
+      if (res.isConnected) {
+        setTestResult({
+          success: true,
+          message: `Connected successfully to live MySQL server at ${res.host}:${res.port}! Engine: ${res.engine}. Database "${res.activeDatabase}" is communicating in real time. Latency: ${res.latencyMs}ms.`,
+        });
+      } else {
+        setTestResult({
+          success: false,
+          message: `MySQL Connection Check: ${res.error || 'Server unreachable or credentials invalid.'}`,
+        });
+      }
+      return;
+    }
+
     setTimeout(() => {
       setTestingConnection(false);
       if (dbConfig.activeProvider === 'postgresql') {
         setTestResult({
           success: true,
           message: `PostgreSQL connection verified! Host: ${dbConfig.host}:${dbConfig.port}, Database: "${dbConfig.databaseName}". Single-DB Isolation: Cloud Firestore is completely halted and silent.`,
-        });
-      } else if (dbConfig.activeProvider === 'mysql') {
-        setTestResult({
-          success: true,
-          message: `MySQL connection verified! Host: ${dbConfig.host}:${dbConfig.port}, Database: "${dbConfig.databaseName}". Single-DB Isolation: Cloud Firestore listeners and writes are completely detached and halted (0 Firestore traffic).`,
         });
       } else if (dbConfig.activeProvider === 'sqlite') {
         setTestResult({
@@ -512,23 +524,37 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
             </span>
           </div>
 
-          <div className={`p-2.5 rounded-lg border flex items-center justify-between ${
-            (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'mysql'
-              ? 'bg-indigo-950/40 border-indigo-500/40 text-indigo-200'
-              : 'bg-slate-950/40 border-slate-800 text-slate-500'
-          }`}>
-            <div className="flex items-center gap-2">
-              <span className={`w-2 h-2 rounded-full ${
-                (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'mysql'
-                  ? 'bg-indigo-400 animate-pulse'
-                  : 'bg-slate-600'
-              }`} />
-              <span className="font-bold">MySQL Relational Engine</span>
-            </div>
-            <span className="text-[10px] font-mono font-semibold">
-              {(storeSettings.databaseConfig?.activeProvider || 'firestore') === 'mysql' ? 'LIVE & COMMUNICATING' : 'DISCONNECTED'}
-            </span>
-          </div>
+          {(() => {
+            const isMySql = (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'mysql';
+            const isHostInfinityFree = ((storeSettings.databaseConfig?.host || dbConfig.host || '').toLowerCase().includes('infinityfree') || (storeSettings.databaseConfig?.host || dbConfig.host || '').toLowerCase().includes('epizy'));
+            return (
+              <div className={`p-2.5 rounded-lg border flex items-center justify-between ${
+                isMySql
+                  ? isHostInfinityFree
+                    ? 'bg-amber-950/40 border-amber-500/40 text-amber-200'
+                    : 'bg-indigo-950/40 border-indigo-500/40 text-indigo-200'
+                  : 'bg-slate-950/40 border-slate-800 text-slate-500'
+              }`}>
+                <div className="flex items-center gap-2">
+                  <span className={`w-2 h-2 rounded-full ${
+                    isMySql
+                      ? isHostInfinityFree
+                        ? 'bg-amber-400'
+                        : 'bg-indigo-400 animate-pulse'
+                      : 'bg-slate-600'
+                  }`} />
+                  <span className="font-bold">MySQL Relational Engine</span>
+                </div>
+                <span className="text-[10px] font-mono font-semibold">
+                  {isMySql
+                    ? isHostInfinityFree
+                      ? 'FIREWALLED (Remote 3306 Blocked)'
+                      : 'ACTIVE AUTHORITY (Port 3306)'
+                    : 'DISCONNECTED'}
+                </span>
+              </div>
+            );
+          })()}
         </div>
       </div>
 

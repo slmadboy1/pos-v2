@@ -76,21 +76,6 @@ export async function testMySqlConnection(userConfig?: Partial<DatabaseConfig>):
     };
   }
 
-  // Enforce single database authority
-  if (!isMySqlActive()) {
-    recordBlockedCrossDatabaseAttempt('mysql');
-    return {
-      isConnected: false,
-      activeDatabase: database,
-      host,
-      port,
-      lastChecked: new Date().toLocaleTimeString(),
-      latencyMs: 0,
-      engine: 'MySQL 8.0 InnoDB',
-      error: 'Communication blocked: MySQL is not the selected database authority.',
-    };
-  }
-
   const startTime = Date.now();
 
   try {
@@ -249,25 +234,26 @@ export async function fetchTableFromMySql<T>(
   }
 
   const config = userConfig || getSavedConfig();
-  const queryParams = new URLSearchParams({
-    host: config.host || 'localhost',
-    port: String(config.port || 3306),
-    databaseName: config.databaseName || 'textile_pos_erp',
-    username: config.username || 'root',
-  });
+  const hostLower = (config.host || '').toLowerCase();
+  if (hostLower.includes('infinityfree') || hostLower.includes('epizy') || hostLower.includes('byetcluster') || hostLower.includes('rf.gd')) {
+    console.warn(`[MySQL Adapter] Cannot fetch "${table}" from InfinityFree: Remote port 3306 is firewalled by free hosting.`);
+    return null;
+  }
 
   try {
-    const res = await fetch(`/api/db/mysql/${table}?${queryParams.toString()}`, {
+    const res = await fetch('/api/db/mysql/fetch-table', {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(4000),
+      body: JSON.stringify({ table, config }),
+      signal: AbortSignal.timeout(6000),
     });
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data)) {
-        return data as T[];
-      }
+    const parsed = await safeParseResponse(res);
+    if (res.ok && parsed.success && Array.isArray(parsed.data)) {
+      return parsed.data as T[];
     }
-  } catch {}
+  } catch (err) {
+    console.warn(`[MySQL Adapter] Error fetching table "${table}" from MySQL:`, err);
+  }
 
   return null;
 }
