@@ -130,7 +130,9 @@ import firebaseConfig from '../../firebase-applet-config.json';
  * Get comprehensive isolation state for UI status badges and diagnostics
  */
 export function getDatabaseAuthorityReport(): DatabaseAuthorityState {
-  const firestoreId = firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId || 'default';
+  const projId = firebaseConfig.projectId || 'default';
+  const rawDb = (firebaseConfig as any).firestoreDatabaseId;
+  const firestoreId = rawDb && rawDb !== '(default)' ? `${projId}/databases/${rawDb}` : `${projId}/(default)`;
   return {
     activeProvider: currentProvider,
     isFirestoreActive: currentProvider === 'firestore',

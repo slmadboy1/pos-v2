@@ -192,8 +192,9 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       uri = `sqlite:///data/textile_pos_erp.sqlite`;
     } else if (provider === 'firestore') {
       port = 443;
-      const dbId = firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId || 'cloud-firestore';
-      uri = `firestore://cloud.google.com/project/${dbId}`;
+      const projId = firebaseConfig.projectId || 'cloud-firestore';
+      const dbId = (firebaseConfig as any).firestoreDatabaseId || '(default)';
+      uri = `firestore://cloud.google.com/project/${projId}/databases/${dbId}`;
     }
 
     setDbConfig((prev) => ({
@@ -235,11 +236,12 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     if (dbConfig.activeProvider === 'firestore') {
       const res = await testCloudDbConnection();
       setTestingConnection(false);
+      const projId = firebaseConfig.projectId || 'cloud-firestore';
+      const dbId = (firebaseConfig as any).firestoreDatabaseId || '(default)';
       if (res.success) {
-        const activeDbId = firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId || 'cloud-firestore';
         setTestResult({
           success: true,
-          message: `Connected successfully to Google Cloud Firestore (Database ID: ${activeDbId}). Latency: ${res.latencyMs}ms. Single-DB Protocol: 100% EXCLUSIVE TO FIRESTORE (MySQL and other engines are strictly disconnected).`,
+          message: `Connected successfully to Google Cloud Firestore (Project: ${projId}, Database: ${dbId}). Latency: ${res.latencyMs}ms.`,
         });
       } else {
         setTestResult({
@@ -744,12 +746,12 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
             </button>
 
             {testResult && (
-              <span className={`text-xs font-semibold flex items-center gap-1.5 ${
-                testResult.success ? 'text-emerald-700' : 'text-rose-600'
+              <div className={`p-2.5 rounded-lg text-xs font-medium flex items-start gap-2 whitespace-pre-line max-w-2xl ${
+                testResult.success ? 'bg-emerald-50 border border-emerald-200 text-emerald-800' : 'bg-rose-50 border border-rose-200 text-rose-800'
               }`}>
-                {testResult.success ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
-                <span>{testResult.message}</span>
-              </span>
+                {testResult.success ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" /> : <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />}
+                <div className="leading-relaxed">{testResult.message}</div>
+              </div>
             )}
           </div>
 

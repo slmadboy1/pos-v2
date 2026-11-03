@@ -60,15 +60,12 @@ const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 // Initialize Firestore with specific database ID and robust WebChannel long-polling for iframe/proxy environments
 function initFirestore() {
-  const databaseId = firebaseConfig.firestoreDatabaseId || undefined;
+  const rawId = (firebaseConfig as any).firestoreDatabaseId;
+  const databaseId = rawId && rawId !== '(default)' ? rawId : undefined;
   try {
-    return initializeFirestore(
-      app,
-      {
-        experimentalAutoDetectLongPolling: true,
-      },
-      databaseId
-    );
+    return databaseId
+      ? initializeFirestore(app, { experimentalAutoDetectLongPolling: true }, databaseId)
+      : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
   } catch (_err) {
     try {
       return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
@@ -408,16 +405,31 @@ export async function testFirestoreConnection(): Promise<{ success: boolean; lat
       error: `Firestore communication is deactivated. Active database authority is strictly set to ${getActiveDatabaseProvider().toUpperCase()}.`,
     };
   }
+
+  // Attempt anonymous sign-in if not authenticated yet
+  if (!auth.currentUser) {
+    try {
+      await signInAnonymously(auth);
+    } catch (_authErr) {
+      // Continue, will report permission or auth error below if blocked
+    }
+  }
+
   const start = Date.now();
   try {
     const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
     await withTimeout(getDoc(docRef), 3500);
     return { success: true, latencyMs: Date.now() - start };
-  } catch (err) {
+  } catch (err: any) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    let friendlyError = rawMsg;
+    if (rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('insufficient')) {
+      friendlyError = `Missing or insufficient permissions: Firestore rejected access because Security Rules on project "${firebaseConfig.projectId}" are currently blocking reads/writes.\n\nQuick Fix:\n1. Open Firebase Console: https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/rules\n2. In the "Rules" tab, set:\n   rules_version = '2';\n   service cloud.firestore {\n     match /databases/{database}/documents {\n       match /{document=**} {\n         allow read, write: if true;\n       }\n     }\n   }\n3. Click "Publish".\n4. Enable "Anonymous" under Authentication → Sign-in method.`;
+    }
     return {
       success: false,
       latencyMs: Date.now() - start,
-      error: err instanceof Error ? err.message : String(err),
+      error: friendlyError,
     };
   }
 }
