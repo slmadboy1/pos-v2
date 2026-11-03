@@ -71,6 +71,15 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     customers,
     suppliers,
     sales,
+    bankAccounts,
+    shifts,
+    customerCreditAccounts,
+    customerCreditTxs,
+    tailoringOrders,
+    cheques,
+    wholesaleOrders,
+    purchaseOrders,
+    fabricRemnants,
     cloudDbSyncState,
     lastCloudDbSyncTime,
   } = useApp();
@@ -114,6 +123,15 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
         customers,
         suppliers,
         sales,
+        bankAccounts,
+        posShifts: shifts,
+        customerCreditAccounts,
+        customerCreditTxs,
+        tailoringOrders,
+        cheques,
+        wholesaleOrders,
+        purchaseOrders,
+        fabricRemnants,
       });
 
       if (result.success) {

@@ -2525,49 +2525,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Settings Management - strictly persists to Cloud Firestore DB
   const updateStoreSettings = async (updates: Partial<StoreSettings>): Promise<boolean> => {
     setCloudDbSyncState('syncing');
-    let targetSettings: StoreSettings = { ...storeSettings, ...updates };
 
-    setStoreSettings((prev) => {
-      const updated: StoreSettings = {
-        ...prev,
-        ...updates,
-        dashboardLogoUrl: updates.dashboardLogoUrl !== undefined ? updates.dashboardLogoUrl : prev.dashboardLogoUrl,
-        printerLogoUrl: updates.printerLogoUrl !== undefined ? updates.printerLogoUrl : prev.printerLogoUrl,
-        websiteLogoUrl: updates.websiteLogoUrl !== undefined ? updates.websiteLogoUrl : prev.websiteLogoUrl,
-        faviconUrl: updates.faviconUrl !== undefined ? updates.faviconUrl : prev.faviconUrl,
-        webCustomizer: updates.webCustomizer
-          ? {
-              ...(prev.webCustomizer || DEFAULT_WEB_CUSTOMIZER),
-              ...updates.webCustomizer,
-            }
-          : prev.webCustomizer,
-        invoiceHeader: updates.invoiceHeader
-          ? {
-              ...(prev.invoiceHeader || INITIAL_STORE_SETTINGS.invoiceHeader || {}),
-              ...updates.invoiceHeader,
-            }
-          : prev.invoiceHeader,
-        loyaltySettings: updates.loyaltySettings
-          ? {
-              ...(prev.loyaltySettings || INITIAL_STORE_SETTINGS.loyaltySettings),
-              ...updates.loyaltySettings,
-            }
-          : prev.loyaltySettings,
-        receiptColumns: updates.receiptColumns
-          ? {
-              ...(prev.receiptColumns || INITIAL_STORE_SETTINGS.receiptColumns),
-              ...updates.receiptColumns,
-            }
-          : prev.receiptColumns,
-      };
-      safeLocalStorageSet('textile_settings', JSON.stringify(updated));
-      idbSet(STORES.KEYVAL, 'textile_settings', updated);
-      targetSettings = updated;
-      return updated;
-    });
+    const updated: StoreSettings = {
+      ...storeSettings,
+      ...updates,
+      dashboardLogoUrl: updates.dashboardLogoUrl !== undefined ? updates.dashboardLogoUrl : storeSettings.dashboardLogoUrl,
+      printerLogoUrl: updates.printerLogoUrl !== undefined ? updates.printerLogoUrl : storeSettings.printerLogoUrl,
+      websiteLogoUrl: updates.websiteLogoUrl !== undefined ? updates.websiteLogoUrl : storeSettings.websiteLogoUrl,
+      faviconUrl: updates.faviconUrl !== undefined ? updates.faviconUrl : storeSettings.faviconUrl,
+      webCustomizer: updates.webCustomizer
+        ? {
+            ...(storeSettings.webCustomizer || DEFAULT_WEB_CUSTOMIZER),
+            ...updates.webCustomizer,
+          }
+        : storeSettings.webCustomizer,
+      invoiceHeader: updates.invoiceHeader
+        ? {
+            ...(storeSettings.invoiceHeader || INITIAL_STORE_SETTINGS.invoiceHeader || {}),
+            ...updates.invoiceHeader,
+          }
+        : storeSettings.invoiceHeader,
+      loyaltySettings: updates.loyaltySettings
+        ? {
+            ...(storeSettings.loyaltySettings || INITIAL_STORE_SETTINGS.loyaltySettings),
+            ...updates.loyaltySettings,
+          }
+        : storeSettings.loyaltySettings,
+      receiptColumns: updates.receiptColumns
+        ? {
+            ...(storeSettings.receiptColumns || INITIAL_STORE_SETTINGS.receiptColumns),
+            ...updates.receiptColumns,
+          }
+        : storeSettings.receiptColumns,
+    };
+
+    setStoreSettings(updated);
+    safeLocalStorageSet('textile_settings', JSON.stringify(updated));
+    idbSet(STORES.KEYVAL, 'textile_settings', updated);
 
     try {
-      const ok = await saveStoreSettingsToFirestore(targetSettings);
+      const ok = await saveStoreSettingsToFirestore(updated);
       if (ok) {
         setCloudDbSyncState('synced');
         setLastCloudDbSyncTime(new Date().toLocaleTimeString());

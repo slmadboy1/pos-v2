@@ -313,10 +313,37 @@ export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings |
   }
 }
 
+function stripOversizedStrings<T>(obj: T, maxLen = 15000): T {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) {
+    return obj.map((item) => stripOversizedStrings(item, maxLen)) as any;
+  }
+  const result: any = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string' && v.length > maxLen) {
+      result[k] = '';
+    } else if (typeof v === 'object' && v !== null) {
+      result[k] = stripOversizedStrings(v, maxLen);
+    } else {
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
 /**
  * Save store settings to Firestore DB with deep payload sanitization
  */
 export async function saveStoreSettingsToFirestore(settings: StoreSettings): Promise<boolean> {
+  // Ensure anonymous auth is active before writing to satisfy security rules
+  if (!auth.currentUser) {
+    try {
+      await signInAnonymously(auth);
+    } catch (_authErr) {
+      // Continue anyway
+    }
+  }
+
   try {
     const cleanSettings = sanitizeFirestorePayload({
       ...settings,
@@ -356,14 +383,10 @@ export async function saveStoreSettingsToFirestore(settings: StoreSettings): Pro
     return true;
   } catch (err: any) {
     console.warn('[Firestore DB] Failed to save settings to DB:', err?.message || err);
-    // If saving full settings failed (e.g. payload too large due to base64 images), try saving without heavy base64 strings
+    // If saving full settings failed (e.g. payload too large due to base64 images), strip heavy strings across the entire structure
     try {
       const lightweightSettings = sanitizeFirestorePayload({
-        ...settings,
-        dashboardLogoUrl: settings.dashboardLogoUrl && settings.dashboardLogoUrl.length > 500 ? '' : settings.dashboardLogoUrl,
-        printerLogoUrl: settings.printerLogoUrl && settings.printerLogoUrl.length > 500 ? '' : settings.printerLogoUrl,
-        websiteLogoUrl: settings.websiteLogoUrl && settings.websiteLogoUrl.length > 500 ? '' : settings.websiteLogoUrl,
-        faviconUrl: settings.faviconUrl && settings.faviconUrl.length > 500 ? '' : settings.faviconUrl,
+        ...stripOversizedStrings(settings, 12000),
         lastSavedToDbAt: new Date().toISOString(),
       });
       const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
@@ -1747,7 +1770,25 @@ export async function pushAllLocalDataToFirestore(data: {
   customers?: Customer[];
   suppliers?: Supplier[];
   sales?: SaleTransaction[];
+  bankAccounts?: BankAccount[];
+  posShifts?: PosShift[];
+  customerCreditAccounts?: CustomerCreditAccount[];
+  customerCreditTxs?: CustomerCreditTransaction[];
+  tailoringOrders?: TailoringOrder[];
+  cheques?: ChequeRecord[];
+  wholesaleOrders?: WholesaleOrder[];
+  purchaseOrders?: PurchaseOrder[];
+  fabricRemnants?: FabricRemnant[];
 }): Promise<{ success: boolean; pushedCount: number; errors: string[] }> {
+  // Ensure anonymous auth is active before running batch operations
+  if (!auth.currentUser) {
+    try {
+      await signInAnonymously(auth);
+    } catch (_authErr) {
+      // Continue anyway
+    }
+  }
+
   const errors: string[] = [];
   let pushedCount = 0;
 
@@ -1763,7 +1804,7 @@ export async function pushAllLocalDataToFirestore(data: {
   }
 
   // Helper for batch writes in chunks of 400
-  async function commitChunked<T extends { id: string }>(colName: string, items?: T[]) {
+  async function commitChunked<T extends { id?: string; customerId?: string }>(colName: string, items?: T[]) {
     if (!items || items.length === 0) return;
     const chunkSize = 400;
     for (let i = 0; i < items.length; i += chunkSize) {
@@ -1771,8 +1812,11 @@ export async function pushAllLocalDataToFirestore(data: {
       try {
         const batch = writeBatch(db);
         chunk.forEach((item) => {
-          const docRef = doc(db, colName, item.id);
-          batch.set(docRef, sanitizeFirestorePayload(item), { merge: true });
+          const docId = (item as any).id || (item as any).customerId;
+          if (docId) {
+            const docRef = doc(db, colName, docId);
+            batch.set(docRef, sanitizeFirestorePayload(item), { merge: true });
+          }
         });
         await withTimeout(batch.commit(), 12000);
         pushedCount += chunk.length;
@@ -1787,6 +1831,15 @@ export async function pushAllLocalDataToFirestore(data: {
   await commitChunked(CUSTOMERS_COLLECTION, data.customers);
   await commitChunked(SUPPLIERS_COLLECTION, data.suppliers);
   await commitChunked(SALES_COLLECTION, data.sales);
+  await commitChunked(BANK_ACCOUNTS_COLLECTION, data.bankAccounts);
+  await commitChunked(SHIFTS_COLLECTION, data.posShifts);
+  await commitChunked(CUSTOMER_CREDIT_ACCOUNTS_COLLECTION, data.customerCreditAccounts);
+  await commitChunked(CUSTOMER_CREDIT_TXS_COLLECTION, data.customerCreditTxs);
+  await commitChunked(TAILORING_COLLECTION, data.tailoringOrders);
+  await commitChunked(CHEQUES_COLLECTION, data.cheques);
+  await commitChunked(WHOLESALE_COLLECTION, data.wholesaleOrders);
+  await commitChunked(PURCHASE_ORDERS_COLLECTION, data.purchaseOrders);
+  await commitChunked(REMNANTS_COLLECTION, data.fabricRemnants);
 
   return {
     success: errors.length === 0,
