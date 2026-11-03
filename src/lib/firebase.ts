@@ -325,7 +325,7 @@ export async function saveStoreSettingsToFirestore(settings: StoreSettings): Pro
     const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
     await withTimeout(setDoc(docRef, cleanSettings, { merge: true }), 10000);
 
-    // Also persist dedicated branding assets document in Firestore DB
+    // Also persist dedicated branding assets document in Firestore DB (non-blocking)
     if (
       settings.dashboardLogoUrl !== undefined ||
       settings.printerLogoUrl !== undefined ||
@@ -354,9 +354,25 @@ export async function saveStoreSettingsToFirestore(settings: StoreSettings): Pro
     }
 
     return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to save settings to DB:', err);
-    return false;
+  } catch (err: any) {
+    console.warn('[Firestore DB] Failed to save settings to DB:', err?.message || err);
+    // If saving full settings failed (e.g. payload too large due to base64 images), try saving without heavy base64 strings
+    try {
+      const lightweightSettings = sanitizeFirestorePayload({
+        ...settings,
+        dashboardLogoUrl: settings.dashboardLogoUrl && settings.dashboardLogoUrl.length > 500 ? '' : settings.dashboardLogoUrl,
+        printerLogoUrl: settings.printerLogoUrl && settings.printerLogoUrl.length > 500 ? '' : settings.printerLogoUrl,
+        websiteLogoUrl: settings.websiteLogoUrl && settings.websiteLogoUrl.length > 500 ? '' : settings.websiteLogoUrl,
+        faviconUrl: settings.faviconUrl && settings.faviconUrl.length > 500 ? '' : settings.faviconUrl,
+        lastSavedToDbAt: new Date().toISOString(),
+      });
+      const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
+      await withTimeout(setDoc(docRef, lightweightSettings, { merge: true }), 10000);
+      return true;
+    } catch (fallbackErr: any) {
+      console.warn('[Firestore DB] Lightweight settings fallback error:', fallbackErr?.message || fallbackErr);
+      return false;
+    }
   }
 }
 

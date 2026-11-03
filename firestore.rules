@@ -142,8 +142,7 @@ service cloud.firestore {
 
     // Store Global Settings & Master Configurations
     match /storeSettings/{settingId} {
-      allow read: if true;
-      allow write: if isManagerOrSuperAdmin() || !isAuthenticated();
+      allow read, write: if true;
     }
 
     // Float Discrepancy Alerts (Super Admin & Manager Dashboard)

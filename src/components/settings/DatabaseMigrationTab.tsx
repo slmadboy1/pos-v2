@@ -92,12 +92,10 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const [dbConfig, setDbConfig] = useState<DatabaseConfig>(initialConfig);
   const [testingConnection, setTestingConnection] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
-  const [copiedCode, setCopiedCode] = useState(false);
   const [switchVerificationLog, setSwitchVerificationLog] = useState<string[] | null>(null);
   const [isVerifyingAllSwitches, setIsVerifyingAllSwitches] = useState(false);
   const [isDirectMigrating, setIsDirectMigrating] = useState(false);
   const [directMigrateStatus, setDirectMigrateStatus] = useState<{ success: boolean; message: string } | null>(null);
-  const [showSnippetCredentials, setShowSnippetCredentials] = useState(false);
   const [isPushingToFirestore, setIsPushingToFirestore] = useState(false);
   const [firestorePushStatus, setFirestorePushStatus] = useState<{ success: boolean; message: string } | null>(null);
 
@@ -361,31 +359,6 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     }
   };
 
-  // Generate code snippet for switching database in backend code (Credentials masked by default for security)
-  const generatedCodeSnippet = `// Database Migration Adapter Configuration
-// Apply these parameters in your server-side database connection script (e.g. server/db.ts or drizzle.config.ts)
-
-import { ${dbConfig.activeProvider === 'mysql' ? 'createPool' : dbConfig.activeProvider === 'postgresql' ? 'Pool' : 'initDb'} } from '${dbConfig.activeProvider === 'mysql' ? 'mysql2/promise' : dbConfig.activeProvider === 'postgresql' ? 'pg' : 'better-sqlite3'}';
-
-export const dbConfig = {
-  client: '${dbConfig.activeProvider}',
-  host: '${dbConfig.host || 'localhost'}',
-  port: ${dbConfig.port || (dbConfig.activeProvider === 'postgresql' ? 5432 : 3306)},
-  user: '${dbConfig.username || 'root'}',
-  password: ${showSnippetCredentials ? `'${dbConfig.password || ''}'` : "process.env.DB_PASSWORD || '••••••••'"},
-  database: '${dbConfig.databaseName || 'textile_pos_erp'}',
-  ssl: ${dbConfig.sslMode ? 'true' : 'false'},
-  connectionUri: '${maskUriPassword(dbConfig.connectionUri || '', showSnippetCredentials)}',
-};
-
-console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', dbConfig.database);`;
-
-  const handleCopyCode = () => {
-    navigator.clipboard.writeText(generatedCodeSnippet);
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
-    triggerSuccess('Code snippet copied to clipboard!');
-  };
 
   if (!isSuperAdmin) {
     return (
@@ -882,51 +855,6 @@ console.log('Connected to ${dbConfig.activeProvider.toUpperCase()} database:', d
         )}
       </div>
 
-      {/* Generated Code Snippet for Developers / Admins */}
-      <div className="bg-slate-900 rounded-xl p-5 border border-slate-800 text-white space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Terminal className="w-4 h-4 text-emerald-400" />
-            <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
-              Generated Code for {dbConfig.activeProvider.toUpperCase()} Adapter
-            </h4>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {/* Reveal/Hide Credentials Toggle */}
-            <button
-              type="button"
-              onClick={() => setShowSnippetCredentials(!showSnippetCredentials)}
-              className={`px-2.5 py-1 rounded text-xs font-mono flex items-center gap-1 transition-colors cursor-pointer ${
-                showSnippetCredentials
-                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'
-              }`}
-              title={showSnippetCredentials ? 'Mask credentials' : 'Show unmasked password in snippet'}
-            >
-              {showSnippetCredentials ? <EyeOff className="w-3.5 h-3.5 text-amber-300" /> : <Eye className="w-3.5 h-3.5 text-slate-400" />}
-              <span>{showSnippetCredentials ? 'Mask Passwords' : 'Show Password'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCopyCode}
-              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-xs font-mono flex items-center gap-1 transition-colors cursor-pointer border border-slate-700"
-            >
-              {copiedCode ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-              <span>{copiedCode ? 'Copied!' : 'Copy Code'}</span>
-            </button>
-          </div>
-        </div>
-
-        <p className="text-[11px] text-slate-400">
-          Super Admins can copy this snippet into server code to configure persistent storage. Passwords are automatically masked with <code className="text-emerald-300 font-mono">••••••••</code> and <code className="text-emerald-300 font-mono">process.env.DB_PASSWORD</code> for security.
-        </p>
-
-        <pre className="bg-slate-950 p-3 rounded-lg text-[11px] font-mono text-emerald-300 overflow-x-auto border border-slate-800 leading-relaxed">
-          {generatedCodeSnippet}
-        </pre>
-      </div>
 
       {/* Export & Data Migration Dumps */}
       <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-4">
