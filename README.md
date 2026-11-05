@@ -2,7 +2,7 @@
 
 A production-grade, multi-location Textile Point of Sale (POS), Fabric Inventory Management, Supply Chain Management (SCM), and Accounting ERP system with real-time cloud database synchronization.
 
-----
+---
 
 ## 🌟 Key Features & Functional Modules
 
