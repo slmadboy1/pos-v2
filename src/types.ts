@@ -958,12 +958,29 @@ export interface WebCustomizerSettings {
   whatsAppButtonText: string;
 
   // Footer & Social Links
+  footerBrandTitle?: string;
   footerAboutText: string;
+  footerTaxRegistrationNote?: string;
+  footerAddress?: string;
+  footerPhone?: string;
+  footerEmail?: string;
+  footerBranchesTitle?: string;
+  footerShowBranches?: boolean;
+  footerStaffLoginTitle?: string;
+  footerStaffLoginSubtitle?: string;
+  footerWorkingHoursTitle?: string;
+  footerWorkingHours?: string;
+  footerServicesNote?: string;
   footerCopyrightText: string;
+  footerBottomNote?: string;
+  footerBgColor?: string;
+  footerTextColor?: string;
   showFooterStaffLogin?: boolean; // Toggle display of staff login in footer
   socialFacebookUrl?: string;
   socialInstagramUrl?: string;
   socialWhatsAppNumber?: string;
+  socialTwitterUrl?: string;
+  socialYoutubeUrl?: string;
 }
 
 export type AppThemeMode = 'light' | 'dark' | 'system';
@@ -1101,6 +1118,12 @@ export interface IndustrialBarcodeSettings {
   defaultShowRetailPrice: boolean;
   defaultShowPriceCipher: boolean;
   borderStyle: 'none' | 'solid_hairline' | 'dashed';
+
+  // Element Layout Placement (What thing goes on which side)
+  orgNamePosition?: 'left_vertical' | 'top_header' | 'right_vertical' | 'bottom' | 'hidden';
+  pricePosition?: 'top_large' | 'bottom_row' | 'right_vertical' | 'hidden';
+  cipherPosition?: 'right_vertical' | 'left_vertical' | 'beside_code' | 'bottom' | 'top_badge' | 'hidden';
+  namePosition?: 'bottom' | 'top' | 'hidden';
 }
 
 // -------------------------------------------------------------

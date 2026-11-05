@@ -37,8 +37,8 @@ export const DummyAdminTab: React.FC = () => {
   const existingConfig = storeSettings.dummyAdminSettings || {
     enabled: true,
     username: 'dummy_admin',
-    password: 'dummy123',
-    pin: '7788',
+    password: '',
+    pin: '',
     name: 'Audit Manager',
     salesVisibilityPercentage: 45, // 4 to 5 out of 10 sales
     maskReportsRevenue: true,
@@ -364,11 +364,12 @@ export const DummyAdminTab: React.FC = () => {
                   Password
                 </label>
                 <input
-                  type="text"
+                  type="password"
                   value={config.password || ''}
                   onChange={(e) => setConfig({ ...config, password: e.target.value })}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-slate-900 font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                  placeholder="e.g. dummy123"
+                  placeholder="Enter audit password"
+                  autoComplete="new-password"
                 />
               </div>
 
@@ -377,12 +378,12 @@ export const DummyAdminTab: React.FC = () => {
                   Quick PIN (POS & Terminal Lock)
                 </label>
                 <input
-                  type="text"
+                  type="password"
                   maxLength={6}
                   value={config.pin}
                   onChange={(e) => setConfig({ ...config, pin: e.target.value })}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-slate-900 font-mono font-bold tracking-widest focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                  placeholder="7788"
+                  placeholder="Enter 4-6 digit PIN"
                 />
               </div>
 

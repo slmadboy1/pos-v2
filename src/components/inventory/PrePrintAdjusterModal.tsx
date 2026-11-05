@@ -17,6 +17,12 @@ import {
   Plus,
   Minus,
   Copy,
+  LayoutGrid,
+  Move,
+  Maximize2,
+  AlignLeft,
+  Eye,
+  Type,
 } from 'lucide-react';
 import { StoreSettings, Location, IndustrialBarcodeSettings, BarcodeCipherSettings } from '../../types';
 import {
@@ -36,7 +42,7 @@ interface PrePrintAdjusterModalProps {
   currentLocation: Location;
   onPrintExecuted: (totalCount: number) => void;
   onUpdateQuantities?: (quantities: Record<string, number>) => void;
-  initialFocusTab?: 'layout' | 'stickers_count';
+  initialFocusTab?: 'layout' | 'stickers_count' | 'sides';
 }
 
 export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
@@ -47,14 +53,14 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
   currentLocation,
   onPrintExecuted,
   onUpdateQuantities,
-  initialFocusTab = 'stickers_count',
+  initialFocusTab = 'sides',
 }) => {
   const { updateStoreSettings } = useApp();
   const industrial = storeSettings.industrialBarcodeSettings;
   const cipher = storeSettings.barcodeCipher;
 
-  // Active adjuster tab: 'stickers_count' | 'layout'
-  const [activeAdjusterTab, setActiveAdjusterTab] = useState<'stickers_count' | 'layout'>(
+  // Active adjuster tab: 'sides' (layout sides) | 'layout' (sizes & typography) | 'stickers_count'
+  const [activeAdjusterTab, setActiveAdjusterTab] = useState<'stickers_count' | 'layout' | 'sides'>(
     initialFocusTab
   );
 
@@ -87,7 +93,7 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
     });
   }, [itemsToPrint]);
 
-  // Initialize adjustment state from storeSettings defaults or Zebra3 system standard (from Image 2)
+  // Initialize adjustment state from storeSettings defaults or Zebra3 system standard
   const [params, setParams] = useState({
     pageWidthMm: industrial?.pageWidthMm ?? 112,
     pageHeightMm: industrial?.pageHeightMm ?? 24.5,
@@ -104,11 +110,38 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
   // Applied parameters (synced on Apply or changes)
   const [appliedParams, setAppliedParams] = useState(params);
 
-  // Additional System Settings (from Image 1 / System Barcode Settings)
+  // Additional System Settings
   const [showSystemSettings, setShowSystemSettings] = useState(false);
   const [orgName, setOrgName] = useState<string>(
-    cipher?.organizationNameInBarcode || storeSettings.businessName || "ROYAL SILK"
+    cipher?.organizationNameInBarcode || storeSettings.businessName || ""
   );
+
+  // Sync orgName when businessName or cipher settings update
+  useEffect(() => {
+    if (cipher?.organizationNameInBarcode) {
+      setOrgName(cipher.organizationNameInBarcode);
+    } else if (storeSettings.businessName) {
+      setOrgName(storeSettings.businessName);
+    }
+  }, [cipher?.organizationNameInBarcode, storeSettings.businessName]);
+
+  // Element layout placement states (What thing goes on which side)
+  const [orgNamePosition, setOrgNamePosition] = useState<'left_vertical' | 'top_header' | 'right_vertical' | 'bottom' | 'hidden'>(
+    industrial?.orgNamePosition || 'left_vertical'
+  );
+  const [pricePosition, setPricePosition] = useState<'top_large' | 'bottom_row' | 'right_vertical' | 'hidden'>(
+    industrial?.pricePosition || 'top_large'
+  );
+  const [cipherPosition, setCipherPosition] = useState<'right_vertical' | 'left_vertical' | 'beside_code' | 'bottom' | 'top_badge' | 'hidden'>(
+    industrial?.cipherPosition || 'right_vertical'
+  );
+  const [namePosition, setNamePosition] = useState<'bottom' | 'top' | 'hidden'>(
+    industrial?.namePosition || 'bottom'
+  );
+  const [barcodeNumberPosition, setBarcodeNumberPosition] = useState<'below' | 'above' | 'hidden'>(
+    industrial?.humanTextPosition || 'below'
+  );
+
   const [enableOrgName, setEnableOrgName] = useState<boolean>(
     cipher?.enableOrganizationName !== false
   );
@@ -140,6 +173,59 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
   const [columnsCount, setColumnsCount] = useState<number>(
     params.styleName === 'Zebra3' ? 3 : industrial?.columnsCount || 1
   );
+
+  // Quick preset layout helper
+  const applyLayoutPreset = (preset: 'zebra3_standard' | 'top_header_boutique' | 'compact_costcode' | 'clean_retail') => {
+    if (preset === 'zebra3_standard') {
+      setOrgNamePosition('left_vertical');
+      setPricePosition('top_large');
+      setCipherPosition('right_vertical');
+      setNamePosition('bottom');
+      setBarcodeNumberPosition('below');
+      setEnableOrgName(true);
+      setEnableRetailPrice(true);
+      setEnablePriceCode(true);
+      setEnableProductName(true);
+      setEnableBarcodeNumber(true);
+      showToast('Applied Zebra 3-Across Standard layout!');
+    } else if (preset === 'top_header_boutique') {
+      setOrgNamePosition('top_header');
+      setPricePosition('bottom_row');
+      setCipherPosition('bottom');
+      setNamePosition('top');
+      setBarcodeNumberPosition('below');
+      setEnableOrgName(true);
+      setEnableRetailPrice(true);
+      setEnablePriceCode(true);
+      setEnableProductName(true);
+      setEnableBarcodeNumber(true);
+      showToast('Applied Boutique Header layout!');
+    } else if (preset === 'compact_costcode') {
+      setOrgNamePosition('left_vertical');
+      setPricePosition('top_large');
+      setCipherPosition('beside_code');
+      setNamePosition('bottom');
+      setBarcodeNumberPosition('below');
+      setEnableOrgName(true);
+      setEnableRetailPrice(true);
+      setEnablePriceCode(true);
+      setEnableProductName(true);
+      setEnableBarcodeNumber(true);
+      showToast('Applied Compact Cost Code layout!');
+    } else if (preset === 'clean_retail') {
+      setOrgNamePosition('hidden');
+      setPricePosition('top_large');
+      setCipherPosition('hidden');
+      setNamePosition('bottom');
+      setBarcodeNumberPosition('below');
+      setEnableOrgName(false);
+      setEnableRetailPrice(true);
+      setEnablePriceCode(false);
+      setEnableProductName(true);
+      setEnableBarcodeNumber(true);
+      showToast('Applied Clean Retail Price Only layout!');
+    }
+  };
 
   // Toast feedback
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -187,12 +273,12 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
 
   // Representative sample product for preview
   const firstItem = itemsToPrint[0]?.fabric;
-  const productName = firstItem ? firstItem.name : 'Signature Pant 4018790';
+  const productName = firstItem ? firstItem.name : 'Signature Pure Silk Bolt';
   const productCode = firstItem ? (firstItem.barcode || firstItem.code) : '26905016';
   const productPrice = firstItem ? firstItem.retailPrice : 5295;
   const currency = storeSettings.currencySymbol || 'Rs.';
 
-  // Encoded cipher for sample
+  // Encoded cipher for sample - strictly pure code (e.g. BNCY) without prefixes
   const sampleCipher = useMemo(() => {
     if (!firstItem) return 'BNCY';
     const priceVal =
@@ -205,6 +291,9 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
     const testCipher = {
       ...(cipher || {}),
       enabled: true,
+      displayFormat: 'cipher_only',
+      prefix: '',
+      suffix: '',
       targetPrice,
       enableEmptyPriceLetter,
       emptyLetter,
@@ -234,7 +323,12 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
     setParams(defaults);
     setAppliedParams(defaults);
     setColumnsCount(3);
-    setOrgName(cipher?.organizationNameInBarcode || "ROYAL SILK");
+    setOrgName(cipher?.organizationNameInBarcode || storeSettings.businessName || "");
+    setOrgNamePosition('left_vertical');
+    setPricePosition('top_large');
+    setCipherPosition('right_vertical');
+    setNamePosition('bottom');
+    setBarcodeNumberPosition('below');
     setEnableOrgName(true);
     setEnablePriceCode(true);
     setEnableProductName(true);
@@ -259,18 +353,24 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
       printStyleName: params.styleName,
       columnsCount,
       barcodeLineWidth,
-      defaultShowRetailPrice: enableRetailPrice,
-      showHumanReadableText: enableBarcodeNumber,
-      defaultShowStoreName: enableOrgName,
-      defaultShowPriceCipher: enablePriceCode,
+      defaultShowRetailPrice: pricePosition !== 'hidden',
+      showHumanReadableText: barcodeNumberPosition !== 'hidden',
+      humanTextPosition: barcodeNumberPosition,
+      defaultShowStoreName: orgNamePosition !== 'hidden',
+      defaultShowPriceCipher: cipherPosition !== 'hidden',
+      orgNamePosition,
+      pricePosition,
+      cipherPosition,
+      namePosition,
     };
 
     const updatedCipher: Partial<BarcodeCipherSettings> = {
       ...(storeSettings.barcodeCipher || {}),
       organizationNameInBarcode: orgName,
-      enableOrganizationName: enableOrgName,
-      enablePriceCode,
-      enableProductName,
+      displayFormat: 'cipher_only',
+      enableOrganizationName: orgNamePosition !== 'hidden',
+      enablePriceCode: cipherPosition !== 'hidden',
+      enableProductName: namePosition !== 'hidden',
       enableEmptyPriceLetter,
       emptyLetter,
       enableSerialNumber,
@@ -282,7 +382,7 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
       barcodeCipher: updatedCipher as BarcodeCipherSettings,
     });
 
-    showToast('Saved all current settings as System Barcode Defaults!');
+    showToast('Saved all current layout positions & sizes as System Barcode Defaults!');
   };
 
   const handleExecutePrint = () => {
@@ -290,15 +390,15 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
 
     const options: BarcodePrintOptions = {
       preset: appliedParams.styleName === 'Zebra3' ? 'custom' : 'custom',
-      showPrice: enableRetailPrice,
+      showPrice: pricePosition !== 'hidden',
       showWidth: false,
       showColor: false,
       showCategory: false,
       showRollBatch: false,
       showHsnCode: false,
-      showStoreName: enableOrgName,
-      showBarcodeNumber: enableBarcodeNumber,
-      showPriceCipher: enablePriceCode,
+      showStoreName: orgNamePosition !== 'hidden',
+      showBarcodeNumber: barcodeNumberPosition !== 'hidden',
+      showPriceCipher: cipherPosition !== 'hidden',
       columnsCount,
       borderStyle: 'solid_hairline',
       customWidthMm: appliedParams.pageWidthMm,
@@ -316,9 +416,17 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
       paddingMm: appliedParams.paddingMm,
       styleName: appliedParams.styleName,
       organizationName: orgName,
-      enableOrganizationName: enableOrgName,
-      enablePriceCode: enablePriceCode,
-      enableProductName: enableProductName,
+      enableOrganizationName: orgNamePosition !== 'hidden',
+      enablePriceCode: cipherPosition !== 'hidden',
+      enableProductName: namePosition !== 'hidden',
+      enableSerialNumber,
+
+      // Flexible Element Layout Placement
+      orgNamePosition,
+      pricePosition,
+      cipherPosition,
+      namePosition,
+      barcodeNumberPosition,
     };
 
     const success = executePrintBarcodes(effectiveItemsToPrint, options, storeSettings, currentLocation);
@@ -416,9 +524,37 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
           </div>
         </div>
 
-        {/* PRIMARY TAB SELECTOR BAR: Stickers Count vs Dimensions & Fonts */}
+        {/* PRIMARY TAB SELECTOR BAR: Layout & Sides vs Dimensions & Fonts vs Stickers Count */}
         <div className="bg-slate-200/80 px-3 py-1.5 border-b border-slate-300 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              id="tab-adjust-layout-sides"
+              onClick={() => setActiveAdjusterTab('sides')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer ${
+                activeAdjusterTab === 'sides'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-white text-slate-700 hover:bg-slate-50 border border-slate-300'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span>Layout & Sides (What Goes Where)</span>
+            </button>
+
+            <button
+              type="button"
+              id="tab-adjust-dimensions-layout"
+              onClick={() => setActiveAdjusterTab('layout')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer ${
+                activeAdjusterTab === 'layout'
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'bg-white text-slate-700 hover:bg-slate-50 border border-slate-300'
+              }`}
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span>Sizes & Typography</span>
+            </button>
+
             <button
               type="button"
               id="tab-adjust-stickers-count"
@@ -441,33 +577,369 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                 {totalLabelCount}
               </span>
             </button>
-
-            <button
-              type="button"
-              id="tab-adjust-dimensions-layout"
-              onClick={() => setActiveAdjusterTab('layout')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer ${
-                activeAdjusterTab === 'layout'
-                  ? 'bg-blue-600 text-white shadow-xs'
-                  : 'bg-white text-slate-700 hover:bg-slate-50 border border-slate-300'
-              }`}
-            >
-              <Sliders className="w-3.5 h-3.5" />
-              <span>Label Dimensions & Fonts</span>
-            </button>
           </div>
 
-          {/* Toggle Additional System Barcode Settings Accordion */}
-          <button
-            type="button"
-            onClick={() => setShowSystemSettings(!showSystemSettings)}
-            className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold rounded-lg text-xs transition-all flex items-center gap-1 cursor-pointer"
-          >
-            <Settings className="w-3.5 h-3.5 text-amber-700" />
-            <span>Additional System Settings</span>
-            {showSystemSettings ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSaveAsSystemDefaults}
+              className="px-2.5 py-1.5 bg-slate-900 hover:bg-black text-white font-bold rounded-lg text-xs transition-all flex items-center gap-1 shadow-xs cursor-pointer"
+              title="Save current layout and sizes as system default across the store"
+            >
+              <Save className="w-3.5 h-3.5 text-amber-400" />
+              <span>Save As Default</span>
+            </button>
+
+            {/* Toggle Additional System Barcode Settings Accordion */}
+            <button
+              type="button"
+              onClick={() => setShowSystemSettings(!showSystemSettings)}
+              className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold rounded-lg text-xs transition-all flex items-center gap-1 cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5 text-amber-700" />
+              <span>Printer Config</span>
+              {showSystemSettings ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            </button>
+          </div>
         </div>
+
+        {/* TAB 0 CONTENT: SIDES & LAYOUT SETUP (What thing which side at what size kind) */}
+        {activeAdjusterTab === 'sides' && (
+          <div className="bg-slate-50 p-3 sm:p-4 border-b border-slate-300 shrink-0 space-y-3">
+            {/* Quick Layout Presets Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50/70 p-2 rounded-lg border border-indigo-200">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                <Sparkles className="w-4 h-4 text-indigo-600" />
+                <span>Quick Layout Presets:</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => applyLayoutPreset('zebra3_standard')}
+                  className="px-2.5 py-1 bg-white hover:bg-indigo-100 hover:text-indigo-900 text-slate-800 text-xs font-bold rounded border border-indigo-300 shadow-2xs transition-all cursor-pointer"
+                >
+                  Zebra 3-Across Standard
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyLayoutPreset('top_header_boutique')}
+                  className="px-2.5 py-1 bg-white hover:bg-indigo-100 hover:text-indigo-900 text-slate-800 text-xs font-bold rounded border border-indigo-300 shadow-2xs transition-all cursor-pointer"
+                >
+                  Boutique Header Tag
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyLayoutPreset('compact_costcode')}
+                  className="px-2.5 py-1 bg-white hover:bg-indigo-100 hover:text-indigo-900 text-slate-800 text-xs font-bold rounded border border-indigo-300 shadow-2xs transition-all cursor-pointer"
+                >
+                  Compact Cost-Code
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyLayoutPreset('clean_retail')}
+                  className="px-2.5 py-1 bg-white hover:bg-indigo-100 hover:text-indigo-900 text-slate-800 text-xs font-bold rounded border border-indigo-300 shadow-2xs transition-all cursor-pointer"
+                >
+                  Clean Retail (MRP Only)
+                </button>
+              </div>
+            </div>
+
+            {/* 5 Element Configuration Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              {/* Element 1: Retail Price (MRP) */}
+              <div className={`p-2.5 rounded-lg border transition-all ${enableRetailPrice ? 'bg-white border-slate-300 shadow-xs' : 'bg-slate-100/70 border-slate-200 opacity-60'}`}>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-extrabold text-xs text-slate-900 flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                    Retail Price (MRP)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={enableRetailPrice}
+                    onChange={(e) => setEnableRetailPrice(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded text-indigo-600 cursor-pointer"
+                    title="Enable/disable price"
+                  />
+                </div>
+                <div className="space-y-1.5 text-xs">
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Which Side / Position</label>
+                    <select
+                      value={pricePosition}
+                      onChange={(e) => setPricePosition(e.target.value as any)}
+                      disabled={!enableRetailPrice}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs focus:bg-white"
+                    >
+                      <option value="top_large">Top Center (Large MRP)</option>
+                      <option value="bottom_row">Bottom Row (With Name)</option>
+                      <option value="right_vertical">Right Margin (Vertical)</option>
+                      <option value="hidden">Hidden / Do Not Print</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Size (Font mm)</label>
+                    <input
+                      type="number"
+                      step="0.2"
+                      min="1"
+                      max="15"
+                      value={params.priceFontSize}
+                      onChange={(e) => setParams({ ...params, priceFontSize: parseFloat(e.target.value) || 4 })}
+                      disabled={!enableRetailPrice}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs text-center focus:bg-white"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Element 2: Organization / Store Name */}
+              <div className={`p-2.5 rounded-lg border transition-all ${enableOrgName ? 'bg-white border-slate-300 shadow-xs' : 'bg-slate-100/70 border-slate-200 opacity-60'}`}>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-extrabold text-xs text-slate-900 flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-blue-500"></span>
+                    Store / Org Name
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={enableOrgName}
+                    onChange={(e) => setEnableOrgName(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded text-indigo-600 cursor-pointer"
+                    title="Enable/disable org name"
+                  />
+                </div>
+                <div className="space-y-1.5 text-xs">
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Which Side / Position</label>
+                    <select
+                      value={orgNamePosition}
+                      onChange={(e) => setOrgNamePosition(e.target.value as any)}
+                      disabled={!enableOrgName}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs focus:bg-white"
+                    >
+                      <option value="left_vertical">Left Margin (Vertical)</option>
+                      <option value="top_header">Top Header (Above All)</option>
+                      <option value="right_vertical">Right Margin (Vertical)</option>
+                      <option value="bottom">Bottom Footer</option>
+                      <option value="hidden">Hidden / Do Not Print</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Size (Font mm)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="1"
+                      max="10"
+                      value={params.bnameFontSize}
+                      onChange={(e) => setParams({ ...params, bnameFontSize: parseFloat(e.target.value) || 1.8 })}
+                      disabled={!enableOrgName}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs text-center focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Text Content</label>
+                    <input
+                      type="text"
+                      value={orgName}
+                      onChange={(e) => setOrgName(e.target.value)}
+                      placeholder={storeSettings.businessName ? `e.g. ${storeSettings.businessName}` : "Enter organization name"}
+                      disabled={!enableOrgName}
+                      className="w-full px-2 py-0.5 bg-slate-50 border border-slate-300 rounded font-semibold text-slate-900 text-[11px] focus:bg-white truncate"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Element 3: Secret Cost Code (Pure Cipher: e.g. BNCY) */}
+              <div className={`p-2.5 rounded-lg border transition-all ${enablePriceCode ? 'bg-white border-slate-300 shadow-xs' : 'bg-slate-100/70 border-slate-200 opacity-60'}`}>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-extrabold text-xs text-slate-900 flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-amber-500"></span>
+                    Cost Cipher ({sampleCipher})
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={enablePriceCode}
+                    onChange={(e) => setEnablePriceCode(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded text-indigo-600 cursor-pointer"
+                    title="Enable/disable cipher code"
+                  />
+                </div>
+                <div className="space-y-1.5 text-xs">
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Which Side / Position</label>
+                    <select
+                      value={cipherPosition}
+                      onChange={(e) => setCipherPosition(e.target.value as any)}
+                      disabled={!enablePriceCode}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs focus:bg-white"
+                    >
+                      <option value="right_vertical">Right Margin (Vertical)</option>
+                      <option value="left_vertical">Left Margin (Vertical)</option>
+                      <option value="beside_code">Beside Barcode Number</option>
+                      <option value="bottom">Bottom Row</option>
+                      <option value="top_badge">Top Corner Badge</option>
+                      <option value="hidden">Hidden / Do Not Print</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Size (Font mm)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="1"
+                      max="10"
+                      value={params.pcodeFontSize}
+                      onChange={(e) => setParams({ ...params, pcodeFontSize: parseFloat(e.target.value) || 3 })}
+                      disabled={!enablePriceCode}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs text-center focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Encrypted Source</label>
+                    <select
+                      value={targetPrice}
+                      onChange={(e) => setTargetPrice(e.target.value as any)}
+                      disabled={!enablePriceCode}
+                      className="w-full px-2 py-0.5 bg-slate-50 border border-slate-300 rounded font-semibold text-slate-900 text-[11px] focus:bg-white"
+                    >
+                      <option value="cost_price">Cost Price (Floor)</option>
+                      <option value="retail_price">Retail Price (MRP)</option>
+                      <option value="wholesale_price">Wholesale B2B</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Element 4: Product Name */}
+              <div className={`p-2.5 rounded-lg border transition-all ${enableProductName ? 'bg-white border-slate-300 shadow-xs' : 'bg-slate-100/70 border-slate-200 opacity-60'}`}>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-extrabold text-xs text-slate-900 flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-purple-500"></span>
+                    Product Name
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={enableProductName}
+                    onChange={(e) => setEnableProductName(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded text-indigo-600 cursor-pointer"
+                    title="Enable/disable product name"
+                  />
+                </div>
+                <div className="space-y-1.5 text-xs">
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Which Side / Position</label>
+                    <select
+                      value={namePosition}
+                      onChange={(e) => setNamePosition(e.target.value as any)}
+                      disabled={!enableProductName}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs focus:bg-white"
+                    >
+                      <option value="bottom">Bottom (Below Barcode)</option>
+                      <option value="top">Top Header (Above Barcode)</option>
+                      <option value="hidden">Hidden / Do Not Print</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Size (Font mm)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="1"
+                      max="10"
+                      value={params.nameFontSize}
+                      onChange={(e) => setParams({ ...params, nameFontSize: parseFloat(e.target.value) || 2.5 })}
+                      disabled={!enableProductName}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs text-center focus:bg-white"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Element 5: Barcode Graphic & Text */}
+              <div className="p-2.5 rounded-lg border bg-white border-slate-300 shadow-xs">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-extrabold text-xs text-slate-900 flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-rose-500"></span>
+                    Barcode & Text
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={enableBarcodeNumber}
+                    onChange={(e) => setEnableBarcodeNumber(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded text-indigo-600 cursor-pointer"
+                    title="Enable/disable human barcode text"
+                  />
+                </div>
+                <div className="space-y-1.5 text-xs">
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Text Position</label>
+                    <select
+                      value={barcodeNumberPosition}
+                      onChange={(e) => setBarcodeNumberPosition(e.target.value as any)}
+                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs focus:bg-white"
+                    >
+                      <option value="below">Below Barcode</option>
+                      <option value="above">Above Barcode</option>
+                      <option value="hidden">Hidden (Lines Only)</option>
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Height (mm)</label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="3"
+                        max="25"
+                        value={params.barcodeHeight}
+                        onChange={(e) => setParams({ ...params, barcodeHeight: parseFloat(e.target.value) || 8 })}
+                        className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs text-center focus:bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Font (mm)</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="1"
+                        max="8"
+                        value={params.codeFontSize}
+                        onChange={(e) => setParams({ ...params, codeFontSize: parseFloat(e.target.value) || 3.2 })}
+                        className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs text-center focus:bg-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Bottom Actions for Sides Tab */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200">
+              <span className="text-[11px] text-slate-600 font-medium">
+                Changes reflect instantly in the live tag preview below. Save as default to persist this layout across the store.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleResetDefaults}
+                  className="px-2.5 py-1 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold rounded border border-slate-300 shadow-2xs transition-all cursor-pointer flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApply}
+                  className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded shadow-xs transition-all cursor-pointer flex items-center gap-1"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Apply to Preview</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* TAB 1 CONTENT: STICKERS COUNT ADJUSTER */}
         {activeAdjusterTab === 'stickers_count' && (
@@ -705,7 +1177,7 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                   type="text"
                   value={orgName}
                   onChange={(e) => setOrgName(e.target.value)}
-                  placeholder="e.g. ROYAL SILK"
+                  placeholder={storeSettings.businessName ? `e.g. ${storeSettings.businessName}` : "Enter organization name"}
                   className="w-full px-2 py-1 bg-white border border-slate-300 rounded font-bold text-slate-900 focus:bg-white"
                 />
               </div>
@@ -874,27 +1346,65 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                       boxSizing: 'border-box',
                     }}
                   >
-                    {/* TOP: RETAIL PRICE */}
-                    {enableRetailPrice && (
-                      <div
-                        className="text-center font-black text-slate-950 tracking-tight"
-                        style={{
-                          fontSize: `${appliedParams.priceFontSize * scale * 0.9}px`,
-                          lineHeight: 1.1,
-                        }}
-                      >
-                        {currency}
-                        {(tagPrice ?? 0).toLocaleString('en-IN', {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
-                      </div>
-                    )}
+                    {/* TOP ELEMENTS: ORG NAME HEADER / PRODUCT NAME / RETAIL PRICE */}
+                    <div className="w-full flex flex-col items-center">
+                      {orgNamePosition === 'top_header' && enableOrgName && orgName && (
+                        <div
+                          className="w-full text-center font-extrabold text-slate-900 uppercase tracking-wider truncate mb-0.5"
+                          style={{
+                            fontSize: `${appliedParams.bnameFontSize * scale * 0.9}px`,
+                            lineHeight: 1.1,
+                          }}
+                        >
+                          {orgName}
+                        </div>
+                      )}
 
-                    {/* MIDDLE ROW: ORG NAME (LEFT) | BARCODE + CODE (CENTER) | CIPHER (RIGHT) */}
+                      {namePosition === 'top' && enableProductName && (
+                        <div
+                          className="w-full text-center font-bold text-slate-900 truncate mb-0.5"
+                          style={{
+                            fontSize: `${appliedParams.nameFontSize * scale * 0.9}px`,
+                            lineHeight: 1.1,
+                          }}
+                        >
+                          {tagProductName}
+                        </div>
+                      )}
+
+                      {pricePosition === 'top_large' && enableRetailPrice && (
+                        <div
+                          className="text-center font-black text-slate-950 tracking-tight flex items-center justify-center gap-1.5"
+                          style={{
+                            fontSize: `${appliedParams.priceFontSize * scale * 0.9}px`,
+                            lineHeight: 1.1,
+                          }}
+                        >
+                          <span>
+                            {currency}
+                            {(tagPrice ?? 0).toLocaleString('en-IN', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                          </span>
+                          {cipherPosition === 'top_badge' && enablePriceCode && (
+                            <span
+                              className="font-mono font-black bg-slate-900 text-white px-1 py-0.2 rounded"
+                              style={{
+                                fontSize: `${appliedParams.pcodeFontSize * scale * 0.8}px`,
+                              }}
+                            >
+                              {sampleCipher}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* MIDDLE ROW: SIDES & BARCODE */}
                     <div className="flex items-center justify-between w-full flex-1 my-0.5 overflow-hidden">
-                      {/* Left: Organization Name (vertical text) */}
-                      {enableOrgName && (
+                      {/* Left Side: Org Name or Cipher */}
+                      {orgNamePosition === 'left_vertical' && enableOrgName && orgName ? (
                         <div
                           className="font-bold text-slate-900 uppercase tracking-widest text-center"
                           style={{
@@ -906,35 +1416,7 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                         >
                           {orgName}
                         </div>
-                      )}
-
-                      {/* Center: Barcode graphic & Code */}
-                      <div className="flex flex-col items-center justify-center flex-1 px-1 min-w-0">
-                        <div
-                          className="w-full flex items-center justify-center overflow-hidden"
-                          style={{
-                            height: `${appliedParams.barcodeHeight * scale * 0.9}px`,
-                          }}
-                          dangerouslySetInnerHTML={{
-                            __html: generateBarcodeSvg(tagBarcode, 130, Math.round(appliedParams.barcodeHeight * scale * 0.9), false),
-                          }}
-                        />
-                        {enableBarcodeNumber && (
-                          <div
-                            className="font-mono font-bold text-slate-900 text-center tracking-wider"
-                            style={{
-                              fontSize: `${appliedParams.codeFontSize * scale * 0.9}px`,
-                              lineHeight: 1.1,
-                              marginTop: '1px',
-                            }}
-                          >
-                            {tagBarcode}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Right: Secret Price Cipher Code (vertical text) */}
-                      {enablePriceCode && (
+                      ) : cipherPosition === 'left_vertical' && enablePriceCode ? (
                         <div
                           className="font-mono font-black text-slate-950 tracking-wider text-center"
                           style={{
@@ -945,21 +1427,156 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                         >
                           {sampleCipher}
                         </div>
-                      )}
+                      ) : null}
+
+                      {/* Center: Barcode graphic & Code */}
+                      <div className="flex flex-col items-center justify-center flex-1 px-1 min-w-0">
+                        {enableBarcodeNumber && barcodeNumberPosition === 'above' && (
+                          <div
+                            className="font-mono font-bold text-slate-900 text-center tracking-wider mb-0.5"
+                            style={{
+                              fontSize: `${appliedParams.codeFontSize * scale * 0.9}px`,
+                              lineHeight: 1.1,
+                            }}
+                          >
+                            {tagBarcode}
+                          </div>
+                        )}
+
+                        <div
+                          className="w-full flex items-center justify-center overflow-hidden"
+                          style={{
+                            height: `${appliedParams.barcodeHeight * scale * 0.9}px`,
+                          }}
+                          dangerouslySetInnerHTML={{
+                            __html: generateBarcodeSvg(tagBarcode, 130, Math.round(appliedParams.barcodeHeight * scale * 0.9), false),
+                          }}
+                        />
+
+                        {enableBarcodeNumber && barcodeNumberPosition === 'below' && (
+                          cipherPosition === 'beside_code' && enablePriceCode ? (
+                            <div className="flex items-center justify-center gap-1.5 mt-0.5">
+                              <span
+                                className="font-mono font-bold text-slate-900 text-center tracking-wider"
+                                style={{
+                                  fontSize: `${appliedParams.codeFontSize * scale * 0.9}px`,
+                                }}
+                              >
+                                {tagBarcode}
+                              </span>
+                              <span
+                                className="font-mono font-black bg-slate-900 text-white px-1 py-0.2 rounded"
+                                style={{
+                                  fontSize: `${appliedParams.pcodeFontSize * scale * 0.8}px`,
+                                }}
+                              >
+                                {sampleCipher}
+                              </span>
+                            </div>
+                          ) : (
+                            <div
+                              className="font-mono font-bold text-slate-900 text-center tracking-wider mt-0.5"
+                              style={{
+                                fontSize: `${appliedParams.codeFontSize * scale * 0.9}px`,
+                                lineHeight: 1.1,
+                              }}
+                            >
+                              {tagBarcode}
+                            </div>
+                          )
+                        )}
+                      </div>
+
+                      {/* Right Side: Cipher, Org Name, or Vertical Price */}
+                      {cipherPosition === 'right_vertical' && enablePriceCode ? (
+                        <div
+                          className="font-mono font-black text-slate-950 tracking-wider text-center"
+                          style={{
+                            writingMode: 'vertical-rl',
+                            fontSize: `${appliedParams.pcodeFontSize * scale * 0.95}px`,
+                            lineHeight: 1,
+                          }}
+                        >
+                          {sampleCipher}
+                        </div>
+                      ) : orgNamePosition === 'right_vertical' && enableOrgName && orgName ? (
+                        <div
+                          className="font-bold text-slate-900 uppercase tracking-widest text-center"
+                          style={{
+                            writingMode: 'vertical-rl',
+                            fontSize: `${appliedParams.bnameFontSize * scale * 0.95}px`,
+                            lineHeight: 1,
+                            letterSpacing: '0.5px',
+                          }}
+                        >
+                          {orgName}
+                        </div>
+                      ) : pricePosition === 'right_vertical' && enableRetailPrice ? (
+                        <div
+                          className="font-black text-slate-950 text-center"
+                          style={{
+                            writingMode: 'vertical-rl',
+                            fontSize: `${appliedParams.priceFontSize * scale * 0.9}px`,
+                            lineHeight: 1,
+                          }}
+                        >
+                          {currency}{(tagPrice ?? 0).toFixed(0)}
+                        </div>
+                      ) : null}
                     </div>
 
-                    {/* BOTTOM: PRODUCT NAME */}
-                    {enableProductName && (
-                      <div
-                        className="text-center font-bold text-slate-900 truncate"
-                        style={{
-                          fontSize: `${appliedParams.nameFontSize * scale * 0.9}px`,
-                          lineHeight: 1.1,
-                        }}
-                      >
-                        {tagProductName}
-                      </div>
-                    )}
+                    {/* BOTTOM ELEMENTS: PRODUCT NAME & FOOTER ROW */}
+                    <div className="w-full flex flex-col items-center">
+                      {namePosition === 'bottom' && enableProductName && (
+                        <div
+                          className="w-full text-center font-bold text-slate-900 truncate"
+                          style={{
+                            fontSize: `${appliedParams.nameFontSize * scale * 0.9}px`,
+                            lineHeight: 1.1,
+                          }}
+                        >
+                          {tagProductName}
+                        </div>
+                      )}
+
+                      {(pricePosition === 'bottom_row' || cipherPosition === 'bottom' || orgNamePosition === 'bottom') && (
+                        <div className="w-full flex items-center justify-between px-0.5 mt-0.5">
+                          {orgNamePosition === 'bottom' && enableOrgName && orgName && (
+                            <span
+                              className="font-bold text-slate-700 uppercase truncate"
+                              style={{
+                                fontSize: `${appliedParams.bnameFontSize * scale * 0.8}px`,
+                              }}
+                            >
+                              {orgName}
+                            </span>
+                          )}
+                          {pricePosition === 'bottom_row' && enableRetailPrice && (
+                            <span
+                              className="font-black text-slate-950"
+                              style={{
+                                fontSize: `${appliedParams.priceFontSize * scale * 0.8}px`,
+                              }}
+                            >
+                              {currency}{(tagPrice ?? 0).toLocaleString('en-IN', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
+                          )}
+                          {cipherPosition === 'bottom' && enablePriceCode && (
+                            <span
+                              className="font-mono font-black bg-slate-900 text-white px-1 py-0.2 rounded"
+                              style={{
+                                fontSize: `${appliedParams.pcodeFontSize * scale * 0.75}px`,
+                              }}
+                            >
+                              {sampleCipher}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 );
               })}

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Barcode,
   Sliders,
@@ -18,6 +18,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   ChevronDown,
+  X,
 } from 'lucide-react';
 import { StoreSettings, BarcodeCipherSettings, IndustrialBarcodeSettings, FabricItem } from '../../types';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
@@ -44,17 +45,17 @@ const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 const DEFAULT_CIPHER: BarcodeCipherSettings = {
   enabled: true,
   targetPrice: 'cost_price',
-  presetWord: 'CYBERLANDX',
-  digit0: 'X',
-  digit1: 'C',
-  digit2: 'Y',
-  digit3: 'B',
-  digit4: 'E',
-  digit5: 'R',
-  digit6: 'L',
-  digit7: 'A',
-  digit8: 'N',
-  digit9: 'D',
+  presetWord: 'CUSTOM',
+  digit0: '',
+  digit1: '',
+  digit2: '',
+  digit3: '',
+  digit4: '',
+  digit5: '',
+  digit6: '',
+  digit7: '',
+  digit8: '',
+  digit9: '',
   repeatChar1: 'P',
   repeatChar2: 'J',
   repeatChar3: 'Z',
@@ -64,7 +65,7 @@ const DEFAULT_CIPHER: BarcodeCipherSettings = {
   displayFormat: 'cipher_only',
   rounding: 'round_whole',
   includeDecimal: false,
-  organizationNameInBarcode: "ROYAL SILK",
+  organizationNameInBarcode: '',
   barcodeLength: 8,
   barcodeStartingPoint: '10000000',
   enableOrganizationName: true,
@@ -136,34 +137,99 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
     [formSettings.industrialBarcodeSettings]
   );
 
-  const applyHaniffaProfile = () => {
-    updateCipher({
-      presetWord: 'CYBERLANDX',
-      organizationNameInBarcode: "ROYAL SILK",
-      barcodeLength: 8,
-      barcodeStartingPoint: '10000000',
-      enableOrganizationName: true,
-      enableEmptyPriceLetter: true,
-      enableSerialNumber: false,
-      enablePriceCode: true,
-      enableProductName: true,
-      repeatHandling: true,
-      digit0: 'X',
-      digit1: 'C',
-      digit2: 'Y',
-      digit3: 'B',
-      digit4: 'E',
-      digit5: 'R',
-      digit6: 'L',
-      digit7: 'A',
-      digit8: 'N',
-      digit9: 'D',
-      repeatChar1: 'P',
-      repeatChar2: 'J',
-      loopPattern: 'loop_2nd_3rd',
-      emptyLetter: 'S',
-    });
-    triggerSuccess("Loaded Enterprise Standard profile (CYBERLANDX)!");
+  const currentCipherWord = useMemo(() => {
+    return [
+      cipher.digit1 || '',
+      cipher.digit2 || '',
+      cipher.digit3 || '',
+      cipher.digit4 || '',
+      cipher.digit5 || '',
+      cipher.digit6 || '',
+      cipher.digit7 || '',
+      cipher.digit8 || '',
+      cipher.digit9 || '',
+      cipher.digit0 || '',
+    ].join('');
+  }, [
+    cipher.digit1,
+    cipher.digit2,
+    cipher.digit3,
+    cipher.digit4,
+    cipher.digit5,
+    cipher.digit6,
+    cipher.digit7,
+    cipher.digit8,
+    cipher.digit9,
+    cipher.digit0,
+  ]);
+
+  const [cipherKeywordInput, setCipherKeywordInput] = useState<string>(currentCipherWord);
+
+  useEffect(() => {
+    setCipherKeywordInput(currentCipherWord);
+  }, [currentCipherWord]);
+
+  // Real-time duplicate character validation for the keyword input
+  const duplicateKeywordChars = useMemo(() => {
+    const raw = cipherKeywordInput.trim().toUpperCase();
+    const counts: Record<string, number> = {};
+    const dups: string[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === ' ') continue;
+      counts[ch] = (counts[ch] || 0) + 1;
+      if (counts[ch] === 2 && !dups.includes(ch)) {
+        dups.push(ch);
+      }
+    }
+    return dups;
+  }, [cipherKeywordInput]);
+
+  const handleCipherKeywordChange = (newVal: string) => {
+    const clean = newVal.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+    setCipherKeywordInput(clean);
+
+    // Compute duplicates
+    const counts: Record<string, number> = {};
+    const dups: string[] = [];
+    for (let i = 0; i < clean.length; i++) {
+      const ch = clean[i];
+      counts[ch] = (counts[ch] || 0) + 1;
+      if (counts[ch] === 2 && !dups.includes(ch)) {
+        dups.push(ch);
+      }
+    }
+
+    if (clean.length === 10 && dups.length === 0) {
+      updateCipher({
+        presetWord: clean,
+        digit1: clean[0],
+        digit2: clean[1],
+        digit3: clean[2],
+        digit4: clean[3],
+        digit5: clean[4],
+        digit6: clean[5],
+        digit7: clean[6],
+        digit8: clean[7],
+        digit9: clean[8],
+        digit0: clean[9],
+      });
+      triggerSuccess(`Secret cipher updated: "${clean}" (10 unique characters mapped)`);
+    } else if (clean.length === 0) {
+      updateCipher({
+        presetWord: 'CUSTOM',
+        digit1: '',
+        digit2: '',
+        digit3: '',
+        digit4: '',
+        digit5: '',
+        digit6: '',
+        digit7: '',
+        digit8: '',
+        digit9: '',
+        digit0: '',
+      });
+    }
   };
 
   const updateCipher = (partial: Partial<BarcodeCipherSettings>) => {
@@ -215,37 +281,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
     triggerSuccess(`Applied '${found.name}' cipher keyword!`);
   };
 
-  // Custom 10-letter word generator
-  const [customKeywordInput, setCustomKeywordInput] = useState('');
-  const handleApplyCustomKeyword = () => {
-    const clean = customKeywordInput.trim().toUpperCase().replace(/[^A-Z]/g, '');
-    if (clean.length !== 10) {
-      alert(`Please enter a keyword with exactly 10 letters. Currently entered: ${clean.length} letters.`);
-      return;
-    }
-    const uniqueChars = new Set(clean.split(''));
-    if (uniqueChars.size !== 10) {
-      alert(`Keyword letters must be unique with no duplicates. Unique letters found: ${uniqueChars.size}/10.`);
-      return;
-    }
 
-    // Standard 10-letter keyword assignment: letters 0-8 are 1-9, letter 9 is 0
-    updateCipher({
-      presetWord: 'CUSTOM',
-      digit1: clean[0],
-      digit2: clean[1],
-      digit3: clean[2],
-      digit4: clean[3],
-      digit5: clean[4],
-      digit6: clean[5],
-      digit7: clean[6],
-      digit8: clean[7],
-      digit9: clean[8],
-      digit0: clean[9],
-    });
-    setCustomKeywordInput('');
-    triggerSuccess(`Applied custom 10-letter keyword: ${clean}`);
-  };
 
   // Check digit collisions / uniqueness
   const digitLetters = [
@@ -476,7 +512,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
                   <Sparkles className="w-4 h-4 text-amber-600" />
                   <span>Barcode Configuration &amp; System Profile</span>
                   <span className="text-[10px] font-mono bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded font-bold">
-                    Profile: {cipher.organizationNameInBarcode || "ROYAL SILK"}
+                    Profile: {cipher.organizationNameInBarcode || formSettings.businessName || "Store"}
                   </span>
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -484,15 +520,74 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={applyHaniffaProfile}
-                  className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-bold text-xs rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-                  <span>Apply Enterprise Standard (CYBERLANDX)</span>
-                </button>
+              <div className="flex flex-col sm:items-end gap-1">
+                <div className="flex items-center gap-2">
+                  <label htmlFor="custom-cipher-keyword-input" className="text-xs font-bold text-slate-700 whitespace-nowrap flex items-center gap-1">
+                    <Code className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Secret Cipher Text:</span>
+                  </label>
+                  <div className="relative flex items-center">
+                    <input
+                      id="custom-cipher-keyword-input"
+                      type="text"
+                      maxLength={10}
+                      value={cipherKeywordInput}
+                      onChange={(e) => handleCipherKeywordChange(e.target.value)}
+                      placeholder="ENTER 10 LETTERS"
+                      className={`px-3 py-1.5 bg-white border rounded-lg font-mono font-bold text-xs uppercase tracking-wider w-44 transition-all focus:outline-hidden ${
+                        duplicateKeywordChars.length > 0
+                          ? 'border-rose-500 text-rose-700 bg-rose-50/50 ring-2 ring-rose-200'
+                          : cipherKeywordInput.length === 10
+                          ? 'border-emerald-500 text-emerald-800 bg-emerald-50/30 ring-2 ring-emerald-200'
+                          : 'border-slate-300 text-slate-900 focus:ring-2 focus:ring-amber-500'
+                      }`}
+                    />
+                    {cipherKeywordInput && (
+                      <button
+                        type="button"
+                        onClick={() => handleCipherKeywordChange('')}
+                        className="absolute right-2 text-slate-400 hover:text-slate-600 p-0.5 rounded cursor-pointer"
+                        title="Clear Cipher Text"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <span
+                    className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded ${
+                      cipherKeywordInput.length === 10 && duplicateKeywordChars.length === 0
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : duplicateKeywordChars.length > 0
+                        ? 'bg-rose-100 text-rose-800'
+                        : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {cipherKeywordInput.length}/10
+                  </span>
+                </div>
+
+                {/* Duplicate character warning message */}
+                {duplicateKeywordChars.length > 0 && (
+                  <div className="text-rose-600 text-[11px] font-semibold flex items-center gap-1 animate-fadeIn">
+                    <AlertTriangle className="w-3 h-3 text-rose-500 shrink-0" />
+                    <span>
+                      Duplicate character <strong className="font-mono bg-rose-100 px-1 rounded text-rose-900">"{duplicateKeywordChars.join(', ')}"</strong> detected! Characters must not repeat.
+                    </span>
+                  </div>
+                )}
+
+                {cipherKeywordInput.length > 0 && cipherKeywordInput.length < 10 && duplicateKeywordChars.length === 0 && (
+                  <span className="text-[10px] text-amber-700 font-medium">
+                    Type {10 - cipherKeywordInput.length} more unique character{10 - cipherKeywordInput.length === 1 ? '' : 's'} to map digits 1-9 &amp; 0.
+                  </span>
+                )}
+
+                {cipherKeywordInput.length === 10 && duplicateKeywordChars.length === 0 && (
+                  <span className="text-[10px] text-emerald-700 font-bold flex items-center gap-1">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    <span>Mapped: 1={cipherKeywordInput[0]}, 2={cipherKeywordInput[1]}, ..., 0={cipherKeywordInput[9]}</span>
+                  </span>
+                )}
               </div>
             </div>
 
@@ -503,11 +598,14 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
               </label>
               <input
                 type="text"
-                value={cipher.organizationNameInBarcode || ''}
+                value={cipher.organizationNameInBarcode ?? ''}
                 onChange={(e) => updateCipher({ organizationNameInBarcode: e.target.value })}
-                placeholder="e.g. ROYAL SILK"
+                placeholder={formSettings.businessName ? `e.g. ${formSettings.businessName}` : "Enter organization name"}
                 className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-amber-500 focus:border-amber-500"
               />
+              <p className="text-[11px] text-slate-500">
+                Inherits from Company Profile (<strong>{formSettings.businessName || 'Store'}</strong>) if left blank. Custom organization name will appear on printed barcode tags.
+              </p>
             </div>
 
             {/* Row: Barcode Length & Barcode Starting Point */}
@@ -624,34 +722,57 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
 
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                 {[
-                  { digit: '0', key: 'digit0', defaultVal: 'X' },
-                  { digit: '1', key: 'digit1', defaultVal: 'C' },
-                  { digit: '2', key: 'digit2', defaultVal: 'Y' },
-                  { digit: '3', key: 'digit3', defaultVal: 'B' },
-                  { digit: '4', key: 'digit4', defaultVal: 'E' },
-                  { digit: '5', key: 'digit5', defaultVal: 'R' },
-                  { digit: '6', key: 'digit6', defaultVal: 'L' },
-                  { digit: '7', key: 'digit7', defaultVal: 'A' },
-                  { digit: '8', key: 'digit8', defaultVal: 'N' },
-                  { digit: '9', key: 'digit9', defaultVal: 'D' },
-                ].map(({ digit, key, defaultVal }) => (
-                  <div key={digit} className="bg-slate-50 p-2.5 rounded-lg border border-slate-200 space-y-1">
-                    <label className="block text-[11px] font-bold text-slate-700">
-                      Code for {digit}<span className="text-rose-600">*</span>
-                    </label>
-                    <select
-                      value={(cipher as any)[key] || defaultVal}
-                      onChange={(e) => updateCipher({ [key]: e.target.value })}
-                      className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded font-bold font-mono text-xs text-slate-900 focus:ring-2 focus:ring-amber-500 focus:border-amber-500"
+                  { digit: '0', key: 'digit0' },
+                  { digit: '1', key: 'digit1' },
+                  { digit: '2', key: 'digit2' },
+                  { digit: '3', key: 'digit3' },
+                  { digit: '4', key: 'digit4' },
+                  { digit: '5', key: 'digit5' },
+                  { digit: '6', key: 'digit6' },
+                  { digit: '7', key: 'digit7' },
+                  { digit: '8', key: 'digit8' },
+                  { digit: '9', key: 'digit9' },
+                ].map(({ digit, key }) => {
+                  const val = ((cipher as any)[key] || '').toUpperCase().trim();
+                  const isDup = duplicateDigits.includes(val) && val !== '';
+                  return (
+                    <div
+                      key={digit}
+                      className={`p-2.5 rounded-lg border space-y-1 transition-all ${
+                        isDup
+                          ? 'bg-rose-50 border-rose-300 ring-1 ring-rose-200'
+                          : val
+                          ? 'bg-slate-50 border-slate-200'
+                          : 'bg-amber-50/40 border-amber-200'
+                      }`}
                     >
-                      {ALPHABET.map((char) => (
-                        <option key={char} value={char}>
-                          {char}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ))}
+                      <div className="flex items-center justify-between">
+                        <label className="block text-[11px] font-bold text-slate-700">
+                          Code for {digit}<span className="text-rose-600">*</span>
+                        </label>
+                        {isDup && (
+                          <span className="text-[9px] font-bold text-rose-600 bg-rose-100 px-1 rounded">
+                            Duplicate!
+                          </span>
+                        )}
+                      </div>
+                      <select
+                        value={val}
+                        onChange={(e) => updateCipher({ [key]: e.target.value })}
+                        className={`w-full px-2 py-1.5 bg-white border rounded font-bold font-mono text-xs text-slate-900 focus:ring-2 focus:ring-amber-500 focus:border-amber-500 ${
+                          isDup ? 'border-rose-400 text-rose-700' : 'border-slate-300'
+                        }`}
+                      >
+                        <option value="">-- None --</option>
+                        {ALPHABET.map((char) => (
+                          <option key={char} value={char}>
+                            {char}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -891,10 +1012,10 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
                   onChange={(e) => updateCipher({ displayFormat: e.target.value as any })}
                   className="w-full text-xs font-semibold px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg focus:ring-1 focus:ring-amber-500"
                 >
-                  <option value="code_label">CODE: [CIPHER] (e.g. CODE: KHX)</option>
-                  <option value="cp_label">CP: [CIPHER] (e.g. CP: KHX)</option>
+                  <option value="cipher_only">Pure Code Only (e.g. KHX - Default)</option>
                   <option value="secret_tag">* [CIPHER] * (e.g. *KHX*)</option>
-                  <option value="cipher_only">Cipher Text Only (e.g. KHX)</option>
+                  <option value="cp_label">CP: [CIPHER] (e.g. CP: KHX)</option>
+                  <option value="code_label">Code Only (e.g. KHX)</option>
                 </select>
                 <span className="text-[10px] text-slate-500 mt-1 block">
                   How the cipher is printed on the physical tag.
@@ -930,61 +1051,108 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
               </div>
             </div>
 
-            {/* Keyword Preset Selector */}
-            <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-2.5">
+            {/* Custom Keyword Input with Real-time Duplicate Detection */}
+            <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-                  <span>Choose Industry-Standard 10-Letter Keyword Presets</span>
-                </span>
-                <span className="text-[10px] text-slate-500">
-                  Each keyword represents digits 1-9 followed by 0
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
-                {CIPHER_PRESET_DEFINITIONS.map((preset) => {
-                  const isSelected = cipher.presetWord === preset.id;
-                  return (
+                <div>
+                  <h4 className="text-xs font-bold text-slate-800 flex items-center gap-1.5 uppercase tracking-wider">
+                    <Code className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Secret 10-Character Cipher Input</span>
+                  </h4>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Type your custom 10-character secret word. Each character directly encodes digits 1 to 9 and 0.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded ${
+                      cipherKeywordInput.length === 10 && duplicateKeywordChars.length === 0
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : duplicateKeywordChars.length > 0
+                        ? 'bg-rose-100 text-rose-800'
+                        : 'bg-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {cipherKeywordInput.length} / 10 Characters
+                  </span>
+                  {cipherKeywordInput && (
                     <button
-                      key={preset.id}
                       type="button"
-                      onClick={() => handleApplyPreset(preset.id)}
-                      className={`p-2.5 rounded-lg border text-left transition-all ${
-                        isSelected
-                          ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-400/20 shadow-xs'
-                          : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-100'
-                      }`}
+                      onClick={() => handleCipherKeywordChange('')}
+                      className="text-xs text-rose-600 hover:text-rose-700 font-semibold px-2 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 transition-colors cursor-pointer"
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono font-bold text-xs text-slate-900">{preset.word}</span>
-                        {isSelected && <Check className="w-3.5 h-3.5 text-amber-600 font-bold" />}
-                      </div>
-                      <div className="text-[10px] text-slate-500 mt-1 line-clamp-1">{preset.description}</div>
+                      Clear
                     </button>
-                  );
-                })}
+                  )}
+                </div>
               </div>
 
-              {/* Custom Keyword Input */}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <span className="text-xs text-slate-600 font-medium">Or enter any custom 10-letter word:</span>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
                 <input
                   type="text"
                   maxLength={10}
-                  placeholder="e.g. PATHFINDER"
-                  value={customKeywordInput}
-                  onChange={(e) => setCustomKeywordInput(e.target.value.toUpperCase())}
-                  className="font-mono uppercase text-xs px-2.5 py-1 bg-white border border-slate-300 rounded-lg w-36 focus:ring-1 focus:ring-amber-500"
+                  placeholder="e.g. MONEYTALKS, BLACKSMITH..."
+                  value={cipherKeywordInput}
+                  onChange={(e) => handleCipherKeywordChange(e.target.value)}
+                  className={`font-mono uppercase font-bold text-xs px-3 py-2 bg-white border rounded-lg flex-1 transition-all focus:outline-hidden ${
+                    duplicateKeywordChars.length > 0
+                      ? 'border-rose-500 text-rose-800 bg-rose-50/50 ring-2 ring-rose-200'
+                      : cipherKeywordInput.length === 10
+                      ? 'border-emerald-500 text-emerald-800 bg-emerald-50/30 ring-2 ring-emerald-200'
+                      : 'border-slate-300 text-slate-900 focus:ring-2 focus:ring-amber-500'
+                  }`}
                 />
-                <button
-                  type="button"
-                  onClick={handleApplyCustomKeyword}
-                  disabled={customKeywordInput.length !== 10}
-                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white text-xs font-bold rounded-lg transition-colors"
-                >
-                  Apply 10 Letters
-                </button>
+              </div>
+
+              {/* Duplicate character warning alert */}
+              {duplicateKeywordChars.length > 0 && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-2 text-xs text-rose-800 animate-fadeIn">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>
+                    <strong>Duplicate character detected:</strong> The character(s) <strong className="font-mono bg-rose-100 px-1 rounded text-rose-900">"{duplicateKeywordChars.join(', ')}"</strong> appear more than once! Every character in the 10-digit cipher must be distinct.
+                  </span>
+                </div>
+              )}
+
+              {cipherKeywordInput.length > 0 && cipherKeywordInput.length < 10 && duplicateKeywordChars.length === 0 && (
+                <div className="text-[11px] text-amber-700 font-medium">
+                  Please type {10 - cipherKeywordInput.length} more unique character(s) to complete the 10-digit key.
+                </div>
+              )}
+
+              {cipherKeywordInput.length === 10 && duplicateKeywordChars.length === 0 && (
+                <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>
+                    <strong>Valid 10-Character Cipher Key:</strong> 1={cipherKeywordInput[0]}, 2={cipherKeywordInput[1]}, 3={cipherKeywordInput[2]}, 4={cipherKeywordInput[3]}, 5={cipherKeywordInput[4]}, 6={cipherKeywordInput[5]}, 7={cipherKeywordInput[6]}, 8={cipherKeywordInput[7]}, 9={cipherKeywordInput[8]}, 0={cipherKeywordInput[9]}
+                  </span>
+                </div>
+              )}
+
+              {/* Optional Quick Presets */}
+              <div className="pt-2 border-t border-slate-200/60">
+                <span className="text-[11px] font-bold text-slate-600 block mb-1.5">
+                  Or pick from optional merchant presets:
+                </span>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
+                  {CIPHER_PRESET_DEFINITIONS.map((preset) => {
+                    const isSelected = cipherKeywordInput === preset.word;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => handleCipherKeywordChange(preset.word)}
+                        className={`p-1.5 rounded-lg border text-center transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-amber-100 border-amber-500 font-black text-amber-900 ring-1 ring-amber-400'
+                            : 'bg-white border-slate-200 hover:bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        <span className="font-mono text-xs">{preset.word}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -1693,7 +1861,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
           >
             {industrial.defaultShowStoreName && (
               <div className="text-center font-extrabold uppercase text-[10px] tracking-wider text-slate-800 truncate">
-                {formSettings.businessName || 'ROYAL SILK MILLS'}
+                {cipher.organizationNameInBarcode || formSettings.businessName || 'Store'}
               </div>
             )}
 

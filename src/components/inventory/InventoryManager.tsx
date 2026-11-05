@@ -2648,7 +2648,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                         >
                           {suppliers.map((s) => (
                             <option key={s.id} value={s.id}>
-                              {s.name} ({s.category}) - Due: {currencySymbol}{s.outstandingPayable.toFixed(0)}
+                              {s.name} ({s.category}) - Due: {currencySymbol}{(s.outstandingPayable || 0).toFixed(0)}
                             </option>
                           ))}
                         </select>

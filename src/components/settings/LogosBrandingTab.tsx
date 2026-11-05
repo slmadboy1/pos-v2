@@ -96,7 +96,7 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
 
       if (isSavedToDb) {
         triggerSuccess(`✅ ${label} logo saved directly to Cloud Firestore Database!`);
-        setCloudNotice(`Successfully saved and synced ${label} logo to Cloud DB (ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93).`);
+        setCloudNotice(`Successfully saved and synced ${label} logo to Cloud Firestore Database.`);
       } else {
         triggerSuccess(`${label} logo updated and cached for next cloud synchronization.`);
       }
@@ -820,7 +820,7 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
         <div className="text-xs text-slate-500 flex items-center gap-1.5">
           <Database className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
           <span>
-            * All brand logos and organization assets are committed to Cloud Firestore Database (ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93) and synchronized across all branches.
+            * All brand logos and organization assets are committed to Cloud Firestore Database and synchronized across all branches.
           </span>
         </div>
         <div className="flex items-center gap-2 self-end sm:self-auto">

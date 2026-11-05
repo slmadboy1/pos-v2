@@ -3,8 +3,7 @@
  * 
  * Ensures all uploaded logos (Dashboard, Thermal Printer, Website, Favicon)
  * are optimized, clean, and strictly sized (<100KB) so they seamlessly persist
- * to Firestore Database (ai-studio-textileposaccoun-1490c59a-7db4-4f69-aced-689ac66a4f93)
- * without ever violating Firestore's 1MB single-document quota limit.
+ * to Cloud Firestore Database without ever violating Firestore's 1MB single-document quota limit.
  */
 
 export interface OptimizeImageOptions {

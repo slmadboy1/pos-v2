@@ -396,7 +396,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
     name: '',
     username: '',
     role: 'staff',
-    pin: '1122',
+    pin: '',
     assignedLocationId: 'loc_main',
     email: '',
     phone: '',
@@ -412,7 +412,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   const handleOpenPasswordManager = (user: StaffUser) => {
     setPasswordModalUser(user);
     setNewPassword(user.password || '');
-    setNewPin(user.pin || '1122');
+    setNewPin(user.pin || '');
     setShowPasswordText(false);
   };
 

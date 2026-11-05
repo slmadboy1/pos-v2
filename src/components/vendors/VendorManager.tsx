@@ -187,19 +187,19 @@ export const VendorManager: React.FC = () => {
 
   // Calculate high-level KPIs
   const totalPayable = useMemo(() => {
-    return suppliers.reduce((sum, s) => sum + s.outstandingPayable, 0);
+    return suppliers.reduce((sum, s) => sum + (s.outstandingPayable || 0), 0);
   }, [suppliers]);
 
   const totalPurchases = useMemo(() => {
-    return suppliers.reduce((sum, s) => sum + s.totalPurchases, 0);
+    return suppliers.reduce((sum, s) => sum + (s.totalPurchases || 0), 0);
   }, [suppliers]);
 
   const totalPaid = useMemo(() => {
-    return suppliers.reduce((sum, s) => sum + s.paidAmount, 0);
+    return suppliers.reduce((sum, s) => sum + (s.paidAmount || 0), 0);
   }, [suppliers]);
 
   const totalBankLiquidity = useMemo(() => {
-    return bankAccounts.reduce((sum, b) => sum + b.currentBalance, 0);
+    return bankAccounts.reduce((sum, b) => sum + (b.currentBalance || 0), 0);
   }, [bankAccounts]);
 
   // Filtered suppliers
@@ -220,7 +220,7 @@ export const VendorManager: React.FC = () => {
   // Handle opening payment modal for a supplier
   const handleOpenPaymentModal = (supplier: Supplier) => {
     setSelectedSupplier(supplier);
-    setPayAmount(supplier.outstandingPayable > 0 ? supplier.outstandingPayable : 500);
+    setPayAmount((supplier.outstandingPayable || 0) > 0 ? supplier.outstandingPayable : 500);
     setPayMethod('bank_transfer');
     setPayRefNumber(`TXN-BNK-${Math.floor(100000 + Math.random() * 900000)}`);
     setPayNotes(`Disbursement for supplier bill clearance`);
@@ -417,7 +417,7 @@ export const VendorManager: React.FC = () => {
             {suppliers.length} Active Mills
           </div>
           <div className="text-[10px] text-slate-400 mt-0.5">
-            {suppliers.filter((s) => s.outstandingPayable > 0).length} with active credit balance
+            {suppliers.filter((s) => (s.outstandingPayable || 0) > 0).length} with active credit balance
           </div>
         </div>
 
@@ -580,7 +580,7 @@ export const VendorManager: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-200">
                 {filteredSuppliers.map((supplier) => {
-                  const hasPayable = supplier.outstandingPayable > 0;
+                  const hasPayable = (supplier.outstandingPayable || 0) > 0;
                   return (
                     <tr key={supplier.id} className="hover:bg-slate-50/70 transition-colors">
                       <td className="py-2.5 px-3">
@@ -634,8 +634,8 @@ export const VendorManager: React.FC = () => {
                       </td>
 
                       <td className="py-2.5 px-3 text-right font-mono">
-                        <div className="font-bold text-slate-900">{currency} {supplier.totalPurchases.toFixed(2)}</div>
-                        <div className="text-[10px] text-emerald-600">Paid: {currency} {supplier.paidAmount.toFixed(2)}</div>
+                        <div className="font-bold text-slate-900">{currency} {(supplier.totalPurchases || 0).toFixed(2)}</div>
+                        <div className="text-[10px] text-emerald-600">Paid: {currency} {(supplier.paidAmount || 0).toFixed(2)}</div>
                       </td>
 
                       <td className="py-2.5 px-3 text-right font-mono">
@@ -644,7 +644,7 @@ export const VendorManager: React.FC = () => {
                             hasPayable ? 'text-rose-600' : 'text-slate-500'
                           }`}
                         >
-                          {currency} {supplier.outstandingPayable.toFixed(2)}
+                          {currency} {(supplier.outstandingPayable || 0).toFixed(2)}
                         </div>
                         {hasPayable ? (
                           <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200 mt-0.5">
@@ -780,7 +780,7 @@ export const VendorManager: React.FC = () => {
                           isBill ? 'text-slate-900' : 'text-emerald-600'
                         }`}
                       >
-                        {isBill ? `+ ${currency} ${tx.amount.toFixed(2)}` : `- ${currency} ${tx.amount.toFixed(2)}`}
+                        {isBill ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}` : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
                       </td>
                     </tr>
                   );
@@ -843,7 +843,7 @@ export const VendorManager: React.FC = () => {
 
                 <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-xl">
                   <div className="text-[10px] font-bold text-indigo-700 uppercase">Scheduled Due Amount</div>
-                  <div className="text-xl font-black font-mono text-indigo-900 mt-0.5">{currency} {totalScheduledAmount.toFixed(2)}</div>
+                  <div className="text-xl font-black font-mono text-indigo-900 mt-0.5">{currency} {(totalScheduledAmount || 0).toFixed(2)}</div>
                   <div className="text-[10px] text-indigo-500 mt-0.5">Committed supplier payables</div>
                 </div>
 
@@ -972,9 +972,9 @@ export const VendorManager: React.FC = () => {
                             {sup && (
                               <div className="text-[10px] text-slate-500 flex items-center gap-1">
                                 <span>{sup.category}</span>
-                                {sup.outstandingPayable > 0 && (
+                                {(sup.outstandingPayable || 0) > 0 && (
                                   <span className="text-rose-600 font-mono">
-                                    • Bal: {currency} {sup.outstandingPayable.toFixed(2)}
+                                    • Bal: {currency} {(sup.outstandingPayable || 0).toFixed(2)}
                                   </span>
                                 )}
                               </div>
@@ -1003,7 +1003,7 @@ export const VendorManager: React.FC = () => {
                             )}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
-                            {currency} {r.amount.toFixed(2)}
+                            {currency} {(r.amount || 0).toFixed(2)}
                           </td>
                           <td className="py-2.5 px-3 text-slate-600 text-[11px] max-w-[200px] truncate">
                             {r.notes || '—'}
@@ -1098,7 +1098,7 @@ export const VendorManager: React.FC = () => {
                     <RotateCcw className="w-3.5 h-3.5 text-rose-600" />
                   </div>
                   <div className="text-base sm:text-lg font-black font-mono text-rose-700">
-                    {currency} {totalDebitIssued.toFixed(2)}
+                    {currency} {(totalDebitIssued || 0).toFixed(2)}
                   </div>
                   <div className="text-[10px] text-rose-600/80 mt-0.5">
                     {totalRtvCount} Outward Return Orders
@@ -1111,7 +1111,7 @@ export const VendorManager: React.FC = () => {
                     <PackageX className="w-3.5 h-3.5 text-indigo-600" />
                   </div>
                   <div className="text-base sm:text-lg font-black font-mono text-indigo-900">
-                    {totalMetersReturned.toFixed(1)}m
+                    {(totalMetersReturned || 0).toFixed(1)}m
                   </div>
                   <div className="text-[10px] text-indigo-600/80 mt-0.5">
                     Defective & Off-Spec Textile Lots
@@ -1124,7 +1124,7 @@ export const VendorManager: React.FC = () => {
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                   </div>
                   <div className="text-base sm:text-lg font-black font-mono text-emerald-700">
-                    {currency} {settledDebit.toFixed(2)}
+                    {currency} {(settledDebit || 0).toFixed(2)}
                   </div>
                   <div className="text-[10px] text-emerald-600/80 mt-0.5">
                     Adjusted against mill balances
@@ -1276,7 +1276,7 @@ export const VendorManager: React.FC = () => {
 
                           <td className="py-2.5 px-3">
                             <div className="text-slate-800 font-medium text-[11px]">
-                              {rtv.items.length} item{rtv.items.length > 1 ? 's' : ''} ({rtv.totalMeters.toFixed(1)}m)
+                              {rtv.items.length} item{rtv.items.length > 1 ? 's' : ''} ({(rtv.totalMeters || 0).toFixed(1)}m)
                             </div>
                             <div className="text-[10px] text-slate-500 truncate max-w-xs">
                               {rtv.items.map((i) => i.fabricName).join(', ')}
@@ -1285,7 +1285,7 @@ export const VendorManager: React.FC = () => {
 
                           <td className="py-2.5 px-3 text-right font-mono">
                             <div className="font-bold text-rose-700 text-xs">
-                              {currency} {rtv.totalDebitAmount.toFixed(2)}
+                              {currency} {(rtv.totalDebitAmount || 0).toFixed(2)}
                             </div>
                           </td>
 
@@ -1467,7 +1467,7 @@ export const VendorManager: React.FC = () => {
               <div>
                 <span className="text-slate-500 block text-[10px]">CURRENT OUTSTANDING PAYABLE</span>
                 <span className="font-extrabold font-mono text-sm text-rose-600">
-                  {currency} {selectedSupplier.outstandingPayable.toFixed(2)}
+                  {currency} {(selectedSupplier.outstandingPayable || 0).toFixed(2)}
                 </span>
               </div>
               <div className="text-right">
@@ -1541,7 +1541,7 @@ export const VendorManager: React.FC = () => {
                   >
                     {bankAccounts.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {b.bankName} - Avail: {currency} {b.currentBalance.toFixed(2)} ({b.accountNumber})
+                        {b.bankName} - Avail: {currency} {(b.currentBalance || 0).toFixed(2)} ({b.accountNumber})
                       </option>
                     ))}
                   </select>
@@ -1584,7 +1584,7 @@ export const VendorManager: React.FC = () => {
                   type="submit"
                   className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors"
                 >
-                  Confirm & Settle {currency} {payAmount.toFixed(2)}
+                  Confirm & Settle {currency} {(payAmount || 0).toFixed(2)}
                 </button>
               </div>
             </form>
@@ -1618,19 +1618,19 @@ export const VendorManager: React.FC = () => {
               <div>
                 <span className="text-[10px] text-slate-500 block">TOTAL PURCHASES</span>
                 <span className="font-bold font-mono text-slate-900 text-sm">
-                  {currency} {selectedSupplier.totalPurchases.toFixed(2)}
+                  {currency} {(selectedSupplier.totalPurchases || 0).toFixed(2)}
                 </span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-500 block">AMOUNT CLEARED</span>
                 <span className="font-bold font-mono text-emerald-600 text-sm">
-                  {currency} {selectedSupplier.paidAmount.toFixed(2)}
+                  {currency} {(selectedSupplier.paidAmount || 0).toFixed(2)}
                 </span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-500 block">OUTSTANDING BALANCE</span>
                 <span className="font-black font-mono text-rose-600 text-sm">
-                  {currency} {selectedSupplier.outstandingPayable.toFixed(2)}
+                  {currency} {(selectedSupplier.outstandingPayable || 0).toFixed(2)}
                 </span>
               </div>
             </div>
@@ -1682,7 +1682,7 @@ export const VendorManager: React.FC = () => {
                               isBill ? 'text-slate-900' : 'text-emerald-600'
                             }`}
                           >
-                            {isBill ? `+ ${currency} ${tx.amount.toFixed(2)}` : `- ${currency} ${tx.amount.toFixed(2)}`}
+                            {isBill ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}` : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
                           </td>
                         </tr>
                       );
@@ -1701,7 +1701,7 @@ export const VendorManager: React.FC = () => {
                       selectedSupplier.contactPerson || selectedSupplier.name,
                       selectedSupplier.phone,
                       'invoice',
-                      `Statement Summary for ${selectedSupplier.name}: Total Purchases: ${currency} ${selectedSupplier.totalPurchases.toFixed(2)}, Amount Paid: ${currency} ${selectedSupplier.paidAmount.toFixed(2)}, Current Outstanding Balance: ${currency} ${selectedSupplier.outstandingPayable.toFixed(2)}.`,
+                      `Statement Summary for ${selectedSupplier.name}: Total Purchases: ${currency} ${(selectedSupplier.totalPurchases || 0).toFixed(2)}, Amount Paid: ${currency} ${(selectedSupplier.paidAmount || 0).toFixed(2)}, Current Outstanding Balance: ${currency} ${(selectedSupplier.outstandingPayable || 0).toFixed(2)}.`,
                       selectedSupplier.id,
                       true
                     );

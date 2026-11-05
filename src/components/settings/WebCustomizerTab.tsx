@@ -26,6 +26,10 @@ import {
   Building2,
   X,
   PhoneCall,
+  Mail,
+  Clock,
+  Share2,
+  MapPin,
 } from 'lucide-react';
 import { StoreSettings, WebCustomizerSettings, BranchPhoneContact } from '../../types';
 import { DEFAULT_WEB_CUSTOMIZER, INITIAL_BRANCH_PHONE_CONTACTS } from '../../data/initialData';
@@ -409,6 +413,21 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
               </span>
             </div>
           )}
+
+          {/* Mini Footer Preview */}
+          <div
+            className="p-2.5 border-t border-slate-200 text-[10px] space-y-1 transition-colors"
+            style={{
+              backgroundColor: web.footerBgColor || '#ffffff',
+              color: web.footerTextColor || '#475569',
+            }}
+          >
+            <div className="flex items-center justify-between font-bold">
+              <span>{web.footerBrandTitle || web.headerTitle || formSettings.businessName}</span>
+              <span className="text-[9px] opacity-75">{web.footerCopyrightText || '© All rights reserved'}</span>
+            </div>
+            <p className="line-clamp-1 opacity-80 text-[9px]">{web.footerAboutText}</p>
+          </div>
         </div>
       </div>
 
@@ -1509,98 +1528,416 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
 
       {/* SECTION 7: FOOTER & SOCIAL */}
       {activeSection === 'footer' && (
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
-          <div>
-            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-              <MessageCircle className="w-4 h-4 text-indigo-600" />
-              <span>Footer & Social Network Links</span>
-            </h3>
-            <p className="text-xs text-slate-500">
-              Configure store footer copyright, about paragraph, and social links.
-            </p>
+        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-6">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                <MessageCircle className="w-4 h-4 text-indigo-600" />
+                <span>Storefront Footer, Contact & Working Hours Customizer</span>
+              </h3>
+              <p className="text-xs text-slate-500">
+                Configure every element of your customer website footer: brand description, address, contacts, branches, working hours, copyright, and social links.
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-semibold border border-emerald-200">
+              <Database className="w-3.5 h-3.5" />
+              <span>Saves to Cloud DB</span>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-            <div className="md:col-span-2">
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                Storefront About Paragraph
-              </label>
-              <textarea
-                rows={2}
-                value={web.footerAboutText}
-                onChange={(e) => updateWeb({ footerAboutText: e.target.value })}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-700"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                Copyright Line
-              </label>
-              <input
-                type="text"
-                value={web.footerCopyrightText}
-                onChange={(e) => updateWeb({ footerCopyrightText: e.target.value })}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                WhatsApp Business Number for Web Inquiries
-              </label>
-              <input
-                type="text"
-                value={web.socialWhatsAppNumber || ''}
-                onChange={(e) => updateWeb({ socialWhatsAppNumber: e.target.value })}
-                placeholder="+1 (555) 234-8901"
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                Instagram Profile URL
-              </label>
-              <input
-                type="url"
-                value={web.socialInstagramUrl || ''}
-                onChange={(e) => updateWeb({ socialInstagramUrl: e.target.value })}
-                placeholder="https://instagram.com/mytextilestore"
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                Facebook Page URL
-              </label>
-              <input
-                type="url"
-                value={web.socialFacebookUrl || ''}
-                onChange={(e) => updateWeb({ socialFacebookUrl: e.target.value })}
-                placeholder="https://facebook.com/mytextilestore"
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono"
-              />
-            </div>
-
-            <div className="md:col-span-2 pt-3 border-t border-slate-200">
-              <label className="flex items-start gap-2.5 cursor-pointer">
+          {/* 1. Brand & Description */}
+          <div className="space-y-3">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+              <Building2 className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Column 1: Brand Info & About</span>
+            </h4>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Footer Brand Heading
+                </label>
                 <input
-                  type="checkbox"
-                  checked={web.showFooterStaffLogin !== false}
-                  onChange={(e) => updateWeb({ showFooterStaffLogin: e.target.checked })}
-                  className="w-4 h-4 text-indigo-600 rounded mt-0.5"
+                  type="text"
+                  value={web.footerBrandTitle ?? ''}
+                  onChange={(e) => updateWeb({ footerBrandTitle: e.target.value })}
+                  placeholder={web.headerTitle || formSettings.businessName || 'Store Name'}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900"
                 />
-                <div>
-                  <span className="text-xs text-slate-800 font-bold block">
-                    Show Employee & Staff Login / POS Access Column in Footer
-                  </span>
-                  <span className="text-[10px] text-slate-500">
-                    When unchecked or when staff login is disabled, employee access shortcuts are completely hidden from website visitors.
-                  </span>
+                <span className="text-[10px] text-slate-400 mt-0.5 block">
+                  Leave blank to inherit header brand name.
+                </span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Tax ID / Business Registration Note
+                </label>
+                <input
+                  type="text"
+                  value={web.footerTaxRegistrationNote ?? ''}
+                  onChange={(e) => updateWeb({ footerTaxRegistrationNote: e.target.value })}
+                  placeholder={`Tax ID / Business Reg: ${formSettings.taxNumber || formSettings.gstinTaxId || 'Available upon request'}`}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs"
+                />
+              </div>
+
+              <div className="md:col-span-2">
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Storefront About / Mission Statement
+                </label>
+                <textarea
+                  rows={2}
+                  value={web.footerAboutText}
+                  onChange={(e) => updateWeb({ footerAboutText: e.target.value })}
+                  placeholder="Wholesale & retail textiles, pure weaves, silks, linens and bespoke tailoring."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-700 leading-relaxed"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 2. Direct Contact Information */}
+          <div className="space-y-3 pt-3 border-t border-slate-100">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+              <PhoneCall className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Headquarters & Contact Details</span>
+            </h4>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
+                  <MapPin className="w-3 h-3 text-indigo-500" />
+                  <span>Main Physical Address</span>
+                </label>
+                <input
+                  type="text"
+                  value={web.footerAddress ?? ''}
+                  onChange={(e) => updateWeb({ footerAddress: e.target.value })}
+                  placeholder={formSettings.address || '42 Heritage Weaver Lane, Design District'}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
+                  <Phone className="w-3 h-3 text-emerald-500" />
+                  <span>Central Contact / Phone</span>
+                </label>
+                <input
+                  type="text"
+                  value={web.footerPhone ?? ''}
+                  onChange={(e) => updateWeb({ footerPhone: e.target.value })}
+                  placeholder={formSettings.phone || '+1 (555) 234-5678'}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
+                  <Mail className="w-3 h-3 text-indigo-500" />
+                  <span>Customer Support Email</span>
+                </label>
+                <input
+                  type="email"
+                  value={web.footerEmail ?? ''}
+                  onChange={(e) => updateWeb({ footerEmail: e.target.value })}
+                  placeholder={formSettings.email || 'contact@royalsilkmills.com'}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 3. Column 2: Showroom Branches */}
+          <div className="space-y-3 pt-3 border-t border-slate-100">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+              <Building2 className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Column 2: Showroom Branches & Outlets</span>
+            </h4>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Section Heading
+                </label>
+                <input
+                  type="text"
+                  value={web.footerBranchesTitle ?? ''}
+                  onChange={(e) => updateWeb({ footerBranchesTitle: e.target.value })}
+                  placeholder="Showroom Branches & Helplines"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900"
+                />
+              </div>
+
+              <div className="flex items-center">
+                <label className="p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 flex items-start gap-2.5 cursor-pointer w-full transition-all">
+                  <input
+                    type="checkbox"
+                    checked={web.footerShowBranches !== false}
+                    onChange={(e) => updateWeb({ footerShowBranches: e.target.checked })}
+                    className="w-4 h-4 text-indigo-600 rounded mt-0.5"
+                  />
+                  <div>
+                    <span className="text-xs text-slate-800 font-bold block">
+                      Display Physical Showroom Cards
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      Shows branch addresses and direct phone numbers in the footer
+                    </span>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          {/* 4. Column 3: Hours & Staff Login */}
+          <div className="space-y-3 pt-3 border-t border-slate-100">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Column 3: Working Hours & Staff System Access</span>
+            </h4>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Working Hours Section Heading
+                </label>
+                <input
+                  type="text"
+                  value={web.footerWorkingHoursTitle ?? ''}
+                  onChange={(e) => updateWeb({ footerWorkingHoursTitle: e.target.value })}
+                  placeholder="Customer Desk & Working Hours"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Working Hours Schedule
+                </label>
+                <textarea
+                  rows={2}
+                  value={web.footerWorkingHours ?? ''}
+                  onChange={(e) => updateWeb({ footerWorkingHours: e.target.value })}
+                  placeholder="Monday – Saturday: 9:30 AM – 8:30 PM&#10;Sunday: 10:00 AM – 7:00 PM"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Highlights / Services Bullet Note
+                </label>
+                <input
+                  type="text"
+                  value={web.footerServicesNote ?? ''}
+                  onChange={(e) => updateWeb({ footerServicesNote: e.target.value })}
+                  placeholder="Wholesale bulk cutting & custom tailoring available on site."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Staff Login Column Heading
+                </label>
+                <input
+                  type="text"
+                  value={web.footerStaffLoginTitle ?? ''}
+                  onChange={(e) => updateWeb({ footerStaffLoginTitle: e.target.value })}
+                  placeholder="Employee & System Access"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs"
+                />
+              </div>
+
+              <div className="md:col-span-2">
+                <label className="p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 flex items-start gap-2.5 cursor-pointer transition-all">
+                  <input
+                    type="checkbox"
+                    checked={web.showFooterStaffLogin !== false}
+                    onChange={(e) => updateWeb({ showFooterStaffLogin: e.target.checked })}
+                    className="w-4 h-4 text-indigo-600 rounded mt-0.5"
+                  />
+                  <div>
+                    <span className="text-xs text-slate-800 font-bold block">
+                      Show Staff Login & POS Access Shortcut in Footer
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      When unchecked or when staff login is disabled in header, working hours are displayed instead.
+                    </span>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          {/* 5. Social Media & Chat Links */}
+          <div className="space-y-3 pt-3 border-t border-slate-100">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+              <Share2 className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Social Networks & Direct Chat Channels</span>
+            </h4>
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  WhatsApp Direct Inquiry Number
+                </label>
+                <input
+                  type="text"
+                  value={web.socialWhatsAppNumber || ''}
+                  onChange={(e) => updateWeb({ socialWhatsAppNumber: e.target.value })}
+                  placeholder="+1 (555) 234-8901"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Instagram Profile Link
+                </label>
+                <input
+                  type="url"
+                  value={web.socialInstagramUrl || ''}
+                  onChange={(e) => updateWeb({ socialInstagramUrl: e.target.value })}
+                  placeholder="https://instagram.com/mytextilestore"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Facebook Page Link
+                </label>
+                <input
+                  type="url"
+                  value={web.socialFacebookUrl || ''}
+                  onChange={(e) => updateWeb({ socialFacebookUrl: e.target.value })}
+                  placeholder="https://facebook.com/mytextilestore"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  X / Twitter Profile Link
+                </label>
+                <input
+                  type="url"
+                  value={web.socialTwitterUrl || ''}
+                  onChange={(e) => updateWeb({ socialTwitterUrl: e.target.value })}
+                  placeholder="https://twitter.com/mytextilestore"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  YouTube Channel Link
+                </label>
+                <input
+                  type="url"
+                  value={web.socialYoutubeUrl || ''}
+                  onChange={(e) => updateWeb({ socialYoutubeUrl: e.target.value })}
+                  placeholder="https://youtube.com/@mytextilestore"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 6. Copyright, Slogan & Footer Color Theme */}
+          <div className="space-y-3 pt-3 border-t border-slate-100">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+              <Palette className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Bottom Bar Copyright, Note & Color Palette</span>
+            </h4>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Copyright Notice Line
+                </label>
+                <input
+                  type="text"
+                  value={web.footerCopyrightText}
+                  onChange={(e) => updateWeb({ footerCopyrightText: e.target.value })}
+                  placeholder={`© ${new Date().getFullYear()} ${web.headerTitle || formSettings.businessName || 'Store'}. All rights reserved.`}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Bottom Note / Tagline Slogan
+                </label>
+                <input
+                  type="text"
+                  value={web.footerBottomNote ?? ''}
+                  onChange={(e) => updateWeb({ footerBottomNote: e.target.value })}
+                  placeholder="Direct Mill Weaves • Wholesale & Retail"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Footer Background Color
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={web.footerBgColor || '#ffffff'}
+                    onChange={(e) => updateWeb({ footerBgColor: e.target.value })}
+                    className="w-9 h-9 rounded-lg border border-slate-300 cursor-pointer p-0.5"
+                  />
+                  <input
+                    type="text"
+                    value={web.footerBgColor || '#ffffff'}
+                    onChange={(e) => updateWeb({ footerBgColor: e.target.value })}
+                    className="flex-1 px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl font-mono text-xs"
+                  />
+                  <div className="flex items-center gap-1">
+                    {['#ffffff', '#f8fafc', '#0f172a', '#1e1b4b', '#18181b'].map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => updateWeb({ footerBgColor: c })}
+                        className="w-5 h-5 rounded-full border border-slate-300 shadow-2xs"
+                        style={{ backgroundColor: c }}
+                        title={c}
+                      />
+                    ))}
+                  </div>
                 </div>
-              </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Footer Text Color
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={web.footerTextColor || '#475569'}
+                    onChange={(e) => updateWeb({ footerTextColor: e.target.value })}
+                    className="w-9 h-9 rounded-lg border border-slate-300 cursor-pointer p-0.5"
+                  />
+                  <input
+                    type="text"
+                    value={web.footerTextColor || '#475569'}
+                    onChange={(e) => updateWeb({ footerTextColor: e.target.value })}
+                    className="flex-1 px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl font-mono text-xs"
+                  />
+                  <div className="flex items-center gap-1">
+                    {['#475569', '#1e293b', '#64748b', '#cbd5e1', '#ffffff'].map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => updateWeb({ footerTextColor: c })}
+                        className="w-5 h-5 rounded-full border border-slate-300 shadow-2xs"
+                        style={{ backgroundColor: c }}
+                        title={c}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>

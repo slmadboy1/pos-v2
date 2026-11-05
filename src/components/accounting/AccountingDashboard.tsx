@@ -782,7 +782,7 @@ export const AccountingDashboard: React.FC = () => {
         const suppName = selectedSupp ? selectedSupp.name : (newCashTx.toDetails || 'Supplier');
         debitAccount = `Accounts Payable (Liability): ${suppName}`;
         if (selectedSupp) {
-          debitImpact = `Decreases supplier debt from ${currency} ${selectedSupp.outstandingPayable.toFixed(2)} to ${currency} ${Math.max(0, selectedSupp.outstandingPayable - amt).toFixed(2)}`;
+          debitImpact = `Decreases supplier debt from ${currency} ${(selectedSupp.outstandingPayable || 0).toFixed(2)} to ${currency} ${Math.max(0, (selectedSupp.outstandingPayable || 0) - amt).toFixed(2)}`;
         } else {
           debitImpact = `Reduces accounts payable by ${currency} ${amt.toFixed(2)}`;
         }

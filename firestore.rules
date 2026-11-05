@@ -8,7 +8,7 @@ service cloud.firestore {
     }
 
     function isValidBranch(locId) {
-      return locId is string && locId.size() > 0;
+      return locId is string && locId.size() > 0 && locId.size() <= 50;
     }
 
     // Role-based Access Control helpers
@@ -65,6 +65,7 @@ service cloud.firestore {
                     && isValidBranch(request.resource.data.locationId)
                     && hasValidVoidAudit(request.resource.data);
       allow update: if isAuthenticated()
+                    && isManagerOrSuperAdmin()
                     && isValidPrice(request.resource.data.grandTotal)
                     && hasValidVoidAudit(request.resource.data);
       allow delete: if isAuthenticated() && isSuperAdmin();
@@ -116,7 +117,8 @@ service cloud.firestore {
       allow read: if isAuthenticated();
       allow create, update: if isAuthenticated()
                             && request.resource.data.name is string
-                            && request.resource.data.name.size() > 0;
+                            && request.resource.data.name.size() > 0
+                            && request.resource.data.name.size() <= 150;
       allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
     }
 
@@ -125,72 +127,173 @@ service cloud.firestore {
       allow read: if isAuthenticated();
       allow create, update: if isAuthenticated()
                             && request.resource.data.name is string
-                            && request.resource.data.name.size() > 0;
+                            && request.resource.data.name.size() > 0
+                            && request.resource.data.name.size() <= 150;
       allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
     }
 
     // 9. Bank Accounts
     match /bankAccounts/{bankId} {
       allow read: if isAuthenticated();
-      allow create, update: if isAuthenticated() && request.resource.data.accountNumber is string;
+      allow create, update: if isAuthenticated()
+                            && request.resource.data.accountNumber is string
+                            && request.resource.data.accountNumber.size() <= 50;
       allow delete: if isAuthenticated() && isSuperAdmin();
     }
 
-    // 10. Staff Accounts: Restricts invalid roles & empty usernames
+    // 10. Staff Accounts: Strict privilege isolation against credential scraping & escalation
+    // - Regular users can only read their own staff profile document
+    // - Only super_admin can read all staff records
+    // - Only super_admin can create or delete staff accounts
+    // - Non-superadmins cannot modify their own role, permissions, or dummy admin status
     match /staffUsers/{userId} {
-      allow read: if isAuthenticated();
-      allow create, update: if isAuthenticated()
-                   && request.resource.data.username is string
-                   && request.resource.data.username.size() >= 2
-                   && request.resource.data.role in [
-                     'super_admin', 'branch_admin', 'inventory_manager',
-                     'cashier', 'accountant', 'cutting_master',
-                     'tailor_master', 'auditor', 'staff'
-                   ];
+      allow read: if isAuthenticated() && (
+        request.auth.uid == userId ||
+        isSuperAdmin()
+      );
+      allow create: if isSuperAdmin()
+                    && request.resource.data.username is string
+                    && request.resource.data.username.size() >= 2
+                    && request.resource.data.username.size() <= 60
+                    && request.resource.data.role in [
+                      'super_admin', 'branch_admin', 'inventory_manager',
+                      'cashier', 'accountant', 'cutting_master',
+                      'tailor_master', 'auditor', 'staff'
+                    ];
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (request.auth.uid == userId &&
+         request.resource.data.role == resource.data.role &&
+         request.resource.data.isDummyAdmin == resource.data.isDummyAdmin)
+      );
       allow delete: if isAuthenticated() && isSuperAdmin();
     }
 
     // 11. Store Global Settings & Master Configurations
-    // Public read so storefront displays store title, logo, announcement marquee, and offers;
-    // Strictly authenticated write so only store staff/terminals can modify settings.
+    // - Public read for customer-facing storefront info (title, branding, banners)
+    // - Strictly restricted to super_admin for writes to prevent configuration tampering
     match /storeSettings/{settingId} {
       allow read: if true;
-      allow write: if isAuthenticated();
+      allow write: if isSuperAdmin();
     }
 
     // 12. Float Discrepancy Alerts (Super Admin & Manager Dashboard)
     match /floatDiscrepancyAlerts/{alertId} {
-      allow read, create, update: if isAuthenticated();
-      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+      allow read, create: if isAuthenticated();
+      allow update, delete: if isAuthenticated() && isManagerOrSuperAdmin();
     }
 
     // 13. Branch Chats (Storefront customer inquiry widget)
-    // Public customers can post a chat message up to 2,000 characters and view chats;
-    // Authenticated staff can reply, update status, or delete.
     match /branchChats/{inquiryId} {
       allow read: if true;
       allow create: if request.resource.data.message is string
                     && request.resource.data.message.size() > 0
                     && request.resource.data.message.size() <= 2000;
-      allow update, delete: if isAuthenticated();
+      allow update, delete: if isAuthenticated() && isManagerOrSuperAdmin();
     }
 
-    // 14. Operational modules & ERP ledgers (Authenticated staff only)
-    match /cheques/{id} { allow read, write: if isAuthenticated(); }
-    match /handExchanges/{id} { allow read, write: if isAuthenticated(); }
-    match /wholesaleOrders/{id} { allow read, write: if isAuthenticated(); }
-    match /purchaseOrders/{id} { allow read, write: if isAuthenticated(); }
-    match /tailoringOrders/{id} { allow read, write: if isAuthenticated(); }
-    match /inwardPurchaseOrders/{id} { allow read, write: if isAuthenticated(); }
-    match /goodsReceivedNotes/{id} { allow read, write: if isAuthenticated(); }
-    match /stockTransferNotes/{id} { allow read, write: if isAuthenticated(); }
-    match /stockTransfers/{id} { allow read, write: if isAuthenticated(); }
-    match /dayClosingReports/{id} { allow read, write: if isAuthenticated(); }
-    match /returns/{id} { allow read, write: if isAuthenticated(); }
-    match /activityLogs/{id} { allow read, write: if isAuthenticated(); }
-    match /fabricRemnants/{id} { allow read, write: if isAuthenticated(); }
-    match /interBranchSettlements/{id} { allow read, write: if isAuthenticated(); }
-    match /supplierTransactions/{id} { allow read, write: if isAuthenticated(); }
+    // 14. Immutable Audit Trail (Tamper-proof event logs)
+    // Nobody, not even an admin, can modify or delete recorded audit entries
+    match /activityLogs/{id} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated()
+                    && request.resource.data.action is string
+                    && request.resource.data.action.size() <= 100;
+      allow update, delete: if false;
+    }
+
+    // 15. Day Closing Financial Reports
+    match /dayClosingReports/{id} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated()
+                    && request.resource.data.reportNumber is string;
+      allow update, delete: if isAuthenticated() && isSuperAdmin();
+    }
+
+    // 16. Operational ERP modules & transaction ledgers (Authenticated staff only)
+    match /cheques/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated()
+                            && request.resource.data.chequeNumber is string
+                            && isValidPrice(request.resource.data.amount);
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /handExchanges/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && isValidPrice(request.resource.data.amount);
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /wholesaleOrders/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated()
+                            && request.resource.data.orderNumber is string
+                            && isValidPrice(request.resource.data.grandTotal);
+      allow delete: if isAuthenticated() && isSuperAdmin();
+    }
+
+    match /purchaseOrders/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated()
+                            && request.resource.data.poNumber is string
+                            && isValidPrice(request.resource.data.total);
+      allow delete: if isAuthenticated() && isSuperAdmin();
+    }
+
+    match /tailoringOrders/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && request.resource.data.orderNumber is string;
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /inwardPurchaseOrders/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && request.resource.data.inwardNumber is string;
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /goodsReceivedNotes/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && request.resource.data.grnNumber is string;
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /stockTransferNotes/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && request.resource.data.stnNumber is string;
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /stockTransfers/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && request.resource.data.transferNumber is string;
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /returns/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && request.resource.data.returnNumber is string;
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /fabricRemnants/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && request.resource.data.fabricId is string;
+      allow delete: if isAuthenticated() && isManagerOrSuperAdmin();
+    }
+
+    match /interBranchSettlements/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && isValidPrice(request.resource.data.amount);
+      allow delete: if isAuthenticated() && isSuperAdmin();
+    }
+
+    match /supplierTransactions/{id} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && isValidPrice(request.resource.data.amount);
+      allow delete: if isAuthenticated() && isSuperAdmin();
+    }
 
     // Default catch-all: STRICTLY DENY all other unmapped paths
     match /{document=**} {

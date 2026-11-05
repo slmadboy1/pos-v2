@@ -22,6 +22,7 @@ import {
   MessageSquare,
   LayoutDashboard,
   ChevronDown,
+  Mail,
 } from 'lucide-react';
 import { WebsiteCashierChatWidget } from '../chat/WebsiteCashierChatWidget';
 
@@ -747,79 +748,170 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
 
       {/* LANDING PAGE FOOTER */}
       {isLandingPage && (
-        <footer className="bg-white border-t border-slate-200 mt-12 text-slate-600 text-xs">
+        <footer
+          className="border-t border-slate-200 mt-12 text-slate-600 text-xs transition-colors"
+          style={{
+            backgroundColor: web.footerBgColor || '#ffffff',
+            color: web.footerTextColor || undefined,
+          }}
+        >
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 grid grid-cols-1 md:grid-cols-3 gap-6">
-            <div className="space-y-2">
+            {/* Column 1: Brand Info, About & Direct Contact */}
+            <div className="space-y-3">
               <span className="font-bold text-slate-900 text-sm block">
-                {web.headerTitle || storeSettings.businessName || 'Takkufy Textiles'}
+                {web.footerBrandTitle || web.headerTitle || storeSettings.businessName || 'Takkufy Textiles'}
               </span>
               <p className="text-slate-500 text-[11px] leading-relaxed">
-                {web.footerAboutText || 'Wholesale & retail textiles, pure weaves, silks, linens and bespoke tailoring.'}
+                {web.footerAboutText || storeSettings.tagline || 'Wholesale & retail textiles, pure weaves, silks, linens and bespoke tailoring.'}
               </p>
-              <div className="text-[11px] text-slate-400">
-                Tax ID / Business Reg: {storeSettings.taxNumber || storeSettings.gstinTaxId || 'Available upon request'}
+              
+              <div className="space-y-1.5 text-[11px] text-slate-500 pt-1">
+                {(web.footerAddress || storeSettings.address) && (
+                  <div className="flex items-start gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-indigo-600 shrink-0 mt-0.5" />
+                    <span>{web.footerAddress || storeSettings.address}</span>
+                  </div>
+                )}
+                {(web.footerPhone || storeSettings.phone) && (
+                  <div className="flex items-center gap-1.5">
+                    <Phone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <a href={`tel:${web.footerPhone || storeSettings.phone}`} className="font-mono font-bold hover:underline">
+                      {web.footerPhone || storeSettings.phone}
+                    </a>
+                  </div>
+                )}
+                {(web.footerEmail || storeSettings.email) && (
+                  <div className="flex items-center gap-1.5">
+                    <Mail className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    <a href={`mailto:${web.footerEmail || storeSettings.email}`} className="hover:underline">
+                      {web.footerEmail || storeSettings.email}
+                    </a>
+                  </div>
+                )}
+                <div className="text-[10px] text-slate-400">
+                  {web.footerTaxRegistrationNote || `Tax ID / Business Reg: ${storeSettings.taxNumber || storeSettings.gstinTaxId || 'Available upon request'}`}
+                </div>
               </div>
-              {(web.socialWhatsAppNumber || primaryPhone?.phoneNumber) && (
-                <div className="text-[11px] text-slate-500 flex items-center gap-1">
-                  <span>WhatsApp Helpline:</span>
+
+              {/* Social & WhatsApp Direct Links */}
+              <div className="flex items-center gap-2 pt-1 flex-wrap">
+                {(web.socialWhatsAppNumber || primaryPhone?.phoneNumber) && (
                   <a
                     href={`https://wa.me/${(web.socialWhatsAppNumber || primaryPhone?.phoneNumber || '').replace(/[^0-9]/g, '')}`}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="font-mono font-bold text-emerald-700 hover:underline"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 text-[11px] font-bold transition-colors"
                   >
-                    {web.socialWhatsAppNumber || primaryPhone?.phoneNumber}
+                    <Share2 className="w-3 h-3" />
+                    <span>WhatsApp</span>
                   </a>
-                </div>
-              )}
+                )}
+                {web.socialInstagramUrl && (
+                  <a
+                    href={web.socialInstagramUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-pink-50 text-pink-700 hover:bg-pink-100 border border-pink-200 text-[11px] font-bold transition-colors"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Instagram</span>
+                  </a>
+                )}
+                {web.socialFacebookUrl && (
+                  <a
+                    href={web.socialFacebookUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 text-[11px] font-bold transition-colors"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Facebook</span>
+                  </a>
+                )}
+                {web.socialTwitterUrl && (
+                  <a
+                    href={web.socialTwitterUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300 text-[11px] font-bold transition-colors"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>X / Twitter</span>
+                  </a>
+                )}
+                {web.socialYoutubeUrl && (
+                  <a
+                    href={web.socialYoutubeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 text-red-700 hover:bg-red-100 border border-red-200 text-[11px] font-bold transition-colors"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>YouTube</span>
+                  </a>
+                )}
+              </div>
             </div>
 
-            <div className="space-y-2">
-              <span className="font-bold text-slate-900 text-xs block uppercase tracking-wider">
-                Showroom Branches & Helplines
-              </span>
-              <ul className="space-y-2 text-[11px] text-slate-600">
-                {locations.map((loc) => {
-                  const branchContacts = phoneContacts.filter(
-                    (p) => p.branchId === loc.id || p.branchName.toLowerCase() === loc.name.toLowerCase()
-                  );
-                  const phoneToShow = branchContacts[0]?.phoneNumber || loc.phone;
-                  return (
-                    <li key={loc.id} className="p-2 rounded-lg bg-slate-50 border border-slate-100">
-                      <div className="flex items-start gap-1.5">
-                        <MapPin className="w-3.5 h-3.5 text-indigo-600 shrink-0 mt-0.5" />
-                        <div className="w-full">
-                          <strong className="text-slate-900">{loc.name}</strong>
-                          <div className="text-slate-500 text-[10px]">{loc.address}</div>
-                          {phoneToShow && (
-                            <div className="mt-1 flex items-center gap-2 text-[10px] flex-wrap">
-                              <a
-                                href={`tel:${phoneToShow}`}
-                                className="font-mono font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1"
-                              >
-                                <Phone className="w-2.5 h-2.5 text-emerald-600" />
-                                <span>{phoneToShow}</span>
-                              </a>
-                              {branchContacts[0]?.label && (
-                                <span className="text-slate-400">({branchContacts[0].label})</span>
-                              )}
-                            </div>
-                          )}
+            {/* Column 2: Showroom Branches & Helplines (Customizable title and display) */}
+            {web.footerShowBranches !== false ? (
+              <div className="space-y-2">
+                <span className="font-bold text-slate-900 text-xs block uppercase tracking-wider">
+                  {web.footerBranchesTitle || 'Showroom Branches & Helplines'}
+                </span>
+                <ul className="space-y-2 text-[11px] text-slate-600">
+                  {locations.map((loc) => {
+                    const branchContacts = phoneContacts.filter(
+                      (p) => p.branchId === loc.id || p.branchName.toLowerCase() === loc.name.toLowerCase()
+                    );
+                    const phoneToShow = branchContacts[0]?.phoneNumber || loc.phone;
+                    return (
+                      <li key={loc.id} className="p-2 rounded-lg bg-slate-50 border border-slate-100">
+                        <div className="flex items-start gap-1.5">
+                          <MapPin className="w-3.5 h-3.5 text-indigo-600 shrink-0 mt-0.5" />
+                          <div className="w-full">
+                            <strong className="text-slate-900">{loc.name}</strong>
+                            <div className="text-slate-500 text-[10px]">{loc.address}</div>
+                            {phoneToShow && (
+                              <div className="mt-1 flex items-center gap-2 text-[10px] flex-wrap">
+                                <a
+                                  href={`tel:${phoneToShow}`}
+                                  className="font-mono font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1"
+                                >
+                                  <Phone className="w-2.5 h-2.5 text-emerald-600" />
+                                  <span>{phoneToShow}</span>
+                                </a>
+                                {branchContacts[0]?.label && (
+                                  <span className="text-slate-400">({branchContacts[0].label})</span>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <span className="font-bold text-slate-900 text-xs block uppercase tracking-wider">
+                  {web.footerBranchesTitle || 'Customer Support & Inquiries'}
+                </span>
+                <p className="text-slate-500 text-[11px] leading-relaxed">
+                  {web.footerAboutText || 'Visit any of our authorized showrooms or call our central customer desk for personalized fabric consultations.'}
+                </p>
+              </div>
+            )}
 
+            {/* Column 3: Staff Login or Working Hours Desk */}
             {web.showStaffLoginButton && web.showFooterStaffLogin !== false ? (
               <div className="space-y-2">
                 <span className="font-bold text-slate-900 text-xs block uppercase tracking-wider">
-                  Employee & System Access
+                  {web.footerStaffLoginTitle || 'Employee & System Access'}
                 </span>
                 <p className="text-slate-500 text-[11px]">
-                  Are you a cashier, accountant, or inventory manager?
+                  {web.footerStaffLoginSubtitle || 'Are you a cashier, accountant, or inventory manager?'}
                 </p>
                 {isAuthenticated ? (
                   <button
@@ -854,26 +946,36 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 )}
+                {web.footerWorkingHours && (
+                  <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-500">
+                    <span className="font-semibold block text-slate-700">{web.footerWorkingHoursTitle || 'Showroom Hours'}:</span>
+                    <span className="whitespace-pre-line text-[10px]">{web.footerWorkingHours}</span>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="space-y-2">
                 <span className="font-bold text-slate-900 text-xs block uppercase tracking-wider">
-                  Customer Desk & Working Hours
+                  {web.footerWorkingHoursTitle || 'Customer Desk & Working Hours'}
                 </span>
-                <p className="text-slate-500 text-[11px] leading-relaxed">
-                  Monday – Saturday: 9:30 AM – 8:30 PM<br />
-                  Sunday: 10:00 AM – 7:00 PM
+                <p className="text-slate-500 text-[11px] leading-relaxed whitespace-pre-line">
+                  {web.footerWorkingHours || 'Monday – Saturday: 9:30 AM – 8:30 PM\nSunday: 10:00 AM – 7:00 PM'}
                 </p>
                 <div className="text-[11px] text-slate-500 flex items-center gap-1.5 pt-1">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Wholesale bulk cutting & custom tailoring available on site.</span>
+                  <span>{web.footerServicesNote || 'Wholesale bulk cutting & custom tailoring available on site.'}</span>
                 </div>
               </div>
             )}
           </div>
 
-          <div className="border-t border-slate-100 py-3 text-center text-slate-400 text-[10px]">
-            {web.footerCopyrightText || `© ${new Date().getFullYear()} ${storeSettings.businessName || 'Takkufy Textiles'}. All rights reserved.`}
+          <div className="border-t border-slate-100 py-3 px-4 text-center text-slate-400 text-[10px] flex flex-col sm:flex-row items-center justify-between max-w-7xl mx-auto gap-2">
+            <span>
+              {web.footerCopyrightText || `© ${new Date().getFullYear()} ${web.headerTitle || storeSettings.businessName || 'Takkufy Textiles'}. All rights reserved.`}
+            </span>
+            {web.footerBottomNote && (
+              <span className="text-slate-500 font-medium">{web.footerBottomNote}</span>
+            )}
           </div>
         </footer>
       )}

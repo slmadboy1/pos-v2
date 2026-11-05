@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
 import { isSaleVisibleToDummyAdmin, isItemVisibleToDummyAdmin } from '../utils/dummyAdminUtils';
 import {
   fetchFabricsFromFirestore,
@@ -668,6 +668,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return INITIAL_STORE_SETTINGS;
     }
   });
+
+  const storeSettingsRef = useRef<StoreSettings>(storeSettings);
+  useEffect(() => {
+    storeSettingsRef.current = storeSettings;
+  }, [storeSettings]);
 
   const [cloudDbSyncState, setCloudDbSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error' | 'offline'>('idle');
   const [lastCloudDbSyncTime, setLastCloudDbSyncTime] = useState<string | null>(null);
@@ -1497,59 +1502,120 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
+    // Helper to merge and apply settings authoritative from Cloud Firestore DB
+    const applyCloudSettings = (remoteSettings: StoreSettings) => {
+      setStoreSettings(() => {
+        const merged: StoreSettings = {
+          ...INITIAL_STORE_SETTINGS,
+          ...remoteSettings,
+          webCustomizer: {
+            ...DEFAULT_WEB_CUSTOMIZER,
+            ...(INITIAL_STORE_SETTINGS.webCustomizer || {}),
+            ...(remoteSettings.webCustomizer || {}),
+            ...(remoteSettings.branchPhoneContacts ? { branchPhoneContacts: remoteSettings.branchPhoneContacts } : {}),
+          },
+          invoiceHeader: {
+            ...(INITIAL_STORE_SETTINGS.invoiceHeader as any),
+            ...(remoteSettings.invoiceHeader || {}),
+          },
+          loyaltySettings: {
+            ...(INITIAL_STORE_SETTINGS.loyaltySettings as any),
+            ...(remoteSettings.loyaltySettings || {}),
+          },
+          receiptColumns: {
+            ...(INITIAL_STORE_SETTINGS.receiptColumns as any),
+            ...(remoteSettings.receiptColumns || {}),
+          },
+        };
+        safeLocalStorageSet('textile_settings', JSON.stringify(merged));
+        idbSet(STORES.KEYVAL, 'textile_settings', merged);
+        storeSettingsRef.current = merged;
+        return merged;
+      });
+      setCloudDbSyncState('synced');
+      setLastCloudDbSyncTime(new Date().toLocaleTimeString());
+    };
+
+    // 1. Immediately attach real-time Firestore listeners so all devices sync instantly
+    unsubscribeSettings = subscribeStoreSettingsFromFirestore(
+      (liveSettings) => {
+        if (!isMounted || !liveSettings) return;
+        applyCloudSettings(liveSettings);
+      },
+      () => {
+        if (isMounted) setCloudDbSyncState('offline');
+      }
+    );
+
+    // 2. Immediately subscribe to POS shifts across devices
+    unsubscribeShifts = subscribeShiftsFromFirestore(
+      (liveShifts) => {
+        if (!isMounted || !liveShifts) return;
+        if (liveShifts.length === 0) {
+          setShifts([]);
+          setCurrentShiftId(null);
+          localStorage.removeItem('textile_shifts');
+          localStorage.removeItem('textile_current_shift_id');
+          return;
+        }
+        const sorted = [...liveShifts].sort(
+          (a, b) => new Date(b.startTime || 0).getTime() - new Date(a.startTime || 0).getTime()
+        );
+        setShifts(sorted);
+        localStorage.setItem('textile_shifts', JSON.stringify(sorted));
+
+        const openShift = sorted.find(
+          (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationId
+        );
+        if (openShift) {
+          setCurrentShiftId(openShift.id);
+          localStorage.setItem('textile_current_shift_id', openShift.id);
+        } else {
+          setCurrentShiftId(null);
+          localStorage.removeItem('textile_current_shift_id');
+        }
+      }
+    );
+
+    // 3. Immediately subscribe to cash float discrepancy alerts
+    unsubscribeAlerts = subscribeFloatDiscrepancyAlertsFromFirestore(
+      (liveAlerts) => {
+        if (!isMounted || !liveAlerts) return;
+        if (liveAlerts.length === 0) {
+          setFloatDiscrepancyAlerts([]);
+          localStorage.removeItem('textile_float_discrepancy_alerts');
+          return;
+        }
+        const sorted = [...liveAlerts].sort(
+          (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
+        );
+        setFloatDiscrepancyAlerts(sorted);
+        localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(sorted));
+      }
+    );
+
+    // 4. Immediately subscribe to branch customer chat inquiries
+    unsubscribeBranchChats = subscribeBranchChatsFromFirestore(
+      (liveChats) => {
+        if (!isMounted || !liveChats) return;
+        const cleaned = liveChats.filter(
+          (c) => c && c.id !== 'chat_sample_1' && c.id !== 'chat_sample_2'
+        );
+        setBranchChats(cleaned);
+        localStorage.setItem('textile_branch_chats', JSON.stringify(cleaned));
+      }
+    );
+
     const syncFirestoreData = async () => {
-      // 1. Sync Store Settings from Firestore DB
+      // Direct store settings fetch to guarantee instant hydration
       try {
         setCloudDbSyncState('syncing');
         const remoteSettings = await fetchStoreSettingsFromFirestore();
-        if (isMounted) {
-          if (remoteSettings && typeof remoteSettings === 'object' && Object.keys(remoteSettings).length > 0) {
-            setStoreSettings((prev) => {
-              const merged: StoreSettings = {
-                ...INITIAL_STORE_SETTINGS,
-                ...prev,
-                ...remoteSettings,
-                webCustomizer: {
-                  ...DEFAULT_WEB_CUSTOMIZER,
-                  ...(INITIAL_STORE_SETTINGS.webCustomizer || {}),
-                  ...(prev.webCustomizer || {}),
-                  ...(remoteSettings.webCustomizer || {}),
-                  ...(remoteSettings.branchPhoneContacts ? { branchPhoneContacts: remoteSettings.branchPhoneContacts } : {}),
-                },
-                invoiceHeader: {
-                  ...(INITIAL_STORE_SETTINGS.invoiceHeader || {}),
-                  ...(prev.invoiceHeader || {}),
-                  ...(remoteSettings.invoiceHeader || {}),
-                },
-                loyaltySettings: {
-                  ...(INITIAL_STORE_SETTINGS.loyaltySettings || {}),
-                  ...(prev.loyaltySettings || {}),
-                  ...(remoteSettings.loyaltySettings || {}),
-                },
-                receiptColumns: {
-                  ...(INITIAL_STORE_SETTINGS.receiptColumns || {}),
-                  ...(prev.receiptColumns || {}),
-                  ...(remoteSettings.receiptColumns || {}),
-                },
-              };
-              safeLocalStorageSet('textile_settings', JSON.stringify(merged));
-              idbSet(STORES.KEYVAL, 'textile_settings', merged);
-              return merged;
-            });
-            setCloudDbSyncState('synced');
-            setLastCloudDbSyncTime(new Date().toLocaleTimeString());
-          } else {
-            // First cloud connect: Seed current local settings to the database
-            const seeded = await saveStoreSettingsToFirestore(storeSettings);
-            if (isMounted) {
-              setCloudDbSyncState(seeded ? 'synced' : 'offline');
-              if (seeded) setLastCloudDbSyncTime(new Date().toLocaleTimeString());
-            }
-          }
+        if (isMounted && remoteSettings && typeof remoteSettings === 'object' && Object.keys(remoteSettings).length > 0) {
+          applyCloudSettings(remoteSettings);
         }
       } catch (err) {
-        console.warn('Firestore storeSettings sync:', err);
-        if (isMounted) setCloudDbSyncState('offline');
+        console.warn('Firestore storeSettings initial fetch notice:', err);
       }
 
       // 2. Sync Fabrics Catalog
@@ -1969,110 +2035,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (err) {
         console.warn('Firestore activityLogs sync:', err);
       }
-
-      // 6. Attach real-time Firestore listeners for live multi-device sync
-      if (isMounted) {
-        unsubscribeSettings = subscribeStoreSettingsFromFirestore(
-          (liveSettings) => {
-            if (!isMounted || !liveSettings) return;
-            setStoreSettings((prev) => {
-              const merged: StoreSettings = {
-                ...INITIAL_STORE_SETTINGS,
-                ...prev,
-                ...liveSettings,
-                webCustomizer: {
-                  ...DEFAULT_WEB_CUSTOMIZER,
-                  ...(INITIAL_STORE_SETTINGS.webCustomizer || {}),
-                  ...(prev.webCustomizer || {}),
-                  ...(liveSettings.webCustomizer || {}),
-                  ...(liveSettings.branchPhoneContacts ? { branchPhoneContacts: liveSettings.branchPhoneContacts } : {}),
-                },
-                invoiceHeader: {
-                  ...(INITIAL_STORE_SETTINGS.invoiceHeader || {}),
-                  ...(prev.invoiceHeader || {}),
-                  ...(liveSettings.invoiceHeader || {}),
-                },
-                loyaltySettings: {
-                  ...(INITIAL_STORE_SETTINGS.loyaltySettings || {}),
-                  ...(prev.loyaltySettings || {}),
-                  ...(liveSettings.loyaltySettings || {}),
-                },
-                receiptColumns: {
-                  ...(INITIAL_STORE_SETTINGS.receiptColumns || {}),
-                  ...(prev.receiptColumns || {}),
-                  ...(liveSettings.receiptColumns || {}),
-                },
-              };
-              safeLocalStorageSet('textile_settings', JSON.stringify(merged));
-              idbSet(STORES.KEYVAL, 'textile_settings', merged);
-              return merged;
-            });
-            setCloudDbSyncState('synced');
-            setLastCloudDbSyncTime(new Date().toLocaleTimeString());
-          },
-          () => {
-            if (isMounted) setCloudDbSyncState('offline');
-          }
-        );
-
-        unsubscribeShifts = subscribeShiftsFromFirestore(
-          (liveShifts) => {
-            if (!isMounted || !liveShifts) return;
-            if (liveShifts.length === 0) {
-              setShifts([]);
-              setCurrentShiftId(null);
-              localStorage.removeItem('textile_shifts');
-              localStorage.removeItem('textile_current_shift_id');
-              return;
-            }
-            const sorted = [...liveShifts].sort(
-              (a, b) => new Date(b.startTime || 0).getTime() - new Date(a.startTime || 0).getTime()
-            );
-            setShifts(sorted);
-            localStorage.setItem('textile_shifts', JSON.stringify(sorted));
-
-            // Automatically recognize open shift for current user on this terminal/location
-            const openShift = sorted.find(
-              (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationId
-            );
-            if (openShift) {
-              setCurrentShiftId(openShift.id);
-              localStorage.setItem('textile_current_shift_id', openShift.id);
-            } else {
-              setCurrentShiftId(null);
-              localStorage.removeItem('textile_current_shift_id');
-            }
-          }
-        );
-
-        unsubscribeAlerts = subscribeFloatDiscrepancyAlertsFromFirestore(
-          (liveAlerts) => {
-            if (!isMounted || !liveAlerts) return;
-            if (liveAlerts.length === 0) {
-              setFloatDiscrepancyAlerts([]);
-              localStorage.removeItem('textile_float_discrepancy_alerts');
-              return;
-            }
-            const sorted = [...liveAlerts].sort(
-              (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
-            );
-            setFloatDiscrepancyAlerts(sorted);
-            localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(sorted));
-          }
-        );
-
-        // Real-time branch chat listener across all devices and counters
-        unsubscribeBranchChats = subscribeBranchChatsFromFirestore(
-          (liveChats) => {
-            if (!isMounted || !liveChats) return;
-            const cleaned = liveChats.filter(
-              (c) => c && c.id !== 'chat_sample_1' && c.id !== 'chat_sample_2'
-            );
-            setBranchChats(cleaned);
-            localStorage.setItem('textile_branch_chats', JSON.stringify(cleaned));
-          }
-        );
-      }
     };
 
     syncFirestoreData();
@@ -2127,7 +2089,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (user.pin === password) {
         authValid = true;
       }
-    } else if (!password && !user.password && !user.pin) {
+    } else if (!user.password && !user.pin) {
+      // First-time setup: account has no password or PIN set yet; permit sign-in to set credentials
       authValid = true;
     }
 
@@ -2526,39 +2489,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const updateStoreSettings = async (updates: Partial<StoreSettings>): Promise<boolean> => {
     setCloudDbSyncState('syncing');
 
+    const base = storeSettingsRef.current || storeSettings;
     const updated: StoreSettings = {
-      ...storeSettings,
+      ...base,
       ...updates,
-      dashboardLogoUrl: updates.dashboardLogoUrl !== undefined ? updates.dashboardLogoUrl : storeSettings.dashboardLogoUrl,
-      printerLogoUrl: updates.printerLogoUrl !== undefined ? updates.printerLogoUrl : storeSettings.printerLogoUrl,
-      websiteLogoUrl: updates.websiteLogoUrl !== undefined ? updates.websiteLogoUrl : storeSettings.websiteLogoUrl,
-      faviconUrl: updates.faviconUrl !== undefined ? updates.faviconUrl : storeSettings.faviconUrl,
+      dashboardLogoUrl: updates.dashboardLogoUrl !== undefined ? updates.dashboardLogoUrl : base.dashboardLogoUrl,
+      printerLogoUrl: updates.printerLogoUrl !== undefined ? updates.printerLogoUrl : base.printerLogoUrl,
+      websiteLogoUrl: updates.websiteLogoUrl !== undefined ? updates.websiteLogoUrl : base.websiteLogoUrl,
+      faviconUrl: updates.faviconUrl !== undefined ? updates.faviconUrl : base.faviconUrl,
       webCustomizer: updates.webCustomizer
         ? {
-            ...(storeSettings.webCustomizer || DEFAULT_WEB_CUSTOMIZER),
+            ...(base.webCustomizer || DEFAULT_WEB_CUSTOMIZER),
             ...updates.webCustomizer,
           }
-        : storeSettings.webCustomizer,
+        : base.webCustomizer,
       invoiceHeader: updates.invoiceHeader
         ? {
-            ...(storeSettings.invoiceHeader || INITIAL_STORE_SETTINGS.invoiceHeader || {}),
+            ...(base.invoiceHeader || INITIAL_STORE_SETTINGS.invoiceHeader || {}),
             ...updates.invoiceHeader,
           }
-        : storeSettings.invoiceHeader,
+        : base.invoiceHeader,
       loyaltySettings: updates.loyaltySettings
         ? {
-            ...(storeSettings.loyaltySettings || INITIAL_STORE_SETTINGS.loyaltySettings),
+            ...(base.loyaltySettings || INITIAL_STORE_SETTINGS.loyaltySettings),
             ...updates.loyaltySettings,
           }
-        : storeSettings.loyaltySettings,
+        : base.loyaltySettings,
       receiptColumns: updates.receiptColumns
         ? {
-            ...(storeSettings.receiptColumns || INITIAL_STORE_SETTINGS.receiptColumns),
+            ...(base.receiptColumns || INITIAL_STORE_SETTINGS.receiptColumns),
             ...updates.receiptColumns,
           }
-        : storeSettings.receiptColumns,
+        : base.receiptColumns,
     };
 
+    storeSettingsRef.current = updated;
     setStoreSettings(updated);
     safeLocalStorageSet('textile_settings', JSON.stringify(updated));
     idbSet(STORES.KEYVAL, 'textile_settings', updated);
@@ -2617,12 +2582,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const exportAllData = (): string => {
+    // Redact sensitive credentials so backups never expose cleartext passwords or PINs publicly
+    const sanitizedStaffUsers = staffUsers.map((u) => {
+      const { password: _p, pin: _pin, ...safeUser } = u;
+      return safeUser;
+    });
+
+    const sanitizedStoreSettings = { ...storeSettings };
+    if (sanitizedStoreSettings.databaseConfig) {
+      sanitizedStoreSettings.databaseConfig = {
+        ...sanitizedStoreSettings.databaseConfig,
+        password: '',
+        connectionUri: sanitizedStoreSettings.databaseConfig.connectionUri
+          ? sanitizedStoreSettings.databaseConfig.connectionUri.replace(/:([^:@]+)@/, ':***@')
+          : '',
+      };
+    }
+    if (sanitizedStoreSettings.dummyAdminSettings) {
+      sanitizedStoreSettings.dummyAdminSettings = {
+        ...sanitizedStoreSettings.dummyAdminSettings,
+        password: '',
+        pin: '',
+      };
+    }
+
     const data = {
       version: '2.5',
       exportedAt: new Date().toISOString(),
-      storeSettings,
+      storeSettings: sanitizedStoreSettings,
       locations,
-      staffUsers,
+      staffUsers: sanitizedStaffUsers,
       fabrics,
       suppliers,
       supplierTransactions,
@@ -2651,7 +2640,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (parsed.locations && Array.isArray(parsed.locations)) setLocations(parsed.locations);
       if (parsed.storeSettings && typeof parsed.storeSettings === 'object') setStoreSettings(parsed.storeSettings);
-      if (parsed.staffUsers && Array.isArray(parsed.staffUsers)) setStaffUsers(parsed.staffUsers);
+      if (parsed.staffUsers && Array.isArray(parsed.staffUsers)) {
+        // Preserve existing passwords if imported user record has redacted credentials
+        const mergedStaff = parsed.staffUsers.map((importedUser: StaffUser) => {
+          const existing = staffUsers.find((su) => su.id === importedUser.id);
+          return {
+            ...importedUser,
+            password: importedUser.password || existing?.password || '',
+            pin: importedUser.pin || existing?.pin || '',
+          };
+        });
+        setStaffUsers(mergedStaff);
+      }
       if (parsed.fabrics && Array.isArray(parsed.fabrics)) setFabrics(parsed.fabrics);
       if (parsed.suppliers && Array.isArray(parsed.suppliers)) setSuppliers(parsed.suppliers);
       if (parsed.supplierTransactions && Array.isArray(parsed.supplierTransactions)) setSupplierTransactions(parsed.supplierTransactions);
@@ -2917,9 +2917,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (s.id === newFabric.supplierId) {
             return {
               ...s,
-              totalPurchases: Number((s.totalPurchases + costAmount).toFixed(2)),
-              paidAmount: isPaid ? Number((s.paidAmount + costAmount).toFixed(2)) : s.paidAmount,
-              outstandingPayable: isPaid ? s.outstandingPayable : Number((s.outstandingPayable + costAmount).toFixed(2)),
+              totalPurchases: Number(((s.totalPurchases || 0) + costAmount).toFixed(2)),
+              paidAmount: isPaid ? Number(((s.paidAmount || 0) + costAmount).toFixed(2)) : (s.paidAmount || 0),
+              outstandingPayable: isPaid ? (s.outstandingPayable || 0) : Number(((s.outstandingPayable || 0) + costAmount).toFixed(2)),
             };
           }
           return s;
@@ -3066,9 +3066,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (delta) {
             return {
               ...s,
-              totalPurchases: Number((s.totalPurchases + delta.purchases).toFixed(2)),
-              paidAmount: Number((s.paidAmount + delta.paid).toFixed(2)),
-              outstandingPayable: Number((s.outstandingPayable + delta.payable).toFixed(2)),
+              totalPurchases: Number(((s.totalPurchases || 0) + (delta.purchases || 0)).toFixed(2)),
+              paidAmount: Number(((s.paidAmount || 0) + (delta.paid || 0)).toFixed(2)),
+              outstandingPayable: Number(((s.outstandingPayable || 0) + (delta.payable || 0)).toFixed(2)),
             };
           }
           return s;
@@ -3267,19 +3267,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         prev.map((s) => {
           if (s.id === target.supplierId) {
             if (target.type === 'purchase_bill') {
-              const newPurchases = Math.max(0, Number((s.totalPurchases - target.amount).toFixed(2)));
+              const newPurchases = Math.max(0, Number(((s.totalPurchases || 0) - (target.amount || 0)).toFixed(2)));
               const isPaid = target.paymentMethod !== 'credit' && target.paymentMethod !== undefined;
               return {
                 ...s,
                 totalPurchases: newPurchases,
-                paidAmount: isPaid ? Math.max(0, Number((s.paidAmount - target.amount).toFixed(2))) : s.paidAmount,
-                outstandingPayable: isPaid ? s.outstandingPayable : Math.max(0, Number((s.outstandingPayable - target.amount).toFixed(2))),
+                paidAmount: isPaid ? Math.max(0, Number(((s.paidAmount || 0) - (target.amount || 0)).toFixed(2))) : (s.paidAmount || 0),
+                outstandingPayable: isPaid ? (s.outstandingPayable || 0) : Math.max(0, Number(((s.outstandingPayable || 0) - (target.amount || 0)).toFixed(2))),
               };
             } else if (target.type === 'payment_made') {
               return {
                 ...s,
-                paidAmount: Math.max(0, Number((s.paidAmount - target.amount).toFixed(2))),
-                outstandingPayable: Number((s.outstandingPayable + target.amount).toFixed(2)),
+                paidAmount: Math.max(0, Number(((s.paidAmount || 0) - (target.amount || 0)).toFixed(2))),
+                outstandingPayable: Number(((s.outstandingPayable || 0) + (target.amount || 0)).toFixed(2)),
               };
             }
           }
@@ -3356,8 +3356,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (s.id === supplierId) {
           return {
             ...s,
-            paidAmount: Number((s.paidAmount + amount).toFixed(2)),
-            outstandingPayable: Number(Math.max(0, s.outstandingPayable - amount).toFixed(2)),
+            paidAmount: Number(((s.paidAmount || 0) + amount).toFixed(2)),
+            outstandingPayable: Number(Math.max(0, (s.outstandingPayable || 0) - amount).toFixed(2)),
           };
         }
         return s;
@@ -6171,7 +6171,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return {
               ...s,
               outstandingPayable: Number(
-                Math.max(0, s.outstandingPayable - newRtv.totalDebitAmount).toFixed(2)
+                Math.max(0, (s.outstandingPayable || 0) - (newRtv.totalDebitAmount || 0)).toFixed(2)
               ),
             };
           }

@@ -28,6 +28,10 @@ import {
   Tag,
   ShieldCheck,
   ShieldAlert,
+  Lock,
+  KeyRound,
+  FileCheck,
+  Eye,
   Bold,
   Type,
   Barcode,
@@ -46,6 +50,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Location, StoreSettings, ReceiptPartKey, ReceiptFontWeightLevel, ReceiptPartPreference, InvoiceHeaderSettings } from '../../types';
+import { DEFAULT_WEB_CUSTOMIZER, INITIAL_STORE_SETTINGS } from '../../data/initialData';
 import { WORLD_CURRENCIES } from '../../data/currencies';
 import { LogosBrandingTab } from './LogosBrandingTab';
 import { CategoriesMastersTab } from './CategoriesMastersTab';
@@ -58,7 +63,6 @@ import { InvoiceHeaderCustomizer } from './InvoiceHeaderCustomizer';
 import { FeatureModulesTab } from './FeatureModulesTab';
 import { LoyaltySettingsTab } from './LoyaltySettingsTab';
 import { WebCustomizerTab } from './WebCustomizerTab';
-import { SecurityAuditTab } from './SecurityAuditTab';
 import { BulkImageSettingsTab } from './BulkImageSettingsTab';
 import { BranchChatManagementSettings } from '../chat/BranchChatManagementSettings';
 import { OfflineStorageManagerTab } from './OfflineStorageManagerTab';
@@ -89,8 +93,7 @@ type SettingsTab =
   | 'whatsapp'
   | 'banks'
   | 'backup'
-  | 'database_migration'
-  | 'security_audit';
+  | 'database_migration';
 
 export interface ReceiptElementDef {
   key: ReceiptPartKey;
@@ -164,6 +167,7 @@ export const SettingsManager: React.FC = () => {
     importAllData,
     resetAllToDefault,
     currentUser,
+    staffUsers,
     checkPermission,
     isDummyAdminActive,
     navigationTarget,
@@ -188,7 +192,6 @@ export const SettingsManager: React.FC = () => {
     'access_control',
     'backup',
     'database_migration',
-    'security_audit',
   ];
 
   const canAccessSettingsTab = (tab: SettingsTab): boolean => {
@@ -208,7 +211,7 @@ export const SettingsManager: React.FC = () => {
     }
 
     // 4. Sensitive tabs restricted from general non-super-admin staff:
-    if (tab === 'dummy_admin' || tab === 'database_migration' || tab === 'security_audit' || tab === 'backup') {
+    if (tab === 'dummy_admin' || tab === 'database_migration' || tab === 'backup') {
       return false;
     }
 
@@ -228,7 +231,7 @@ export const SettingsManager: React.FC = () => {
       const allTabs: SettingsTab[] = [
         'company', 'pos_terminals', 'feature_modules', 'bulk_images', 'loyalty', 'logos', 'categories',
         'printers', 'barcodes', 'locations', 'invoice', 'pos_rules', 'whatsapp', 'banks',
-        'access_control', 'web_customizer', 'dummy_admin', 'backup', 'database_migration', 'security_audit'
+        'access_control', 'web_customizer', 'dummy_admin', 'backup', 'database_migration'
       ];
       const firstAllowed = allTabs.find((t) => canAccessSettingsTab(t));
       if (firstAllowed) {
@@ -252,26 +255,28 @@ export const SettingsManager: React.FC = () => {
   formSettingsRef.current = formSettings;
 
   useEffect(() => {
-    setFormSettings((prev) => ({
-      ...prev,
+    setFormSettings({
+      ...INITIAL_STORE_SETTINGS,
       ...storeSettings,
       webCustomizer: {
-        ...(prev.webCustomizer || {}),
+        ...DEFAULT_WEB_CUSTOMIZER,
+        ...(INITIAL_STORE_SETTINGS.webCustomizer || {}),
         ...(storeSettings.webCustomizer || {}),
+        ...(storeSettings.branchPhoneContacts ? { branchPhoneContacts: storeSettings.branchPhoneContacts } : {}),
       },
       invoiceHeader: {
-        ...(prev.invoiceHeader || {}),
+        ...(INITIAL_STORE_SETTINGS.invoiceHeader || {}),
         ...(storeSettings.invoiceHeader || {}),
       },
       loyaltySettings: {
-        ...(prev.loyaltySettings || {}),
+        ...(INITIAL_STORE_SETTINGS.loyaltySettings || {}),
         ...(storeSettings.loyaltySettings || {}),
       },
       receiptColumns: {
-        ...(prev.receiptColumns || {}),
+        ...(INITIAL_STORE_SETTINGS.receiptColumns || {}),
         ...(storeSettings.receiptColumns || {}),
       },
-    }));
+    });
   }, [storeSettings]);
 
   const [isTestingInvoicePrint, setIsTestingInvoicePrint] = useState(false);
@@ -580,16 +585,120 @@ export const SettingsManager: React.FC = () => {
     reader.readAsText(file);
   };
 
+  // -------------------------------------------------------------
+  // High Security Wipe Protocol State & Handlers
+  // -------------------------------------------------------------
+  const [showWipeSecurityModal, setShowWipeSecurityModal] = useState(false);
+  const [superuserPasswordInput, setSuperuserPasswordInput] = useState('');
+  const [showSuperuserPassword, setShowSuperuserPassword] = useState(false);
+  const [securityPhraseInput, setSecurityPhraseInput] = useState('');
+  const [ackPurgeCheckbox, setAckPurgeCheckbox] = useState(false);
+  const [ackSettingsPreserved, setAckSettingsPreserved] = useState(false);
+  const [hasDownloadedEmergencyBackup, setHasDownloadedEmergencyBackup] = useState(false);
+  const [emergencyBackupFilename, setEmergencyBackupFilename] = useState<string | null>(null);
+  const [isDownloadingBackup, setIsDownloadingBackup] = useState(false);
+  const [wipeSecurityError, setWipeSecurityError] = useState<string | null>(null);
   const [isWipingData, setIsWipingData] = useState(false);
 
-  const handleResetDemoData = async () => {
+  // Mandatory Pre-Wipe Backup Download
+  const handleDownloadEmergencyBackup = (): boolean => {
+    try {
+      setIsDownloadingBackup(true);
+      const jsonStr = exportAllData();
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const fileName = `RoyalFabrics_EMERGENCY_PRE_WIPE_BACKUP_${timestamp}.json`;
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setHasDownloadedEmergencyBackup(true);
+      setEmergencyBackupFilename(fileName);
+      setWipeSecurityError(null);
+      triggerSuccess(`Emergency system backup generated and downloaded: ${fileName}`);
+      return true;
+    } catch (err: any) {
+      setWipeSecurityError(`Backup creation failed: ${err?.message || 'Unknown error'}`);
+      return false;
+    } finally {
+      setIsDownloadingBackup(false);
+    }
+  };
+
+  const handleOpenWipeSecurityModal = () => {
+    setWipeSecurityError(null);
+    setSuperuserPasswordInput('');
+    setShowSuperuserPassword(false);
+    setSecurityPhraseInput('');
+    setAckPurgeCheckbox(false);
+    setAckSettingsPreserved(false);
+    setHasDownloadedEmergencyBackup(false);
+    setEmergencyBackupFilename(null);
+    setShowWipeSecurityModal(true);
+  };
+
+  const handleExecuteAuthorizedWipe = async () => {
+    setWipeSecurityError(null);
+
+    // 1. Mandatory Superuser Password Check
+    const trimmedPass = superuserPasswordInput.trim();
+    if (!trimmedPass) {
+      setWipeSecurityError('Superuser / Administrator password is required.');
+      return;
+    }
+
+    const isMatch =
+      (currentUser.password && currentUser.password === trimmedPass) ||
+      (currentUser.pin && currentUser.pin === trimmedPass) ||
+      staffUsers.some(
+        (u) =>
+          u.role === 'super_admin' &&
+          ((u.password && u.password === trimmedPass) || (u.pin && u.pin === trimmedPass))
+      );
+
+    if (!isMatch) {
+      setWipeSecurityError('Authentication failed: Incorrect superuser password. Access denied.');
+      return;
+    }
+
+    // 2. Strict Confirmation Phrase Check
+    const expectedPhrase = 'WIPE ALL OPERATIONAL DATA';
+    if (securityPhraseInput.trim().toUpperCase() !== expectedPhrase) {
+      setWipeSecurityError(`Confirmation phrase mismatch. You must type "${expectedPhrase}" exactly.`);
+      return;
+    }
+
+    // 3. Mandatory Safety Clauses
+    if (!ackPurgeCheckbox || !ackSettingsPreserved) {
+      setWipeSecurityError('You must acknowledge both security acknowledgment checkboxes.');
+      return;
+    }
+
+    // 4. Mandatory Backup: Download immediately if user has not downloaded yet
+    if (!hasDownloadedEmergencyBackup) {
+      const ok = handleDownloadEmergencyBackup();
+      if (!ok) {
+        setWipeSecurityError('Cannot proceed: Failed to generate mandatory pre-wipe system backup.');
+        return;
+      }
+    }
+
+    // 5. Execute Permanent Cloud Database & Memory Wipe
     setIsWipingData(true);
     try {
       await resetAllToDefault();
       setFormSettings({ ...storeSettings });
-      triggerSuccess('All operational data wiped across all tabs & database. Store settings, branding, and branch locations preserved.');
+      setShowWipeSecurityModal(false);
+      triggerSuccess(
+        'HIGH SECURITY PROTOCOL COMPLETE: Mandatory backup downloaded and all operational data wiped clean. Store settings, branding, and branch locations preserved.'
+      );
     } catch (err: any) {
       triggerSuccess(`Wipe completed with notice: ${err?.message || 'Done'}`);
+      setShowWipeSecurityModal(false);
     } finally {
       setIsWipingData(false);
     }
@@ -766,7 +875,6 @@ export const SettingsManager: React.FC = () => {
           {canAccessSettingsTab('branch_chat') && <option value="branch_chat">💬 Website Branch Cashier Chat (24h SLA)</option>}
           {canAccessSettingsTab('web_customizer') && <option value="web_customizer">🌐 Web Storefront Customizer</option>}
           {canAccessSettingsTab('database_migration') && <option value="database_migration">🗄️ Database Migration (MySQL / Cloud)</option>}
-          {canAccessSettingsTab('security_audit') && <option value="security_audit">🔒 Security & Penetration Audit</option>}
         </select>
       </div>
 
@@ -1289,35 +1397,6 @@ export const SettingsManager: React.FC = () => {
                 </div>
                 <div className={`text-[10px] ${activeTab === 'database_migration' ? 'text-indigo-200' : 'text-slate-400'}`}>
                   MySQL, Postgres, SQL Export
-                </div>
-              </div>
-            </button>
-          )}
-
-          {canAccessSettingsTab('security_audit') && (
-            <button
-              id="settings-tab-security-audit"
-              onClick={() => setActiveTab('security_audit')}
-              className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-                activeTab === 'security_audit'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <ShieldAlert className="w-4 h-4 shrink-0 text-rose-500" />
-              <div className="flex-1">
-                <div className="flex items-center justify-between">
-                  <span>Security & Hacker Audit</span>
-                  <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                    activeTab === 'security_audit'
-                      ? 'bg-indigo-700 text-white'
-                      : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                  }`}>
-                    OWASP A+
-                  </span>
-                </div>
-                <div className={`text-[10px] ${activeTab === 'security_audit' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                  Blackbox & Whitebox Testing
                 </div>
               </div>
             </button>
@@ -3985,22 +4064,36 @@ export const SettingsManager: React.FC = () => {
               </div>
 
               {/* Danger Zone */}
-              <div className="p-4 rounded-xl border border-rose-200 bg-rose-50/30 space-y-2.5">
-                <div className="flex items-center gap-2 text-rose-800 font-bold text-xs">
-                  <AlertTriangle className="w-4 h-4 text-rose-600" />
-                  <span>Wipe All Operational Data (Fresh Production System)</span>
+              <div className="p-4 rounded-xl border-2 border-rose-300 bg-rose-50/50 space-y-3 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-rose-900 font-extrabold text-xs">
+                    <ShieldAlert className="w-4.5 h-4.5 text-rose-600 shrink-0" />
+                    <span>Wipe All Operational Data (Fresh Production System)</span>
+                  </div>
+                  <span className="px-2 py-0.5 bg-rose-100 text-rose-800 text-[10px] font-black uppercase rounded tracking-wider flex items-center gap-1 border border-rose-300">
+                    <Lock className="w-3 h-3 text-rose-600" />
+                    <span>Superuser Password & Backup Required</span>
+                  </span>
                 </div>
-                <p className="text-xs text-rose-700/80">
+                <p className="text-xs text-rose-800/90 leading-relaxed">
                   Permanently wipe all operational and sample data (fabrics inventory, POS sales, customer credit ledgers, cash register logs, purchase orders, transfers, and chats) across every tab and from the cloud database. Your business settings, branding logos, tax rules, and branch locations are preserved.
                 </p>
-                <button
-                  onClick={handleResetDemoData}
-                  disabled={isWipingData}
-                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs"
-                >
-                  <RotateCcw className={`w-3.5 h-3.5 ${isWipingData ? 'animate-spin' : ''}`} />
-                  <span>{isWipingData ? 'Wiping All Data...' : 'Wipe All Data Except Settings (Fresh System)'}</span>
-                </button>
+                <div className="pt-1 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    id="btn-wipe-operational-data"
+                    onClick={handleOpenWipeSecurityModal}
+                    disabled={isWipingData}
+                    className="px-4 py-2 bg-rose-600 hover:bg-rose-700 active:scale-95 disabled:opacity-50 text-white font-extrabold rounded-lg text-xs flex items-center gap-2 transition-all shadow-sm cursor-pointer border border-rose-700"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-rose-200" />
+                    <span>{isWipingData ? 'Wiping All Data...' : 'Wipe All Data Except Settings (Security Verification Required)'}</span>
+                  </button>
+                  <span className="text-[11px] text-rose-700 font-semibold flex items-center gap-1">
+                    <Download className="w-3.5 h-3.5 text-rose-600" />
+                    <span>Automatic system backup downloaded before wipe</span>
+                  </span>
+                </div>
               </div>
             </div>
           )}
@@ -4011,11 +4104,6 @@ export const SettingsManager: React.FC = () => {
               onSave={handleSaveSettings}
               triggerSuccess={triggerSuccess}
             />
-          )}
-
-          {/* TAB 13: SECURITY & HACKER PENETRATION AUDIT */}
-          {activeTab === 'security_audit' && (
-            <SecurityAuditTab />
           )}
 
           {/* TAB: BULK PRODUCT IMAGE MATCHING & UPLOADER */}
@@ -4253,6 +4341,238 @@ export const SettingsManager: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* ------------------------------------------------------------- */}
+      {/* MODAL: HIGH SECURITY SYSTEM DATA WIPE & RESET PROTOCOL */}
+      {/* ------------------------------------------------------------- */}
+      {showWipeSecurityModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl max-w-xl w-full shadow-2xl border-2 border-rose-600 overflow-hidden space-y-0 animate-in zoom-in-95 duration-150">
+            {/* Header */}
+            <div className="bg-rose-950 px-5 py-4 border-b border-rose-900 text-white flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="p-2 bg-rose-900/80 rounded-xl border border-rose-700/60 shadow-xs">
+                  <ShieldAlert className="w-6 h-6 text-rose-300" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-black text-sm tracking-wide text-white uppercase">
+                      High Security Protocol: Data Wipe
+                    </h3>
+                    <span className="px-2 py-0.2 bg-rose-600/80 text-rose-100 text-[10px] font-black uppercase rounded tracking-wider border border-rose-500">
+                      Tier 1 Superuser
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-rose-200/80 mt-0.5">
+                    Irreversible operational database purge with mandatory safety verification
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (!isWipingData) setShowWipeSecurityModal(false);
+                }}
+                disabled={isWipingData}
+                className="p-1.5 rounded-lg text-rose-300 hover:text-white hover:bg-rose-900/80 transition-colors disabled:opacity-40 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Content Body */}
+            <div className="p-5 space-y-4 max-h-[80vh] overflow-y-auto text-xs">
+              {/* Purge / Retention Summary Banner */}
+              <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl space-y-2">
+                <div className="flex items-center gap-2 text-rose-900 font-extrabold">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>Destructive Action Warning</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] pt-1">
+                  <div className="bg-white/80 p-2 rounded-lg border border-rose-200">
+                    <span className="font-extrabold text-rose-800 block mb-0.5">✕ Permanently Purged:</span>
+                    <ul className="text-slate-600 list-disc list-inside space-y-0.5 text-[10.5px]">
+                      <li>Fabric inventory rolls & stock</li>
+                      <li>POS sales orders & receipt records</li>
+                      <li>Customer ledgers & balances</li>
+                      <li>Cash register shift logs & drawer entries</li>
+                      <li>Supplier bills, returns & transfers</li>
+                    </ul>
+                  </div>
+                  <div className="bg-white/80 p-2 rounded-lg border border-emerald-200">
+                    <span className="font-extrabold text-emerald-800 block mb-0.5">✓ Intact & Preserved:</span>
+                    <ul className="text-slate-600 list-disc list-inside space-y-0.5 text-[10.5px]">
+                      <li>Business settings & branding</li>
+                      <li>Tax slabs & GST HSN configurations</li>
+                      <li>Branch locations & warehouses</li>
+                      <li>Printer & thermal label settings</li>
+                      <li>Superadmin login credentials</li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+
+              {/* Requirement 1: Mandatory System Backup Download */}
+              <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/60 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-extrabold text-indigo-950 flex items-center gap-1.5 text-xs">
+                    <Download className="w-4 h-4 text-indigo-600" />
+                    <span>Requirement 1: Mandatory Pre-Wipe Backup Snapshot</span>
+                  </span>
+                  <span className="px-1.5 py-0.5 bg-indigo-200/80 text-indigo-900 text-[9.5px] font-black uppercase rounded">
+                    Strict Requirement
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Before performing a data wipe, a full JSON backup of the system must be downloaded to your workstation. If you proceed without manually clicking the download button, the system will automatically download it for you before purging.
+                </p>
+
+                {hasDownloadedEmergencyBackup ? (
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-300 rounded-lg flex items-center justify-between gap-2 text-emerald-800">
+                    <div className="flex items-center gap-2">
+                      <FileCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <div>
+                        <span className="font-extrabold block text-xs">Emergency Backup Successfully Downloaded</span>
+                        <span className="font-mono text-[10px] text-emerald-700 block truncate max-w-sm">
+                          {emergencyBackupFilename || 'RoyalFabrics_EMERGENCY_PRE_WIPE_BACKUP.json'}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDownloadEmergencyBackup}
+                      className="px-2 py-1 bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded text-[10px] font-bold cursor-pointer"
+                    >
+                      Download Again
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleDownloadEmergencyBackup}
+                    disabled={isDownloadingBackup}
+                    className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 active:scale-98 text-white font-bold rounded-lg text-xs flex items-center justify-center gap-2 shadow-xs transition-all cursor-pointer"
+                  >
+                    <Download className={`w-3.5 h-3.5 ${isDownloadingBackup ? 'animate-bounce' : ''}`} />
+                    <span>{isDownloadingBackup ? 'Generating & Downloading...' : 'Download Pre-Wipe Backup Now (Required)'}</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Requirement 2: Superuser Password Verification */}
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="font-extrabold text-slate-900 flex items-center gap-1.5 text-xs">
+                    <KeyRound className="w-4 h-4 text-amber-600" />
+                    <span>Requirement 2: Superuser Password Verification *</span>
+                  </label>
+                  <span className="text-[10px] text-slate-500 font-semibold">
+                    Superuser: {currentUser.name} ({currentUser.role})
+                  </span>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showSuperuserPassword ? 'text' : 'password'}
+                    value={superuserPasswordInput}
+                    onChange={(e) => setSuperuserPasswordInput(e.target.value)}
+                    placeholder="Enter superuser password"
+                    className="w-full pl-3 pr-9 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none"
+                    autoComplete="current-password"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowSuperuserPassword(!showSuperuserPassword)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showSuperuserPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {/* Requirement 3: Exact Confirmation Phrase */}
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+                <label className="font-extrabold text-slate-900 block text-xs">
+                  <span>Requirement 3: Type Security Phrase *</span>
+                  <span className="font-normal text-slate-500 block text-[11px] mt-0.5">
+                    To prevent accidental clicks, type <span className="font-mono font-black text-rose-700 bg-rose-100 px-1.5 py-0.5 rounded select-all">WIPE ALL OPERATIONAL DATA</span> exactly below:
+                  </span>
+                </label>
+                <input
+                  type="text"
+                  value={securityPhraseInput}
+                  onChange={(e) => setSecurityPhraseInput(e.target.value)}
+                  placeholder="WIPE ALL OPERATIONAL DATA"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono font-bold text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none uppercase"
+                />
+              </div>
+
+              {/* Requirement 4: Explicit Safety Acknowledgments */}
+              <div className="p-3 rounded-xl border border-slate-200 bg-white space-y-2 text-[11px]">
+                <label className="flex items-start gap-2 text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={ackPurgeCheckbox}
+                    onChange={(e) => setAckPurgeCheckbox(e.target.checked)}
+                    className="w-4 h-4 rounded text-rose-600 focus:ring-rose-500 mt-0.5 cursor-pointer"
+                  />
+                  <span className="font-semibold leading-tight">
+                    I understand that all fabrics inventory, sales receipts, customer balances, and ledger logs will be wiped permanently from cloud database.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2 text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={ackSettingsPreserved}
+                    onChange={(e) => setAckSettingsPreserved(e.target.checked)}
+                    className="w-4 h-4 rounded text-rose-600 focus:ring-rose-500 mt-0.5 cursor-pointer"
+                  />
+                  <span className="font-semibold leading-tight">
+                    I acknowledge that store identity, registered branch locations, tax rules, and system settings will remain preserved.
+                  </span>
+                </label>
+              </div>
+
+              {/* Security Error Banner */}
+              {wipeSecurityError && (
+                <div className="p-3 bg-rose-100 border border-rose-300 rounded-xl text-rose-900 font-bold text-xs flex items-center gap-2 animate-in shake duration-150">
+                  <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{wipeSecurityError}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Footer Buttons */}
+            <div className="bg-slate-100 px-5 py-3.5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowWipeSecurityModal(false)}
+                disabled={isWipingData}
+                className="px-4 py-2 bg-white hover:bg-slate-200 border border-slate-300 text-slate-700 font-bold rounded-lg text-xs transition-colors cursor-pointer"
+              >
+                Cancel & Abort
+              </button>
+
+              <button
+                type="button"
+                id="btn-confirm-authorized-wipe"
+                onClick={handleExecuteAuthorizedWipe}
+                disabled={
+                  isWipingData ||
+                  !superuserPasswordInput.trim() ||
+                  securityPhraseInput.trim().toUpperCase() !== 'WIPE ALL OPERATIONAL DATA' ||
+                  !ackPurgeCheckbox ||
+                  !ackSettingsPreserved
+                }
+                className="px-5 py-2 bg-rose-600 hover:bg-rose-700 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed text-white font-extrabold rounded-lg text-xs flex items-center gap-2 shadow-sm transition-all cursor-pointer border border-rose-700"
+              >
+                <Lock className={`w-3.5 h-3.5 ${isWipingData ? 'animate-spin' : ''}`} />
+                <span>{isWipingData ? 'Wiping All Data...' : 'Download Backup & Authorize Permanent Wipe'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

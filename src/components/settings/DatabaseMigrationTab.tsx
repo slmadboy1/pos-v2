@@ -94,7 +94,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     username: 'root',
     password: '',
     sslMode: false,
-    connectionUri: 'mysql://root:password@localhost:3306/textile_pos_erp',
+    connectionUri: 'mysql://root@localhost:3306/textile_pos_erp',
     autoSyncIntervalMinutes: 60,
   };
 
@@ -166,10 +166,12 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     let uri = '';
     if (provider === 'mysql') {
       port = 3306;
-      uri = `mysql://${dbConfig.username || 'root'}:${dbConfig.password || 'password'}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}`;
+      const passPart = dbConfig.password ? ':***' : '';
+      uri = `mysql://${dbConfig.username || 'root'}${passPart}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}`;
     } else if (provider === 'postgresql') {
       port = 5432;
-      uri = `postgresql://${dbConfig.username || 'postgres'}:${dbConfig.password || 'password'}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}?sslmode=disable`;
+      const passPart = dbConfig.password ? ':***' : '';
+      uri = `postgresql://${dbConfig.username || 'postgres'}${passPart}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}?sslmode=disable`;
     } else if (provider === 'sqlite') {
       port = 0;
       uri = `sqlite:///data/textile_pos_erp.sqlite`;
@@ -199,10 +201,12 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     let uri = '';
     if (provider === 'mysql') {
       port = 3306;
-      uri = `mysql://${dbConfig.username || 'root'}:${dbConfig.password || 'password'}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}`;
+      const passPart = dbConfig.password ? ':***' : '';
+      uri = `mysql://${dbConfig.username || 'root'}${passPart}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}`;
     } else if (provider === 'postgresql') {
       port = 5432;
-      uri = `postgresql://${dbConfig.username || 'postgres'}:${dbConfig.password || 'password'}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}?sslmode=disable`;
+      const passPart = dbConfig.password ? ':***' : '';
+      uri = `postgresql://${dbConfig.username || 'postgres'}${passPart}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}?sslmode=disable`;
     } else if (provider === 'sqlite') {
       port = 0;
       uri = `sqlite:///data/textile_pos_erp.sqlite`;

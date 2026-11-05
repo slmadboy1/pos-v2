@@ -79,12 +79,26 @@ export const db = initFirestore();
 
 // Initialize Firebase Auth for secure authenticated rules verification
 export const auth = getAuth(app);
-signInAnonymously(auth).catch((err) => {
-  // Silent fallback for offline or restricted network environments
-  if (process.env.NODE_ENV !== 'production') {
-    console.debug('[Firebase Auth] Anonymous sign-in note:', err);
+let authInitPromise: Promise<any> | null = null;
+
+export function ensureAuthReady(): Promise<any> {
+  if (auth.currentUser) return Promise.resolve(auth.currentUser);
+  if (!authInitPromise) {
+    authInitPromise = signInAnonymously(auth)
+      .then((cred) => cred.user)
+      .catch((err) => {
+        authInitPromise = null;
+        if (process.env.NODE_ENV !== 'production') {
+          console.debug('[Firebase Auth] Anonymous sign-in notice:', err);
+        }
+        return null;
+      });
   }
-});
+  return authInitPromise;
+}
+
+// Trigger initial anonymous auth immediately
+ensureAuthReady();
 
 // Collection References
 const FABRICS_COLLECTION = 'fabrics';
@@ -336,13 +350,7 @@ function stripOversizedStrings<T>(obj: T, maxLen = 15000): T {
  */
 export async function saveStoreSettingsToFirestore(settings: StoreSettings): Promise<boolean> {
   // Ensure anonymous auth is active before writing to satisfy security rules
-  if (!auth.currentUser) {
-    try {
-      await signInAnonymously(auth);
-    } catch (_authErr) {
-      // Continue anyway
-    }
-  }
+  await ensureAuthReady();
 
   try {
     const cleanSettings = sanitizeFirestorePayload({

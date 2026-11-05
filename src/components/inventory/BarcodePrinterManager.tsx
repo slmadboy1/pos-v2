@@ -98,7 +98,7 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
 
   // Pre-Print Adjuster Dialog state
   const [showPrePrintModal, setShowPrePrintModal] = useState(false);
-  const [prePrintInitialTab, setPrePrintInitialTab] = useState<'layout' | 'stickers_count'>('stickers_count');
+  const [prePrintInitialTab, setPrePrintInitialTab] = useState<'layout' | 'stickers_count' | 'sides'>('sides');
   const [toastNotice, setToastNotice] = useState<{ message: string; type: 'success' | 'warning' } | null>(null);
 
   const triggerNotice = (message: string, type: 'success' | 'warning' = 'success') => {
@@ -243,9 +243,24 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
+            id="btn-setup-barcode-layout"
+            onClick={() => {
+              setPrePrintInitialTab('sides');
+              setShowPrePrintModal(true);
+            }}
+            className="px-3.5 py-2.5 font-bold rounded-lg text-xs sm:text-sm flex items-center gap-1.5 shadow-xs transition-all border bg-white hover:bg-slate-50 text-slate-800 border-slate-300 cursor-pointer"
+            title="Setup layout: what thing which side at what size kind"
+          >
+            <Sliders className="w-4 h-4 text-indigo-600" />
+            <span className="hidden sm:inline">Setup Layout & Sides</span>
+            <span className="sm:hidden">Layout</span>
+          </button>
+
+          <button
+            type="button"
             id="btn-adjust-and-print-stickers"
             onClick={() => {
-              setPrePrintInitialTab('stickers_count');
+              setPrePrintInitialTab('sides');
               setShowPrePrintModal(true);
             }}
             disabled={totalLabelCount === 0}
@@ -257,7 +272,7 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
             title="Adjust sticker count, layout, and preview before printing"
           >
             <Printer className="w-4 h-4 text-emerald-100" />
-            <span>ADJUST & PRINT ({totalLabelCount} STICKERS)</span>
+            <span>ADJUST & PREVIEW ({totalLabelCount} STICKERS)</span>
           </button>
         </div>
       </div>
@@ -611,7 +626,7 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
                     >
                       {showStoreName && (
                         <div className="text-[9px] font-black uppercase text-center tracking-wide text-slate-800 truncate">
-                          {storeSettings.businessName || 'ROYAL SILK MILLS'}
+                          {storeSettings.barcodeCipher?.organizationNameInBarcode || storeSettings.businessName || ''}
                         </div>
                       )}
 

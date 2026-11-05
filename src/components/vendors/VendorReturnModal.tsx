@@ -318,13 +318,13 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
                   >
                     {suppliers.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.name} (Payable: {currency} {s.outstandingPayable.toFixed(2)})
+                        {s.name} (Payable: {currency} {(s.outstandingPayable || 0).toFixed(2)})
                       </option>
                     ))}
                   </select>
                   {activeSupplier && (
                     <span className="text-[10px] text-slate-500 mt-1 block">
-                      Current Owed: <strong className="text-rose-600">{currency} {activeSupplier.outstandingPayable.toFixed(2)}</strong> • Terms: {activeSupplier.paymentTermsDays}d
+                      Current Owed: <strong className="text-rose-600">{currency} {(activeSupplier.outstandingPayable || 0).toFixed(2)}</strong> • Terms: {activeSupplier.paymentTermsDays || 0}d
                     </span>
                   )}
                 </div>

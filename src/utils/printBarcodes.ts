@@ -44,11 +44,17 @@ export interface BarcodePrintOptions {
   bnameFontSize?: number; // e.g. 1.8
   paddingMm?: number; // e.g. 2
   styleName?: string; // e.g. 'Zebra3' | 'Zebra2' | 'Zebra1' | 'Standard'
-  organizationName?: string; // e.g. "ROYAL SILK"
+  organizationName?: string;
   enableOrganizationName?: boolean;
   enablePriceCode?: boolean;
   enableProductName?: boolean;
   enableSerialNumber?: boolean;
+  // Element Layout Placement (What thing goes on which side)
+  orgNamePosition?: 'left_vertical' | 'top_header' | 'right_vertical' | 'bottom' | 'hidden';
+  pricePosition?: 'top_large' | 'bottom_row' | 'right_vertical' | 'hidden';
+  cipherPosition?: 'right_vertical' | 'left_vertical' | 'beside_code' | 'bottom' | 'top_badge' | 'hidden';
+  namePosition?: 'bottom' | 'top' | 'hidden';
+  barcodeNumberPosition?: 'below' | 'above' | 'hidden';
 }
 
 // ----------------------------------------------------------------------
@@ -219,12 +225,11 @@ export function encodePriceToCipher(
   const body = `${prefix}${encoded}${suffix}`;
 
   switch (config.displayFormat) {
-    case 'code_label':
-      return `CODE: ${body}`;
     case 'cp_label':
       return `CP: ${body}`;
     case 'secret_tag':
       return `*${body}*`;
+    case 'code_label':
     case 'cipher_only':
     default:
       return body;
@@ -472,7 +477,7 @@ export function generateBarcodesHtml(
     options.organizationName ||
     cipherConfig?.organizationNameInBarcode ||
     settings.businessName ||
-    "ROYAL SILK";
+    "";
   const enableOrgName =
     options.enableOrganizationName !== undefined
       ? options.enableOrganizationName
@@ -517,40 +522,100 @@ export function generateBarcodesHtml(
               maximumFractionDigits: 2,
             })}`;
 
-            return `
-              <div class="zebra3-label" style="width: calc((100% - 4mm) / 3); height: 100%; box-sizing: border-box; border: 0.5px solid #888; padding: ${paddingMm}mm; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; background: #fff;">
-                <!-- TOP: RETAIL PRICE -->
-                <div style="text-align: center; font-weight: 800; font-size: ${priceFontSize}mm; line-height: 1.1; color: #000; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
-                  ${formattedPrice}
-                </div>
+            // Element position resolvers
+            const orgNamePos = options.orgNamePosition || settings.industrialBarcodeSettings?.orgNamePosition || 'left_vertical';
+            const pricePos = options.pricePosition || settings.industrialBarcodeSettings?.pricePosition || 'top_large';
+            const cipherPos = options.cipherPosition || settings.industrialBarcodeSettings?.cipherPosition || 'right_vertical';
+            const namePos = options.namePosition || settings.industrialBarcodeSettings?.namePosition || 'bottom';
+            const codePos = options.barcodeNumberPosition || settings.industrialBarcodeSettings?.humanTextPosition || 'below';
 
-                <!-- MIDDLE: LEFT ORG, CENTER BARCODE + CODE, RIGHT CIPHER -->
-                <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; flex: 1; margin: 0.5mm 0; overflow: hidden;">
-                  <!-- LEFT: ORG NAME -->
-                  <div style="writing-mode: vertical-rl; font-size: ${bnameFontSize}mm; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap; user-select: none;">
-                    ${enableOrgName ? escapeHtml(orgName) : ''}
-                  </div>
+            // Top items
+            let topElements = '';
+            if (orgNamePos === 'top_header' && enableOrgName && orgName) {
+              topElements += `<div style="text-align: center; font-size: ${bnameFontSize}mm; font-weight: 800; text-transform: uppercase; color: #000; letter-spacing: 0.4px; line-height: 1.1; margin-bottom: 0.2mm; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(orgName)}</div>`;
+            }
+            if (namePos === 'top' && enableProductName) {
+              topElements += `<div style="text-align: center; font-size: ${nameFontSize}mm; font-weight: 700; line-height: 1.1; color: #000; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 0.2mm;">${escapeHtml(fabric.name)}</div>`;
+            }
+            if (pricePos === 'top_large' && options.showPrice !== false) {
+              topElements += `
+                <div style="text-align: center; font-weight: 800; font-size: ${priceFontSize}mm; line-height: 1.1; color: #000; display: flex; align-items: center; justify-content: center; gap: 1.5mm;">
+                  <span>${formattedPrice}</span>
+                  ${cipherPos === 'top_badge' && enablePriceCode && cipherText ? `<span style="font-family: monospace; font-size: ${pcodeFontSize}mm; font-weight: 900; background: #000; color: #fff; padding: 0.1mm 1mm; border-radius: 0.4mm;">${escapeHtml(cipherText)}</span>` : ''}
+                </div>
+              `;
+            }
+
+            // Left side item
+            let leftElement = '';
+            if (orgNamePos === 'left_vertical' && enableOrgName && orgName) {
+              leftElement = `<div style="writing-mode: vertical-rl; font-size: ${bnameFontSize}mm; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap; user-select: none;">${escapeHtml(orgName)}</div>`;
+            } else if (cipherPos === 'left_vertical' && enablePriceCode && cipherText) {
+              leftElement = `<div style="writing-mode: vertical-rl; font-size: ${pcodeFontSize}mm; font-weight: 800; font-family: monospace; letter-spacing: 0.5px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap;">${escapeHtml(cipherText)}</div>`;
+            }
+
+            // Center code
+            let centerCodeAbove = '';
+            let centerCodeBelow = '';
+            if (codePos === 'above' && options.showBarcodeNumber !== false) {
+              centerCodeAbove = `<div style="font-family: monospace; font-size: ${codeFontSize}mm; font-weight: 800; line-height: 1.1; text-align: center; color: #000; margin-bottom: 0.2mm; letter-spacing: 0.5px;">${escapeHtml(barcodeValue)}</div>`;
+            }
+            if (codePos === 'below' && options.showBarcodeNumber !== false) {
+              if (cipherPos === 'beside_code' && enablePriceCode && cipherText) {
+                centerCodeBelow = `<div style="display: flex; align-items: center; justify-content: center; gap: 1.2mm; margin-top: 0.2mm;"><span style="font-family: monospace; font-size: ${codeFontSize}mm; font-weight: 800; color: #000;">${escapeHtml(barcodeValue)}</span><span style="font-family: monospace; font-size: ${pcodeFontSize}mm; font-weight: 900; background: #000; color: #fff; padding: 0.1mm 0.8mm; border-radius: 0.4mm;">${escapeHtml(cipherText)}</span></div>`;
+              } else {
+                centerCodeBelow = `<div style="font-family: monospace; font-size: ${codeFontSize}mm; font-weight: 800; line-height: 1.1; text-align: center; color: #000; margin-top: 0.2mm; letter-spacing: 0.5px;">${escapeHtml(barcodeValue)}</div>`;
+              }
+            }
+
+            // Right side item
+            let rightElement = '';
+            if (cipherPos === 'right_vertical' && enablePriceCode && cipherText) {
+              rightElement = `<div style="writing-mode: vertical-rl; font-size: ${pcodeFontSize}mm; font-weight: 800; font-family: monospace; letter-spacing: 0.5px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap;">${escapeHtml(cipherText)}</div>`;
+            } else if (orgNamePos === 'right_vertical' && enableOrgName && orgName) {
+              rightElement = `<div style="writing-mode: vertical-rl; font-size: ${bnameFontSize}mm; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap; user-select: none;">${escapeHtml(orgName)}</div>`;
+            } else if (pricePos === 'right_vertical' && options.showPrice !== false) {
+              rightElement = `<div style="writing-mode: vertical-rl; font-size: ${priceFontSize}mm; font-weight: 800; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap;">${formattedPrice}</div>`;
+            }
+
+            // Bottom items
+            let bottomElements = '';
+            if (namePos === 'bottom' && enableProductName) {
+              bottomElements += `<div style="text-align: center; font-size: ${nameFontSize}mm; font-weight: 700; line-height: 1.1; color: #000; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">${escapeHtml(fabric.name)}</div>`;
+            }
+            if (pricePos === 'bottom_row' || cipherPos === 'bottom' || orgNamePos === 'bottom') {
+              bottomElements += `
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 1mm; margin-top: 0.2mm;">
+                  ${orgNamePos === 'bottom' && enableOrgName ? `<span style="font-size: ${bnameFontSize}mm; font-weight: 700; text-transform: uppercase;">${escapeHtml(orgName)}</span>` : '<span></span>'}
+                  ${cipherPos === 'bottom' && enablePriceCode && cipherText ? `<span style="font-family: monospace; font-size: ${pcodeFontSize}mm; font-weight: 900; background: #000; color: #fff; padding: 0.2mm 0.8mm; border-radius: 0.4mm;">${escapeHtml(cipherText)}</span>` : ''}
+                  ${pricePos === 'bottom_row' && options.showPrice !== false ? `<span style="font-weight: 800; font-size: ${priceFontSize}mm; color: #000;">${formattedPrice}</span>` : ''}
+                </div>
+              `;
+            }
+
+            const colWidth = columnsCount === 3 ? 'calc((100% - 4mm) / 3)' : columnsCount === 2 ? 'calc((100% - 2mm) / 2)' : '100%';
+
+            return `
+              <div class="zebra3-label" style="width: ${colWidth}; height: 100%; box-sizing: border-box; border: 0.5px solid #888; padding: ${paddingMm}mm; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; background: #fff;">
+                ${topElements}
+
+                <!-- MIDDLE ROW -->
+                <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; flex: 1; margin: 0.3mm 0; overflow: hidden;">
+                  ${leftElement}
 
                   <!-- CENTER: BARCODE & CODE -->
                   <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; flex: 1; min-width: 0; padding: 0 1mm; height: 100%;">
+                    ${centerCodeAbove}
                     <div style="height: ${barcodeHeightMm}mm; width: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden;">
                       ${barcodeSvg}
                     </div>
-                    <div style="font-family: monospace; font-size: ${codeFontSize}mm; font-weight: 800; line-height: 1.1; text-align: center; color: #000; margin-top: 0.3mm; letter-spacing: 0.5px;">
-                      ${escapeHtml(barcodeValue)}
-                    </div>
+                    ${centerCodeBelow}
                   </div>
 
-                  <!-- RIGHT: CIPHER PRICE CODE -->
-                  <div style="writing-mode: vertical-rl; font-size: ${pcodeFontSize}mm; font-weight: 800; font-family: monospace; letter-spacing: 0.5px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap;">
-                    ${enablePriceCode && cipherText ? escapeHtml(cipherText) : ''}
-                  </div>
+                  ${rightElement}
                 </div>
 
-                <!-- BOTTOM: PRODUCT NAME -->
-                <div style="text-align: center; font-size: ${nameFontSize}mm; font-weight: 700; line-height: 1.1; color: #000; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
-                  ${enableProductName ? escapeHtml(fabric.name) : ''}
-                </div>
+                ${bottomElements}
               </div>
             `;
           })
@@ -638,7 +703,7 @@ export function generateBarcodesHtml(
         <div class="barcode-label">
           ${
             options.showStoreName
-              ? `<div class="store-header truncate">${escapeHtml(settings.businessName || 'ROYAL TEXTILES')}</div>`
+              ? `<div class="store-header truncate">${escapeHtml(cipherConfig?.organizationNameInBarcode || settings.businessName || '')}</div>`
               : ''
           }
           <div class="fabric-title truncate">${escapeHtml(fabric.name)}</div>
@@ -882,7 +947,7 @@ export function generateZplScript(
     const cipherVal = encodePriceToCipher(fabric.costPrice, settings.barcodeCipher);
 
     zpl += `
-^FO20,15^A0N,20,20^FD${escapeZpl(settings.businessName || 'ROYAL TEXTILES')}^FS
+^FO20,15^A0N,20,20^FD${escapeZpl(settings.barcodeCipher?.organizationNameInBarcode || settings.businessName || '')}^FS
 ^FO20,38^A0N,24,24^FD${escapeZpl(fabric.name)}^FS
 ^FO20,68^BY2,2,40^BCN,40,Y,N,N^FD${escapeZpl(barcodeVal)}^FS
 ^FO20,150^A0N,18,18^FD[${escapeZpl(fabric.code)}] ${fabric.widthInches ? `${fabric.widthInches}"W` : ''}^FS
@@ -913,7 +978,7 @@ export function generateTsplScript(
     const cipherVal = encodePriceToCipher(fabric.costPrice, settings.barcodeCipher);
 
     tspl += `
-TEXT 200,15,"0",0,1,1,"${escapeZpl(settings.businessName || 'ROYAL TEXTILES')}"
+TEXT 200,15,"0",0,1,1,"${escapeZpl(settings.barcodeCipher?.organizationNameInBarcode || settings.businessName || '')}"
 TEXT 200,38,"0",0,1,1,"${escapeZpl(fabric.name)}"
 BARCODE 50,68,"128",40,1,0,2,2,"${escapeZpl(barcodeVal)}"
 TEXT 30,150,"0",0,1,1,"[${escapeZpl(fabric.code)}] ${cipherVal}"
