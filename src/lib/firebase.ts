@@ -58,14 +58,14 @@ setLogLevel('silent');
 // Initialize Firebase App
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-// Initialize Firestore with specific database ID and robust WebChannel long-polling for iframe/proxy environments
+// Initialize Firestore with specific database ID and robust HTTP long-polling for proxy/iframe environments
 function initFirestore() {
   const rawId = (firebaseConfig as any).firestoreDatabaseId;
   const databaseId = rawId && rawId !== '(default)' ? rawId : undefined;
   try {
     return databaseId
-      ? initializeFirestore(app, { experimentalAutoDetectLongPolling: true }, databaseId)
-      : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+      ? initializeFirestore(app, { experimentalForceLongPolling: true }, databaseId)
+      : initializeFirestore(app, { experimentalForceLongPolling: true });
   } catch (_err) {
     try {
       return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
@@ -398,11 +398,11 @@ export async function saveStoreSettingsToFirestore(settings: StoreSettings): Pro
         lastSavedToDbAt: new Date().toISOString(),
       });
       const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
-      await withTimeout(setDoc(docRef, lightweightSettings, { merge: true }), 10000);
+      await withTimeout(setDoc(docRef, lightweightSettings, { merge: true }), 15000);
       return true;
     } catch (fallbackErr: any) {
       console.warn('[Firestore DB] Lightweight settings fallback error:', fallbackErr?.message || fallbackErr);
-      return false;
+      throw fallbackErr;
     }
   }
 }
@@ -1789,12 +1789,10 @@ export async function pushAllLocalDataToFirestore(data: {
   fabricRemnants?: FabricRemnant[];
 }): Promise<{ success: boolean; pushedCount: number; errors: string[] }> {
   // Ensure anonymous auth is active before running batch operations
-  if (!auth.currentUser) {
-    try {
-      await signInAnonymously(auth);
-    } catch (_authErr) {
-      // Continue anyway
-    }
+  try {
+    await ensureAuthReady();
+  } catch (_authErr) {
+    // Continue anyway
   }
 
   const errors: string[] = [];
@@ -1805,9 +1803,9 @@ export async function pushAllLocalDataToFirestore(data: {
     try {
       const ok = await saveStoreSettingsToFirestore(data.storeSettings);
       if (ok) pushedCount++;
-      else errors.push('Failed to save store settings to Firestore');
     } catch (err: any) {
-      errors.push(`StoreSettings error: ${err.message || String(err)}`);
+      const msg = err.message || String(err);
+      errors.push(`StoreSettings: ${msg}`);
     }
   }
 
@@ -1826,10 +1824,11 @@ export async function pushAllLocalDataToFirestore(data: {
             batch.set(docRef, sanitizeFirestorePayload(item), { merge: true });
           }
         });
-        await withTimeout(batch.commit(), 12000);
+        await withTimeout(batch.commit(), 25000);
         pushedCount += chunk.length;
       } catch (err: any) {
-        errors.push(`Batch error on ${colName} (offset ${i}): ${err.message || String(err)}`);
+        const msg = err.message || String(err);
+        errors.push(`${colName} (batch ${Math.floor(i / chunkSize) + 1}): ${msg}`);
       }
     }
   }

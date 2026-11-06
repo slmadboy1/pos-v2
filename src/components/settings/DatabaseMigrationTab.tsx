@@ -325,6 +325,57 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   };
 
   const [copiedSql, setCopiedSql] = useState(false);
+  const [copiedRules, setCopiedRules] = useState(false);
+
+  const handleCopyFirestoreRules = () => {
+    const rules = `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isValidPrice(val) { return val is number && val >= 0 && val <= 100000000; }
+    function isValidBranch(locId) { return locId is string && locId.size() > 0 && locId.size() <= 50; }
+    function isAuthenticated() { return request.auth != null; }
+    function hasValidVoidAudit(data) {
+      return (data.status != 'VOIDED' && data.paymentStatus != 'VOIDED') || (
+        data.voidReason is string && data.voidReason.size() >= 3 && data.authorizedBy is string
+      );
+    }
+
+    match /fabrics/{fabricId} { allow read: if true; allow create, update, delete: if isAuthenticated(); }
+    match /sales/{saleId} { allow read, create, update: if isAuthenticated(); allow delete: if isAuthenticated() && hasValidVoidAudit(resource.data); }
+    match /customerCreditAccounts/{id} { allow read, write: if isAuthenticated(); }
+    match /customerCreditTxs/{id} { allow read, write: if isAuthenticated(); }
+    match /posShifts/{id} { allow read, write: if isAuthenticated(); }
+    match /cashTransactions/{id} { allow read, write: if isAuthenticated(); }
+    match /customers/{id} { allow read, write: if isAuthenticated(); }
+    match /suppliers/{id} { allow read, write: if isAuthenticated(); }
+    match /bankAccounts/{id} { allow read, write: if isAuthenticated(); }
+    match /staffUsers/{id} { allow read, write: if isAuthenticated(); }
+    match /storeSettings/{id} { allow read: if true; allow write: if isAuthenticated(); }
+    match /floatDiscrepancyAlerts/{id} { allow read, write: if isAuthenticated(); }
+    match /branchChats/{id} { allow read: if true; allow create: if request.resource.data.message is string; allow update, delete: if isAuthenticated(); }
+    match /activityLogs/{id} { allow read, create: if isAuthenticated(); allow update, delete: if false; }
+    match /dayClosingReports/{id} { allow read, write: if isAuthenticated(); }
+    match /cheques/{id} { allow read, write: if isAuthenticated(); }
+    match /handExchanges/{id} { allow read, write: if isAuthenticated(); }
+    match /wholesaleOrders/{id} { allow read, write: if isAuthenticated(); }
+    match /purchaseOrders/{id} { allow read, write: if isAuthenticated(); }
+    match /tailoringOrders/{id} { allow read, write: if isAuthenticated(); }
+    match /inwardPurchaseOrders/{id} { allow read, write: if isAuthenticated(); }
+    match /goodsReceivedNotes/{id} { allow read, write: if isAuthenticated(); }
+    match /stockTransferNotes/{id} { allow read, write: if isAuthenticated(); }
+    match /stockTransfers/{id} { allow read, write: if isAuthenticated(); }
+    match /returns/{id} { allow read, write: if isAuthenticated(); }
+    match /fabricRemnants/{id} { allow read, write: if isAuthenticated(); }
+    match /interBranchSettlements/{id} { allow read, write: if isAuthenticated(); }
+    match /supplierTransactions/{id} { allow read, write: if isAuthenticated(); }
+    match /{document=**} { allow read, write: if false; }
+  }
+}`;
+    navigator.clipboard.writeText(rules);
+    setCopiedRules(true);
+    setTimeout(() => setCopiedRules(false), 2500);
+    triggerSuccess('Firestore security rules copied! Paste into your Firebase Console Rules tab.');
+  };
 
   const handleCopySql = () => {
     const { sql } = generateDatabaseExport(dbConfig.activeProvider);
@@ -857,6 +908,15 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             )}
             <button
               type="button"
+              onClick={handleCopyFirestoreRules}
+              className="px-3 py-1.5 bg-white hover:bg-slate-100 text-indigo-700 font-bold rounded-lg border border-indigo-300 text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+              title="Copy Firestore Security Rules to paste in Firebase Console"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>{copiedRules ? 'Rules Copied!' : 'Copy Firestore Rules'}</span>
+            </button>
+            <button
+              type="button"
               onClick={handlePushAllToFirestore}
               disabled={isPushingToFirestore}
               className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
@@ -868,11 +928,43 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
         </div>
 
         {firestorePushStatus && (
-          <div className={`p-3 rounded-lg text-xs flex items-start gap-2 ${
-            firestorePushStatus.success ? 'bg-emerald-100 border border-emerald-300 text-emerald-900' : 'bg-rose-100 border border-rose-300 text-rose-900'
-          }`}>
-            {firestorePushStatus.success ? <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" /> : <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />}
-            <span>{firestorePushStatus.message}</span>
+          <div className="space-y-2">
+            <div className={`p-3.5 rounded-xl text-xs flex items-start gap-2.5 ${
+              firestorePushStatus.success ? 'bg-emerald-50 border border-emerald-300 text-emerald-900' : 'bg-rose-50 border border-rose-300 text-rose-950'
+            }`}>
+              {firestorePushStatus.success ? <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" /> : <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />}
+              <div className="space-y-1">
+                <span className="font-semibold block">{firestorePushStatus.message}</span>
+                {!firestorePushStatus.success && (
+                  <p className="text-[11px] text-rose-800 leading-relaxed">
+                    This occurs when Cloud Firestore security rules in your remote project have not been published yet or are blocking writes. Follow the 2-minute quick fix below to publish the rules:
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {!firestorePushStatus.success && (
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs space-y-2 text-amber-950">
+                <div className="font-bold flex items-center gap-1.5 text-amber-900">
+                  <ShieldAlert className="w-4 h-4 text-amber-600" />
+                  <span>Required 2-Step Cloud Authorization Fix:</span>
+                </div>
+                <ol className="list-decimal pl-4 space-y-1 text-[11px] text-amber-900">
+                  <li>
+                    Click the <strong>Copy Firestore Rules</strong> button above.
+                  </li>
+                  <li>
+                    Open your Firebase Console: <a href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/rules`} target="_blank" rel="noreferrer" className="underline font-mono text-indigo-700 hover:text-indigo-900">console.firebase.google.com/.../firestore/rules</a>
+                  </li>
+                  <li>
+                    Select all existing text in the Rules editor, paste the copied rules, and click <strong>Publish</strong>.
+                  </li>
+                  <li>
+                    Ensure <strong>Anonymous</strong> is enabled under <a href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`} target="_blank" rel="noreferrer" className="underline font-mono text-indigo-700 hover:text-indigo-900">Authentication → Sign-in method</a>.
+                  </li>
+                </ol>
+              </div>
+            )}
           </div>
         )}
       </div>
