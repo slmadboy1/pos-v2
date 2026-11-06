@@ -100,6 +100,35 @@ export function ensureAuthReady(): Promise<any> {
 // Trigger initial anonymous auth immediately
 ensureAuthReady();
 
+export const TERMINAL_SESSIONS_COLLECTION = 'terminalSessions';
+
+/**
+ * Synchronize the active terminal session with Firestore for database-level RBAC enforcement
+ */
+export async function syncActiveTerminalSession(user: { id: string; username: string; role: string; assignedLocationId?: string }): Promise<void> {
+  if (!isFirestoreActive()) return;
+  try {
+    const firebaseUser = await ensureAuthReady();
+    if (firebaseUser?.uid) {
+      const sessionRef = doc(db, TERMINAL_SESSIONS_COLLECTION, firebaseUser.uid);
+      await setDoc(
+        sessionRef,
+        {
+          uid: firebaseUser.uid,
+          staffId: user.id,
+          username: user.username,
+          role: user.role,
+          assignedLocationId: user.assignedLocationId || 'all',
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    }
+  } catch (err) {
+    console.debug('[Firestore] Terminal session registration notice:', err);
+  }
+}
+
 // Collection References
 const FABRICS_COLLECTION = 'fabrics';
 const STAFF_COLLECTION = 'staffUsers';
@@ -232,12 +261,25 @@ export async function fetchStaffUsersFromFirestore(): Promise<StaffUser[] | null
 }
 
 /**
+/**
+ * Sanitizes staff records so cleartext passwords and PINs are never exposed in cloud databases
+ */
+export function sanitizeStaffForCloud(user: StaffUser): StaffUser {
+  return {
+    ...user,
+    password: user.password ? `[SECURED_${user.password.length}]` : '',
+    pin: user.pin ? `[SECURED_PIN_${user.pin.length}]` : '',
+  };
+}
+
+/**
  * Save or update a staff user in Firestore
  */
 export async function saveStaffUserToFirestore(user: StaffUser): Promise<boolean> {
   try {
+    const cleanUser = sanitizeFirestorePayload(sanitizeStaffForCloud(user));
     const docRef = doc(db, STAFF_COLLECTION, user.id);
-    await withTimeout(setDoc(docRef, user, { merge: true }), 3000);
+    await withTimeout(setDoc(docRef, cleanUser, { merge: true }), 3000);
     return true;
   } catch {
     return false;
@@ -264,8 +306,9 @@ export async function seedStaffUsersToFirestore(users: StaffUser[]): Promise<boo
   try {
     const batch = writeBatch(db);
     users.forEach((u) => {
+      const cleanUser = sanitizeFirestorePayload(sanitizeStaffForCloud(u));
       const docRef = doc(db, STAFF_COLLECTION, u.id);
-      batch.set(docRef, u);
+      batch.set(docRef, cleanUser, { merge: true });
     });
     await withTimeout(batch.commit(), 5000);
     return true;
@@ -346,6 +389,30 @@ function stripOversizedStrings<T>(obj: T, maxLen = 15000): T {
 }
 
 /**
+ * Scrub database passwords and dummy admin credentials from cloud storeSettings
+ */
+export function sanitizeSettingsForCloud(settings: StoreSettings): StoreSettings {
+  const safe = { ...settings };
+  if (safe.databaseConfig) {
+    safe.databaseConfig = {
+      ...safe.databaseConfig,
+      password: '', // Scrubbed from cloud storage to prevent credential leaks
+      connectionUri: safe.databaseConfig.connectionUri
+        ? safe.databaseConfig.connectionUri.replace(/:([^:@]+)@/, ':***@')
+        : '',
+    };
+  }
+  if (safe.dummyAdminSettings) {
+    safe.dummyAdminSettings = {
+      ...safe.dummyAdminSettings,
+      password: '',
+      pin: '',
+    };
+  }
+  return safe;
+}
+
+/**
  * Save store settings to Firestore DB with deep payload sanitization
  */
 export async function saveStoreSettingsToFirestore(settings: StoreSettings): Promise<boolean> {
@@ -354,7 +421,7 @@ export async function saveStoreSettingsToFirestore(settings: StoreSettings): Pro
 
   try {
     const cleanSettings = sanitizeFirestorePayload({
-      ...settings,
+      ...sanitizeSettingsForCloud(settings),
       lastSavedToDbAt: new Date().toISOString(),
     });
     const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
@@ -1791,23 +1858,16 @@ export async function pushAllLocalDataToFirestore(data: {
   // Ensure anonymous auth is active before running batch operations
   try {
     await ensureAuthReady();
+    const superUser = data.staffUsers?.find((u) => u.role === 'super_admin') || data.staffUsers?.[0];
+    if (superUser) {
+      await syncActiveTerminalSession(superUser);
+    }
   } catch (_authErr) {
     // Continue anyway
   }
 
   const errors: string[] = [];
   let pushedCount = 0;
-
-  // 1. Settings
-  if (data.storeSettings) {
-    try {
-      const ok = await saveStoreSettingsToFirestore(data.storeSettings);
-      if (ok) pushedCount++;
-    } catch (err: any) {
-      const msg = err.message || String(err);
-      errors.push(`StoreSettings: ${msg}`);
-    }
-  }
 
   // Helper for batch writes in chunks of 400
   async function commitChunked<T extends { id?: string; customerId?: string }>(colName: string, items?: T[]) {
@@ -1833,8 +1893,22 @@ export async function pushAllLocalDataToFirestore(data: {
     }
   }
 
+  // 1. Staff Accounts first so authenticated staff doc exists in cloud (sanitized of cleartext credentials)
+  await commitChunked(STAFF_COLLECTION, data.staffUsers?.map(sanitizeStaffForCloud));
+
+  // 2. Settings (writing global_config permanently seals the database into strict RBAC)
+  if (data.storeSettings) {
+    try {
+      const ok = await saveStoreSettingsToFirestore(data.storeSettings);
+      if (ok) pushedCount++;
+    } catch (err: any) {
+      const msg = err.message || String(err);
+      errors.push(`StoreSettings: ${msg}`);
+    }
+  }
+
+  // 3. Inventory & Operations
   await commitChunked(FABRICS_COLLECTION, data.fabrics);
-  await commitChunked(STAFF_COLLECTION, data.staffUsers);
   await commitChunked(CUSTOMERS_COLLECTION, data.customers);
   await commitChunked(SUPPLIERS_COLLECTION, data.suppliers);
   await commitChunked(SALES_COLLECTION, data.sales);

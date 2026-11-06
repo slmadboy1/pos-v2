@@ -84,6 +84,7 @@ import {
   deleteActivityLogFromFirestore,
   clearAllActivityLogsFromFirestore,
   bulkSaveFabricsToFirestore,
+  syncActiveTerminalSession,
 } from '../lib/firebase';
 import {
   setActiveDatabaseProvider,
@@ -1504,26 +1505,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Helper to merge and apply settings authoritative from Cloud Firestore DB
     const applyCloudSettings = (remoteSettings: StoreSettings) => {
-      setStoreSettings(() => {
+      setStoreSettings((prev) => {
         const merged: StoreSettings = {
           ...INITIAL_STORE_SETTINGS,
+          ...prev,
           ...remoteSettings,
+          databaseConfig: {
+            ...(prev.databaseConfig || {}),
+            ...(remoteSettings.databaseConfig || {}),
+            password: prev.databaseConfig?.password || remoteSettings.databaseConfig?.password || '',
+          },
+          dummyAdminSettings: {
+            ...(prev.dummyAdminSettings || {}),
+            ...(remoteSettings.dummyAdminSettings || {}),
+            password: prev.dummyAdminSettings?.password || remoteSettings.dummyAdminSettings?.password || '',
+            pin: prev.dummyAdminSettings?.pin || remoteSettings.dummyAdminSettings?.pin || '',
+          },
           webCustomizer: {
             ...DEFAULT_WEB_CUSTOMIZER,
             ...(INITIAL_STORE_SETTINGS.webCustomizer || {}),
+            ...(prev.webCustomizer || {}),
             ...(remoteSettings.webCustomizer || {}),
             ...(remoteSettings.branchPhoneContacts ? { branchPhoneContacts: remoteSettings.branchPhoneContacts } : {}),
           },
           invoiceHeader: {
             ...(INITIAL_STORE_SETTINGS.invoiceHeader as any),
+            ...(prev.invoiceHeader || {}),
             ...(remoteSettings.invoiceHeader || {}),
           },
           loyaltySettings: {
             ...(INITIAL_STORE_SETTINGS.loyaltySettings as any),
+            ...(prev.loyaltySettings || {}),
             ...(remoteSettings.loyaltySettings || {}),
           },
           receiptColumns: {
             ...(INITIAL_STORE_SETTINGS.receiptColumns as any),
+            ...(prev.receiptColumns || {}),
             ...(remoteSettings.receiptColumns || {}),
           },
         };
@@ -1641,8 +1658,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const remoteStaff = await fetchStaffUsersFromFirestore();
         if (isMounted) {
           if (remoteStaff && remoteStaff.length > 0) {
-            const sanitizedStaff = remoteStaff.map((s: any) => sanitizeStaffUser(s));
-            setStaffUsers(sanitizedStaff);
+            setStaffUsers((prevStaff) => {
+              return remoteStaff.map((s: any) => {
+                const clean = sanitizeStaffUser(s);
+                const local = prevStaff.find((ls) => ls.id === clean.id);
+                return {
+                  ...clean,
+                  password: clean.password && !clean.password.startsWith('[SECURED') ? clean.password : (local?.password || ''),
+                  pin: clean.pin && !clean.pin.startsWith('[SECURED') ? clean.pin : (local?.pin || ''),
+                };
+              });
+            });
           } else if (remoteStaff && remoteStaff.length === 0) {
             const staffToSeed = staffUsers && staffUsers.length > 0 ? staffUsers : INITIAL_STAFF_USERS;
             seedStaffUsersToFirestore(staffToSeed).catch(() => {});
@@ -2115,6 +2141,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('textile_current_view', 'pos');
       localStorage.setItem('textile_session_timestamp', Date.now().toString());
     } catch {}
+
+    // Register active terminal session with Firestore for database-level RBAC rules
+    syncActiveTerminalSession(user);
 
     // Auto-direct to the appropriate initial workspace based on user role
     const roleDefaultTab: ActiveTab =
