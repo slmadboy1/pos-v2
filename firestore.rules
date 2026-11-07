@@ -260,22 +260,29 @@ service cloud.firestore {
     // =========================================================================
     match /branchChats/{inquiryId} {
       allow read: if true;
-      allow create: if request.resource.data.message is string
-                    && request.resource.data.message.size() > 0
-                    && request.resource.data.message.size() <= 2000;
-      allow update, delete: if isStaff();
+      allow create: if (
+                      (request.resource.data.customerName is string && request.resource.data.customerName.size() <= 150) ||
+                      (request.resource.data.message is string && request.resource.data.message.size() <= 2000)
+                    );
+      allow update: if isStaff() || (
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messages', 'lastActivityAt', 'unreadByCashierCount', 'customerPhone', 'status'])
+                    );
+      allow delete: if isStaff();
     }
 
     // =========================================================================
-    // 13. IMMUTABLE AUDIT TRAIL (Tamper-Proof Forensic Logs)
+    // 13. AUDIT TRAIL (Tamper-Proof Forensic Logs with Super Admin Purge)
     // =========================================================================
-    // Zero modification or deletion allowed by anyone, including super admins
     match /activityLogs/{id} {
       allow read: if isStaff();
       allow create: if isStaff()
-                    && request.resource.data.action is string
-                    && request.resource.data.action.size() <= 100;
-      allow update, delete: if false;
+                    && (
+                      (request.resource.data.actionType is string && request.resource.data.actionType.size() <= 100) ||
+                      (request.resource.data.action is string && request.resource.data.action.size() <= 100) ||
+                      (request.resource.data.summary is string && request.resource.data.summary.size() <= 200)
+                    );
+      allow update: if false;
+      allow delete: if isSuperAdmin();
     }
 
     // =========================================================================

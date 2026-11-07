@@ -384,8 +384,8 @@ service cloud.firestore {
     match /suppliers/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }
     match /bankAccounts/{id} { allow read: if isStaff(); allow create, update: if isManager(); allow delete: if isSuperAdmin(); }
     match /floatDiscrepancyAlerts/{id} { allow read, create: if isStaff(); allow update: if isManager(); allow delete: if isSuperAdmin(); }
-    match /branchChats/{id} { allow read: if true; allow create: if request.resource.data.message is string; allow update, delete: if isStaff(); }
-    match /activityLogs/{id} { allow read, create: if isStaff(); allow update, delete: if false; }
+    match /branchChats/{id} { allow read: if true; allow create: if (request.resource.data.customerName is string || request.resource.data.message is string); allow update: if isStaff() || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messages', 'lastActivityAt', 'unreadByCashierCount', 'customerPhone', 'status']); allow delete: if isStaff(); }
+    match /activityLogs/{id} { allow read: if isStaff(); allow create: if isStaff() && (request.resource.data.actionType is string || request.resource.data.action is string || request.resource.data.summary is string); allow update: if false; allow delete: if isSuperAdmin(); }
     match /dayClosingReports/{id} { allow read, create, update: if isStaff(); allow delete: if isSuperAdmin(); }
     match /cheques/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }
     match /handExchanges/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }

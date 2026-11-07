@@ -67,6 +67,9 @@ export const BranchChatManagementSettings: React.FC = () => {
   const [replyInput, setReplyInput] = useState('');
   const [chatToDelete, setChatToDelete] = useState<BranchChatInquiry | null>(null);
   const [showClearAllConfirm, setShowClearAllConfirm] = useState(false);
+  const [isDeletingChat, setIsDeletingChat] = useState(false);
+  const [isClearingAllChats, setIsClearingAllChats] = useState(false);
+  const [chatActionError, setChatActionError] = useState<string | null>(null);
 
   const activeTranscriptChat = useMemo(() => {
     return branchChats.find((c) => c.id === activeTranscriptChatId) || null;
@@ -800,27 +803,52 @@ export const BranchChatManagementSettings: React.FC = () => {
                 Permanently delete website inquiry for <strong>{chatToDelete.customerName}</strong> (#{chatToDelete.id.slice(-6)}) and all messages.
               </p>
             </div>
+
+            {chatActionError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 text-left flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{chatActionError}</span>
+              </div>
+            )}
+
             <div className="flex items-center gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setChatToDelete(null)}
-                className="flex-1 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-100 border border-slate-300 transition-colors cursor-pointer"
+                disabled={isDeletingChat}
+                onClick={() => {
+                  setChatActionError(null);
+                  setChatToDelete(null);
+                }}
+                className="flex-1 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-100 border border-slate-300 transition-colors cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  deleteBranchChat(chatToDelete.id);
-                  if (activeTranscriptChatId === chatToDelete.id) {
-                    setActiveTranscriptChatId(null);
+                disabled={isDeletingChat}
+                onClick={async () => {
+                  setIsDeletingChat(true);
+                  setChatActionError(null);
+                  try {
+                    await deleteBranchChat(chatToDelete.id);
+                    if (activeTranscriptChatId === chatToDelete.id) {
+                      setActiveTranscriptChatId(null);
+                    }
+                    const deletedId = chatToDelete.id;
+                    setChatToDelete(null);
+                    setSaveSuccessMsg(`Deleted website chat inquiry #${deletedId.slice(-6)} successfully!`);
+                    setTimeout(() => setSaveSuccessMsg(null), 3500);
+                  } catch (err: any) {
+                    const msg = err?.message || 'Failed to delete chat inquiry. Cloud Firestore connection timeout.';
+                    setChatActionError(msg);
+                  } finally {
+                    setIsDeletingChat(false);
                   }
-                  setChatToDelete(null);
-                  setSaveSuccessMsg(`Deleted website chat inquiry #${chatToDelete.id.slice(-6)} successfully!`);
                 }}
-                className="flex-1 px-3 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 transition-colors cursor-pointer shadow-xs"
+                className="flex-1 px-3 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 transition-colors cursor-pointer shadow-xs disabled:opacity-50 flex items-center justify-center gap-1.5"
               >
-                Delete Chat
+                {isDeletingChat && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isDeletingChat ? 'Deleting...' : 'Delete Chat'}</span>
               </button>
             </div>
           </div>
@@ -840,25 +868,49 @@ export const BranchChatManagementSettings: React.FC = () => {
                 Permanently delete all {branchChats.length} website inquiry conversations across all branches and cloud Firestore.
               </p>
             </div>
+
+            {chatActionError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 text-left flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{chatActionError}</span>
+              </div>
+            )}
+
             <div className="flex items-center gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setShowClearAllConfirm(false)}
-                className="flex-1 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-100 border border-slate-300 transition-colors cursor-pointer"
+                disabled={isClearingAllChats}
+                onClick={() => {
+                  setChatActionError(null);
+                  setShowClearAllConfirm(false);
+                }}
+                className="flex-1 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-100 border border-slate-300 transition-colors cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isClearingAllChats}
                 onClick={async () => {
-                  await clearAllBranchChats();
-                  setActiveTranscriptChatId(null);
-                  setShowClearAllConfirm(false);
-                  setSaveSuccessMsg('All website chat inquiries have been permanently wiped across all devices and cloud database.');
+                  setIsClearingAllChats(true);
+                  setChatActionError(null);
+                  try {
+                    await clearAllBranchChats();
+                    setActiveTranscriptChatId(null);
+                    setShowClearAllConfirm(false);
+                    setSaveSuccessMsg('All website chat inquiries have been permanently wiped across all devices and cloud database.');
+                    setTimeout(() => setSaveSuccessMsg(null), 3500);
+                  } catch (err: any) {
+                    const msg = err?.message || 'Failed to clear chat inquiries. Cloud Firestore connection timeout.';
+                    setChatActionError(msg);
+                  } finally {
+                    setIsClearingAllChats(false);
+                  }
                 }}
-                className="flex-1 px-3 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 transition-colors cursor-pointer shadow-xs"
+                className="flex-1 px-3 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 transition-colors cursor-pointer shadow-xs disabled:opacity-50 flex items-center justify-center gap-1.5"
               >
-                Wipe All Chats
+                {isClearingAllChats && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isClearingAllChats ? 'Wiping...' : 'Wipe All Chats'}</span>
               </button>
             </div>
           </div>

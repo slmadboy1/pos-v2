@@ -14,6 +14,7 @@ import {
   subscribeStoreSettingsFromFirestore,
   testFirestoreConnection,
   saveSaleToFirestore,
+  deleteSaleFromFirestore,
   fetchShiftsFromFirestore,
   saveShiftToFirestore,
   deleteShiftFromFirestore,
@@ -33,13 +34,17 @@ import {
   saveCustomerCreditTxToFirestore,
   fetchBankAccountsFromFirestore,
   saveBankAccountToFirestore,
+  deleteBankAccountFromFirestore,
   fetchCashTransactionsFromFirestore,
   saveCashTransactionToFirestore,
+  deleteCashTransactionFromFirestore,
   fetchCustomersFromFirestore,
   saveCustomerToFirestore,
+  deleteCustomerFromFirestore,
   seedCustomersToFirestore,
   fetchSuppliersFromFirestore,
   saveSupplierToFirestore,
+  deleteSupplierFromFirestore,
   seedSuppliersToFirestore,
   seedBankAccountsToFirestore,
   executeAtomicCreditSettlement,
@@ -57,6 +62,7 @@ import {
   deleteChequeFromFirestore,
   fetchHandExchangesFromFirestore,
   saveHandExchangeToFirestore,
+  deleteHandExchangeFromFirestore,
   fetchWholesaleOrdersFromFirestore,
   saveWholesaleOrderToFirestore,
   fetchPurchaseOrdersFromFirestore,
@@ -1371,6 +1377,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const currentUser: StaffUser =
     staffUsers.find((u) => u.id === currentUserId) || staffUsers[0] || INITIAL_STAFF_USERS[0];
 
+  useEffect(() => {
+    if (currentUser) {
+      syncActiveTerminalSession(currentUser);
+    }
+  }, [currentUserId, currentUser?.role]);
+
   // Dummy Admin / Audit Masking Check
   const isDummyAdminActive =
     currentUser.isDummyAdmin === true ||
@@ -2213,6 +2225,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       localStorage.setItem('textile_current_user_id', userId);
     } catch {}
+    // Register active terminal session with Firestore for database-level RBAC rules
+    syncActiveTerminalSession(target);
+
     // If target user is a branch manager / staff assigned to a specific branch, lock to their branch
     if (target.role !== 'super_admin' && target.assignedLocationId && target.assignedLocationId !== 'all') {
       setCurrentLocationId(target.assignedLocationId);
@@ -3255,6 +3270,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteSupplier = (id: string) => {
     const existing = suppliers.find((s) => s.id === id);
     setSuppliers((prev) => prev.filter((s) => s.id !== id));
+    deleteSupplierFromFirestore(id).catch((e) => console.warn('Firestore supplier delete:', e));
 
     addActivityLog({
       actionType: 'supplier_deleted',
@@ -3456,6 +3472,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteBankAccount = (bankId: string) => {
     setBankAccounts((prev) => prev.filter((acc) => acc.id !== bankId));
+    deleteBankAccountFromFirestore(bankId).catch((e) => console.warn('Firestore bankAccount delete:', e));
   };
 
   const updateBankAccountBalance = (bankId: string, amountChange: number) => {
@@ -4068,6 +4085,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // 1. Automatically restock fabric inventory for the items on the deleted sale
     if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
+      const restockedFabricsToSync: FabricItem[] = [];
       setFabrics((prev) =>
         prev.map((fab) => {
           const matchedItems = sale.items.filter((it) => {
@@ -4092,22 +4110,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const updatedStock = parseFloat(Math.max(0, currentLocStock + qtyToRestock).toFixed(2));
             restockedList.push(`${fab.name} (+${qtyToRestock.toFixed(1)}${fab.unit || 'm'})`);
 
-            return {
+            const updatedFab = {
               ...fab,
               stockByLocation: {
                 ...fab.stockByLocation,
                 [locId]: updatedStock,
               },
             };
+            restockedFabricsToSync.push(updatedFab);
+            return updatedFab;
           }
 
           return fab;
         })
       );
+      if (restockedFabricsToSync.length > 0) {
+        restockedFabricsToSync.forEach((f) => {
+          saveFabricToFirestore(f).catch((e) => console.warn('Firestore fabric restock sync on deleteSale:', e));
+        });
+      }
     }
 
-    // 2. Remove sale from state
+    // 2. Remove sale from state and delete from Cloud Firestore
     setSales((prev) => prev.filter((s) => s.id !== saleId));
+    deleteSaleFromFirestore(saleId).catch((e) => console.warn('Firestore sale delete:', e));
 
     // 3. Log audit trail with restocking details
     const currSym = getCurrencySymbol(storeSettings);
@@ -5301,6 +5327,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     // 1. Update inventory at current location (deduct sold items, restore returned items)
+    const updatedFabricsForCloud: FabricItem[] = [];
     setFabrics((prev) =>
       prev.map((fab) => {
         const fabricItems = saleData.items.filter((item) => item.fabric.id === fab.id);
@@ -5315,17 +5342,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
           const currentStock = fab.stockByLocation[currentLocationId] || 0;
           const updatedStock = Math.max(0, currentStock + netDelta);
-          return {
+          const updatedFab = {
             ...fab,
             stockByLocation: {
               ...fab.stockByLocation,
               [currentLocationId]: parseFloat(updatedStock.toFixed(2)),
             },
           };
+          updatedFabricsForCloud.push(updatedFab);
+          return updatedFab;
         }
         return fab;
       })
     );
+
+    // Sync live fabric inventory changes to Cloud Firestore
+    if (updatedFabricsForCloud.length > 0) {
+      updatedFabricsForCloud.forEach((f) => {
+        saveFabricToFirestore(f).catch((e) => console.warn('Firestore fabric stock sync on completeSale:', e));
+      });
+    }
 
     // 1b. If any returned item is a cross-branch return, automatically create Inter-Branch Settlement entries
     const crossBranchItems = saleData.items.filter(
@@ -5892,6 +5928,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteCashTransaction = (txId: string) => {
     const tx = cashTransactions.find((t) => t.id === txId);
     setCashTransactions((prev) => prev.filter((t) => t.id !== txId));
+    deleteCashTransactionFromFirestore(txId).catch((e) => console.warn('Firestore cashTransaction delete:', e));
 
     // Reverse effect on open shift if it was a non-sale cash entry
     if (tx && tx.category !== 'sale') {

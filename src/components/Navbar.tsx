@@ -180,7 +180,9 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
         return;
       }
     }
-    setActiveTab(tab);
+    if (tab !== activeTab) {
+      setActiveTab(tab);
+    }
   };
 
   // Branch switching is accessible to Super Admin and Dummy Admin (acting as Super Admin)
@@ -236,7 +238,9 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
               </span>
               <button
                 type="button"
-                onClick={() => setActiveTab('settings')}
+                onClick={() => {
+                  if (activeTab !== 'settings') setActiveTab('settings');
+                }}
                 title={`Active Database: ${(storeSettings.databaseConfig?.activeProvider || 'firestore').toUpperCase()} (Click to open Database Settings)`}
                 className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hidden sm:inline-flex items-center gap-1 hover:bg-emerald-500/30 transition-colors cursor-pointer"
               >
@@ -1303,6 +1307,18 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
                   {switchPinError}
                 </div>
               )}
+
+              <div className="text-[11px] text-slate-400 text-center leading-relaxed bg-slate-800/60 p-2.5 rounded-lg border border-slate-700/60">
+                {switchingTargetUser.role === 'super_admin' ? (
+                  <span>
+                    Forgot Super Admin PIN? Reset it in your <strong>Firebase Console</strong> (Firestore ➔ <code className="text-indigo-300 font-mono">staffUsers</code> ➔ <code className="text-indigo-300 font-mono">{switchingTargetUser.id}</code> by setting <code className="text-indigo-300 font-mono">pin: ""</code>).
+                  </span>
+                ) : (
+                  <span>
+                    Forgot PIN? Contact a <strong>Super Admin</strong> to reveal or override your PIN under <strong>Settings ➔ Access Control</strong>.
+                  </span>
+                )}
+              </div>
 
               <div className="flex gap-2 pt-1">
                 <button

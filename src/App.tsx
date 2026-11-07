@@ -127,12 +127,16 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
   React.useEffect(() => {
     if (activeTab === 'dashboard') return;
     if (Array.isArray(currentUser.allowedModules) && !currentUser.allowedModules.includes(activeTab)) {
-      setActiveTab('dashboard');
+      if (activeTab !== 'dashboard') {
+        setActiveTab('dashboard');
+      }
       return;
     }
     const requiredPerm = TAB_PERMISSIONS_MAP[activeTab];
     if (requiredPerm && !checkPermission(requiredPerm)) {
-      setActiveTab('dashboard');
+      if (activeTab !== 'dashboard') {
+        setActiveTab('dashboard');
+      }
     }
   }, [activeTab, currentUser.id, currentUser.role, currentUser.allowedModules, currentUser.customPermissions]);
 
@@ -166,14 +170,16 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
     if (checkTabOff(activeTab)) {
       const candidateTabs: ActiveTab[] = ['pos', 'inventory', 'accounting', 'reports', 'settings'];
       const target = candidateTabs.find((t) => t === 'settings' || !checkTabOff(t)) || 'settings';
-      setActiveTab(target);
+      if (target !== activeTab) {
+        setActiveTab(target);
+      }
     }
   }, [activeTab, storeSettings.featureModules]);
 
   const handleTabChange = (tab: ActiveTab) => {
     if (tab === 'whatsapp') {
       setShowWhatsAppCenter(true);
-    } else {
+    } else if (tab !== activeTab) {
       setActiveTab(tab);
     }
   };

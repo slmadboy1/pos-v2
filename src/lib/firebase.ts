@@ -562,6 +562,20 @@ export async function saveSaleToFirestore(sale: SaleTransaction): Promise<boolea
 }
 
 /**
+ * Delete a sales invoice from Firestore
+ */
+export async function deleteSaleFromFirestore(saleId: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, SALES_COLLECTION, saleId);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to delete sale from Firestore:', err);
+    return false;
+  }
+}
+
+/**
  * Load all sales invoices from Firestore DB
  */
 export async function fetchSalesFromFirestore(): Promise<SaleTransaction[] | null> {
@@ -930,6 +944,20 @@ export async function saveBankAccountToFirestore(account: BankAccount): Promise<
 }
 
 /**
+ * Delete a bank account from Firestore DB
+ */
+export async function deleteBankAccountFromFirestore(accountId: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, BANK_ACCOUNTS_COLLECTION, accountId);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to delete bankAccount:', err);
+    return false;
+  }
+}
+
+/**
  * Fetch all cash transactions from Firestore DB
  */
 export async function fetchCashTransactionsFromFirestore(): Promise<CashTransaction[] | null> {
@@ -955,6 +983,20 @@ export async function saveCashTransactionToFirestore(tx: CashTransaction): Promi
     return true;
   } catch (err) {
     console.warn('[Firestore DB] Failed to save cashTransaction:', err);
+    return false;
+  }
+}
+
+/**
+ * Delete a cash transaction from Firestore DB
+ */
+export async function deleteCashTransactionFromFirestore(txId: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, CASH_TRANSACTIONS_COLLECTION, txId);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to delete cashTransaction:', err);
     return false;
   }
 }
@@ -994,6 +1036,20 @@ export async function saveCustomerToFirestore(cust: Customer): Promise<boolean> 
 }
 
 /**
+ * Delete a customer from Firestore DB
+ */
+export async function deleteCustomerFromFirestore(customerId: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, CUSTOMERS_COLLECTION, customerId);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to delete customer:', err);
+    return false;
+  }
+}
+
+/**
  * Fetch all suppliers from Firestore DB
  */
 export async function fetchSuppliersFromFirestore(): Promise<Supplier[] | null> {
@@ -1019,6 +1075,20 @@ export async function saveSupplierToFirestore(sup: Supplier): Promise<boolean> {
     return true;
   } catch (err) {
     console.warn('[Firestore DB] Failed to save supplier:', err);
+    return false;
+  }
+}
+
+/**
+ * Delete a supplier from Firestore DB
+ */
+export async function deleteSupplierFromFirestore(supplierId: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, SUPPLIERS_COLLECTION, supplierId);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to delete supplier:', err);
     return false;
   }
 }
@@ -1193,6 +1263,17 @@ export async function saveHandExchangeToFirestore(exchange: HandExchange): Promi
     return true;
   } catch (err) {
     console.warn('[Firestore DB] saveHandExchange error:', err);
+    return false;
+  }
+}
+
+export async function deleteHandExchangeFromFirestore(id: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, HAND_EXCHANGES_COLLECTION, id);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] deleteHandExchange error:', err);
     return false;
   }
 }

@@ -389,6 +389,9 @@ export const AccountingDashboard: React.FC = () => {
   // Purchase Deletion & Modals
   const [supplierTxToDelete, setSupplierTxToDelete] = useState<any | null>(null);
   const [showClearAllPurchasesConfirm, setShowClearAllPurchasesConfirm] = useState(false);
+  const [isDeletingSupplierTx, setIsDeletingSupplierTx] = useState(false);
+  const [isClearingAllPurchases, setIsClearingAllPurchases] = useState(false);
+  const [purchasesDeletionError, setPurchasesDeletionError] = useState<string | null>(null);
 
   // Modals
   const [showAddChequeModal, setShowAddChequeModal] = useState(false);
@@ -884,39 +887,61 @@ export const AccountingDashboard: React.FC = () => {
     const netProfit = grossProfit - operatingExpenses;
 
     // Balance sheet elements:
-    // Balance sheet elements:
     // Single unified source of truth for customer credit accounts across the entire application
-    const customerIdSet = new Set<string>();
-    const unifiedAccounts: CustomerCreditAccount[] = customers.map((c) => {
-      customerIdSet.add(c.id);
-      const existing = customerCreditAccounts.find((a) => a.customerId === c.id);
-      const outstanding = Number(c.outstandingBalance !== undefined ? c.outstandingBalance : (existing?.outstandingBalance || 0));
-      const payments = Number(existing?.totalPaymentsReceived || 0);
-      const invoiced = Math.max(Number(existing?.totalCreditSales || 0), outstanding + payments);
-      return {
+    // Pull reliably from customer credit ledger documents linked by customer ID to prevent double-counting
+    const creditAccountMap = new Map<string, CustomerCreditAccount>();
+    customerCreditAccounts.forEach((acc) => {
+      if (acc.customerId) {
+        creditAccountMap.set(acc.customerId, acc);
+      }
+    });
+
+    const processedCustomerIds = new Set<string>();
+    const unifiedAccounts: CustomerCreditAccount[] = [];
+
+    // 1. Process all customers with their authoritative credit ledger document
+    customers.forEach((c) => {
+      processedCustomerIds.add(c.id);
+      const ledgerDoc = creditAccountMap.get(c.id);
+      // Authority: if customer credit ledger doc exists, use ledgerDoc.outstandingBalance!
+      // Otherwise fall back to c.outstandingBalance only when no ledger document exists yet
+      const outstanding = ledgerDoc?.outstandingBalance !== undefined
+        ? Number(ledgerDoc.outstandingBalance || 0)
+        : Number(c.outstandingBalance || 0);
+      const payments = Number(ledgerDoc?.totalPaymentsReceived || 0);
+      const invoiced = ledgerDoc?.totalCreditSales !== undefined
+        ? Number(ledgerDoc.totalCreditSales || 0)
+        : Math.max(outstanding + payments, outstanding);
+
+      unifiedAccounts.push({
         customerId: c.id,
-        customerName: c.name,
-        customerPhone: c.phone,
-        creditLimit: c.creditLimit || existing?.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
-        creditPeriodDays: existing?.creditPeriodDays || storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+        customerName: c.name || ledgerDoc?.customerName || 'Customer',
+        customerPhone: c.phone || ledgerDoc?.customerPhone || '',
+        creditLimit: ledgerDoc?.creditLimit || c.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+        creditPeriodDays: ledgerDoc?.creditPeriodDays || storeSettings.featureModules?.defaultCreditPeriodDays || 30,
         totalCreditSales: invoiced,
         totalPaymentsReceived: payments,
         outstandingBalance: outstanding,
-        isBlocked: existing?.isBlocked || false,
-        lastPaymentDate: existing?.lastPaymentDate,
-        lastPaymentAmount: existing?.lastPaymentAmount,
-      };
+        isBlocked: ledgerDoc?.isBlocked || false,
+        lastPaymentDate: ledgerDoc?.lastPaymentDate,
+        lastPaymentAmount: ledgerDoc?.lastPaymentAmount,
+      });
     });
 
+    // 2. Safely include any standalone credit ledger accounts not present in customers catalog
     customerCreditAccounts.forEach((cca) => {
-      if (!customerIdSet.has(cca.customerId)) {
+      if (cca.customerId && !processedCustomerIds.has(cca.customerId)) {
+        processedCustomerIds.add(cca.customerId);
         const outstanding = Number(cca.outstandingBalance || 0);
         const payments = Number(cca.totalPaymentsReceived || 0);
-        const invoiced = Math.max(Number(cca.totalCreditSales || 0), outstanding + payments);
+        const invoiced = cca.totalCreditSales !== undefined
+          ? Number(cca.totalCreditSales || 0)
+          : Math.max(outstanding + payments, outstanding);
+
         unifiedAccounts.push({
           customerId: cca.customerId,
-          customerName: cca.customerName,
-          customerPhone: cca.customerPhone,
+          customerName: cca.customerName || 'Customer',
+          customerPhone: cca.customerPhone || '',
           creditLimit: cca.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
           creditPeriodDays: cca.creditPeriodDays || storeSettings.featureModules?.defaultCreditPeriodDays || 30,
           totalCreditSales: invoiced,
@@ -937,9 +962,9 @@ export const AccountingDashboard: React.FC = () => {
       (sum, a) => sum + Number(a.totalPaymentsReceived || 0),
       0
     );
-    // Strictly compute collectibles: Sum(Outstanding Balances) === Sum(Initial Credit Invoices) - Sum(Total Payments Received)
+    // Strictly compute net collectibles from unified customer credit ledger: Sum(Outstanding Balances)
     const totalCollectibles = unifiedAccounts.reduce(
-      (sum, a) => sum + Number(a.outstandingBalance || 0),
+      (sum, a) => sum + Math.max(0, Number(a.outstandingBalance || 0)),
       0
     );
     const totalReceivables = totalCollectibles;
@@ -1243,52 +1268,44 @@ export const AccountingDashboard: React.FC = () => {
     const locId = newManualSale.locationId || currentLocation.id;
     const pm = newManualSale.paymentMethod;
 
-    const manualSaleItem = fabrics[0]
-      ? {
-          fabric: fabrics[0],
-          quantity: 1,
-          unitPrice: amt,
-          customPrice: amt,
-          discountPercent: 0,
-          hsnCode: fabrics[0].hsnCode || '5208',
-          taxRatePercent: 0,
-          taxAmount: 0,
-          subtotal: amt,
-          total: amt,
-        }
-      : {
-          fabric: {
-            id: 'manual-fabric-item',
-            code: 'MAN-01',
-            barcode: 'MAN-01',
-            name: 'Manual Ledger Sale Goods',
-            productType: 'yards',
-            category: 'Cotton',
-            weave: 'Plain',
-            color: 'White',
-            colorHex: '#ffffff',
-            widthInches: 44,
-            unit: 'meters',
-            costPrice: amt * 0.7,
-            wholesalePrice: amt * 0.85,
-            retailPrice: amt,
-            taxRatePercent: 0,
-            stockByLocation: { [locId]: 100 },
-            batchNumber: 'LOT-MAN-01',
-            dateAdded: new Date().toISOString(),
-            status: 'active',
-            reorderThreshold: 10,
-          } as any,
-          quantity: 1,
-          unitPrice: amt,
-          customPrice: amt,
-          discountPercent: 0,
-          hsnCode: '5208',
-          taxRatePercent: 0,
-          taxAmount: 0,
-          subtotal: amt,
-          total: amt,
-        };
+    // Isolate manual ledger sales into dedicated non-inventory General Ledger entries
+    // Never pollute real fabric roll stocks, inventory velocity, or create ghost fabric catalog records
+    const manualSaleItem = {
+      fabric: {
+        id: 'gl_manual_sale_adjustment',
+        code: 'GL-ADJUSTMENT',
+        barcode: 'GL-ADJUSTMENT',
+        name: newManualSale.customNotes?.trim() || 'Manual General Ledger Sale Adjustment',
+        category: 'General Ledger',
+        weave: 'Non-Inventory',
+        color: 'N/A',
+        colorHex: '#64748b',
+        widthInches: 0,
+        gsm: 0,
+        rollId: 'N/A',
+        batchNumber: 'GL-ENTRY',
+        unit: 'pieces',
+        productType: 'ready_made',
+        costPrice: 0, // Zero inventory cost so inventory valuation & stock velocity are NOT distorted
+        wholesalePrice: amt,
+        retailPrice: amt,
+        minWholesaleQty: 1,
+        taxRatePercent: 0,
+        hsnCode: '9983', // General Service / Non-fabric Accounting Code
+        featuredImage: '',
+        description: 'Direct non-inventory general ledger accounting adjustment',
+        stockByLocation: {}, // Empty stock mapping - strictly non-inventory
+      } as any,
+      quantity: 1,
+      unitPrice: amt,
+      customPrice: amt,
+      discountPercent: 0,
+      hsnCode: '9983',
+      taxRatePercent: 0,
+      taxAmount: 0,
+      subtotal: amt,
+      total: amt,
+    };
 
     const newSaleRecord: SaleTransaction = {
       id: `manual-sale-${Date.now()}`,
@@ -1356,26 +1373,38 @@ export const AccountingDashboard: React.FC = () => {
 
   const handleConfirmDeleteSupplierTx = async () => {
     if (!supplierTxToDelete) return;
+    setIsDeletingSupplierTx(true);
+    setPurchasesDeletionError(null);
     try {
       await deleteSupplierTransaction(supplierTxToDelete.id);
       setAccountingPrintToast(
         `Voucher ${supplierTxToDelete.referenceNumber || supplierTxToDelete.id} deleted from Cloud Database.`
       );
-    } catch (err) {
+      setSupplierTxToDelete(null);
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to delete transaction. Please check your connection.';
+      setPurchasesDeletionError(msg);
+      setAccountingPrintToast(`Deletion error: ${msg}`);
       console.error('Failed to delete transaction:', err);
     } finally {
-      setSupplierTxToDelete(null);
+      setIsDeletingSupplierTx(false);
     }
   };
 
   const handleConfirmClearAllPurchases = async () => {
+    setIsClearingAllPurchases(true);
+    setPurchasesDeletionError(null);
     try {
       await clearAllSupplierTransactions();
       setAccountingPrintToast('All purchase & vendor bill records cleared from Cloud Database.');
-    } catch (err) {
+      setShowClearAllPurchasesConfirm(false);
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to clear supplier transactions. Connection timeout.';
+      setPurchasesDeletionError(msg);
+      setAccountingPrintToast(`Clear error: ${msg}`);
       console.error('Failed to clear supplier transactions:', err);
     } finally {
-      setShowClearAllPurchasesConfirm(false);
+      setIsClearingAllPurchases(false);
     }
   };
 
@@ -4994,20 +5023,33 @@ export const AccountingDashboard: React.FC = () => {
               <div>This record will be permanently deleted from Cloud Firestore database and ledger reports.</div>
             </div>
 
+            {purchasesDeletionError && (
+              <div className="p-2 bg-rose-100 border border-rose-300 rounded text-xs text-rose-900 font-medium flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-700" />
+                <span>{purchasesDeletionError}</span>
+              </div>
+            )}
+
             <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
               <button
                 type="button"
-                onClick={() => setSupplierTxToDelete(null)}
-                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+                disabled={isDeletingSupplierTx}
+                onClick={() => {
+                  setPurchasesDeletionError(null);
+                  setSupplierTxToDelete(null);
+                }}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer disabled:opacity-50"
               >
                 Keep Record
               </button>
               <button
                 type="button"
+                disabled={isDeletingSupplierTx}
                 onClick={handleConfirmDeleteSupplierTx}
-                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
               >
-                Confirm Delete
+                {isDeletingSupplierTx && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isDeletingSupplierTx ? 'Deleting...' : 'Confirm Delete'}</span>
               </button>
             </div>
           </div>
@@ -5032,20 +5074,33 @@ export const AccountingDashboard: React.FC = () => {
               <div>Action cannot be undone. All purchase histories and vendor ledger vouchers will be reset.</div>
             </div>
 
+            {purchasesDeletionError && (
+              <div className="p-2 bg-rose-100 border border-rose-300 rounded text-xs text-rose-900 font-medium flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-700" />
+                <span>{purchasesDeletionError}</span>
+              </div>
+            )}
+
             <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
               <button
                 type="button"
-                onClick={() => setShowClearAllPurchasesConfirm(false)}
-                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+                disabled={isClearingAllPurchases}
+                onClick={() => {
+                  setPurchasesDeletionError(null);
+                  setShowClearAllPurchasesConfirm(false);
+                }}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isClearingAllPurchases}
                 onClick={handleConfirmClearAllPurchases}
-                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
               >
-                Purge All Records
+                {isClearingAllPurchases && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isClearingAllPurchases ? 'Purging...' : 'Purge All Records'}</span>
               </button>
             </div>
           </div>
