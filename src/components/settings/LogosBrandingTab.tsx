@@ -21,6 +21,7 @@ import { printTestReceipt } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { useApp } from '../../context/AppContext';
 import { optimizeLogoImage } from '../../utils/imageOptimizer';
+import { resolveFontFamilyCss } from '../../utils/customFontManager';
 
 interface LogosBrandingTabProps {
   formSettings: StoreSettings;
@@ -729,10 +730,35 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
 
             {/* Store details */}
             <div className="text-center space-y-0.5 border-b border-dashed border-slate-400 pb-2">
-              <div className="font-bold text-xs uppercase">
+              <div
+                className="font-bold text-xs uppercase leading-tight"
+                style={{
+                  fontFamily: resolveFontFamilyCss(
+                    formSettings.invoiceHeader?.orgNameFont?.fontFamily ||
+                      formSettings.receiptOrgNameFont?.fontFamily ||
+                      'Playfair Display',
+                    formSettings.customReceiptFonts,
+                    'serif'
+                  ),
+                  letterSpacing: formSettings.invoiceHeader?.orgNameFont?.letterSpacing || '0.5px',
+                  textTransform: (formSettings.invoiceHeader?.orgNameFont?.textTransform as any) || 'uppercase',
+                }}
+              >
                 {formSettings.businessName || 'ROYAL SILK MILLS'}
               </div>
-              <div className="text-[10px] text-slate-700">{formSettings.tagline}</div>
+              <div
+                className="text-[10px] text-slate-700"
+                style={{
+                  fontFamily: resolveFontFamilyCss(
+                    formSettings.invoiceHeader?.branchNameFont?.fontFamily || 'Outfit',
+                    formSettings.customReceiptFonts,
+                    'sans-serif'
+                  ),
+                  fontStyle: formSettings.invoiceHeader?.branchNameFont?.fontStyle || 'italic',
+                }}
+              >
+                {formSettings.tagline}
+              </div>
               <div className="text-[10px] text-slate-700">{formSettings.address}</div>
               <div className="text-[10px]">
                 Tax ID: <strong>{formSettings.gstinTaxId}</strong>

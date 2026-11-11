@@ -179,6 +179,8 @@ import {
   validateBackupJsonStructure,
   sanitizeNumber,
 } from '../utils/securityUtils';
+import { injectCustomReceiptFonts } from '../utils/customFontManager';
+import { generateStandardInvoiceNumber } from '../utils/invoiceNumberUtils';
 import {
   INITIAL_LOCATIONS,
   INITIAL_FABRICS,
@@ -679,6 +681,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const storeSettingsRef = useRef<StoreSettings>(storeSettings);
   useEffect(() => {
     storeSettingsRef.current = storeSettings;
+    injectCustomReceiptFonts(storeSettings.customReceiptFonts);
   }, [storeSettings]);
 
   const [cloudDbSyncState, setCloudDbSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error' | 'offline'>('idle');
@@ -5213,45 +5216,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     customerCreditLimit?: number;
     customerOutstandingBalance?: number;
   }): SaleTransaction => {
-    // Generate receipt number according to configured numbering scope (branch_unique vs universal)
+    // Generate standard receipt number formatted as "branchcodeyymmddxxx" (e.g. MFS261110001)
     const now = new Date();
-    const yy = String(now.getFullYear()).slice(-2);
-    const dd = String(now.getDate()).padStart(2, '0');
-
-    const numberingScope = storeSettings.invoiceNumberingScope || 'branch_unique';
-    const bSettings = currentLocation.branchSettings?.useCustomReceiptProfile ? currentLocation.branchSettings : undefined;
-
-    let invoicePrefix = '';
-    let candidateSales = sales;
-
-    if (numberingScope === 'branch_unique') {
-      // Branch-Unique Series: Each branch has its own series with branch code or custom prefix
-      const branchCode = (bSettings?.branchInvoicePrefix || currentLocation.code || currentLocation.name.slice(0, 3))
-        .toUpperCase()
-        .replace(/[^A-Z0-9-]/g, '');
-      invoicePrefix = branchCode.endsWith('-') ? branchCode : `${branchCode}-`;
-      // Count today's sales for this branch
-      candidateSales = sales.filter((s) => s.locationId === currentLocationId);
-    } else {
-      // Universal Series: Centralized HQ continuous numbering across all locations
-      const basePrefix = (storeSettings.invoicePrefix || 'INV-').toUpperCase();
-      invoicePrefix = basePrefix.endsWith('-') ? basePrefix : `${basePrefix}-`;
-      candidateSales = sales;
-    }
-
-    // Determine next sequential serial number for the day/prefix
-    const dayPrefix = `${invoicePrefix}${yy}${dd}`;
-    const matchingSales = candidateSales.filter(
-      (s) => s.invoiceNumber && s.invoiceNumber.startsWith(dayPrefix)
-    );
-    let serialNum = matchingSales.length + 1;
-    let invoiceNumber = `${dayPrefix}${String(serialNum).padStart(3, '0')}`;
-
-    // Guarantee uniqueness across all existing sales to prevent any collisions
-    while (sales.some((s) => s.invoiceNumber === invoiceNumber)) {
-      serialNum++;
-      invoiceNumber = `${dayPrefix}${String(serialNum).padStart(3, '0')}`;
-    }
+    const invoiceNumber = generateStandardInvoiceNumber(currentLocation, sales, storeSettings, now);
     const dateStr = now.toISOString().replace('T', ' ').slice(0, 19);
 
     const user = staffUsers.find((u) => u.id === currentUserId);

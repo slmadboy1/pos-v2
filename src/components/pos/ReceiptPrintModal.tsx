@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Printer,
   X,
@@ -21,6 +21,7 @@ import {
   downloadHtmlDocument,
 } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { resolveFontFamilyCss } from '../../utils/customFontManager';
 
 interface ReceiptPrintModalProps {
   isOpen: boolean;
@@ -37,9 +38,26 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
 }) => {
   const { storeSettings, currentLocation, sendWhatsAppNotification } = useApp();
 
-  const [paperFormat, setPaperFormat] = useState<'80mm' | '58mm' | 'a4'>(
-    storeSettings.receiptPaperSize === 'thermal_58mm' ? '58mm' : '80mm'
-  );
+  // Determine initial paper format from location profile or global store settings
+  const getInitialPaperFormat = (): '80mm' | '58mm' | 'a4' => {
+    const bSettings = currentLocation?.branchSettings?.useCustomReceiptProfile
+      ? currentLocation.branchSettings
+      : undefined;
+    const pref = bSettings?.branchPaperSize || storeSettings.receiptPaperSize;
+    if (pref === 'thermal_58mm') return '58mm';
+    if (pref === 'a4_standard' || pref === 'a5_landscape') return 'a4';
+    return '80mm';
+  };
+
+  const [paperFormat, setPaperFormat] = useState<'80mm' | '58mm' | 'a4'>(getInitialPaperFormat);
+
+  // Sync paper format when modal opens or settings change
+  useEffect(() => {
+    if (isOpen) {
+      setPaperFormat(getInitialPaperFormat());
+    }
+  }, [isOpen, storeSettings.receiptPaperSize, currentLocation]);
+
   const [copied, setCopied] = useState(false);
   const [printStatus, setPrintStatus] = useState<string | null>(null);
   const [popupBlobUrl, setPopupBlobUrl] = useState<string | null>(null);
@@ -58,9 +76,14 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
         : ('thermal_80mm' as const),
   };
 
+  const dataWithPaper: ReceiptPrintData = {
+    ...data,
+    paperSizeOverride: paperFormat,
+  };
+
   const handlePrint = () => {
     try {
-      const res = executePrintReceiptWithResult(data, effectiveSettings, currentLocation);
+      const res = executePrintReceiptWithResult(dataWithPaper, effectiveSettings, currentLocation);
       if (res.blobUrl) {
         setPopupBlobUrl(res.blobUrl);
       }
@@ -73,7 +96,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
       setTimeout(() => setPrintStatus(null), 6000);
     } catch (err) {
       console.error('Print trigger error:', err);
-      const html = generateReceiptHtml(data, effectiveSettings, currentLocation);
+      const html = generateReceiptHtml(dataWithPaper, effectiveSettings, currentLocation);
       downloadHtmlDocument(html, `Receipt_${data.invoiceNumber || 'INV'}.html`);
       setPrintStatus('Downloaded printable HTML receipt file!');
       setTimeout(() => setPrintStatus(null), 4000);
@@ -82,7 +105,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
 
   const handleDownload = () => {
     try {
-      const html = generateReceiptHtml(data, effectiveSettings, currentLocation);
+      const html = generateReceiptHtml(dataWithPaper, effectiveSettings, currentLocation);
       const filename = `Receipt_${data.invoiceNumber || 'INV'}_${paperFormat}.html`;
       downloadHtmlDocument(html, filename);
       setPrintStatus('Receipt HTML downloaded successfully!');
@@ -94,7 +117,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
 
   const handleCopyText = () => {
     try {
-      const text = generateReceiptPlainText(data, effectiveSettings, currentLocation);
+      const text = generateReceiptPlainText(dataWithPaper, effectiveSettings, currentLocation);
       navigator.clipboard.writeText(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
@@ -127,8 +150,12 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
     .filter((it) => it.isReturn)
     .reduce((sum, it) => sum + it.quantity * it.unitPrice, 0);
 
-  const storeName =
-    storeSettings.posHeading || storeSettings.businessName || 'TAKKUFY POS';
+  const brandName = storeSettings.businessName?.trim() || 'ROYAL SILK MILLS';
+  const branchName =
+    currentLocation.branchSettings?.branchDisplayName?.trim() ||
+    currentLocation.name?.trim() ||
+    '';
+  const showBranchSub = Boolean(branchName && branchName.toLowerCase() !== brandName.toLowerCase());
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-150">
@@ -215,26 +242,93 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
           >
             {/* Header info */}
             <div className="text-center border-b border-dashed border-black pb-2 space-y-0.5 text-black">
-              <div className="font-black text-sm tracking-wide text-black">
-                {storeName.toUpperCase()}
-              </div>
-              {storeSettings.posSubheading && (
-                <div className="text-[10px] text-black font-medium">
-                  {storeSettings.posSubheading}
+              {/* Document Title Badge */}
+              {storeSettings.invoiceHeader?.invoiceTitle && (
+                <div className="mb-1">
+                  <span
+                    className="inline-block border-2 border-black px-2 py-0.5 uppercase text-[10.5px] font-black tracking-wider"
+                    style={{
+                      fontFamily: resolveFontFamilyCss(
+                        storeSettings.invoiceHeader?.receiptTitleFont?.fontFamily || 'Cinzel',
+                        storeSettings.customReceiptFonts,
+                        'serif'
+                      ),
+                    }}
+                  >
+                    {data.headerTitleOverride || storeSettings.invoiceHeader.invoiceTitle}
+                  </span>
                 </div>
               )}
-              {storeSettings.address && (
-                <div className="text-[10px] text-black">{storeSettings.address}</div>
+
+              {/* Custom Welcome Message */}
+              {storeSettings.invoiceHeader?.customWelcomeMessage && (
+                <div className="text-[9.5px] font-bold text-slate-900 tracking-wide mb-1">
+                  {storeSettings.invoiceHeader.customWelcomeMessage}
+                </div>
               )}
-              <div className="text-[10px] text-black font-semibold flex items-center justify-center gap-2 flex-wrap">
-                {storeSettings.gstinTaxId && (
-                  <span>Tax ID: {storeSettings.gstinTaxId}</span>
+
+              {/* Brand Name (Always Main Apex Title) */}
+              {storeSettings.invoiceHeader?.showBusinessName !== false && (
+                <div
+                  className="font-black text-sm tracking-wide text-black leading-tight mb-0.5"
+                  style={{
+                    fontFamily: resolveFontFamilyCss(
+                      storeSettings.invoiceHeader?.orgNameFont?.fontFamily ||
+                        storeSettings.receiptOrgNameFont?.fontFamily ||
+                        'Playfair Display',
+                      storeSettings.customReceiptFonts,
+                      'serif'
+                    ),
+                    letterSpacing: storeSettings.invoiceHeader?.orgNameFont?.letterSpacing || '0.5px',
+                    textTransform: (storeSettings.invoiceHeader?.orgNameFont?.textTransform as any) || 'uppercase',
+                  }}
+                >
+                  {brandName}
+                </div>
+              )}
+
+              {/* Branch Name (Sub-Heading) */}
+              {showBranchSub && (
+                <div
+                  className="text-[10.5px] text-slate-800 font-semibold mb-0.5"
+                  style={{
+                    fontFamily: resolveFontFamilyCss(
+                      currentLocation.branchSettings?.branchNameFont?.fontFamily ||
+                        storeSettings.invoiceHeader?.branchNameFont?.fontFamily ||
+                        'Outfit',
+                      storeSettings.customReceiptFonts,
+                      'sans-serif'
+                    ),
+                    fontStyle: storeSettings.invoiceHeader?.branchNameFont?.fontStyle || 'italic',
+                    textTransform: (currentLocation.branchSettings?.branchNameFont?.textTransform as any) || 'none',
+                  }}
+                >
+                  {branchName}
+                </div>
+              )}
+
+              {storeSettings.invoiceHeader?.showTagline !== false && (storeSettings.invoiceHeader?.subTitle || storeSettings.tagline) && (
+                <div className="text-[9.5px] text-slate-700 italic">
+                  {storeSettings.invoiceHeader?.subTitle || storeSettings.tagline}
+                </div>
+              )}
+              {storeSettings.invoiceHeader?.showBranchAddress !== false && (storeSettings.address || currentLocation.address) && (
+                <div className="text-[9.5px] text-black">{storeSettings.address || currentLocation.address}</div>
+              )}
+              <div className="text-[9.5px] text-black font-semibold flex items-center justify-center gap-2 flex-wrap">
+                {storeSettings.invoiceHeader?.showGstin !== false && (storeSettings.gstinTaxId || currentLocation.taxNumber) && (
+                  <span>Tax ID: {storeSettings.gstinTaxId || currentLocation.taxNumber}</span>
                 )}
-                {storeSettings.phone && <span>Ph: {storeSettings.phone}</span>}
+                {storeSettings.invoiceHeader?.showPhone !== false && (storeSettings.phone || currentLocation.phone) && (
+                  <span>Ph: {storeSettings.phone || currentLocation.phone}</span>
+                )}
               </div>
-              <div className="text-[10px] text-black pt-0.5 font-medium">
-                Terminal: {currentLocation.name}
-              </div>
+              {(storeSettings.invoiceHeader?.showTerminalOrCounter !== false || storeSettings.invoiceHeader?.showCashierName !== false) && (
+                <div className="text-[9px] text-black pt-0.5 font-medium">
+                  {storeSettings.invoiceHeader?.showTerminalOrCounter !== false ? `Terminal: ${currentLocation.name}` : ''}
+                  {storeSettings.invoiceHeader?.showCashierName !== false && data.cashierName ? ` • Cashier: ${data.cashierName}` : ''}
+                </div>
+              )}
             </div>
 
             {/* Bill & Customer Meta */}
@@ -408,8 +502,13 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
               <div className="text-[9px] font-mono text-slate-600 font-bold">
                 *{data.invoiceNumber}*
               </div>
-              <div className="text-[9px] text-slate-500 italic pt-1">
-                {storeSettings.tagline || 'Thank you for your visit! Goods once sold can be exchanged within 7 days.'}
+              {storeSettings.invoiceHeader?.showReturnPolicyNote !== false && (storeSettings.invoiceHeader?.returnPolicyNote || storeSettings.termsAndConditions) && (
+                <div className="text-[8.5px] text-slate-700 leading-tight pt-1 whitespace-pre-line">
+                  {storeSettings.invoiceHeader?.returnPolicyNote || storeSettings.termsAndConditions}
+                </div>
+              )}
+              <div className="text-[9px] text-slate-800 font-bold pt-0.5">
+                {storeSettings.invoiceHeader?.thankYouMessage || '*** THANK YOU FOR VISITING • VISIT AGAIN ***'}
               </div>
             </div>
           </div>

@@ -9,6 +9,7 @@ import {
   ReceiptPartPreference,
 } from '../types';
 import { getCurrencySymbol } from './currencyUtils';
+import { resolveFontFamilyCss } from './customFontManager';
 
 export const RECEIPT_WEIGHT_MAP: Record<ReceiptFontWeightLevel, string> = {
   normal: '400',
@@ -28,158 +29,97 @@ export function getPartStyle(
   defaultWeight: ReceiptFontWeightLevel = 'bold',
   branchPartStyles?: Partial<Record<ReceiptPartKey, ReceiptPartPreference>>
 ): { visible: boolean; weight: string; level: ReceiptFontWeightLevel } {
-  // Check branch-specific style override first
+  // 1. Check branch-specific style override first
   const branchCustom = branchPartStyles?.[key];
-  if (branchCustom) {
+  if (branchCustom && branchCustom.visible !== undefined) {
     const level = branchCustom.fontWeight || defaultWeight;
     return {
-      visible: branchCustom.visible !== false,
+      visible: branchCustom.visible,
       weight: RECEIPT_WEIGHT_MAP[level] || '700',
       level,
     };
   }
 
-  const custom = settings.receiptPartStyles?.[key];
-  if (custom) {
-    const level = custom.fontWeight || defaultWeight;
-    return {
-      visible: custom.visible !== false,
-      weight: RECEIPT_WEIGHT_MAP[level] || '700',
-      level,
-    };
-  }
-
-  // Graceful fallback to existing settings & booleans
-  let visible = defaultVisible;
-  let weightLevel = defaultWeight;
+  // 2. Invoice Header & Columns configuration is the primary source of truth for visibility
+  const hdr = settings.invoiceHeader;
+  let headerVisibility: boolean | undefined = undefined;
 
   switch (key) {
     case 'storeName':
-      visible = settings.invoiceHeader?.showBusinessName !== false;
-      weightLevel = settings.receiptBoldStoreName !== false ? 'extra_bold' : 'normal';
+      if (hdr?.showBusinessName !== undefined) headerVisibility = hdr.showBusinessName;
       break;
     case 'storeTagline':
-      visible = settings.invoiceHeader?.showTagline !== false;
-      weightLevel = 'normal';
+      if (hdr?.showTagline !== undefined) headerVisibility = hdr.showTagline;
       break;
     case 'storeAddress':
-      visible = settings.invoiceHeader?.showBranchAddress !== false;
-      weightLevel = settings.receiptBoldStoreAddress !== false ? 'bold' : 'normal';
+      if (hdr?.showBranchAddress !== undefined) headerVisibility = hdr.showBranchAddress;
       break;
     case 'storeContact':
-      visible = settings.invoiceHeader?.showPhone !== false || settings.invoiceHeader?.showEmail !== false;
-      weightLevel = settings.receiptBoldStoreAddress !== false ? 'bold' : 'normal';
+      if (hdr?.showPhone !== undefined || hdr?.showEmail !== undefined) {
+        headerVisibility = (hdr?.showPhone ?? true) || (hdr?.showEmail ?? true);
+      }
       break;
     case 'storeGstin':
-      visible = settings.invoiceHeader?.showGstin !== false;
-      weightLevel = settings.receiptBoldStoreAddress !== false ? 'extra_bold' : 'normal';
+      if (hdr?.showGstin !== undefined) headerVisibility = hdr.showGstin;
       break;
     case 'receiptTitle':
-      visible = Boolean(settings.invoiceHeader?.invoiceTitle ?? true);
-      weightLevel = 'extra_bold';
+      if (hdr?.invoiceTitle !== undefined) headerVisibility = Boolean(hdr.invoiceTitle?.trim());
       break;
     case 'welcomeMessage':
-      visible = Boolean(settings.invoiceHeader?.customWelcomeMessage);
-      weightLevel = 'bold';
-      break;
-    case 'invoiceNumber':
-    case 'invoiceDate':
-      visible = true;
-      weightLevel = settings.receiptBoldInvoiceMeta !== false ? 'extra_bold' : 'normal';
+      if (hdr?.customWelcomeMessage !== undefined) headerVisibility = Boolean(hdr.customWelcomeMessage?.trim());
       break;
     case 'counterAndCashier':
-      visible = settings.invoiceHeader?.showTerminalOrCounter !== false || settings.invoiceHeader?.showCashierName !== false;
-      weightLevel = settings.receiptBoldInvoiceMeta !== false ? 'bold' : 'normal';
-      break;
-    case 'paymentMethod':
-      visible = true;
-      weightLevel = settings.receiptBoldInvoiceMeta !== false ? 'extra_bold' : 'normal';
+      if (hdr?.showTerminalOrCounter !== undefined || hdr?.showCashierName !== undefined) {
+        headerVisibility = (hdr?.showTerminalOrCounter ?? true) || (hdr?.showCashierName ?? true);
+      }
       break;
     case 'customerDetails':
-      visible = settings.invoiceHeader?.showCustomerDetails !== false;
-      weightLevel = settings.receiptBoldCustomerInfo !== false ? 'extra_bold' : 'normal';
+      if (hdr?.showCustomerDetails !== undefined) headerVisibility = hdr.showCustomerDetails;
       break;
     case 'customerTaxId':
-      visible = settings.invoiceHeader?.showCustomerGstin !== false;
-      weightLevel = settings.receiptBoldCustomerInfo !== false ? 'bold' : 'normal';
-      break;
-    case 'tableHeaders':
-      visible = true;
-      weightLevel = settings.receiptBoldTableHeaders !== false ? 'extra_bold' : 'medium';
-      break;
-    case 'itemNames':
-      visible = settings.receiptColumns?.showName !== false;
-      weightLevel = settings.receiptBoldItemNames !== false ? 'extra_bold' : 'normal';
-      break;
-    case 'itemCodes':
-      visible = settings.receiptColumns?.showCode !== false;
-      weightLevel = settings.receiptBoldItemRates !== false ? 'bold' : 'normal';
-      break;
-    case 'itemQuantities':
-      visible = settings.receiptColumns?.showQty !== false;
-      weightLevel = settings.receiptBoldItemRates !== false ? 'bold' : 'normal';
-      break;
-    case 'itemRates':
-      visible = settings.receiptColumns?.showRate !== false;
-      weightLevel = settings.receiptBoldItemRates !== false ? 'bold' : 'normal';
-      break;
-    case 'itemDiscounts':
-      visible = settings.receiptColumns?.showDiscount !== false;
-      weightLevel = settings.receiptBoldItemRates !== false ? 'extra_bold' : 'normal';
-      break;
-    case 'itemNetTotals':
-      visible = settings.receiptColumns?.showNetTotal !== false;
-      weightLevel = settings.receiptBoldTotals !== false ? 'extra_bold' : 'medium';
-      break;
-    case 'subtotalRow':
-      visible = true;
-      weightLevel = settings.receiptBoldTotals !== false ? 'bold' : 'medium';
-      break;
-    case 'itemDiscountSummary':
-    case 'billDiscountRow':
-      visible = true;
-      weightLevel = settings.receiptBoldSavingsBadge !== false ? 'bold' : 'normal';
-      break;
-    case 'totalSavedRow':
-      visible = settings.receiptShowTotalSaved !== false;
-      weightLevel = settings.receiptBoldSavingsBadge !== false ? 'extra_bold' : 'bold';
-      break;
-    case 'totalSavedBadge':
-      visible = settings.receiptShowTotalSaved !== false;
-      weightLevel = settings.receiptBoldSavingsBadge !== false ? 'extra_bold' : 'bold';
-      break;
-    case 'taxBreakup':
-      visible = settings.showTaxBreakupOnReceipt !== false;
-      weightLevel = settings.receiptBoldTaxBreakup !== false ? 'bold' : 'normal';
-      break;
-    case 'grandTotal':
-      visible = true;
-      weightLevel = settings.receiptBoldTotals !== false ? 'extra_bold' : 'bold';
-      break;
-    case 'paidAndChange':
-      visible = true;
-      weightLevel = settings.receiptBoldPayments !== false ? 'extra_bold' : 'medium';
-      break;
-    case 'barcodeQr':
-      visible = true;
-      weightLevel = 'bold';
+      if (hdr?.showCustomerGstin !== undefined) headerVisibility = hdr.showCustomerGstin;
       break;
     case 'returnPolicy':
-      visible = settings.invoiceHeader?.showReturnPolicyNote !== false;
-      weightLevel = settings.receiptBoldFooter !== false ? 'bold' : 'normal';
+      if (hdr?.showReturnPolicyNote !== undefined) headerVisibility = hdr.showReturnPolicyNote;
       break;
     case 'thankYouNote':
-      visible = true;
-      weightLevel = settings.receiptBoldFooter !== false ? 'bold' : 'medium';
+      if (hdr?.thankYouMessage !== undefined) headerVisibility = Boolean(hdr.thankYouMessage?.trim());
+      break;
+    case 'itemNames':
+      if (settings.receiptColumns?.showName !== undefined) headerVisibility = settings.receiptColumns.showName;
+      break;
+    case 'itemCodes':
+      if (settings.receiptColumns?.showCode !== undefined) headerVisibility = settings.receiptColumns.showCode;
+      break;
+    case 'itemQuantities':
+      if (settings.receiptColumns?.showQty !== undefined) headerVisibility = settings.receiptColumns.showQty;
+      break;
+    case 'itemRates':
+      if (settings.receiptColumns?.showRate !== undefined) headerVisibility = settings.receiptColumns.showRate;
+      break;
+    case 'itemDiscounts':
+      if (settings.receiptColumns?.showDiscount !== undefined) headerVisibility = settings.receiptColumns.showDiscount;
+      break;
+    case 'itemNetTotals':
+      if (settings.receiptColumns?.showNetTotal !== undefined) headerVisibility = settings.receiptColumns.showNetTotal;
+      break;
+    case 'taxBreakup':
+      if (settings.showTaxBreakupOnReceipt !== undefined) headerVisibility = settings.showTaxBreakupOnReceipt;
       break;
   }
 
+  // 3. Font weight level from granular styles or defaults
+  const custom = settings.receiptPartStyles?.[key];
+  const level = custom?.fontWeight || defaultWeight;
+  const visible = headerVisibility !== undefined ? headerVisibility : (custom?.visible ?? defaultVisible);
+
   return {
     visible,
-    weight: RECEIPT_WEIGHT_MAP[weightLevel] || '700',
-    level: weightLevel,
+    weight: RECEIPT_WEIGHT_MAP[level] || '700',
+    level,
   };
 }
+
 
 export interface ReceiptPrintData {
   invoiceNumber: string;
@@ -208,6 +148,7 @@ export interface ReceiptPrintData {
   creditDueDate?: string;
   customerCreditLimit?: number;
   customerOutstandingBalance?: number;
+  paperSizeOverride?: '80mm' | '58mm' | 'a4';
 }
 
 /**
@@ -223,14 +164,25 @@ export function generateReceiptHtml(
   // Branch-specific settings override (distributed branch-wise)
   const bSettings = location?.branchSettings?.useCustomReceiptProfile ? location.branchSettings : undefined;
 
+  // Paper size determination:
+  // 1) Explicit data.paperSizeOverride
+  // 2) Branch profile override (if branch has explicit custom paper size)
+  // 3) Global store settings (settings.receiptPaperSize)
+  const reqPaper = data.paperSizeOverride;
   const is58mm =
-    (bSettings?.branchPaperSize === 'thermal_58mm') ||
-    (!bSettings?.branchPaperSize && settings.receiptPaperSize === 'thermal_58mm') ||
-    settings.selectedReceiptPrinterId === 'xprinter_pos58';
+    reqPaper === '58mm' ||
+    (!reqPaper && (
+      (bSettings?.branchPaperSize === 'thermal_58mm') ||
+      (!bSettings?.branchPaperSize && settings.receiptPaperSize === 'thermal_58mm') ||
+      settings.selectedReceiptPrinterId === 'xprinter_pos58'
+    ));
   const isA4 =
-    (bSettings?.branchPaperSize === 'a4_standard') ||
-    (!bSettings?.branchPaperSize && (settings.receiptPaperSize === 'a4_standard' || settings.receiptPaperSize === 'a5_landscape')) ||
-    settings.selectedReceiptPrinterId === 'standard_laser_a4';
+    reqPaper === 'a4' ||
+    (!reqPaper && !is58mm && (
+      (bSettings?.branchPaperSize === 'a4_standard') ||
+      (!bSettings?.branchPaperSize && (settings.receiptPaperSize === 'a4_standard' || settings.receiptPaperSize === 'a5_landscape')) ||
+      settings.selectedReceiptPrinterId === 'standard_laser_a4'
+    ));
 
   const widthMm = is58mm ? '52mm' : isA4 ? '190mm' : '74mm';
   const fontSize = is58mm ? '10px' : isA4 ? '12px' : '11px';
@@ -240,15 +192,23 @@ export function generateReceiptHtml(
   // Invoice Header Customization Config (with branch overrides)
   const hdr = settings.invoiceHeader;
   const invoiceTitle = data.headerTitleOverride || bSettings?.branchReceiptTitle || hdr?.invoiceTitle || 'TAX INVOICE';
-  const subTitle =
-    bSettings?.branchDisplayName && settings.businessName && bSettings.branchDisplayName !== settings.businessName
-      ? bSettings.branchDisplayName
-      : hdr?.subTitle || settings.tagline || '';
-  const storeNameText =
+
+  // Brand Name: ALWAYS the enterprise brand name (never overridden by branch name)
+  const brandNameText = settings.businessName?.trim() || settings.posHeading?.trim() || 'ROYAL SILK MILLS';
+
+  // Branch Name: ALWAYS formatted as the sub-heading
+  const branchNameText =
     bSettings?.branchDisplayName?.trim() ||
-    settings.businessName?.trim() ||
     location?.name?.trim() ||
-    'ROYAL SILK MILLS';
+    '';
+
+  // Custom Tagline / Slogan
+  const taglineText = hdr?.subTitle?.trim() || settings.tagline?.trim() || '';
+
+  // Whether branch sub-heading is distinct from brand name
+  const showBranchSub = Boolean(
+    branchNameText && branchNameText.toLowerCase() !== brandNameText.toLowerCase()
+  );
   const storeAddressText =
     bSettings?.branchAddress?.trim() ||
     settings.address?.trim() ||
@@ -338,6 +298,30 @@ export function generateReceiptHtml(
   const baseFontWeight = RECEIPT_WEIGHT_MAP[bSettings?.branchFontWeight || settings.receiptFontWeight || 'bold'] || '700';
   const isHighContrast = !!settings.receiptHighContrastThermal;
   const realignColumns = settings.receiptRealignColumnsOnExtraVisibility !== false;
+
+  // Custom Typography & Font Upload Engine for Store & Branch Names
+  const orgFont = bSettings?.branchReceiptOrgNameFont || hdr?.orgNameFont || settings.receiptOrgNameFont;
+  const branchFont = bSettings?.branchNameFont || hdr?.branchNameFont || settings.receiptBranchNameFont;
+  const titleFont = hdr?.receiptTitleFont || settings.receiptTitleFont;
+
+  const orgFontCss = resolveFontFamilyCss(orgFont?.fontFamily, settings.customReceiptFonts, "'Playfair Display', Georgia, 'Times New Roman', serif");
+  const orgFontSize = orgFont?.fontSizePercent ? `${orgFont.fontSizePercent}%` : '130%';
+  const orgFontWeight = orgFont?.fontWeight ? RECEIPT_WEIGHT_MAP[orgFont.fontWeight] || orgFont.fontWeight : stStoreName.weight;
+  const orgLetterSpacing = orgFont?.letterSpacing || '0.5px';
+  const orgTextTransform = orgFont?.textTransform || 'uppercase';
+  const orgFontStyle = orgFont?.fontStyle || 'normal';
+
+  const branchFontCss = resolveFontFamilyCss(branchFont?.fontFamily, settings.customReceiptFonts, "'Outfit', -apple-system, BlinkMacSystemFont, sans-serif");
+  const branchFontSize = branchFont?.fontSizePercent ? `${branchFont.fontSizePercent}%` : '85%';
+  const branchFontWeight = branchFont?.fontWeight ? RECEIPT_WEIGHT_MAP[branchFont.fontWeight] || branchFont.fontWeight : stStoreTagline.weight;
+  const branchLetterSpacing = branchFont?.letterSpacing || '0px';
+  const branchTextTransform = branchFont?.textTransform || 'none';
+  const branchFontStyle = branchFont?.fontStyle || 'italic';
+
+  const titleFontCss = resolveFontFamilyCss(titleFont?.fontFamily, settings.customReceiptFonts, "'Cinzel', 'Times New Roman', serif");
+  const titleFontSize = titleFont?.fontSizePercent ? `${titleFont.fontSizePercent}%` : '110%';
+  const titleFontWeight = titleFont?.fontWeight ? RECEIPT_WEIGHT_MAP[titleFont.fontWeight] || titleFont.fontWeight : stReceiptTitle.weight;
+  const titleLetterSpacing = titleFont?.letterSpacing || '1px';
 
   // Customizable Receipt Table Columns (Name, Code, Qty, Rate, Discount, Tax, Total, Net - honoring branch overrides)
   const cols = bSettings?.branchReceiptColumns || settings.receiptColumns || {
@@ -631,7 +615,24 @@ export function generateReceiptHtml(
       <head>
         <meta charset="utf-8" />
         <title>Receipt - ${escapeHtml(data.invoiceNumber)}</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800;900&family=Courier+Prime:ital,wght@0,400;0,700;1,400&family=Great+Vibes&family=Outfit:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,500;0,600;0,700;0,800;0,900;1,600&family=Plus+Jakarta+Sans:ital,wght@0,400;0,500;0,600;0,700;0,800;1,500&display=swap" rel="stylesheet">
         <style>
+          /* User-Uploaded Custom Receipt Fonts (Base64 embedded for 100% offline print reliability) */
+          ${(settings.customReceiptFonts || [])
+            .map(
+              (f) => `
+            @font-face {
+              font-family: '${escapeHtml(f.family)}';
+              src: url('${f.dataUrl}') format('${f.format || 'truetype'}');
+              font-weight: normal;
+              font-style: normal;
+              font-display: swap;
+            }`
+            )
+            .join('\n')}
+
           @page {
             size: ${pageSize};
             margin: 0mm;
@@ -729,7 +730,7 @@ export function generateReceiptHtml(
         <div style="text-align: ${headerAlign}; color: #000;">
           ${
             stReceiptTitle.visible && invoiceTitle
-              ? `<div style="text-align: ${headerAlign};"><span class="invoice-badge" style="font-weight: ${stReceiptTitle.weight};">${escapeHtml(invoiceTitle)}</span></div>`
+              ? `<div style="text-align: ${headerAlign};"><span class="invoice-badge" style="font-family: ${titleFontCss}; font-size: ${titleFontSize}; font-weight: ${titleFontWeight}; letter-spacing: ${titleLetterSpacing};">${escapeHtml(invoiceTitle)}</span></div>`
               : ''
           }
 
@@ -740,16 +741,24 @@ export function generateReceiptHtml(
           }
 
           ${
-            showBizName && stStoreName.visible && storeNameText
-              ? `<div style="font-size: 130%; font-weight: ${stStoreName.weight}; letter-spacing: 0.5px; text-transform: uppercase; color: #000;">
-                  ${escapeHtml(storeNameText)}
+            showBizName && stStoreName.visible && brandNameText
+              ? `<div style="font-family: ${orgFontCss}; font-size: ${orgFontSize}; font-weight: ${orgFontWeight}; letter-spacing: ${orgLetterSpacing}; text-transform: ${orgTextTransform}; font-style: ${orgFontStyle}; line-height: 1.15; margin-bottom: 2px; color: #000;">
+                  ${escapeHtml(brandNameText)}
                 </div>`
               : ''
           }
 
           ${
-            showTagline && stStoreTagline.visible && subTitle
-              ? `<div style="font-size: 85%; font-style: italic; font-weight: ${stStoreTagline.weight}; margin-top: 1px; color: #000;">${escapeHtml(subTitle)}</div>`
+            showBranchSub
+              ? `<div style="font-family: ${branchFontCss}; font-size: ${branchFontSize}; font-weight: ${branchFontWeight}; letter-spacing: ${branchLetterSpacing}; text-transform: ${branchTextTransform}; font-style: ${branchFontStyle}; margin-top: 1px; color: #000;">
+                  ${escapeHtml(branchNameText)}
+                </div>`
+              : ''
+          }
+
+          ${
+            showTagline && stStoreTagline.visible && taglineText && taglineText.toLowerCase() !== branchNameText.toLowerCase()
+              ? `<div style="font-size: 80%; font-style: italic; font-weight: 500; margin-top: 1px; color: #111;">${escapeHtml(taglineText)}</div>`
               : ''
           }
 
@@ -1557,14 +1566,18 @@ export function generateReceiptPlainText(
   const doubleDivider = '========================================';
 
   const bSettings = location?.branchSettings?.useCustomReceiptProfile ? location.branchSettings : undefined;
-  const storeName = bSettings?.branchDisplayName?.trim() || settings.businessName?.trim() || location.name || 'ROYAL SILK MILLS';
+  const brandName = settings.businessName?.trim() || settings.posHeading?.trim() || 'ROYAL SILK MILLS';
+  const branchName = bSettings?.branchDisplayName?.trim() || location?.name?.trim() || '';
+  const showBranchSub = Boolean(branchName && branchName.toLowerCase() !== brandName.toLowerCase());
+  const tagline = settings.tagline?.trim() || '';
   const storeAddr = bSettings?.branchAddress?.trim() || settings.address?.trim() || location.address || '';
   const storePhone = bSettings?.branchPhone?.trim() || settings.phone?.trim() || location.phone || '';
   const storeTax = bSettings?.branchTaxNumber?.trim() || settings.gstinTaxId?.trim() || location.taxNumber || '';
 
   let text = `
-${storeName}
-${settings.tagline || ''}
+${brandName}
+${showBranchSub ? `[ ${branchName} ]` : ''}
+${tagline && tagline.toLowerCase() !== branchName.toLowerCase() ? tagline : ''}
 ${storeAddr}
 ${storeTax ? `Tax ID: ${storeTax}` : ''}${storeTax && storePhone ? ' | ' : ''}${storePhone ? `Ph: ${storePhone}` : ''}
 ${divider}
@@ -1723,6 +1736,12 @@ export function printTestReceipt(settings: StoreSettings, location: Location): b
     grandTotal: 378.4,
     paymentMethod: 'cash',
     notes: 'TEST RECEIPT - PRINTER CALIBRATION OK',
+    paperSizeOverride:
+      settings.receiptPaperSize === 'thermal_58mm'
+        ? '58mm'
+        : settings.receiptPaperSize === 'a4_standard' || settings.receiptPaperSize === 'a5_landscape'
+        ? 'a4'
+        : '80mm',
   };
 
   return executePrintReceipt(testData, settings, location);

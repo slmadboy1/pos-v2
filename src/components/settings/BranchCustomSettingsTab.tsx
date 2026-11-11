@@ -23,6 +23,8 @@ import {
   Compass,
 } from 'lucide-react';
 import { printTestReceipt, getPartStyle, RECEIPT_WEIGHT_MAP } from '../../utils/printReceipt';
+import { PRESET_RECEIPT_FONTS, resolveFontFamilyCss } from '../../utils/customFontManager';
+import { extractCleanBranchCode } from '../../utils/invoiceNumberUtils';
 import { RECEIPT_ELEMENTS } from './SettingsManager';
 
 interface BranchCustomSettingsTabProps {
@@ -251,14 +253,97 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                   </div>
 
                   <div>
-                    <label className="font-semibold text-slate-700 block mb-1">Branch Display Name on Receipt</label>
+                    <label className="font-semibold text-slate-700 block mb-1">
+                      Branch Sub-Heading / Showroom Name (Printed below Brand Name)
+                    </label>
                     <input
                       type="text"
                       value={bSettings.branchDisplayName || ''}
                       onChange={(e) => handleUpdateBranchSettings({ branchDisplayName: e.target.value })}
-                      placeholder="e.g. Royal Silk Mills • Galleria Luxury Boutique"
+                      placeholder="e.g. Galleria Luxury Boutique / Flagship Showroom"
                       className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                     />
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Always appears directly underneath the apex enterprise Brand Name ({storeSettings.businessName || 'ROYAL SILK MILLS'}).
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="font-semibold text-slate-700 block mb-1">
+                        Branch Sub-Heading Typography Font
+                      </label>
+                      <select
+                        value={bSettings.branchNameFont?.fontFamily || 'Outfit'}
+                        onChange={(e) => {
+                          const currentFont = bSettings.branchNameFont || {
+                            fontFamily: 'Outfit',
+                            fontSource: 'preset',
+                            fontSizePercent: 120,
+                            fontWeight: 'bold',
+                            letterSpacing: '0.5px',
+                            textTransform: 'uppercase',
+                          };
+                          handleUpdateBranchSettings({
+                            branchNameFont: {
+                              ...currentFont,
+                              fontFamily: e.target.value,
+                              fontSource: (storeSettings.customReceiptFonts || []).some(
+                                (cf) => cf.family === e.target.value
+                              )
+                                ? 'custom'
+                                : 'preset',
+                            },
+                          });
+                        }}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-900 font-semibold text-xs bg-white focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <optgroup label="✨ Curated Presets">
+                          {PRESET_RECEIPT_FONTS.map((f) => (
+                            <option key={f.id} value={f.family}>
+                              {f.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                        {(storeSettings.customReceiptFonts || []).length > 0 && (
+                          <optgroup label="📁 Custom Brand Fonts">
+                            {(storeSettings.customReceiptFonts || []).map((cf) => (
+                              <option key={cf.id} value={cf.family}>
+                                ★ {cf.name} (Custom)
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="font-semibold text-slate-700 block mb-1">
+                        Header Text Casing
+                      </label>
+                      <select
+                        value={bSettings.branchNameFont?.textTransform || 'uppercase'}
+                        onChange={(e) => {
+                          const currentFont = bSettings.branchNameFont || {
+                            fontFamily: 'Outfit',
+                            fontSource: 'preset',
+                            fontSizePercent: 120,
+                            fontWeight: 'bold',
+                          };
+                          handleUpdateBranchSettings({
+                            branchNameFont: {
+                              ...currentFont,
+                              textTransform: e.target.value as any,
+                            },
+                          });
+                        }}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-900 font-semibold text-xs bg-white focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <option value="uppercase">ALL UPPERCASE</option>
+                        <option value="capitalize">Capitalize (Title Case)</option>
+                        <option value="none">As Typed (Exact Text)</option>
+                      </select>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2">
@@ -522,10 +607,49 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                   }`}
                 >
                   <div className="text-center border-b border-dashed border-slate-400 pb-2.5 space-y-0.5">
-                    <div className="font-black text-sm uppercase tracking-wide">
-                      {bSettings.branchDisplayName || storeSettings.businessName || selectedLoc.name}
+                    {/* 1. Main Brand Name (Always Apex Title) */}
+                    <div
+                      className="font-black text-sm uppercase tracking-wide leading-tight mb-0.5 text-slate-900"
+                      style={{
+                        fontFamily: resolveFontFamilyCss(
+                          storeSettings.invoiceHeader?.orgNameFont?.fontFamily ||
+                            storeSettings.receiptOrgNameFont?.fontFamily ||
+                            'Playfair Display',
+                          storeSettings.customReceiptFonts,
+                          'serif'
+                        ),
+                        textTransform: storeSettings.invoiceHeader?.orgNameFont?.textTransform || 'uppercase',
+                        letterSpacing: storeSettings.invoiceHeader?.orgNameFont?.letterSpacing || '0.5px',
+                      }}
+                    >
+                      {storeSettings.businessName || 'ROYAL SILK MILLS'}
                     </div>
-                    <div className="text-[10px] text-slate-600">{bSettings.branchReceiptTitle || storeSettings.invoiceHeader?.invoiceTitle || 'TAX INVOICE'}</div>
+
+                    {/* 2. Branch Sub-Heading (Printed directly beneath Brand Name) */}
+                    {(bSettings.branchDisplayName || selectedLoc.name) &&
+                      (bSettings.branchDisplayName || selectedLoc.name).toLowerCase() !==
+                        (storeSettings.businessName || '').toLowerCase() && (
+                        <div
+                          className="text-xs text-slate-700 italic leading-snug mb-0.5"
+                          style={{
+                            fontFamily: resolveFontFamilyCss(
+                              bSettings.branchNameFont?.fontFamily ||
+                                storeSettings.invoiceHeader?.branchNameFont?.fontFamily ||
+                                'Outfit',
+                              storeSettings.customReceiptFonts,
+                              'sans-serif'
+                            ),
+                            letterSpacing: bSettings.branchNameFont?.letterSpacing || '0px',
+                            textTransform: bSettings.branchNameFont?.textTransform || 'none',
+                          }}
+                        >
+                          {bSettings.branchDisplayName || selectedLoc.name}
+                        </div>
+                    )}
+
+                    <div className="text-[10px] text-slate-600 font-bold uppercase mt-1">
+                      {bSettings.branchReceiptTitle || storeSettings.invoiceHeader?.invoiceTitle || 'TAX INVOICE'}
+                    </div>
                     <div className="text-[10px] text-slate-600">{bSettings.branchAddress || storeSettings.address || selectedLoc.address}</div>
                     <div className="text-[10px] text-slate-600">
                       Ph: {bSettings.branchPhone || storeSettings.phone || selectedLoc.phone} | GST: {bSettings.branchTaxNumber || storeSettings.gstinTaxId || selectedLoc.taxNumber}
@@ -534,8 +658,8 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
 
                   <div className="py-2 border-b border-dashed border-slate-400 text-[10px] space-y-0.5">
                     <div className="flex justify-between">
-                      <span>Invoice #: {bSettings.branchInvoicePrefix || 'INV-'}261001</span>
-                      <span>2026-10-11 14:30</span>
+                      <span>Invoice #: {extractCleanBranchCode(selectedLoc, bSettings.branchInvoicePrefix)}261110001</span>
+                      <span>2026-11-10 14:30</span>
                     </div>
                     <div className="flex justify-between text-slate-600">
                       <span>Customer: Sneha Patel</span>
@@ -740,16 +864,16 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
             </div>
 
             <div>
-              <label className="font-semibold text-slate-700 block mb-1">Branch Sales Invoice Prefix</label>
+              <label className="font-semibold text-slate-700 block mb-1">Branch Sales Invoice Prefix / Code</label>
               <input
                 type="text"
                 value={bSettings.branchInvoicePrefix || ''}
                 onChange={(e) => handleUpdateBranchSettings({ branchInvoicePrefix: e.target.value.toUpperCase() })}
-                placeholder={`e.g. ${selectedLoc.code || 'BR'}-`}
+                placeholder={`e.g. ${extractCleanBranchCode(selectedLoc)}`}
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono uppercase text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
               />
               <span className="text-[10px] text-slate-500 mt-1 block">
-                Unique invoice series prefix for {selectedLoc.name} (e.g. &quot;{bSettings.branchInvoicePrefix || `${selectedLoc.code || 'MS'}-`}&quot; generates {bSettings.branchInvoicePrefix || `${selectedLoc.code || 'MS'}-`}2612001)
+                Standard invoice format is <code>branchcodeyymmddxxx</code>. Branch &quot;{extractCleanBranchCode(selectedLoc, bSettings.branchInvoicePrefix)}&quot; generates <strong>{extractCleanBranchCode(selectedLoc, bSettings.branchInvoicePrefix)}261110001</strong>.
               </span>
             </div>
 

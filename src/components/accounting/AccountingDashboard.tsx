@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { ChequeRecord, HandExchange, Customer, CashTransaction, SaleTransaction, CashTransactionPartyType, CustomerCreditAccount } from '../../types';
 import { LOYALTY_TIERS } from '../../data/initialData';
 import { executePrintReceipt } from '../../utils/printReceipt';
+import { generateStandardInvoiceNumber } from '../../utils/invoiceNumberUtils';
 import {
   Banknote,
   Users,
@@ -323,15 +324,9 @@ export const AccountingDashboard: React.FC = () => {
   const [editingSale, setEditingSale] = useState<SaleTransaction | null>(null);
   const [saleToDelete, setSaleToDelete] = useState<SaleTransaction | null>(null);
 
-  // New Manual Sale Form State (yyddxxx format for invoiceNumber)
-  const generateNextReceiptNumber = () => {
-    const now = new Date();
-    const yy = String(now.getFullYear()).slice(-2);
-    const dd = String(now.getDate()).padStart(2, '0');
-    const dayPrefix = `${yy}${dd}`;
-    const todaySales = sales.filter((s) => s.invoiceNumber && s.invoiceNumber.startsWith(dayPrefix));
-    const serial = String(todaySales.length + 1).padStart(3, '0');
-    return `${dayPrefix}${serial}`;
+  // New Manual Sale Form State (Standardized branchcodeyymmddxxx format for invoiceNumber)
+  const generateNextReceiptNumber = (targetDate?: Date) => {
+    return generateStandardInvoiceNumber(currentLocation, sales, storeSettings, targetDate || new Date());
   };
 
   const [newManualSale, setNewManualSale] = useState({
@@ -4710,9 +4705,11 @@ export const AccountingDashboard: React.FC = () => {
                     type="text"
                     required
                     value={newManualSale.invoiceNumber || ''}
+                    placeholder="e.g. MFS261110001"
                     onChange={(e) => setNewManualSale({ ...newManualSale, invoiceNumber: e.target.value })}
                     className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded font-mono font-bold text-slate-900"
                   />
+                  <span className="text-[10px] text-slate-500 mt-0.5 block">Format: branchcodeyymmddxxx</span>
                 </div>
                 <div>
                   <label className="text-slate-700 font-bold block mb-1">Date & Time</label>

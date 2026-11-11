@@ -46,6 +46,8 @@ export interface BranchCustomSettings {
   branchPaperSize?: 'thermal_80mm' | 'thermal_58mm' | 'a4_standard';
   branchFontWeight?: ReceiptFontWeightLevel;
   branchReceiptPartStyles?: Partial<Record<ReceiptPartKey, ReceiptPartPreference>>;
+  branchNameFont?: ReceiptElementFontSettings;
+  branchReceiptOrgNameFont?: ReceiptElementFontSettings;
   branchReceiptColumns?: {
     showName?: boolean;
     showCode?: boolean;
@@ -822,6 +824,12 @@ export interface StoreSettings {
 
   // Temporary Website-to-Branch-Cashier Chat Configuration
   branchChatSettings?: BranchChatSettings;
+
+  // Custom Uploaded Receipt Fonts & Typography
+  customReceiptFonts?: CustomUploadedFont[];
+  receiptOrgNameFont?: ReceiptElementFontSettings;
+  receiptBranchNameFont?: ReceiptElementFontSettings;
+  receiptTitleFont?: ReceiptElementFontSettings;
 }
 
 export interface BranchChatMessage {
@@ -1297,6 +1305,33 @@ export type ReceiptPartKey =
   | 'thankYouNote';
 
 // -------------------------------------------------------------
+// Receipt Typography & Custom Font Upload Engine
+// -------------------------------------------------------------
+export type ReceiptFontSource = 'preset' | 'custom' | 'system';
+
+export interface CustomUploadedFont {
+  id: string;
+  name: string; // e.g. "Royal Heritage Serif"
+  family: string; // CSS family name e.g. "RoyalHeritageSerif_custom"
+  fileName: string; // e.g. "PlayfairDisplay-Bold.ttf"
+  dataUrl: string; // Base64 data URI (data:font/woff2;base64,... or data:font/truetype;base64,...)
+  format: 'truetype' | 'opentype' | 'woff' | 'woff2';
+  uploadedAt: number;
+  fileSizeBytes: number;
+}
+
+export interface ReceiptElementFontSettings {
+  fontFamily: string; // e.g. 'Playfair Display', 'Cinzel', 'Great Vibes', or custom family
+  fontSource: ReceiptFontSource;
+  customFontId?: string;
+  fontSizePercent?: number; // e.g. 100, 115, 130, 150, 180, 200
+  fontWeight?: 'normal' | '500' | '600' | 'bold' | 'extra_bold';
+  letterSpacing?: string; // e.g. '0px', '0.5px', '1px', '2px', '3px'
+  textTransform?: 'uppercase' | 'capitalize' | 'none' | 'lowercase';
+  fontStyle?: 'normal' | 'italic';
+}
+
+// -------------------------------------------------------------
 // Invoice & Receipt Header Customization Settings
 // -------------------------------------------------------------
 export interface InvoiceHeaderSettings {
@@ -1324,6 +1359,11 @@ export interface InvoiceHeaderSettings {
   thankYouMessage?: string; // e.g. "*** THANK YOU FOR SHOPPING WITH US • VISIT AGAIN ***"
   invoiceNumberLabel?: string; // e.g. "Bill No", "Invoice #", "Cash Memo #", "Tax Invoice #"
   dateLabel?: string; // e.g. "Date", "Billing Date", "Issue Date"
+
+  // Custom typography for Store and Branch names
+  orgNameFont?: ReceiptElementFontSettings;
+  branchNameFont?: ReceiptElementFontSettings;
+  receiptTitleFont?: ReceiptElementFontSettings;
 }
 
 // -------------------------------------------------------------

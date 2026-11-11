@@ -23,6 +23,7 @@ import {
   FileSpreadsheet,
   Check,
   X,
+  Search,
   Sparkles,
   Image as ImageIcon,
   Tag,
@@ -68,7 +69,10 @@ import { BranchChatManagementSettings } from '../chat/BranchChatManagementSettin
 import { OfflineStorageManagerTab } from './OfflineStorageManagerTab';
 import { BranchCustomSettingsTab } from './BranchCustomSettingsTab';
 import { InterBranchSettlementTab } from './InterBranchSettlementTab';
+import { resolveFontFamilyCss } from '../../utils/customFontManager';
+import { extractCleanBranchCode } from '../../utils/invoiceNumberUtils';
 import { PosTerminalsSettingsTab } from './PosTerminalsSettingsTab';
+import { ReceiptFontStudio } from './ReceiptFontStudio';
 import { printTestReceipt, getPartStyle, RECEIPT_WEIGHT_MAP } from '../../utils/printReceipt';
 
 type SettingsTab =
@@ -89,11 +93,36 @@ type SettingsTab =
   | 'locations'
   | 'inter_branch_clearing'
   | 'invoice'
+  | 'receipt_fonts'
   | 'pos_rules'
   | 'whatsapp'
   | 'banks'
   | 'backup'
   | 'database_migration';
+
+export type SettingsCategoryGroup =
+  | 'all'
+  | 'store_branches'
+  | 'pos_sales'
+  | 'receipts_hardware'
+  | 'catalogs_finance'
+  | 'security_system';
+
+export interface SettingsCategoryGroupMeta {
+  id: Exclude<SettingsCategoryGroup, 'all'>;
+  label: string;
+  shortLabel: string;
+  icon: string;
+  desc: string;
+}
+
+export const SETTINGS_CATEGORY_GROUPS: SettingsCategoryGroupMeta[] = [
+  { id: 'store_branches', label: 'Store & Multi-Branch', shortLabel: 'Store & Branch', icon: '🏬', desc: 'HQ profile, branch outlets, clearing & web store' },
+  { id: 'pos_sales', label: 'POS & Billing Registers', shortLabel: 'POS & Sales', icon: '🖥️', desc: 'Rules, terminals, feature modules, loyalty & chat' },
+  { id: 'receipts_hardware', label: 'Receipts, Printing & Hardware', shortLabel: 'Receipts & Print', icon: '🧾', desc: 'Invoicing formats, fonts, thermal printers & barcodes' },
+  { id: 'catalogs_finance', label: 'Catalogs, Banking & Automation', shortLabel: 'Catalogs & Finance', icon: '🏷️', desc: 'Master catalogs, bank ledgers, bulk images & WhatsApp' },
+  { id: 'security_system', label: 'Security, Cloud & System', shortLabel: 'System & Security', icon: '🛡️', desc: 'Staff roles, offline storage, database & backup' },
+];
 
 export interface ReceiptElementDef {
   key: ReceiptPartKey;
@@ -223,6 +252,8 @@ export const SettingsManager: React.FC = () => {
   };
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('company');
+  const [settingsCategoryFilter, setSettingsCategoryFilter] = useState<SettingsCategoryGroup>('all');
+  const [settingsSearchQuery, setSettingsSearchQuery] = useState('');
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
 
   // Auto fallback if activeTab is not permitted for current user
@@ -230,7 +261,7 @@ export const SettingsManager: React.FC = () => {
     if (!canAccessSettingsTab(activeTab)) {
       const allTabs: SettingsTab[] = [
         'company', 'pos_terminals', 'feature_modules', 'bulk_images', 'loyalty', 'logos', 'categories',
-        'printers', 'barcodes', 'locations', 'invoice', 'pos_rules', 'whatsapp', 'banks',
+        'printers', 'barcodes', 'locations', 'invoice', 'receipt_fonts', 'pos_rules', 'whatsapp', 'banks',
         'access_control', 'web_customizer', 'dummy_admin', 'backup', 'database_migration'
       ];
       const firstAllowed = allTabs.find((t) => canAccessSettingsTab(t));
@@ -282,7 +313,17 @@ export const SettingsManager: React.FC = () => {
   const [isTestingInvoicePrint, setIsTestingInvoicePrint] = useState(false);
   const [receiptElementFilter, setReceiptElementFilter] = useState<'all' | 'header' | 'meta' | 'table' | 'totals' | 'footer'>('all');
   const [receiptElementSearch, setReceiptElementSearch] = useState('');
-  const [receiptPreviewPaper, setReceiptPreviewPaper] = useState<'80mm' | '58mm'>('80mm');
+  const [receiptPreviewPaper, setReceiptPreviewPaper] = useState<'80mm' | '58mm'>(() =>
+    formSettings.receiptPaperSize === 'thermal_58mm' ? '58mm' : '80mm'
+  );
+
+  useEffect(() => {
+    if (formSettings.receiptPaperSize === 'thermal_58mm') {
+      setReceiptPreviewPaper('58mm');
+    } else {
+      setReceiptPreviewPaper('80mm');
+    }
+  }, [formSettings.receiptPaperSize]);
 
   const updateReceiptPart = (key: ReceiptPartKey, patch: Partial<ReceiptPartPreference>) => {
     const current = getPartStyle(formSettings, key);
@@ -349,8 +390,15 @@ export const SettingsManager: React.FC = () => {
   const handleInvoiceTestPrint = async () => {
     setIsTestingInvoicePrint(true);
     try {
-      await printTestReceipt(formSettings, currentLocation);
-      triggerSuccess('Test bill dispatched to receipt printer!');
+      const locToUse: Location = {
+        ...currentLocation,
+        branchSettings: {
+          ...(currentLocation.branchSettings || {}),
+          useCustomReceiptProfile: false,
+        },
+      };
+      await printTestReceipt(formSettings, locToUse);
+      triggerSuccess(`Test bill dispatched to receipt printer with current settings (${formSettings.receiptPaperSize})!`);
     } catch (err) {
       console.error(err);
       triggerSuccess('Unable to launch printer. Please ensure popup blocker is disabled.');
@@ -704,6 +752,371 @@ export const SettingsManager: React.FC = () => {
     }
   };
 
+  interface SettingsNavTabDef {
+    id: SettingsTab;
+    htmlId?: string;
+    group: Exclude<SettingsCategoryGroup, 'all'>;
+    title: string;
+    subtitle: string;
+    badge?: React.ReactNode;
+    icon: React.ComponentType<{ className?: string }>;
+    iconColor?: string;
+    isVisible: boolean;
+    keywords: string;
+  }
+
+  const allSettingsNavTabs: SettingsNavTabDef[] = [
+    // 1. Store & Multi-Branch
+    {
+      id: 'company',
+      group: 'store_branches',
+      title: 'Global Organization',
+      subtitle: 'Enterprise Profile, GSTIN, Currency',
+      badge: <span className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${activeTab === 'company' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'}`}>HQ</span>,
+      icon: Building2,
+      isVisible: canAccessSettingsTab('company'),
+      keywords: 'organization hq company profile gstin pan address currency phone email name tax branch mode enterprise',
+    },
+    {
+      id: 'locations',
+      group: 'store_branches',
+      title: 'Branch Settings',
+      subtitle: 'Receipts, State GST & Outlets',
+      badge: <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${activeTab === 'locations' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'}`}>{locations.length}</span>,
+      icon: MapPin,
+      isVisible: canAccessSettingsTab('locations'),
+      keywords: 'branch locations outlets multi branch custom receipt prefix phone address state gst outlets',
+    },
+    {
+      id: 'inter_branch_clearing',
+      group: 'store_branches',
+      title: 'Inter-Branch Clearing',
+      subtitle: 'Cross-Branch Return Accounts',
+      badge: pendingInterBranchCount > 0 ? (
+        <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${activeTab === 'inter_branch_clearing' ? 'bg-amber-700 text-white' : 'bg-amber-100 text-amber-800'}`}>
+          {pendingInterBranchCount} Due
+        </span>
+      ) : (
+        <span className="text-[9px] px-1.5 py-0.2 rounded font-mono text-emerald-600 bg-emerald-50">
+          Balanced
+        </span>
+      ),
+      icon: ArrowRightLeft,
+      iconColor: 'text-amber-500',
+      isVisible: canAccessSettingsTab('inter_branch_clearing'),
+      keywords: 'inter branch clearing settlement accounts transfer returns balancing due restock financial',
+    },
+    {
+      id: 'web_customizer',
+      htmlId: 'settings-tab-web-customizer',
+      group: 'store_branches',
+      title: 'Web Page Customizer',
+      subtitle: 'Every Element, Offers & Hero',
+      badge: <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${activeTab === 'web_customizer' ? 'bg-indigo-700 text-white' : 'bg-cyan-100 text-cyan-800'}`}>ONLINE</span>,
+      icon: Globe,
+      iconColor: 'text-cyan-500',
+      isVisible: canAccessSettingsTab('web_customizer') && (currentUser.role === 'super_admin' || currentUser.role === 'branch_admin' || checkPermission('canManageWebCustomizer')),
+      keywords: 'web customizer storefront online catalog hero offers banner colors theme website digital showcase',
+    },
+
+    // 2. POS, Registers & Sales
+    {
+      id: 'pos_rules',
+      group: 'pos_sales',
+      title: 'POS Terminal & Heading',
+      subtitle: 'Heading, Announcement, Tax, Scanner',
+      icon: Store,
+      isVisible: canAccessSettingsTab('pos_rules'),
+      keywords: 'pos rules heading terminal counter marquee tax inclusive price floor scanner barcode discount round off',
+    },
+    {
+      id: 'pos_terminals',
+      htmlId: 'settings-tab-pos-terminals',
+      group: 'pos_sales',
+      title: 'POS Terminals',
+      subtitle: 'Registers, Floats & Shift Sync',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
+          activeTab === 'pos_terminals' ? 'bg-indigo-700 text-white' : 'bg-emerald-100 text-emerald-800'
+        }`}>
+          {posTerminals.length} Counters
+        </span>
+      ),
+      icon: Monitor,
+      iconColor: 'text-sky-500',
+      isVisible: canAccessSettingsTab('pos_terminals'),
+      keywords: 'pos terminals registers billing counters cash drawer opening float shifts terminal devices registers',
+    },
+    {
+      id: 'feature_modules',
+      group: 'pos_sales',
+      title: 'Feature Modules',
+      subtitle: 'Enable/Disable 6 Modules',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider ${
+          activeTab === 'feature_modules' ? 'bg-indigo-700 text-white' : 'bg-emerald-100 text-emerald-800'
+        }`}>
+          Configurable
+        </span>
+      ),
+      icon: Sliders,
+      isVisible: canAccessSettingsTab('feature_modules'),
+      keywords: 'feature modules toggles enable disable tailoring remnants cheques hand exchange petty cash bill tracking',
+    },
+    {
+      id: 'loyalty',
+      htmlId: 'settings-tab-loyalty',
+      group: 'pos_sales',
+      title: 'Customer Loyalty',
+      subtitle: 'Points, Discount Rules, Walk-in Phone',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
+          activeTab === 'loyalty' ? 'bg-indigo-700 text-amber-200' : 'bg-amber-100 text-amber-900 border border-amber-300'
+        }`}>
+          REWARDS
+        </span>
+      ),
+      icon: Award,
+      iconColor: 'text-amber-500',
+      isVisible: canAccessSettingsTab('loyalty'),
+      keywords: 'customer loyalty rewards points tiers silver gold platinum spend discount redemption walk-in phone',
+    },
+    {
+      id: 'branch_chat',
+      htmlId: 'settings-tab-branch-chat',
+      group: 'pos_sales',
+      title: 'Branch Cashier Chat',
+      subtitle: 'Auto-Delete, Inquiries & Settings',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
+          activeTab === 'branch_chat' ? 'bg-indigo-700 text-white' : 'bg-amber-100 text-amber-800'
+        }`}>
+          24h TTL
+        </span>
+      ),
+      icon: MessageSquare,
+      iconColor: 'text-indigo-400',
+      isVisible: canAccessSettingsTab('branch_chat'),
+      keywords: 'branch cashier chat website customer inquiries 24h ttl sla messages live chat messaging',
+    },
+
+    // 3. Receipts, Printing & Hardware
+    {
+      id: 'invoice',
+      group: 'receipts_hardware',
+      title: 'Invoicing & Receipt Paper',
+      subtitle: 'branchcodeyymmddxxx, 80mm/58mm, Terms',
+      icon: Receipt,
+      isVisible: canAccessSettingsTab('invoice'),
+      keywords: 'invoice receipt paper size 80mm 58mm a4 branchcodeyymmddxxx numbering prefix sequence terms return policy columns table',
+    },
+    {
+      id: 'receipt_fonts',
+      group: 'receipts_hardware',
+      title: 'Receipt Fonts & Uploads',
+      subtitle: 'Custom Brand Fonts, Org & Branch',
+      badge: (formSettings.customReceiptFonts?.length ?? 0) > 0 ? (
+        <span className="px-1.5 py-0.2 rounded-full text-[9px] bg-emerald-500 text-white font-bold">
+          {formSettings.customReceiptFonts?.length}
+        </span>
+      ) : undefined,
+      icon: Type,
+      isVisible: canAccessSettingsTab('receipt_fonts'),
+      keywords: 'receipt fonts font studio custom ttf woff woff2 brand typography apex branch sub-heading size boldness weight',
+    },
+    {
+      id: 'printers',
+      htmlId: 'settings-tab-printers',
+      group: 'receipts_hardware',
+      title: 'Common Printers',
+      subtitle: 'Epson, Star, Zebra, TSC',
+      badge: <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${activeTab === 'printers' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'}`}>Hardware</span>,
+      icon: Printer,
+      iconColor: 'text-indigo-500',
+      isVisible: canAccessSettingsTab('printers'),
+      keywords: 'printers thermal esc pos epson star hardware cash drawer kick rj11 network ip cut paper receipt hardware',
+    },
+    {
+      id: 'barcodes',
+      htmlId: 'settings-tab-barcodes',
+      group: 'receipts_hardware',
+      title: 'Barcode & Price Cipher',
+      subtitle: '0-9 Digits, Repeats, Zebra/TSC',
+      badge: (
+        <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono font-bold ${
+          activeTab === 'barcodes' ? 'bg-indigo-700 text-white' : 'bg-amber-100 text-amber-800'
+        }`}>
+          Industrial
+        </span>
+      ),
+      icon: Barcode,
+      iconColor: 'text-amber-500',
+      isVisible: canAccessSettingsTab('barcodes'),
+      keywords: 'barcode price cipher secret cost code industrial label sticker thermal printer format zebra tsc encrypt',
+    },
+    {
+      id: 'logos',
+      group: 'receipts_hardware',
+      title: 'Brand & Printer Logos',
+      subtitle: 'Dashboard & Thermal Printer',
+      badge: (formSettings.dashboardLogoUrl || formSettings.printerLogoUrl) ? (
+        <span className={`w-2 h-2 rounded-full ${activeTab === 'logos' ? 'bg-amber-300' : 'bg-emerald-500'}`} />
+      ) : undefined,
+      icon: ImageIcon,
+      isVisible: canAccessSettingsTab('logos'),
+      keywords: 'logos brand printer monochrome thermal logo dashboard favicon watermark image upload receipt branding',
+    },
+
+    // 4. Catalogs, Banking & Automation
+    {
+      id: 'categories',
+      htmlId: 'settings-tab-master-catalogue',
+      group: 'catalogs_finance',
+      title: 'Master Catalogue Settings',
+      subtitle: 'Billing Counters, Weaves, Tax Slabs, Units',
+      badge: <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${activeTab === 'categories' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'}`}>13 Catalogs</span>,
+      icon: Tag,
+      isVisible: canAccessSettingsTab('categories'),
+      keywords: 'master catalogue categories weaves tax slabs units billing counters fabrics cuts grades finishes masters',
+    },
+    {
+      id: 'banks',
+      group: 'catalogs_finance',
+      title: 'Bank Accounts & Ledger',
+      subtitle: 'Current & Overdraft Accounts',
+      icon: Landmark,
+      isVisible: canAccessSettingsTab('banks'),
+      keywords: 'banks bank accounts ledger current overdraft balance upi qr cheque clearing deposit reconciliation',
+    },
+    {
+      id: 'bulk_images',
+      htmlId: 'settings-tab-bulk-images',
+      group: 'catalogs_finance',
+      title: 'Bulk Image Upload',
+      subtitle: 'Exact Name, SKU, Barcode, WebP',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
+          activeTab === 'bulk_images' ? 'bg-indigo-700 text-white' : 'bg-emerald-100 text-emerald-800'
+        }`}>
+          Auto-Tag
+        </span>
+      ),
+      icon: ImageIcon,
+      iconColor: 'text-emerald-500',
+      isVisible: canAccessSettingsTab('bulk_images'),
+      keywords: 'bulk image upload matching catalog photos sku barcode webp media library asset pictures',
+    },
+    {
+      id: 'whatsapp',
+      group: 'catalogs_finance',
+      title: 'WhatsApp Automation',
+      subtitle: 'E-Bills, Dispatches, Alerts',
+      icon: MessageSquare,
+      iconColor: 'text-emerald-500',
+      isVisible: canAccessSettingsTab('whatsapp'),
+      keywords: 'whatsapp automation cloud api business phone e-bills digital receipts order updates notifications message alerts',
+    },
+
+    // 5. Security, Cloud & System
+    {
+      id: 'access_control',
+      htmlId: 'settings-tab-access-control',
+      group: 'security_system',
+      title: 'Admin Controls & Roles',
+      subtitle: 'Super Admin, Branch Admin, Staff',
+      badge: <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono font-bold ${activeTab === 'access_control' ? 'bg-indigo-700 text-white' : 'bg-purple-100 text-purple-800'}`}>RBAC</span>,
+      icon: ShieldCheck,
+      iconColor: 'text-purple-500',
+      isVisible: canAccessSettingsTab('access_control'),
+      keywords: 'access control roles permissions rbac admin staff cashiers passcodes security privileges password',
+    },
+    {
+      id: 'offline_storage',
+      htmlId: 'settings-tab-offline-storage',
+      group: 'security_system',
+      title: 'Offline & IndexedDB',
+      subtitle: 'Local Cache, Queue & Zero-Lag',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
+          activeTab === 'offline_storage'
+            ? 'bg-indigo-700 text-cyan-200'
+            : 'bg-cyan-100 text-cyan-900 border border-cyan-300'
+        }`}>
+          MULTI-GB
+        </span>
+      ),
+      icon: HardDrive,
+      iconColor: 'text-cyan-600',
+      isVisible: canAccessSettingsTab('offline_storage'),
+      keywords: 'offline storage indexeddb local cache sync queue zero lag multi-gb transactions database network disconnected',
+    },
+    {
+      id: 'database_migration',
+      htmlId: 'settings-tab-database-migration',
+      group: 'security_system',
+      title: 'Database Migration',
+      subtitle: 'MySQL, PostgreSQL, Cloud Firestore',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
+          activeTab === 'database_migration'
+            ? 'bg-indigo-700 text-amber-200'
+            : 'bg-amber-100 text-amber-900 border border-amber-300'
+        }`}>
+          SQL / CLOUD
+        </span>
+      ),
+      icon: Database,
+      iconColor: 'text-emerald-600',
+      isVisible: canAccessSettingsTab('database_migration'),
+      keywords: 'database migration mysql postgresql cloud firestore sql connection authority switch push sync export schema',
+    },
+    {
+      id: 'backup',
+      group: 'security_system',
+      title: 'Backup, Export & Reset',
+      subtitle: 'JSON dump, Full Restore',
+      icon: Database,
+      iconColor: 'text-amber-500',
+      isVisible: canAccessSettingsTab('backup'),
+      keywords: 'backup export reset json dump download restore snapshot database archive recovery',
+    },
+    {
+      id: 'dummy_admin',
+      htmlId: 'settings-tab-dummy-admin',
+      group: 'security_system',
+      title: 'Dummy Admin & Masking',
+      subtitle: 'Selective Visibility (4-5 of 10)',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
+          activeTab === 'dummy_admin' ? 'bg-indigo-700 text-amber-200' : 'bg-amber-100 text-amber-900 border border-amber-300'
+        }`}>
+          AUDIT
+        </span>
+      ),
+      icon: EyeOff,
+      iconColor: 'text-amber-500',
+      isVisible: canAccessSettingsTab('dummy_admin'),
+      keywords: 'dummy admin audit masking hide revenue disguise inspection compliance fake decoy',
+    },
+  ];
+
+  const visibleNavTabs = allSettingsNavTabs.filter((t) => t.isVisible);
+
+  const filteredNavTabs = visibleNavTabs.filter((t) => {
+    if (settingsCategoryFilter !== 'all' && t.group !== settingsCategoryFilter) {
+      return false;
+    }
+    if (settingsSearchQuery.trim()) {
+      const q = settingsSearchQuery.toLowerCase().trim();
+      const match =
+        t.title.toLowerCase().includes(q) ||
+        t.subtitle.toLowerCase().includes(q) ||
+        t.keywords.toLowerCase().includes(q);
+      if (!match) return false;
+    }
+    return true;
+  });
+
   return (
     <div className="w-full max-w-7xl mx-auto px-3 sm:px-4 py-4 space-y-4 animate-fadeIn">
       {/* Top Header */}
@@ -840,6 +1253,88 @@ export const SettingsManager: React.FC = () => {
         </div>
       )}
 
+      {/* Category Filter Pills & Search Bar (Shortens and organizes settings into 5 logical domains) */}
+      <div className="bg-white p-2.5 rounded-xl border border-slate-200 shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-2.5 text-xs">
+        {/* Category Pills */}
+        <div className="flex flex-wrap items-center gap-1.5 overflow-x-auto pb-1 md:pb-0">
+          <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-1 hidden sm:inline">
+            Domain:
+          </span>
+          <button
+            type="button"
+            onClick={() => setSettingsCategoryFilter('all')}
+            className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+              settingsCategoryFilter === 'all'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+            }`}
+          >
+            <span>All Settings</span>
+            <span
+              className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                settingsCategoryFilter === 'all'
+                  ? 'bg-indigo-700 text-white'
+                  : 'bg-slate-200 text-slate-700'
+              }`}
+            >
+              {visibleNavTabs.length}
+            </span>
+          </button>
+          {SETTINGS_CATEGORY_GROUPS.map((grp) => {
+            const count = visibleNavTabs.filter((t) => t.group === grp.id).length;
+            if (count === 0) return null;
+            const isSelected = settingsCategoryFilter === grp.id;
+            return (
+              <button
+                key={grp.id}
+                type="button"
+                onClick={() => setSettingsCategoryFilter(grp.id)}
+                className={`px-2.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                  isSelected
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                }`}
+                title={grp.desc}
+              >
+                <span>{grp.icon}</span>
+                <span>{grp.shortLabel}</span>
+                <span
+                  className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                    isSelected
+                      ? 'bg-indigo-700 text-white'
+                      : 'bg-slate-200 text-slate-700'
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Quick Search */}
+        <div className="relative w-full md:w-72 shrink-0">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5 pointer-events-none" />
+          <input
+            type="text"
+            value={settingsSearchQuery}
+            onChange={(e) => setSettingsSearchQuery(e.target.value)}
+            placeholder="Search settings (e.g. font, tax, printer, mysql)..."
+            className="w-full pl-8 pr-7 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white text-slate-800"
+          />
+          {settingsSearchQuery && (
+            <button
+              type="button"
+              onClick={() => setSettingsSearchQuery('')}
+              className="absolute right-2 top-2 text-slate-400 hover:text-slate-600 cursor-pointer"
+              title="Clear search"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* Mobile & Tablet Quick Settings Module Selector (hidden on desktop) */}
       <div className="lg:hidden bg-white p-3 rounded-xl border border-slate-200 shadow-xs space-y-2">
         <div className="flex items-center justify-between text-xs">
@@ -854,552 +1349,144 @@ export const SettingsManager: React.FC = () => {
           onChange={(e) => setActiveTab(e.target.value as SettingsTab)}
           className="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
         >
-          {canAccessSettingsTab('company') && <option value="company">🏢 Global Organization Settings (HQ Master)</option>}
-          {canAccessSettingsTab('pos_terminals') && <option value="pos_terminals">🖥️ POS Terminals & Counters (Settings Only)</option>}
-          {canAccessSettingsTab('feature_modules') && <option value="feature_modules">🎛️ Feature Modules (Enable/Disable Modules)</option>}
-          {canAccessSettingsTab('bulk_images') && <option value="bulk_images">🖼️ Bulk Product Image Matching & Uploader</option>}
-          {canAccessSettingsTab('loyalty') && <option value="loyalty">🎁 Customer Loyalty & Rewards</option>}
-          {canAccessSettingsTab('logos') && <option value="logos">🎨 Brand & Printer Logos</option>}
-          {canAccessSettingsTab('categories') && <option value="categories">🏷️ Master Catalogs (12 Masters)</option>}
-          {canAccessSettingsTab('access_control') && <option value="access_control">🛡️ Staff Roles & Access Matrix</option>}
-          {canAccessSettingsTab('dummy_admin') && <option value="dummy_admin">🕵️ Dummy Admin & Masking</option>}
-          {canAccessSettingsTab('printers') && <option value="printers">🖨️ Hardware Thermal & Barcode Printers</option>}
-          {canAccessSettingsTab('barcodes') && <option value="barcodes">🏷️ Barcode & Price Cipher</option>}
-          {canAccessSettingsTab('locations') && <option value="locations">📍 Branch Locations & Custom Settings</option>}
-          {canAccessSettingsTab('inter_branch_clearing') && <option value="inter_branch_clearing">🔄 Inter-Branch Clearing ({pendingInterBranchCount} Pending)</option>}
-          {canAccessSettingsTab('invoice') && <option value="invoice">🧾 Invoicing & Receipt Paper</option>}
-          {canAccessSettingsTab('pos_rules') && <option value="pos_rules">🏪 POS Terminal & Heading</option>}
-          {canAccessSettingsTab('whatsapp') && <option value="whatsapp">💬 WhatsApp Automation</option>}
-          {canAccessSettingsTab('banks') && <option value="banks">🏦 Bank Accounts & Current Balances</option>}
-          {canAccessSettingsTab('backup') && <option value="backup">💾 Database Backup & JSON Export</option>}
-          {canAccessSettingsTab('branch_chat') && <option value="branch_chat">💬 Website Branch Cashier Chat (24h SLA)</option>}
-          {canAccessSettingsTab('web_customizer') && <option value="web_customizer">🌐 Web Storefront Customizer</option>}
-          {canAccessSettingsTab('database_migration') && <option value="database_migration">🗄️ Database Migration (MySQL / Cloud)</option>}
+          {SETTINGS_CATEGORY_GROUPS.map((grp) => {
+            const tabsInGrp = visibleNavTabs.filter((t) => t.group === grp.id);
+            if (tabsInGrp.length === 0) return null;
+            return (
+              <optgroup key={grp.id} label={`${grp.icon} ${grp.label}`}>
+                {tabsInGrp.map((tab) => (
+                  <option key={tab.id} value={tab.id}>
+                    {tab.title}
+                  </option>
+                ))}
+              </optgroup>
+            );
+          })}
         </select>
       </div>
 
       {/* Main Settings Body */}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
         {/* Navigation Sidebar (hidden on mobile, visible on desktop) */}
-        <div className="hidden lg:block lg:col-span-1 space-y-1 bg-white p-2.5 rounded-xl border border-slate-200 shadow-xs h-fit">
-          <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-2 py-1">
-            Configuration Modules
+        <div className="hidden lg:block lg:col-span-1 space-y-3 bg-white p-2.5 rounded-xl border border-slate-200 shadow-xs h-fit max-h-[calc(100vh-140px)] overflow-y-auto">
+          {/* Header indicator & filter status */}
+          <div className="flex items-center justify-between px-1 text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+            <span>
+              {settingsSearchQuery
+                ? `Results (${filteredNavTabs.length})`
+                : settingsCategoryFilter === 'all'
+                ? 'All Settings (Grouped)'
+                : SETTINGS_CATEGORY_GROUPS.find((g) => g.id === settingsCategoryFilter)?.label}
+            </span>
+            {(settingsCategoryFilter !== 'all' || settingsSearchQuery) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsCategoryFilter('all');
+                  setSettingsSearchQuery('');
+                }}
+                className="text-indigo-600 hover:underline normal-case font-semibold cursor-pointer"
+              >
+                Reset
+              </button>
+            )}
           </div>
 
-          <button
-            onClick={() => setActiveTab('company')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'company'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Building2 className="w-4 h-4 shrink-0" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Global Organization</span>
-                <span className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${activeTab === 'company' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                  HQ
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'company' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Enterprise Profile, GSTIN, Currency
-              </div>
+          {filteredNavTabs.length === 0 ? (
+            <div className="p-4 text-center text-xs text-slate-400 bg-slate-50 rounded-lg border border-dashed border-slate-200">
+              <p>No settings matching "{settingsSearchQuery}"</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsSearchQuery('');
+                  setSettingsCategoryFilter('all');
+                }}
+                className="mt-2 text-indigo-600 font-semibold hover:underline cursor-pointer block mx-auto text-xs"
+              >
+                Reset filters
+              </button>
             </div>
-          </button>
-
-          <button
-            id="settings-tab-pos-terminals"
-            onClick={() => setActiveTab('pos_terminals')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'pos_terminals'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Monitor className="w-4 h-4 shrink-0 text-sky-500" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>POS Terminals</span>
-                <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                  activeTab === 'pos_terminals'
-                    ? 'bg-indigo-700 text-white'
-                    : 'bg-emerald-100 text-emerald-800'
-                }`}>
-                  {posTerminals.length} Counters
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'pos_terminals' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Registers, Floats & Shift Sync
-              </div>
+          ) : settingsCategoryFilter !== 'all' || settingsSearchQuery ? (
+            /* Compact list when filtered to a single category or active search query */
+            <div className="space-y-1">
+              {filteredNavTabs.map((tab) => {
+                const Icon = tab.icon;
+                const isSelected = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    id={tab.htmlId}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Icon className={`w-4 h-4 shrink-0 ${isSelected ? 'text-white' : tab.iconColor || 'text-slate-500'}`} />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate">{tab.title}</span>
+                        {tab.badge}
+                      </div>
+                      <div className={`text-[10px] truncate ${isSelected ? 'text-indigo-200' : 'text-slate-400'}`}>
+                        {tab.subtitle}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
-          </button>
-
-          <button
-            id="settings-tab-branch-chat"
-            onClick={() => setActiveTab('branch_chat')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'branch_chat'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <MessageSquare className="w-4 h-4 shrink-0 text-indigo-400" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Branch Cashier Chat</span>
-                <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                  activeTab === 'branch_chat'
-                    ? 'bg-indigo-700 text-white'
-                    : 'bg-amber-100 text-amber-800'
-                }`}>
-                  24h TTL
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'branch_chat' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Auto-Delete, Inquiries & Settings
-              </div>
+          ) : (
+            /* Grouped layout with compact section headers when viewing "All" */
+            <div className="space-y-3">
+              {SETTINGS_CATEGORY_GROUPS.map((grp) => {
+                const tabsInGrp = visibleNavTabs.filter((t) => t.group === grp.id);
+                if (tabsInGrp.length === 0) return null;
+                return (
+                  <div key={grp.id} className="space-y-1">
+                    <div className="flex items-center justify-between px-2 pt-1 pb-0.5 text-[10px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-100">
+                      <span className="flex items-center gap-1">
+                        <span>{grp.icon}</span>
+                        <span>{grp.label}</span>
+                      </span>
+                      <span className="text-[9px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 font-mono">
+                        {tabsInGrp.length}
+                      </span>
+                    </div>
+                    {tabsInGrp.map((tab) => {
+                      const Icon = tab.icon;
+                      const isSelected = activeTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          id={tab.htmlId}
+                          type="button"
+                          onClick={() => setActiveTab(tab.id)}
+                          className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-indigo-600 text-white shadow-xs'
+                              : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          <Icon className={`w-4 h-4 shrink-0 ${isSelected ? 'text-white' : tab.iconColor || 'text-slate-500'}`} />
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="truncate">{tab.title}</span>
+                              {tab.badge}
+                            </div>
+                            <div className={`text-[10px] truncate ${isSelected ? 'text-indigo-200' : 'text-slate-400'}`}>
+                              {tab.subtitle}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
             </div>
-          </button>
-
-          <button
-            id="settings-tab-offline-storage"
-            onClick={() => setActiveTab('offline_storage')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'offline_storage'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <HardDrive className="w-4 h-4 shrink-0 text-cyan-600" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Offline & IndexedDB</span>
-                <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                  activeTab === 'offline_storage'
-                    ? 'bg-indigo-700 text-cyan-200'
-                    : 'bg-cyan-100 text-cyan-900 border border-cyan-300'
-                }`}>
-                  MULTI-GB
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'offline_storage' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Local Cache, Queue & Zero-Lag
-              </div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('feature_modules')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'feature_modules'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Sliders className="w-4 h-4 shrink-0" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Feature Modules</span>
-                <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider ${
-                  activeTab === 'feature_modules' ? 'bg-indigo-700 text-white' : 'bg-emerald-100 text-emerald-800'
-                }`}>
-                  Configurable
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'feature_modules' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Enable/Disable 6 Modules
-              </div>
-            </div>
-          </button>
-
-          <button
-            id="settings-tab-bulk-images"
-            onClick={() => setActiveTab('bulk_images')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'bulk_images'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <ImageIcon className="w-4 h-4 shrink-0 text-emerald-500" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Bulk Image Upload</span>
-                <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                  activeTab === 'bulk_images'
-                    ? 'bg-indigo-700 text-white'
-                    : 'bg-emerald-100 text-emerald-800'
-                }`}>
-                  Auto-Tag
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'bulk_images' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Exact Name, SKU, Barcode, WebP
-              </div>
-            </div>
-          </button>
-
-          <button
-            id="settings-tab-loyalty"
-            onClick={() => setActiveTab('loyalty')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'loyalty'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Award className="w-4 h-4 shrink-0 text-amber-500" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Customer Loyalty</span>
-                <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                  activeTab === 'loyalty'
-                    ? 'bg-indigo-700 text-amber-200'
-                    : 'bg-amber-100 text-amber-900 border border-amber-300'
-                }`}>
-                  REWARDS
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'loyalty' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Points, Discount Rules, Walk-in Phone
-              </div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('logos')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'logos'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <ImageIcon className="w-4 h-4 shrink-0" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Brand & Printer Logos</span>
-                {(formSettings.dashboardLogoUrl || formSettings.printerLogoUrl) && (
-                  <span className={`w-2 h-2 rounded-full ${activeTab === 'logos' ? 'bg-amber-300' : 'bg-emerald-500'}`} />
-                )}
-              </div>
-              <div className={`text-[10px] ${activeTab === 'logos' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Dashboard & Thermal Printer
-              </div>
-            </div>
-          </button>
-
-          <button
-            id="settings-tab-master-catalogue"
-            onClick={() => setActiveTab('categories')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'categories'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Tag className="w-4 h-4 shrink-0" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Master Catalogue Settings</span>
-                <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${activeTab === 'categories' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                  13 Catalogs
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'categories' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Billing Counters, Fabric Weaves, Tax Slabs, Units
-              </div>
-            </div>
-          </button>
-
-          {canAccessSettingsTab('access_control') && (
-            <button
-              id="settings-tab-access-control"
-              onClick={() => setActiveTab('access_control')}
-              className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-                activeTab === 'access_control'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <ShieldCheck className="w-4 h-4 shrink-0 text-purple-500" />
-              <div className="flex-1">
-                <div className="flex items-center justify-between">
-                  <span>Admin Controls & Roles</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono font-bold ${activeTab === 'access_control' ? 'bg-indigo-700 text-white' : 'bg-purple-100 text-purple-800'}`}>
-                    RBAC
-                  </span>
-                </div>
-                <div className={`text-[10px] ${activeTab === 'access_control' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                  Super Admin, Branch Admin, Staff
-                </div>
-              </div>
-            </button>
-          )}
-
-          {/* TAB: WEB PAGE & STOREFRONT CUSTOMIZER */}
-          {canAccessSettingsTab('web_customizer') && (currentUser.role === 'super_admin' || currentUser.role === 'branch_admin' || checkPermission('canManageWebCustomizer')) && (
-            <button
-              id="settings-tab-web-customizer"
-              onClick={() => setActiveTab('web_customizer')}
-              className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-                activeTab === 'web_customizer'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <Globe className="w-4 h-4 shrink-0 text-cyan-500" />
-              <div className="flex-1">
-                <div className="flex items-center justify-between">
-                  <span>Web Page Customizer</span>
-                  <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${activeTab === 'web_customizer' ? 'bg-indigo-700 text-white' : 'bg-cyan-100 text-cyan-800'}`}>
-                    ONLINE
-                  </span>
-                </div>
-                <div className={`text-[10px] ${activeTab === 'web_customizer' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                  Every Element, Offers & Hero
-                </div>
-              </div>
-            </button>
-          )}
-
-          {canAccessSettingsTab('dummy_admin') && (
-            <button
-              id="settings-tab-dummy-admin"
-              onClick={() => setActiveTab('dummy_admin')}
-              className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-                activeTab === 'dummy_admin'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <EyeOff className="w-4 h-4 shrink-0 text-amber-500" />
-              <div className="flex-1">
-                <div className="flex items-center justify-between">
-                  <span>Dummy Admin & Masking</span>
-                  <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${activeTab === 'dummy_admin' ? 'bg-indigo-700 text-amber-200' : 'bg-amber-100 text-amber-900 border border-amber-300'}`}>
-                    AUDIT
-                  </span>
-                </div>
-                <div className={`text-[10px] ${activeTab === 'dummy_admin' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                  Selective Visibility (4-5 of 10)
-                </div>
-              </div>
-            </button>
-          )}
-
-          <button
-            id="settings-tab-printers"
-            onClick={() => setActiveTab('printers')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'printers'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Printer className="w-4 h-4 shrink-0 text-indigo-500" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Common Printers</span>
-                <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${activeTab === 'printers' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                  Hardware
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'printers' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Epson, Star, Zebra, TSC
-              </div>
-            </div>
-          </button>
-
-          <button
-            id="settings-tab-barcodes"
-            onClick={() => setActiveTab('barcodes')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'barcodes'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Barcode className="w-4 h-4 shrink-0 text-amber-500" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Barcode & Price Cipher</span>
-                <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                  activeTab === 'barcodes' ? 'bg-indigo-700 text-white' : 'bg-amber-100 text-amber-800'
-                }`}>
-                  Industrial
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'barcodes' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                0-9 Digits, Repeats, Zebra/TSC
-              </div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('locations')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'locations'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <MapPin className="w-4 h-4 shrink-0" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Branch Settings</span>
-                <span className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${activeTab === 'locations' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                  {locations.length}
-                </span>
-              </div>
-              <div className={`text-[10px] ${activeTab === 'locations' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Receipts, State GST & Outlets
-              </div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('inter_branch_clearing')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'inter_branch_clearing'
-                ? 'bg-amber-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <ArrowRightLeft className="w-4 h-4 shrink-0 text-amber-500" />
-            <div className="flex-1">
-              <div className="flex items-center justify-between">
-                <span>Inter-Branch Clearing</span>
-                {pendingInterBranchCount > 0 ? (
-                  <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${activeTab === 'inter_branch_clearing' ? 'bg-amber-700 text-white' : 'bg-amber-100 text-amber-800'}`}>
-                    {pendingInterBranchCount} Due
-                  </span>
-                ) : (
-                  <span className="text-[9px] px-1.5 py-0.2 rounded font-mono text-emerald-600 bg-emerald-50">
-                    Balanced
-                  </span>
-                )}
-              </div>
-              <div className={`text-[10px] ${activeTab === 'inter_branch_clearing' ? 'text-amber-200' : 'text-slate-400'}`}>
-                Cross-Branch Return Accounts
-              </div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('invoice')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'invoice'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Receipt className="w-4 h-4 shrink-0" />
-            <div className="flex-1">
-              <div>Invoicing & Receipt Paper</div>
-              <div className={`text-[10px] ${activeTab === 'invoice' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Prefixes, 80mm Thermal, Terms
-              </div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('pos_rules')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'pos_rules'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Store className="w-4 h-4 shrink-0" />
-            <div className="flex-1">
-              <div>POS Terminal & Heading</div>
-              <div className={`text-[10px] ${activeTab === 'pos_rules' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Heading, Announcement, Tax, Scanner
-              </div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('whatsapp')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'whatsapp'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <MessageSquare className="w-4 h-4 shrink-0 text-emerald-500" />
-            <div className="flex-1">
-              <div>WhatsApp Automation</div>
-              <div className={`text-[10px] ${activeTab === 'whatsapp' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                E-Bills, Dispatches, Alerts
-              </div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('banks')}
-            className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-              activeTab === 'banks'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Landmark className="w-4 h-4 shrink-0" />
-            <div className="flex-1">
-              <div>Bank Accounts & Ledger</div>
-              <div className={`text-[10px] ${activeTab === 'banks' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                Current & Overdraft Accounts
-              </div>
-            </div>
-          </button>
-
-          {canAccessSettingsTab('backup') && (
-            <button
-              onClick={() => setActiveTab('backup')}
-              className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-                activeTab === 'backup'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <Database className="w-4 h-4 shrink-0 text-amber-500" />
-              <div className="flex-1">
-                <div>Backup, Export & Reset</div>
-                <div className={`text-[10px] ${activeTab === 'backup' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                  JSON dump, Full Restore
-                </div>
-              </div>
-            </button>
-          )}
-
-          {canAccessSettingsTab('database_migration') && (
-            <button
-              id="settings-tab-database-migration"
-              onClick={() => setActiveTab('database_migration')}
-              className={`w-full text-left px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 transition-colors ${
-                activeTab === 'database_migration'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <Database className="w-4 h-4 shrink-0 text-emerald-600" />
-              <div className="flex-1">
-                <div className="flex items-center justify-between">
-                  <span>Database Migration</span>
-                  <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                    activeTab === 'database_migration'
-                      ? 'bg-indigo-700 text-amber-200'
-                      : 'bg-amber-100 text-amber-900 border border-amber-300'
-                  }`}>
-                    SUPER ADMIN
-                  </span>
-                </div>
-                <div className={`text-[10px] ${activeTab === 'database_migration' ? 'text-indigo-200' : 'text-slate-400'}`}>
-                  MySQL, Postgres, SQL Export
-                </div>
-              </div>
-            </button>
           )}
         </div>
 
@@ -2102,6 +2189,12 @@ export const SettingsManager: React.FC = () => {
                   setFormSettings(next);
                   updateStoreSettings(next);
                 }}
+                onUpdateSettings={(updates) => {
+                  const next = { ...formSettings, ...updates };
+                  setFormSettings(next);
+                  updateStoreSettings(next);
+                }}
+                onOpenFontStudio={() => setActiveTab('receipt_fonts')}
                 onSave={() => handleSaveSettings()}
               />
 
@@ -2156,7 +2249,7 @@ export const SettingsManager: React.FC = () => {
                         </span>
                       </div>
                       <p className="text-slate-600 text-[11px] mt-0.5 leading-relaxed">
-                        Each branch maintains its own sequence prefixed by its branch code (e.g. <code>MAIN-2612001</code>, <code>BTQ-2612001</code>). Prevents invoice collisions and ensures clean state/branch tax audits.
+                        Each branch generates standardized sequential receipts using <code>branchcodeyymmddxxx</code> (e.g. <code>MFS261110001</code>, <code>BTQ261110001</code>). Prevents invoice collisions across multiple branch registers.
                       </p>
                     </div>
                   </label>
@@ -2183,7 +2276,7 @@ export const SettingsManager: React.FC = () => {
                         Universal (Centralized HQ Series)
                       </div>
                       <p className="text-slate-600 text-[11px] mt-0.5 leading-relaxed">
-                        All sales across all branches increment a single continuous global sequence (e.g. <code>{formSettings.invoicePrefix || 'INV-'}2612001</code>, <code>{formSettings.invoicePrefix || 'INV-'}2612002</code>).
+                        All sales across all branches increment a single continuous global sequence (format: <code>branchcodeyymmddxxx</code>, e.g. <code>{extractCleanBranchCode(currentLocation, formSettings.invoicePrefix)}261110001</code>).
                       </p>
                     </div>
                   </label>
@@ -2192,7 +2285,7 @@ export const SettingsManager: React.FC = () => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                 <div>
-                  <label className="font-semibold text-slate-700 block mb-1">Sales Invoice Prefix</label>
+                  <label className="font-semibold text-slate-700 block mb-1">Sales Invoice Prefix / Code</label>
                   <input
                     type="text"
                     value={formSettings.invoicePrefix}
@@ -2202,8 +2295,8 @@ export const SettingsManager: React.FC = () => {
                   />
                   <span className="text-[10px] text-slate-400 mt-0.5 block font-mono">
                     {(formSettings.invoiceNumberingScope || 'branch_unique') === 'branch_unique'
-                      ? `Branch Series: ${currentLocation.code || 'MAIN'}-2612001 (or branch-specific prefix)`
-                      : `Universal HQ Series: ${formSettings.invoicePrefix || 'INV-'}2612001`}
+                      ? `Format branchcodeyymmddxxx: ${extractCleanBranchCode(currentLocation, formSettings.invoicePrefix)}261110001`
+                      : `Universal HQ Series: ${extractCleanBranchCode(currentLocation, formSettings.invoicePrefix)}261110001`}
                   </span>
                 </div>
 
@@ -2951,41 +3044,74 @@ export const SettingsManager: React.FC = () => {
                   >
                     {/* 1. Header & Store Branding */}
                     <div className="text-center">
-                      {getPartStyle(formSettings, 'receiptTitle').visible && (
+                      {getPartStyle(formSettings, 'receiptTitle').visible && formSettings.invoiceHeader?.invoiceTitle && (
                         <div className="mb-1">
                           <span
-                            className="inline-block border-2 border-black px-2 py-0.2 text-[11px] uppercase tracking-wider"
-                            style={{ fontWeight: Number(getPartStyle(formSettings, 'receiptTitle').weight) }}
+                            className="inline-block border-2 border-black px-2 py-0.5 text-[10.5px] uppercase tracking-wider font-black"
+                            style={{
+                              fontFamily: resolveFontFamilyCss(
+                                formSettings.invoiceHeader?.receiptTitleFont?.fontFamily || 'Cinzel',
+                                formSettings.customReceiptFonts,
+                                'serif'
+                              ),
+                            }}
                           >
-                            {formSettings.invoiceHeader?.invoiceTitle || 'TAX INVOICE'}
+                            {formSettings.invoiceHeader.invoiceTitle}
                           </span>
                         </div>
                       )}
 
-                      {getPartStyle(formSettings, 'welcomeMessage').visible && (
+                      {getPartStyle(formSettings, 'welcomeMessage').visible && formSettings.invoiceHeader?.customWelcomeMessage && (
                         <div
-                          className="text-[9.5px] mb-0.5"
-                          style={{ fontWeight: Number(getPartStyle(formSettings, 'welcomeMessage').weight) }}
+                          className="text-[9.5px] mb-0.5 font-bold tracking-wide"
                         >
-                          {formSettings.invoiceHeader?.customWelcomeMessage || '*** WELCOME TO ROYAL SILK MILLS ***'}
+                          {formSettings.invoiceHeader.customWelcomeMessage}
                         </div>
                       )}
 
                       {getPartStyle(formSettings, 'storeName').visible && (
                         <div
-                          className="text-[13px] uppercase tracking-wide"
-                          style={{ fontWeight: Number(getPartStyle(formSettings, 'storeName').weight) }}
+                          className="text-[13px] uppercase tracking-wide leading-tight"
+                          style={{
+                            fontFamily: resolveFontFamilyCss(
+                              formSettings.invoiceHeader?.orgNameFont?.fontFamily ||
+                                formSettings.receiptOrgNameFont?.fontFamily ||
+                                'Playfair Display',
+                              formSettings.customReceiptFonts,
+                              'serif'
+                            ),
+                            letterSpacing: formSettings.invoiceHeader?.orgNameFont?.letterSpacing || '0.5px',
+                            fontWeight: Number(getPartStyle(formSettings, 'storeName').weight),
+                          }}
                         >
                           {formSettings.businessName || 'ROYAL SILK MILLS'}
                         </div>
                       )}
 
-                      {getPartStyle(formSettings, 'storeTagline').visible && (
+                      {/* Branch Sub-Heading */}
+                      {currentLocation?.name &&
+                        currentLocation.name.toLowerCase() !== (formSettings.businessName || '').toLowerCase() && (
+                          <div
+                            className="text-[10px] text-slate-800 italic font-medium mt-0.5"
+                            style={{
+                              fontFamily: resolveFontFamilyCss(
+                                formSettings.invoiceHeader?.branchNameFont?.fontFamily ||
+                                  formSettings.receiptBranchNameFont?.fontFamily ||
+                                  'Outfit',
+                                formSettings.customReceiptFonts,
+                                'sans-serif'
+                              ),
+                            }}
+                          >
+                            {currentLocation.name}
+                          </div>
+                      )}
+
+                      {getPartStyle(formSettings, 'storeTagline').visible && (formSettings.invoiceHeader?.subTitle || formSettings.tagline) && (
                         <div
-                          className="text-[9.5px] italic text-slate-700"
-                          style={{ fontWeight: Number(getPartStyle(formSettings, 'storeTagline').weight) }}
+                          className="text-[9px] italic text-slate-700 mt-0.5"
                         >
-                          {formSettings.tagline || 'Authorized Fine Textiles & Luxury Fabrics Retailer'}
+                          {formSettings.invoiceHeader?.subTitle || formSettings.tagline}
                         </div>
                       )}
 
@@ -3277,16 +3403,16 @@ export const SettingsManager: React.FC = () => {
 
                     {getPartStyle(formSettings, 'returnPolicy').visible && (
                       <div
-                        className="border-t border-dotted border-black pt-0.5 text-center text-[8px] leading-tight text-slate-700"
+                        className="border-t border-dotted border-black pt-1 text-center text-[8.5px] leading-tight text-slate-700 whitespace-pre-line"
                         style={{ fontWeight: Number(getPartStyle(formSettings, 'returnPolicy').weight) }}
                       >
-                        {formSettings.invoiceHeader?.returnPolicyNote || 'Goods once cut cannot be refunded. Exchange within 7 days.'}
+                        {formSettings.invoiceHeader?.returnPolicyNote || formSettings.termsAndConditions || 'Goods once cut cannot be refunded. Exchange within 7 days.'}
                       </div>
                     )}
 
                     {getPartStyle(formSettings, 'thankYouNote').visible && (
                       <div
-                        className="text-center text-[8.5px] leading-tight text-slate-800 pt-0.5"
+                        className="text-center text-[9px] font-bold leading-tight text-slate-800 pt-0.5"
                         style={{ fontWeight: Number(getPartStyle(formSettings, 'thankYouNote').weight) }}
                       >
                         {formSettings.invoiceHeader?.thankYouMessage || '*** THANK YOU FOR VISITING • VISIT AGAIN ***'}
@@ -3341,15 +3467,42 @@ export const SettingsManager: React.FC = () => {
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-200 flex justify-end">
+              <div className="pt-3 border-t border-slate-200 flex flex-wrap justify-between items-center gap-2">
+                <span className="text-xs text-slate-400 font-mono">
+                  Active paper: <strong>{formSettings.receiptPaperSize}</strong> • Last saved: {lastSavedAt}
+                </span>
                 <button
                   onClick={() => handleSaveSettings()}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors"
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  <span>Save Invoice Settings</span>
+                  <span>Save All Invoicing & Paper Settings</span>
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* TAB: RECEIPT FONTS & TYPOGRAPHY STUDIO */}
+          {activeTab === 'receipt_fonts' && (
+            <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-6">
+              <ReceiptFontStudio
+                settings={formSettings}
+                location={currentLocation}
+                onUpdateSettings={(updates) => {
+                  const next = { ...formSettings, ...updates };
+                  setFormSettings(next);
+                  updateStoreSettings(next);
+                }}
+                onUpdateHeader={(newHeader) => {
+                  const next = {
+                    ...formSettings,
+                    invoiceHeader: newHeader,
+                  };
+                  setFormSettings(next);
+                  updateStoreSettings(next);
+                }}
+                onNotify={triggerSuccess}
+              />
             </div>
           )}
 

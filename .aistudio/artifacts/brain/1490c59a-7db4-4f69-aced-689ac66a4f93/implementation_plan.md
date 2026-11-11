@@ -39,3 +39,35 @@ All application data across all tabs now originates and persists directly in **F
   - Implemented an in-app **Cancel Tailoring Order Confirmation Modal** with quick-pick reason presets ("Customer requested cancellation", "Fabric damaged / shortage", "Measurement sizing mismatch", "Order replaced with readymade") or custom reason input.
   - Added checkbox option to automatically dispatch a formatted WhatsApp cancellation alert to the customer.
   - Displays a clean "Order Cancelled" banner on cancelled job cards and disables workflow stage advancement.
+
+#### E. Standardized Invoice Numbering ("branchcodeyymmddxxx")
+- **Invoice Number Specification**:
+  - Format: `"branchcodeyymmddxxx"` (e.g. `MFS261110001` for branch MFS on Nov 10, 2026, 1st sale of day).
+  - `branchcode`: Clean uppercase alphanumeric branch acronym (e.g. `MFS`, `CLW`, `MSB`).
+  - `yy`: 2-digit year (`26`).
+  - `mm`: 2-digit month (`11`).
+  - `dd`: 2-digit day (`10`).
+  - `xxx`: 3-digit daily sequence starting at `001`, incrementing sequentially with guaranteed uniqueness check.
+- **Implemented across**:
+  - `src/utils/invoiceNumberUtils.ts`: Central generator and branch code extractor.
+  - `src/context/AppContext.tsx`: POS checkout (`completeSale`).
+  - `src/components/accounting/AccountingDashboard.tsx`: Manual sales ledger generator.
+  - `src/components/settings/SettingsManager.tsx` & `BranchCustomSettingsTab.tsx`: Numbering configuration, series documentation, and live preview.
+  - `src/components/pos/BillTrackingModal.tsx`, `PosTerminal.tsx`, and `Navbar.tsx`: Search inputs and tooltips.
+
+#### F. Grouped & Searchable Settings Architecture
+- **Objective**: Consolidate and shorten the sprawling 23-tab sidebar without removing or deleting any settings feature.
+- **Categorization Structure (5 Logical Domains)**:
+  1. **Store & Multi-Branch (`store_branches`)**: Global Organization (HQ Master), Branch Settings & Profiles, Inter-Branch Clearing, Web Page Customizer.
+  2. **POS & Billing Registers (`pos_sales`)**: POS Screen Rules & Headings, POS Terminals & Registers, Feature Modules, Customer Loyalty & Rewards, Branch Cashier Live Chat.
+  3. **Receipts, Printing & Hardware (`receipts_hardware`)**: Invoicing & Receipt Paper, Receipt Fonts & Uploads (Font Studio), Common Hardware Printers, Barcode & Price Cipher, Brand & Printer Logos.
+  4. **Catalogs, Banking & Automation (`catalogs_finance`)**: Master Catalogue Settings (13 Masters), Bank Accounts & Ledger, Bulk Product Image Matching, WhatsApp Automation.
+  5. **Security, Cloud & System (`security_system`)**: Staff Roles & RBAC Matrix, Offline & IndexedDB Storage, Database Migration (MySQL / Cloud), Backup & JSON Export, Dummy Admin & Masking.
+- **Key UX Enhancements**:
+  - **Domain Filter Pills Bar**: One-click switching reduces the visible sidebar list from 23 items to just 4–5 focused items per domain.
+  - **Live Search Input**: Instant keyword search matching titles, subtitles, and configuration tags (e.g., `font`, `tax`, `mysql`, `barcode`, `printer`).
+  - **Grouped Sidebar View with Section Headers**: In "All Settings" view, sections are clearly partitioned with domain headers and item counts.
+  - **Mobile `<optgroup>` Selector**: Replaces flat 23-option dropdown with categorized groupings for clean mobile/tablet navigation.
+  - **100% Feature Preservation**: All 23 tabs, form bindings, hardware triggers, and sub-module deep links remain fully intact.
+
+

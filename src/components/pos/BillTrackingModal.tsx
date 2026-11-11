@@ -115,7 +115,7 @@ export const BillTrackingModal: React.FC<BillTrackingModalProps> = ({
             <div>
               <h2 className="text-lg font-bold">Bill Tracking & Audit History</h2>
               <p className="text-xs text-slate-400">
-                Track receipt lifecycle (format: <span className="font-mono text-sky-300">yyddxxx</span>), add notes, reprint, and verify returns
+                Track receipt lifecycle (format: <span className="font-mono text-sky-300">branchcodeyymmddxxx</span>), add notes, reprint, and verify returns
               </p>
             </div>
           </div>
@@ -139,7 +139,7 @@ export const BillTrackingModal: React.FC<BillTrackingModalProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Receipt # (yyddxxx), Name, Phone..."
+                  placeholder="Receipt # (e.g. MFS261110001), Name, Phone..."
                   className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:border-sky-500"
                 />
               </div>

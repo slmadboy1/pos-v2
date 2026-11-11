@@ -43,6 +43,7 @@ import {
 } from '../../lib/databaseRouter';
 import { executeDirectMySqlMigration, testMySqlConnection } from '../../lib/mysqlAdapter';
 import { pushAllLocalDataToFirestore } from '../../lib/firebase';
+import rawFirestoreRules from '../../../firestore.rules?raw';
 
 interface DatabaseMigrationTabProps {
   onSave?: () => void;
@@ -328,85 +329,11 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const [copiedRules, setCopiedRules] = useState(false);
 
   const handleCopyFirestoreRules = () => {
-    const rules = `rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    function isValidPrice(val) { return val is number && val >= 0 && val <= 100000000; }
-    function isValidBranch(locId) { return locId is string && locId.size() > 0 && locId.size() <= 50; }
-    function isAuthenticated() { return request.auth != null; }
-    function isBootstrapMode() { return !exists(/databases/$(database)/documents/storeSettings/global_config); }
-    function hasActiveSession() { return isAuthenticated() && exists(/databases/$(database)/documents/terminalSessions/$(request.auth.uid)); }
-    function getTerminalRole() {
-      return hasActiveSession() ? get(/databases/$(database)/documents/terminalSessions/$(request.auth.uid)).data.role : 'guest';
-    }
-    function isSuperAdmin() { return isAuthenticated() && (isBootstrapMode() || getTerminalRole() == 'super_admin'); }
-    function isManager() { return isAuthenticated() && (isBootstrapMode() || getTerminalRole() in ['super_admin', 'branch_admin', 'store_manager']); }
-    function isStaff() {
-      return isAuthenticated() && (isBootstrapMode() || getTerminalRole() in [
-        'super_admin', 'branch_admin', 'store_manager', 'inventory_manager',
-        'cashier', 'accountant', 'wholesale_manager', 'cutting_master',
-        'tailor_master', 'auditor', 'staff'
-      ]);
-    }
-    function hasValidVoidAudit(data) {
-      return (data.status != 'VOIDED' && data.paymentStatus != 'VOIDED') || (
-        data.voidReason is string && data.voidReason.size() >= 3 && data.authorizedBy is string && data.authorizedBy.size() >= 1
-      );
-    }
-
-    match /terminalSessions/{authUid} {
-      allow read: if isAuthenticated();
-      allow write: if isAuthenticated() && request.auth.uid == authUid && (
-        isBootstrapMode() || (
-          request.resource.data.staffId is string && request.resource.data.role is string &&
-          exists(/databases/$(database)/documents/staffUsers/$(request.resource.data.staffId)) &&
-          get(/databases/$(database)/documents/staffUsers/$(request.resource.data.staffId)).data.role == request.resource.data.role
-        )
-      );
-    }
-
-    match /staffUsers/{userId} {
-      allow read: if isStaff();
-      allow create, update: if isSuperAdmin() && request.resource.data.username is string && request.resource.data.role in [
-        'super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'inventory_manager', 'wholesale_manager', 'cutting_master', 'tailor_master', 'auditor', 'staff'
-      ];
-      allow delete: if isSuperAdmin();
-    }
-
-    match /storeSettings/{settingId} { allow read: if true; allow write: if isSuperAdmin(); }
-    match /fabrics/{fabricId} { allow read: if true; allow create, update: if isStaff(); allow delete: if isManager(); }
-    match /sales/{saleId} { allow read, create, update: if isStaff(); allow delete: if isSuperAdmin() && hasValidVoidAudit(resource.data); }
-    match /customerCreditAccounts/{id} { allow read, create, update: if isStaff(); allow delete: if isSuperAdmin(); }
-    match /customerCreditTxs/{id} { allow read, create: if isStaff(); allow update: if isManager(); allow delete: if isSuperAdmin(); }
-    match /posShifts/{id} { allow read, create, update: if isStaff(); allow delete: if isSuperAdmin(); }
-    match /cashTransactions/{id} { allow read, create: if isStaff(); allow update: if isManager(); allow delete: if isSuperAdmin(); }
-    match /customers/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }
-    match /suppliers/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }
-    match /bankAccounts/{id} { allow read: if isStaff(); allow create, update: if isManager(); allow delete: if isSuperAdmin(); }
-    match /floatDiscrepancyAlerts/{id} { allow read, create: if isStaff(); allow update: if isManager(); allow delete: if isSuperAdmin(); }
-    match /branchChats/{id} { allow read: if true; allow create: if (request.resource.data.customerName is string || request.resource.data.message is string); allow update: if isStaff() || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messages', 'lastActivityAt', 'unreadByCashierCount', 'customerPhone', 'status']); allow delete: if isStaff(); }
-    match /activityLogs/{id} { allow read: if isStaff(); allow create: if isStaff() && (request.resource.data.actionType is string || request.resource.data.action is string || request.resource.data.summary is string); allow update: if false; allow delete: if isSuperAdmin(); }
-    match /dayClosingReports/{id} { allow read, create, update: if isStaff(); allow delete: if isSuperAdmin(); }
-    match /cheques/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }
-    match /handExchanges/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }
-    match /wholesaleOrders/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }
-    match /purchaseOrders/{id} { allow read, create, update: if isStaff(); allow delete: if isManager(); }
-    match /tailoringOrders/{id} { allow read, write: if isStaff(); }
-    match /inwardPurchaseOrders/{id} { allow read, write: if isStaff(); }
-    match /goodsReceivedNotes/{id} { allow read, write: if isStaff(); }
-    match /stockTransferNotes/{id} { allow read, write: if isStaff(); }
-    match /stockTransfers/{id} { allow read, write: if isStaff(); }
-    match /returns/{id} { allow read, write: if isStaff(); }
-    match /fabricRemnants/{id} { allow read, write: if isStaff(); }
-    match /interBranchSettlements/{id} { allow read, write: if isStaff(); }
-    match /supplierTransactions/{id} { allow read, write: if isStaff(); }
-    match /{document=**} { allow read, write: if false; }
-  }
-}`;
+    const rules = (rawFirestoreRules || '').trim();
     navigator.clipboard.writeText(rules);
     setCopiedRules(true);
     setTimeout(() => setCopiedRules(false), 2500);
-    triggerSuccess('Hardened RBAC Firestore rules copied! Paste into your Firebase Console Rules tab.');
+    triggerSuccess('Live hardened RBAC rules copied directly from firestore.rules! Paste into your Firebase Console Rules tab.');
   };
 
   const handleCopySql = () => {
@@ -941,11 +868,22 @@ service cloud.firestore {
             <button
               type="button"
               onClick={handleCopyFirestoreRules}
-              className="px-3 py-1.5 bg-white hover:bg-slate-100 text-indigo-700 font-bold rounded-lg border border-indigo-300 text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
-              title="Copy Firestore Security Rules to paste in Firebase Console"
+              className={`px-3 py-1.5 font-bold rounded-lg text-xs flex items-center gap-1.5 transition-all duration-150 cursor-pointer shadow-xs active:scale-95 ${
+                copiedRules
+                  ? 'bg-emerald-50 border border-emerald-400 text-emerald-800'
+                  : 'bg-white hover:bg-indigo-50/80 text-indigo-700 border border-indigo-300 hover:border-indigo-400'
+              }`}
+              title="Directly copies the live firestore.rules file to paste in Firebase Console"
             >
-              <Copy className="w-3.5 h-3.5" />
+              {copiedRules ? (
+                <Check className="w-3.5 h-3.5 text-emerald-600 animate-in zoom-in duration-150" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-indigo-600" />
+              )}
               <span>{copiedRules ? 'Rules Copied!' : 'Copy Firestore Rules'}</span>
+              <span className="text-[10px] font-mono px-1 py-0.2 bg-indigo-100/70 text-indigo-700 rounded border border-indigo-200/60 hidden sm:inline-block">
+                .rules file
+              </span>
             </button>
             <button
               type="button"

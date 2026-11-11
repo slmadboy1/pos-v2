@@ -1404,7 +1404,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             <button
               onClick={() => setShowBillTrackingModal(true)}
               className="px-3 py-1.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold tracking-wide uppercase transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer"
-              title="Bill Tracking & Audit History (Search by yyddxxx, add notes, reprint, returns)"
+              title="Bill Tracking & Audit History (Search by branchcodeyymmddxxx, add notes, reprint, returns)"
             >
               <FileText className="w-3.5 h-3.5 text-sky-700" />
               <span>BILL TRACKING</span>
