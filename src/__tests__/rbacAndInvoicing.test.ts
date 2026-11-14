@@ -82,4 +82,19 @@ describe('generateStandardInvoiceNumber', () => {
 
     expect(nextInv).toBe('MFS261113003');
   });
+
+  it('always uses the configured Branch Code (location.code) even if custom receipt branchInvoicePrefix differs', () => {
+    const fixedDate = new Date(2026, 10, 14, 10, 0, 0);
+    const branchWithLegacyPrefix: Location = {
+      ...mainBranch,
+      code: 'CMB-01',
+      branchSettings: {
+        useCustomReceiptProfile: true,
+        branchInvoicePrefix: 'KKY-INV-',
+      },
+    };
+
+    const nextInv = generateStandardInvoiceNumber(branchWithLegacyPrefix, [], undefined, fixedDate);
+    expect(nextInv).toBe('CMB261114001');
+  });
 });

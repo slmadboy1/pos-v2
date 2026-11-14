@@ -4,8 +4,8 @@ import { Location, StoreSettings, SaleTransaction } from '../types';
  * Extracts a clean uppercase alphanumeric branch code without punctuation.
  * E.g., 'MFS-01' -> 'MFS', 'CLW-02' -> 'CLW', 'MFS-INV-' -> 'MFS', 'MSB-03' -> 'MSB'
  */
-export function extractCleanBranchCode(location?: Location | null, customPrefix?: string | null): string {
-  const raw = customPrefix || location?.code || location?.name || 'MFS';
+export function extractCleanBranchCode(location?: Location | null, fallbackPrefix?: string | null): string {
+  const raw = location?.code?.trim() || fallbackPrefix?.trim() || location?.name?.trim() || 'MFS';
   const parts = raw.split(/[-_ ]+/).filter(Boolean);
   const cleanParts = parts.map((p) => p.replace(/[^A-Za-z0-9]/g, '').toUpperCase()).filter(Boolean);
   const nonInvParts = cleanParts.filter((p) => p !== 'INV');
@@ -41,13 +41,12 @@ export function generateStandardInvoiceNumber(
   const dd = String(customDate.getDate()).padStart(2, '0');
 
   const numberingScope = storeSettings?.invoiceNumberingScope || 'branch_unique';
-  const bSettings = location?.branchSettings?.useCustomReceiptProfile ? location.branchSettings : undefined;
 
   let branchCode = '';
   let candidateSales = existingSales;
 
   if (numberingScope === 'branch_unique') {
-    branchCode = extractCleanBranchCode(location, bSettings?.branchInvoicePrefix);
+    branchCode = extractCleanBranchCode(location);
     if (location?.id) {
       candidateSales = existingSales.filter((s) => s.locationId === location.id);
     }

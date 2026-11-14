@@ -530,7 +530,22 @@ export const SettingsManager: React.FC = () => {
     }
 
     if (editingLocationId) {
-      updateLocation(editingLocationId, locationForm);
+      const existingLoc = locations.find((l) => l.id === editingLocationId);
+      const nextUpdates: Partial<Location> = { ...locationForm };
+      if (existingLoc?.branchSettings?.branchInvoicePrefix) {
+        const oldShortFromCode = extractCleanBranchCode(existingLoc);
+        const oldShortFromPrefix = extractCleanBranchCode(existingLoc, existingLoc.branchSettings.branchInvoicePrefix);
+        if (
+          existingLoc.code.trim().toUpperCase() !== locationForm.code.trim().toUpperCase() &&
+          oldShortFromPrefix === oldShortFromCode
+        ) {
+          nextUpdates.branchSettings = {
+            ...existingLoc.branchSettings,
+            branchInvoicePrefix: '',
+          };
+        }
+      }
+      updateLocation(editingLocationId, nextUpdates);
       triggerSuccess(`Location "${locationForm.name}" successfully updated.`);
     } else {
       addLocation(locationForm);
@@ -2319,7 +2334,7 @@ export const SettingsManager: React.FC = () => {
                         Universal (Centralized HQ Series)
                       </div>
                       <p className="text-slate-600 text-[11px] mt-0.5 leading-relaxed">
-                        All sales across all branches increment a single continuous global sequence (format: <code>branchcodeyymmddxxx</code>, e.g. <code>{extractCleanBranchCode(currentLocation, formSettings.invoicePrefix)}261110001</code>).
+                        All sales across all branches increment a single continuous global sequence (format: <code>branchcodeyymmddxxx</code>, e.g. <code>{(formSettings.invoicePrefix || 'INV').replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'INV'}261110001</code>).
                       </p>
                     </div>
                   </label>
@@ -2328,7 +2343,7 @@ export const SettingsManager: React.FC = () => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                 <div>
-                  <label className="font-semibold text-slate-700 block mb-1">Sales Invoice Prefix / Code</label>
+                  <label className="font-semibold text-slate-700 block mb-1">Sales Invoice Prefix / Code (Universal Mode)</label>
                   <input
                     type="text"
                     value={formSettings.invoicePrefix}
@@ -2338,8 +2353,8 @@ export const SettingsManager: React.FC = () => {
                   />
                   <span className="text-[10px] text-slate-400 mt-0.5 block font-mono">
                     {(formSettings.invoiceNumberingScope || 'branch_unique') === 'branch_unique'
-                      ? `Format branchcodeyymmddxxx: ${extractCleanBranchCode(currentLocation, formSettings.invoicePrefix)}261110001`
-                      : `Universal HQ Series: ${extractCleanBranchCode(currentLocation, formSettings.invoicePrefix)}261110001`}
+                      ? `Branch Unique (${currentLocation.name}): ${extractCleanBranchCode(currentLocation)}261110001`
+                      : `Universal HQ Series: ${(formSettings.invoicePrefix || 'INV').replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'INV'}261110001`}
                   </span>
                 </div>
 

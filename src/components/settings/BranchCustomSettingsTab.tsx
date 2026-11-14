@@ -241,15 +241,33 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                     <span>Branch Receipt Header & Contact Text</span>
                   </h3>
 
-                  <div>
-                    <label className="font-semibold text-slate-700 block mb-1">Branch Receipt Title (Top Header)</label>
-                    <input
-                      type="text"
-                      value={bSettings.branchReceiptTitle || ''}
-                      onChange={(e) => handleUpdateBranchSettings({ branchReceiptTitle: e.target.value })}
-                      placeholder="e.g. TAX INVOICE - BANDRA WEST SHOWROOM"
-                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-slate-900 font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none uppercase"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="font-semibold text-slate-700 block mb-1">Branch Receipt Title (Top Header)</label>
+                      <input
+                        type="text"
+                        value={bSettings.branchReceiptTitle || ''}
+                        onChange={(e) => handleUpdateBranchSettings({ branchReceiptTitle: e.target.value })}
+                        placeholder="e.g. TAX INVOICE - BANDRA WEST SHOWROOM"
+                        className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-slate-900 font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none uppercase"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="font-semibold text-slate-700 block mb-1">
+                        Branch Code (Used on Receipts &amp; CSV) *
+                      </label>
+                      <input
+                        type="text"
+                        value={selectedLoc.code}
+                        onChange={(e) => updateLocation(selectedLoc.id, { code: e.target.value.toUpperCase() })}
+                        placeholder="e.g. MFS-01"
+                        className="w-full px-3 py-1.5 border border-slate-300 rounded-lg font-mono uppercase text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      />
+                      <span className="text-[10px] text-slate-500 mt-0.5 block">
+                        Active receipt &amp; CSV short code: <strong>{extractCleanBranchCode(selectedLoc)}</strong>
+                      </span>
+                    </div>
                   </div>
 
                   <div>
@@ -648,7 +666,7 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
 
                   <div className="py-2 border-b border-dashed border-slate-400 text-[10px] space-y-0.5">
                     <div className="flex justify-between">
-                      <span>Invoice #: {extractCleanBranchCode(selectedLoc, bSettings.branchInvoicePrefix)}261110001</span>
+                      <span>Invoice #: {extractCleanBranchCode(selectedLoc)}261110001</span>
                       <span>2026-11-10 14:30</span>
                     </div>
                     <div className="flex justify-between text-slate-600">
@@ -854,16 +872,15 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
             </div>
 
             <div>
-              <label className="font-semibold text-slate-700 block mb-1">Branch Sales Invoice Prefix / Code</label>
-              <input
-                type="text"
-                value={bSettings.branchInvoicePrefix || ''}
-                onChange={(e) => handleUpdateBranchSettings({ branchInvoicePrefix: e.target.value.toUpperCase() })}
-                placeholder={`e.g. ${extractCleanBranchCode(selectedLoc)}`}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono uppercase text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-              />
+              <label className="font-semibold text-slate-700 block mb-1">Active Receipt &amp; CSV Short Code (Derived from Branch Code)</label>
+              <div className="w-full px-3 py-2 border border-slate-200 bg-slate-50 rounded-lg font-mono uppercase text-slate-900 font-bold flex items-center justify-between">
+                <span>{extractCleanBranchCode(selectedLoc)}</span>
+                <span className="text-[11px] font-normal text-slate-500">
+                  Sample: {extractCleanBranchCode(selectedLoc)}261110001
+                </span>
+              </div>
               <span className="text-[10px] text-slate-500 mt-1 block">
-                Standard invoice format is <code>branchcodeyymmddxxx</code>. Branch &quot;{extractCleanBranchCode(selectedLoc, bSettings.branchInvoicePrefix)}&quot; generates <strong>{extractCleanBranchCode(selectedLoc, bSettings.branchInvoicePrefix)}261110001</strong>.
+                Standard invoice format is <code>branchcodeyymmddxxx</code>. Automatically uses your configured <strong>Branch Code</strong> ({selectedLoc.code || extractCleanBranchCode(selectedLoc)}) across POS receipts and Bulk CSV headers.
               </span>
             </div>
 

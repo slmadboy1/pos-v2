@@ -38,10 +38,14 @@ import {
   parseCsvText,
   normalizeHeader,
   generateProductsCsvTemplate,
+  generateProductsCsvExport,
   generateTransfersCsvTemplate,
   downloadCsvFile,
+  getLocationReceiptShortCode,
+  getProductCsvColumnSpecs,
+  getTransferCsvColumnSpecs,
 } from '../../utils/csvHelpers';
-import { FabricItem, UnitOfMeasure, BarcodePriceVariant } from '../../types';
+import { FabricItem, Location, UnitOfMeasure, BarcodePriceVariant } from '../../types';
 import { sanitizeCsvField } from '../../utils/securityUtils';
 
 interface BulkCsvManagerProps {
@@ -61,14 +65,19 @@ interface ParsedProductRow {
   colorHex: string;
   widthInches: number;
   gsm: number;
+  rollId: string;
+  batchNumber: string;
+  dyeLotNumber?: string;
   unit: UnitOfMeasure;
   costPrice: number;
   retailPrice: number;
   wholesalePrice: number;
+  minWholesaleQty: number;
   taxRatePercent: number;
   hsnCode: string;
   discountType?: 'percentage' | 'fixed';
   discountValue?: number;
+  minStockAlert?: number;
   sourceType: 'supplier' | 'own_production';
   supplierName: string;
   supplierId?: string;
@@ -159,9 +168,11 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   const [parsedProducts, setParsedProducts] = useState<ParsedProductRow[]>([]);
   const [parsedTransfers, setParsedTransfers] = useState<ParsedTransferRow[]>([]);
   const [selectedProductRowNumbers, setSelectedProductRowNumbers] = useState<number[]>([]);
-  const [bulkMarkupInput, setBulkMarkupInput] = useState<number>(40);
-  const [showBulkMarkupBar, setShowBulkMarkupBar] = useState<boolean>(false);
+  const [detectedLocationCols, setDetectedLocationCols] = useState<Array<{ header: string; locName: string; shortCode: string }>>([]);
   const [showBulkImageModal, setShowBulkImageModal] = useState<boolean>(false);
+
+  const productColumnSpecs = getProductCsvColumnSpecs(locations);
+  const transferColumnSpecs = getTransferCsvColumnSpecs(locations);
 
   // -------------------------------------------------------------
   // Template Download Handlers
@@ -169,6 +180,12 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   const handleDownloadProductTemplate = () => {
     const csvContent = generateProductsCsvTemplate(locations, suppliers);
     downloadCsvFile('textile_products_import_template.csv', csvContent);
+  };
+
+  const handleExportCurrentCatalog = () => {
+    if (fabrics.length === 0) return;
+    const csvContent = generateProductsCsvExport(fabrics, locations, suppliers);
+    downloadCsvFile(`textile_catalog_export_${new Date().toISOString().slice(0, 10)}.csv`, csvContent);
   };
 
   const handleDownloadTransferTemplate = () => {
@@ -225,6 +242,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
     setParsedProducts([]);
     setParsedTransfers([]);
     setSelectedProductRowNumbers([]);
+    setDetectedLocationCols([]);
     setFileName(null);
     setPastedText('');
     setImportResult(null);
@@ -243,25 +261,71 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       return;
     }
 
-    // Build lookup for locations
-    const locMap: Record<string, string> = {};
+    // Standard non-location headers must NEVER be hijacked as branch stock columns
+    const reservedNormHeaders = new Set<string>([
+      'name', 'fabricname', 'productname', 'itemname', 'title',
+      'barcode', 'upc', 'ean', 'code', 'sku', 'itemcode', 'productcode',
+      'producttype', 'classification', 'type', 'itemtype', 'prodtype',
+      'category', 'fabrictype', 'weave', 'weavetype', 'structure',
+      'color', 'shade', 'colour', 'colorhex', 'hex',
+      'widthinches', 'width', 'widthin', 'gsm', 'weight',
+      'rollid', 'roll', 'boltid', 'rollno', 'batchnumber', 'batch', 'batchno',
+      'dyelotnumber', 'dyelot', 'lotnumber', 'shadebatch', 'unit', 'uom',
+      'costprice', 'cost', 'purchaseprice', 'buyprice', 'buyingprice', 'cp', 'unitcost', 'purchaserate',
+      'retailprice', 'salesprice', 'saleprice', 'sellingprice', 'sellprice', 'retail', 'mrp', 'sp', 'price', 'rate',
+      'wholesaleprice', 'wholesale', 'wsprice', 'bulkprice', 'minwholesaleqty', 'moq', 'minwholesale', 'wholesaleminqty',
+      'taxratepercent', 'taxrate', 'gst', 'tax', 'hsncode', 'hsn', 'hs',
+      'discounttype', 'disctype', 'promotype', 'discountvalue', 'discount', 'disc', 'discountamount', 'discountpercent',
+      'quantity', 'totalquantity', 'qty', 'totalqty', 'stock', 'meters', 'initialstock', 'totalstock', 'totalcost',
+      'minstockalert', 'minstock', 'reorderlevel', 'minalert',
+      'sourcetype', 'source', 'origin', 'suppliername', 'supplier', 'mill', 'vendor', 'party',
+      'purchasebillref', 'billref', 'billno', 'invoiceno', 'paymentstatus', 'payment', 'billstatus',
+      'paymentmethod', 'paymethod', 'method', 'mode', 'loomnumber', 'loom', 'loomno',
+      'notes', 'description', 'remarks', 'comment',
+      'samebarcodemultiprice', 'multiprice', 'allowsamebarcode', 'allowsamebarcodemultiprice',
+      'barcodepricevariants', 'pricevariants', 'variants',
+    ]);
+
+    // Build exact collision-free alias lookup for system locations (receipt short codes first)
+    const exactLocAliasMap: Record<string, Location> = {};
     locations.forEach((loc) => {
-      locMap[normalizeHeader(loc.code)] = loc.id;
-      locMap[normalizeHeader(loc.name)] = loc.id;
-      locMap[normalizeHeader(loc.id)] = loc.id;
+      const receiptShort = getLocationReceiptShortCode(loc, locations);
+      const rawCandidates = [
+        `stock_${receiptShort}`,
+        receiptShort,
+        `stock_${loc.code}`,
+        loc.code,
+        `stock_${loc.name}`,
+        loc.name,
+        `stock_${loc.id}`,
+        loc.id,
+      ].filter(Boolean);
+
+      rawCandidates.forEach((alias) => {
+        const normAlias = normalizeHeader(alias);
+        if (normAlias && !exactLocAliasMap[normAlias]) {
+          exactLocAliasMap[normAlias] = loc;
+        }
+      });
     });
 
-    // Match location headers
+    // Match location headers strictly against registered system aliases
     const locationHeaderMapping: Record<string, string> = {};
+    const matchedColsSummary: Array<{ header: string; locName: string; shortCode: string }> = [];
     headers.forEach((h) => {
       const norm = normalizeHeader(h);
-      for (const [locKey, locId] of Object.entries(locMap)) {
-        if (norm.includes(locKey) || locKey.includes(norm.replace('stock', ''))) {
-          locationHeaderMapping[h] = locId;
-          break;
-        }
+      if (!norm || reservedNormHeaders.has(norm)) return;
+      const matchedLoc = exactLocAliasMap[norm];
+      if (matchedLoc) {
+        locationHeaderMapping[h] = matchedLoc.id;
+        matchedColsSummary.push({
+          header: h,
+          locName: matchedLoc.name,
+          shortCode: getLocationReceiptShortCode(matchedLoc, locations),
+        });
       }
     });
+    setDetectedLocationCols(matchedColsSummary);
 
     const parsedList: ParsedProductRow[] = [];
 
@@ -312,6 +376,9 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       const colorHex = getVal(['colorhex', 'hex']) || '';
       const widthInches = parseFloat(getVal(['widthinches', 'width', 'widthin'])) || 0;
       const gsm = parseFloat(getVal(['gsm', 'weight'])) || 0;
+      const rollId = getVal(['rollid', 'roll', 'boltid', 'rollno']) || (code ? `ROL-${code}` : '');
+      const batchNumber = getVal(['batchnumber', 'batch', 'batchno']) || '';
+      const dyeLotNumber = getVal(['dyelotnumber', 'dyelot', 'lotnumber', 'shadebatch']) || '';
       const rawUnit = getVal(['unit', 'uom']).toLowerCase();
 
       // Determine Product Type: yards vs ready_made
@@ -451,6 +518,10 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 
       const wsRaw = extractWholesalePrice(costExtract.matchedHeader, retailExtract.matchedHeader);
       const wholesalePrice = wsRaw > 0 ? wsRaw : 0;
+      const parsedMinWsQty = parseFloat(getVal(['minwholesaleqty', 'moq', 'minwholesale', 'wholesaleminqty']));
+      const minWholesaleQty = !isNaN(parsedMinWsQty) && parsedMinWsQty > 0 ? parsedMinWsQty : 30;
+      const parsedMinStockAlert = parseFloat(getVal(['minstockalert', 'minstock', 'reorderlevel', 'minalert']));
+      const minStockAlert = !isNaN(parsedMinStockAlert) && parsedMinStockAlert >= 0 ? parsedMinStockAlert : undefined;
 
       const taxRatePercent = parseFloat(getVal(['taxratepercent', 'taxrate', 'gst', 'tax'])) || 0;
       const hsnCode = getVal(['hsncode', 'hsn', 'hs']) || '';
@@ -525,25 +596,32 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         }
       }
 
-      // Stock by location
+      // Stock by location + Quantity fallback / reconciliation
       const stockByLocation: Record<string, number> = {};
-      let totalStock = 0;
+      let branchSumStock = 0;
 
-      // Extract from mapped location headers
+      // Extract from mapped system branch headers (e.g. Stock_MFS, Stock_CLW, etc.)
       Object.entries(locationHeaderMapping).forEach(([colHeader, locId]) => {
         const val = parseFloat(row[colHeader]);
         if (!isNaN(val) && val > 0) {
-          stockByLocation[locId] = val;
-          totalStock += val;
+          stockByLocation[locId] = (stockByLocation[locId] || 0) + val;
+          branchSumStock += val;
         }
       });
 
-      // If no specific branch column was mapped, check generic 'stock'
-      if (totalStock === 0) {
-        const genStock = parseFloat(getVal(['stock', 'quantity', 'meters', 'initialstock'])) || 0;
+      const rawQtyStr = getVal(['quantity', 'totalquantity', 'qty', 'totalqty', 'stock', 'meters', 'initialstock', 'totalstock']);
+      const parsedQty = parseFloat(rawQtyStr);
+      const hasExplicitQty = !isNaN(parsedQty) && parsedQty > 0;
+
+      let totalStock = branchSumStock;
+      if (branchSumStock > 0 && hasExplicitQty && Math.abs(parsedQty - branchSumStock) > 0.05) {
+        warnings.push(
+          `Quantity column (${parsedQty}) differs from branch columns total (${branchSumStock.toFixed(1)}); using branch breakdown.`
+        );
+      } else if (branchSumStock === 0 && hasExplicitQty) {
         const targetLocId = locations[0]?.id || 'loc_main';
-        stockByLocation[targetLocId] = genStock;
-        totalStock = genStock;
+        stockByLocation[targetLocId] = parsedQty;
+        totalStock = parsedQty;
       }
 
       const totalCost = Number((costPrice * totalStock).toFixed(2));
@@ -607,14 +685,19 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         colorHex,
         widthInches,
         gsm,
+        rollId,
+        batchNumber,
+        dyeLotNumber: dyeLotNumber || undefined,
         unit,
         costPrice,
         retailPrice,
         wholesalePrice,
+        minWholesaleQty,
         taxRatePercent,
         hsnCode,
         discountType,
         discountValue,
+        minStockAlert,
         sourceType,
         supplierName: supplierName || '',
         supplierId: matchedSupplierId,
@@ -654,6 +737,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 
     const locMap: Record<string, string> = {};
     locations.forEach((l) => {
+      const receiptShort = getLocationReceiptShortCode(l, locations);
+      locMap[normalizeHeader(receiptShort)] = l.id;
       locMap[normalizeHeader(l.code)] = l.id;
       locMap[normalizeHeader(l.name)] = l.id;
       locMap[normalizeHeader(l.id)] = l.id;
@@ -700,9 +785,9 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       const transferredBy = getVal(['transferredby', 'user', 'dispatcher', 'by']) || 'CSV Batch Dispatch';
       const notes = getVal(['notes', 'reason', 'remarks']);
 
-      // Resolve Locations
-      const fromLocationId = locMap[normalizeHeader(rawFrom)] || locations[2]?.id || locations[0].id;
-      const toLocationId = locMap[normalizeHeader(rawTo)] || locations[0]?.id;
+      // Resolve Locations strictly (no silent wrong-branch fallback on typo)
+      const fromLocationId = locMap[normalizeHeader(rawFrom)] || '';
+      const toLocationId = locMap[normalizeHeader(rawTo)] || '';
 
       const fromLocObj = locations.find((l) => l.id === fromLocationId);
       const toLocObj = locations.find((l) => l.id === toLocationId);
@@ -841,14 +926,16 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             colorHex: item.colorHex,
             widthInches: item.widthInches,
             gsm: item.gsm,
-            rollId: item.code ? `ROL-${item.code}` : '',
-            batchNumber: '',
+            rollId: item.rollId || (item.code ? `ROL-${item.code}` : ''),
+            batchNumber: item.batchNumber || '',
+            dyeLotNumber: item.dyeLotNumber,
             unit: item.unit,
             stockByLocation: item.stockByLocation,
             costPrice: item.costPrice,
             retailPrice: item.retailPrice,
             wholesalePrice: item.wholesalePrice,
-            minWholesaleQty: 30,
+            minWholesaleQty: item.minWholesaleQty || 30,
+            minStockAlert: item.minStockAlert,
             taxRatePercent: item.taxRatePercent,
             hsnCode: item.hsnCode,
             discountType: item.discountType,
@@ -1090,51 +1177,56 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 
   const handleExportCleanCsv = () => {
     if (parsedProducts.length === 0) return;
-    const locHeaders = locations.map((loc) => `Stock_${loc.code.replace(/[^a-zA-Z0-9]/g, '')}`).join(',');
-    const headers = [
-      'Name',
-      'Barcode',
-      'Code',
-      'ProductType',
-      'Category',
-      'Weave',
-      'Color',
-      'WidthInches',
-      'CostPrice',
-      'RetailPrice',
-      'WholesalePrice',
-      'TaxRatePercent',
-      'HSNCode',
-      'SupplierName',
-      'PurchaseBillRef',
-      'PaymentStatus',
-      locHeaders,
-      'TotalStock',
-      'TotalCost',
-    ].join(',');
+    const specs = getProductCsvColumnSpecs(locations);
+    const headers = specs.map((s) => s.key).join(',');
+
     const rows = parsedProducts.map((p) => {
-      const locStocks = locations.map((l) => p.stockByLocation[l.id] || 0).join(',');
-      return [
-        sanitizeCsvField(p.name),
-        sanitizeCsvField(p.barcode),
-        sanitizeCsvField(p.code),
-        sanitizeCsvField(p.productType),
-        sanitizeCsvField(p.category),
-        sanitizeCsvField(p.weave),
-        sanitizeCsvField(p.color),
-        p.widthInches,
-        p.costPrice.toFixed(2),
-        p.retailPrice.toFixed(2),
-        p.wholesalePrice.toFixed(2),
-        p.taxRatePercent,
-        sanitizeCsvField(p.hsnCode),
-        sanitizeCsvField(p.supplierName),
-        sanitizeCsvField(p.purchaseBillRef),
-        sanitizeCsvField(p.paymentStatus),
-        locStocks,
-        p.totalStock,
-        p.totalCost.toFixed(2),
-      ].join(',');
+      const locStockByHeader: Record<string, string> = {};
+      locations.forEach((l) => {
+        const headerKey = `Stock_${getLocationReceiptShortCode(l, locations)}`;
+        locStockByHeader[headerKey] = (p.stockByLocation[l.id] || 0).toFixed(1);
+      });
+
+      const rowMap: Record<string, string | number> = {
+        Name: sanitizeCsvField(p.name),
+        Barcode: sanitizeCsvField(p.barcode),
+        Code: sanitizeCsvField(p.code),
+        ProductType: sanitizeCsvField(p.productType),
+        Category: sanitizeCsvField(p.category),
+        Weave: sanitizeCsvField(p.weave),
+        Color: sanitizeCsvField(p.color),
+        ColorHex: sanitizeCsvField(p.colorHex),
+        WidthInches: p.widthInches,
+        GSM: p.gsm,
+        RollId: sanitizeCsvField(p.rollId),
+        BatchNumber: sanitizeCsvField(p.batchNumber),
+        DyeLotNumber: sanitizeCsvField(p.dyeLotNumber || ''),
+        Unit: sanitizeCsvField(p.unit),
+        CostPrice: p.costPrice.toFixed(2),
+        RetailPrice: p.retailPrice.toFixed(2),
+        WholesalePrice: p.wholesalePrice.toFixed(2),
+        MinWholesaleQty: p.minWholesaleQty,
+        TaxRatePercent: p.taxRatePercent,
+        HSNCode: sanitizeCsvField(p.hsnCode),
+        DiscountType: sanitizeCsvField(p.discountType || ''),
+        DiscountValue: p.discountValue ?? 0,
+        Quantity: p.totalStock.toFixed(1),
+        MinStockAlert: p.minStockAlert ?? 0,
+        ...locStockByHeader,
+        SourceType: sanitizeCsvField(p.sourceType),
+        SupplierName: sanitizeCsvField(p.supplierName),
+        PurchaseBillRef: sanitizeCsvField(p.purchaseBillRef),
+        PaymentStatus: sanitizeCsvField(p.paymentStatus),
+        PaymentMethod: sanitizeCsvField(p.paymentMethod),
+        LoomNumber: sanitizeCsvField(p.loomNumber || ''),
+        Notes: sanitizeCsvField(p.notes || ''),
+        SameBarcodeMultiPrice: p.allowSameBarcodeMultiPrice ? 'TRUE' : 'FALSE',
+        BarcodePriceVariants: sanitizeCsvField(
+          (p.barcodePriceVariants || []).map((v) => `${v.label}:${v.retailPrice}`).join(';')
+        ),
+      };
+
+      return specs.map((s) => (rowMap[s.key] !== undefined ? rowMap[s.key] : '')).join(',');
     });
     downloadCsvFile('validated_textile_products.csv', [headers, ...rows].join('\n'));
   };
@@ -1236,20 +1328,30 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         </div>
 
         {/* Template Download & Sample Data Quick Action */}
-        <div className="flex items-center gap-2 pb-2">
+        <div className="flex items-center gap-2 pb-2 flex-wrap">
           {activeTab === 'products' ? (
             <>
               <button
                 onClick={handleDownloadProductTemplate}
-                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-indigo-700 rounded text-xs font-semibold flex items-center gap-1.5 border border-indigo-200 shadow-xs transition-colors"
-                title="Download CSV Template with sample columns"
+                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-indigo-700 rounded text-xs font-semibold flex items-center gap-1.5 border border-indigo-200 shadow-xs transition-colors cursor-pointer"
+                title={`Download CSV Template (${productColumnSpecs.length} columns matched to your active system locations)`}
               >
                 <Download className="w-3.5 h-3.5 text-indigo-600" />
-                <span>Download Product CSV Template</span>
+                <span>Download Template ({productColumnSpecs.length} Cols)</span>
               </button>
+              {fabrics.length > 0 && (
+                <button
+                  onClick={handleExportCurrentCatalog}
+                  className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 rounded text-xs font-semibold flex items-center gap-1.5 border border-slate-300 shadow-xs transition-colors cursor-pointer"
+                  title="Export all current catalog products & branch stock quantities to CSV"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Export Catalog CSV</span>
+                </button>
+              )}
               <button
                 onClick={handleLoadDemoProducts}
-                className="px-2 py-1.5 bg-slate-200/80 hover:bg-slate-300 text-slate-700 rounded text-xs font-medium flex items-center gap-1 transition-colors"
+                className="px-2 py-1.5 bg-slate-200/80 hover:bg-slate-300 text-slate-700 rounded text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
                 title="Populate table with 3 demo fabrics for instant testing"
               >
                 <FileText className="w-3.5 h-3.5 text-slate-600" />
@@ -1301,130 +1403,170 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         </div>
       </div>
 
-      {/* Collapsible Heading Specification Guide */}
+      {/* Collapsible Heading Specification Guide (100% 1-to-1 with CSV Schema) */}
       {showGuide && (
         <div className="bg-slate-50 border-b border-slate-200 p-4 text-xs text-slate-700 animate-fadeIn">
-          <div className="flex items-center justify-between mb-2">
-            <h4 className="font-bold text-slate-900 flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
               <HelpCircle className="w-4 h-4 text-indigo-600" />
-              <span>Correct CSV Headings & How Automatic Processing Works</span>
-            </h4>
+              <h4 className="font-bold text-slate-900">
+                Complete CSV Column Guide —{' '}
+                {activeTab === 'products'
+                  ? `All ${productColumnSpecs.length} Headers (${productColumnSpecs.filter((c) => !c.isDynamicLocation).length} Core + ${productColumnSpecs.filter((c) => c.isDynamicLocation).length} System Branches)`
+                  : `All ${transferColumnSpecs.length} Transfer Headers`}
+              </h4>
+            </div>
             <span className="text-[11px] text-slate-500">
-              Headers are case-insensitive and flexible with spaces or underscores.
+              Headers are case-insensitive and match 1-to-1 with the downloaded template &amp; catalog export.
             </span>
           </div>
 
           {activeTab === 'products' ? (
-            <div className="space-y-3 mt-2">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <div className="font-bold text-indigo-700 mb-1">1. Product Identification</div>
-                  <ul className="space-y-1 text-slate-600 text-[11px]">
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Name</code>: Required fabric or garment name (e.g. Imperial Silk)</li>
-                    <li><code className="bg-indigo-50 px-1 py-0.5 rounded font-mono font-semibold text-indigo-900">Barcode</code>: <strong>Primary barcode</strong> (auto-generated if omitted)</li>
-                    <li><code className="bg-amber-50 px-1 py-0.5 rounded font-mono font-semibold text-amber-900">ProductType</code>: <span className="font-semibold text-blue-700">yards</span> (cut fabric) or <span className="font-semibold text-amber-700">ready_made</span> (stitched garments/pieces)</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Code</code>: Optional SKU / design code (defaults to barcode)</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Category</code>: Silk, Cotton, Linen, Wool, Brocade...</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Weave</code>: Plain, Satin, Twill, Jacquard, Handloom...</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Color / ColorHex</code>: Shade & optional hex code</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">WidthInches / GSM</code>: Fabric width & GSM</li>
-                  </ul>
+            <div className="space-y-3">
+              {/* System Location Short-Code Headers Banner */}
+              <div className="bg-white border border-indigo-200 rounded-lg p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <span className="font-bold text-indigo-900 flex items-center gap-1.5">
+                    <Building2 className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Active System Location Headers (Receipt Short Codes)</span>
+                  </span>
+                  <span className="text-[10px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                    Auto-synced from Settings &rarr; Branch Locations
+                  </span>
                 </div>
-
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <div className="font-bold text-indigo-700 mb-1">2. Sourcing & Auto-Accounting</div>
-                  <ul className="space-y-1 text-slate-600 text-[11px]">
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">SourceType</code>: <span className="font-semibold text-emerald-700">supplier</span> or <span className="font-semibold text-purple-700">own_production</span></li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">SupplierName</code>: Vendor name (e.g. Prestige Silk Mills)</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">PurchaseBillRef</code>: Supplier Invoice No (e.g. PB-904)</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">PaymentStatus</code>:
-                      <span className="text-amber-700 font-semibold ml-1">credit</span> (records Payable) or
-                      <span className="text-emerald-700 font-semibold ml-1">paid</span> (settles immediately)
-                    </li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">PaymentMethod</code>: cash, bank_transfer, cheque</li>
-                  </ul>
+                <div className="flex flex-wrap gap-2">
+                  {locations.map((loc) => {
+                    const shortCode = getLocationReceiptShortCode(loc, locations);
+                    return (
+                      <div
+                        key={loc.id}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-50 border border-slate-200 text-[11px]"
+                      >
+                        <code className="font-mono font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
+                          Stock_{shortCode}
+                        </code>
+                        <span className="text-slate-500">&rarr;</span>
+                        <span className="font-semibold text-slate-800">{loc.name}</span>
+                        <span className="text-[10px] font-mono text-slate-400">({shortCode})</span>
+                      </div>
+                    );
+                  })}
                 </div>
-
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <div className="font-bold text-indigo-700 mb-1">3. Pricing & Branch Stocks</div>
-                  <ul className="space-y-1.5 text-slate-600 text-[11px]">
-                    <li>
-                      <code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">CostPrice</code>:
-                      Supplier purchase/cost rate per meter or unit (e.g. <code>52.00</code>). Aliases: <code>Cost</code>, <code>PurchasePrice</code>, <code>BuyPrice</code>, <code>CP</code>, <code>PurchaseRate</code>.
-                    </li>
-                    <li>
-                      <code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">RetailPrice / SalesPrice</code>:
-                      Customer selling price at checkout (e.g. <code>115.00</code>). Aliases: <code>SalesPrice</code>, <code>SalePrice</code>, <code>SellingPrice</code>, <code>Price</code>, <code>Rate</code>, <code>MRP</code>, <code>Retail</code>.
-                    </li>
-                    <li>
-                      <code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">WholesalePrice</code>:
-                      Bulk B2B customer price (e.g. <code>85.00</code>). Aliases: <code>Wholesale</code>, <code>WSPrice</code>, <code>BulkPrice</code>.
-                    </li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">DiscountType</code>: <span className="text-amber-700 font-semibold">percentage</span> or <span className="text-indigo-700 font-semibold">fixed</span> (Auto Barcode POS Discount)</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">DiscountValue</code>: Value (e.g. 10 for 10% or 5.00 for fixed amount)</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">TaxRatePercent / HSNCode</code>: GST % (5, 12, 18) & HSN</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Stock_&lt;Location&gt;</code>: Meters per branch (e.g. Stock_MB01, Stock_RR02, Stock_CW03)</li>
-                    <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">LoomNumber</code>: Optional loom tag for in-house mill rolls</li>
-                  </ul>
-                </div>
+                <p className="text-[10.5px] text-slate-500 mt-2">
+                  Tip: You can enter stock per branch in <code>Stock_&lt;SHORT&gt;</code> (or just <code>&lt;SHORT&gt;</code>), or put a single total in <code className="font-mono font-semibold text-slate-800">Quantity</code> when importing to your primary location.
+                </p>
               </div>
 
-              {/* 4. Full Guide on Cost Price vs. Sales Price & Bulk Actions */}
-              <div className="bg-indigo-50/80 border border-indigo-200 rounded-lg p-3 text-[11px] text-slate-800">
-                <div className="font-bold text-indigo-900 flex items-center gap-1.5 mb-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>Important: Cost Price vs. Sales Price (Independent Parsing & Bulk Actions)</span>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div className="bg-white p-2.5 rounded border border-indigo-100 space-y-1">
-                    <span className="font-bold text-slate-900 block">Separation of Cost Price & Selling Price:</span>
-                    <p className="text-slate-600">
-                      Our CSV parser guarantees that <strong>Cost Price</strong> (what you pay the mill) and <strong>Retail / Sales Price</strong> (what customers pay at POS checkout) remain completely independent.
-                    </p>
-                    <div className="text-[10px] space-y-0.5 mt-1 font-mono text-slate-700">
-                      <div>• Cost Aliases: <code className="bg-slate-100 px-1 py-0.5 rounded text-indigo-800">CostPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">Cost</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">PurchasePrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">BuyPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">CP</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">PurchaseRate</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">UnitCost</code></div>
-                      <div>• Sales Aliases: <code className="bg-slate-100 px-1 py-0.5 rounded text-emerald-800">RetailPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">SalesPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">SalePrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">SellingPrice</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">Price</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">Rate</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">MRP</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">SP</code></div>
+              {/* 1-to-1 Complete Categorized Column Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {(
+                  [
+                    { id: 'identification', title: '1. Product Identification & Specs' },
+                    { id: 'pricing', title: '2. Pricing, Tax & Discounts' },
+                    { id: 'stock', title: '3. Quantity & System Branch Stock' },
+                    { id: 'sourcing', title: '4. Sourcing & Auto-Accounting' },
+                    { id: 'notes_variants', title: '5. Notes & Multi-Price Variants' },
+                  ] as const
+                ).map((grp) => {
+                  const groupCols = productColumnSpecs.filter((c) => c.group === grp.id);
+                  return (
+                    <div key={grp.id} className="bg-white p-3 rounded-lg border border-slate-200 flex flex-col">
+                      <div className="font-bold text-indigo-700 mb-2 flex items-center justify-between">
+                        <span>{grp.title}</span>
+                        <span className="text-[10px] font-mono bg-indigo-50 text-indigo-700 px-1.5 py-0.2 rounded">
+                          {groupCols.length} cols
+                        </span>
+                      </div>
+                      <ul className="space-y-1.5 text-slate-600 text-[11px]">
+                        {groupCols.map((col, i) => {
+                          const globalIndex = productColumnSpecs.findIndex((s) => s.key === col.key) + 1;
+                          return (
+                            <li key={col.key} className="leading-snug">
+                              <span className="text-[10px] font-mono text-slate-400 mr-1">#{globalIndex}</span>
+                              <code
+                                className={`px-1 py-0.5 rounded font-mono font-semibold ${
+                                  col.isDynamicLocation
+                                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                    : col.required
+                                    ? 'bg-indigo-50 text-indigo-900 border border-indigo-200'
+                                    : 'bg-slate-100 text-slate-900'
+                                }`}
+                              >
+                                {col.key}
+                              </code>
+                              {col.required && (
+                                <span className="ml-1 text-[9px] font-bold uppercase text-rose-600">Required</span>
+                              )}
+                              <span className="ml-1 text-slate-600">: {col.description}</span>
+                              {col.aliases && col.aliases.length > 0 && (
+                                <span className="block text-[10px] text-slate-400 font-mono pl-5">
+                                  Aliases: {col.aliases.slice(0, 5).join(', ')}
+                                </span>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
                     </div>
-                  </div>
-                  <div className="bg-white p-2.5 rounded border border-indigo-100 space-y-1">
-                    <span className="font-bold text-slate-900 block">Bulk Actions on Parsed Rows:</span>
-                    <p className="text-slate-600">
-                      Once uploaded, you can select any or all rows using the preview table checkboxes to execute bulk actions in 1-click:
-                    </p>
-                    <ul className="list-disc pl-4 text-slate-600 text-[10px] space-y-0.5 mt-1">
-                      <li><strong>Bulk Markup (+30%, +50%, +100%)</strong>: Re-calculate retail prices with uniform margins over Cost.</li>
-                      <li><strong>Bulk Set Category / Supplier / Tax Slab</strong>: Normalize imported rows without editing raw CSV.</li>
-                      <li><strong>Bulk Remove</strong>: Discard invalid or unwanted rows before posting to ledger.</li>
-                      <li><strong>Export Clean CSV</strong>: Download the validated table with normalized standard headings.</li>
-                    </ul>
-                  </div>
+                  );
+                })}
+              </div>
+
+              {/* Cost vs Retail Safety & Bulk Editing Callout */}
+              <div className="bg-indigo-50/80 border border-indigo-200 rounded-lg p-3 text-[11px] text-slate-800 grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-white p-2.5 rounded border border-indigo-100 space-y-1">
+                  <span className="font-bold text-slate-900 block">Cost Price vs. Sales Price Separation:</span>
+                  <p className="text-slate-600">
+                    <strong>CostPrice</strong> (mill purchase rate) and <strong>RetailPrice</strong> (POS selling price) are parsed independently and never overwrite each other.
+                  </p>
+                </div>
+                <div className="bg-white p-2.5 rounded border border-indigo-100 space-y-1">
+                  <span className="font-bold text-slate-900 block">Bulk Preview Actions:</span>
+                  <p className="text-slate-600">
+                    Select rows after upload to apply <strong>+30% / +50% / +100% Retail Markup</strong>, normalize Categories/Suppliers/GST slabs, remove invalid rows, or export a clean CSV.
+                  </p>
                 </div>
               </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-2">
               <div className="bg-white p-3 rounded-lg border border-slate-200">
-                <div className="font-bold text-purple-700 mb-1">Transfer Route & Quantity Headings</div>
-                <ul className="space-y-1 text-slate-600 text-[11px]">
-                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">TransferNumber</code>: Batch / reference ID (e.g. TRF-2026-101)</li>
-                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">FromLocation</code>: Source location code or name (e.g. CW-03 / Central Warehouse)</li>
-                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">ToLocation</code>: Destination location code or name (e.g. MB-01 / Main Flagship Showroom)</li>
-                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">FabricCodeOrRollId</code>: Exact fabric code or roll barcode (e.g. MUL-SILK-01)</li>
-                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">QuantityMeters</code>: Quantity to transfer (e.g. 35.0)</li>
+                <div className="font-bold text-purple-700 mb-1.5 flex items-center justify-between">
+                  <span>Transfer CSV Headers ({transferColumnSpecs.length} Columns)</span>
+                </div>
+                <ul className="space-y-1.5 text-slate-600 text-[11px]">
+                  {transferColumnSpecs.map((col, idx) => (
+                    <li key={col.key}>
+                      <span className="text-[10px] font-mono text-slate-400 mr-1">#{idx + 1}</span>
+                      <code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">
+                        {col.key}
+                      </code>
+                      {col.required && (
+                        <span className="ml-1 text-[9px] font-bold uppercase text-rose-600">Required</span>
+                      )}
+                      : {col.description}
+                    </li>
+                  ))}
                 </ul>
               </div>
-              <div className="bg-white p-3 rounded-lg border border-slate-200">
-                <div className="font-bold text-purple-700 mb-1">Status & Stock Sufficiency Rules</div>
-                <ul className="space-y-1 text-slate-600 text-[11px]">
-                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">Status</code>:
-                    <span className="font-semibold text-indigo-700 ml-1">in_transit</span> (deducts from origin, creates transfer manifest to receive) or
-                    <span className="font-semibold text-emerald-700 ml-1">received</span> (instant direct stock movement)
-                  </li>
-                  <li><code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-semibold text-slate-900">TransferredBy / Notes</code>: Dispatcher name and remarks</li>
-                  <li className="text-amber-800 bg-amber-50 p-1.5 rounded mt-1">
-                    System verifies origin branch stock automatically. Insufficient stock rows will show a warning tag.
-                  </li>
-                </ul>
+              <div className="bg-white p-3 rounded-lg border border-slate-200 space-y-2">
+                <div className="font-bold text-purple-700">System Branch Short Codes & Stock Validation</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {locations.map((loc) => {
+                    const shortCode = getLocationReceiptShortCode(loc, locations);
+                    return (
+                      <span
+                        key={loc.id}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-purple-50 text-purple-900 border border-purple-200 text-[10px] font-mono font-bold"
+                      >
+                        {shortCode} <span className="font-sans font-normal text-purple-700">({loc.name})</span>
+                      </span>
+                    );
+                  })}
+                </div>
+                <div className="text-amber-800 bg-amber-50 p-2 rounded text-[11px]">
+                  Use any receipt short code (or full branch name) in <code>FromLocation</code> and <code>ToLocation</code>. Origin branch balance is verified automatically before dispatching.
+                </div>
               </div>
             </div>
           )}
@@ -1442,12 +1584,12 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-emerald-950">
                   {importResult.type === 'products'
-                    ? `Successfully Imported ${importResult.count} Products (${importResult.totalUnits.toFixed(1)} Meters)!`
+                    ? `Successfully Imported ${importResult.count} Products (${importResult.totalUnits.toFixed(1)} Units)!`
                     : `Successfully Executed ${importResult.count} Stock Transfers (${importResult.totalUnits.toFixed(1)} Meters)!`}
                 </h3>
                 <p className="text-xs text-emerald-800 mt-1">
                   {importResult.type === 'products'
-                    ? `All products are now available in the Stock Matrix. Generated ${importResult.financialSummary?.totalBills || 0} supplier purchase bills ($${(importResult.financialSummary?.totalCost ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}). Added $${(importResult.financialSummary?.creditPayable ?? 0).toFixed(2)} to accounts payable and posted $${(importResult.financialSummary?.immediatePaid ?? 0).toFixed(2)} in cash/bank settlements.`
+                    ? `All products are now available in the Stock Matrix. Generated ${importResult.financialSummary?.totalBills || 0} supplier purchase bills (${currencySymbol}${(importResult.financialSummary?.totalCost ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}). Added ${currencySymbol}${(importResult.financialSummary?.creditPayable ?? 0).toFixed(2)} to accounts payable and posted ${currencySymbol}${(importResult.financialSummary?.immediatePaid ?? 0).toFixed(2)} in cash/bank settlements.`
                     : `Transfers dispatched across ${importResult.transferSummary?.routesCount || 0} location routes. Origin stock has been decremented and manifests logged.`}
                 </p>
 
@@ -1661,11 +1803,30 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             </div>
           </div>
 
-          {/* Action Bar */}
+          {/* Action Bar & Mapped Location Columns Summary */}
           <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-            <div className="text-xs text-slate-600">
-              Reviewing <span className="font-bold text-slate-900">{parsedProducts.length}</span> rows from{' '}
-              <span className="font-mono font-semibold text-indigo-600">{fileName || 'CSV'}</span>.
+            <div className="space-y-1">
+              <div className="text-xs text-slate-600">
+                Reviewing <span className="font-bold text-slate-900">{parsedProducts.length}</span> rows from{' '}
+                <span className="font-mono font-semibold text-indigo-600">{fileName || 'CSV'}</span>.
+              </div>
+              {detectedLocationCols.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <span className="font-semibold text-emerald-800">Mapped Branch Columns:</span>
+                  {detectedLocationCols.map((m) => (
+                    <span
+                      key={m.header}
+                      className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-mono"
+                    >
+                      {m.header} &rarr; {m.shortCode} ({m.locName})
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[10px] text-amber-700 font-medium">
+                  No branch-specific <code>Stock_&lt;SHORT&gt;</code> column detected; using <code>Quantity</code> allocated to {locations[0]?.name || 'Primary Branch'}.
+                </div>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -1999,17 +2160,40 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                           <span className="text-[10px] text-slate-400">None</span>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
-                        {p.totalStock} {p.unit}
+                      <td className="py-2.5 px-3 text-right">
+                        <div className="font-mono font-bold text-slate-900">
+                          {p.totalStock} {p.unit}
+                        </div>
+                        <div className="flex flex-wrap justify-end gap-1 mt-0.5">
+                          {locations
+                            .filter((loc) => (p.stockByLocation[loc.id] || 0) > 0)
+                            .map((loc) => (
+                              <span
+                                key={loc.id}
+                                className="text-[9px] font-mono px-1 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200"
+                                title={loc.name}
+                              >
+                                {getLocationReceiptShortCode(loc, locations)}: {p.stockByLocation[loc.id]}
+                              </span>
+                            ))}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
                         {currencySymbol}{p.totalCost.toFixed(2)}
                       </td>
                       <td className="py-2.5 px-3 text-center">
                         {p.isValid ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
-                            <Check className="w-3 h-3" /> Ready
-                          </span>
+                          p.warnings.length > 0 ? (
+                            <div title={p.warnings.join(' | ')}>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 cursor-help">
+                                <AlertTriangle className="w-3 h-3" /> Ready ({p.warnings.length})
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
+                              <Check className="w-3 h-3" /> Ready
+                            </span>
+                          )
                         ) : (
                           <div title={p.errors.join(', ')}>
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 cursor-help">

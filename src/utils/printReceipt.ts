@@ -10,6 +10,7 @@ import {
 } from '../types';
 import { getCurrencySymbol } from './currencyUtils';
 import { resolveFontFamilyCss, getOrgNameFontInlineCssString } from './customFontManager';
+import { extractCleanBranchCode } from './invoiceNumberUtils';
 
 export const RECEIPT_WEIGHT_MAP: Record<ReceiptFontWeightLevel, string> = {
   normal: '400',
@@ -1662,8 +1663,12 @@ Goods once cut cannot be exchanged or refunded.
  * Triggers a test receipt print with sample fabric lines to verify printer paper & logo setup
  */
 export function printTestReceipt(settings: StoreSettings, location: Location): boolean {
+  const branchShort =
+    (settings.invoiceNumberingScope || 'branch_unique') === 'branch_unique'
+      ? extractCleanBranchCode(location)
+      : (settings.invoicePrefix || 'INV').replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'INV';
   const testData: ReceiptPrintData = {
-    invoiceNumber: `${settings.invoicePrefix || 'INV-'}TEST-001`,
+    invoiceNumber: `${branchShort}-TEST-001`,
     date: new Date().toLocaleString(),
     customerName: 'Test Customer (Printer Alignment)',
     customerPhone: '+1 (555) 019-2834',
