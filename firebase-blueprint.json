@@ -181,6 +181,22 @@
         "amount": { "type": "number", "description": "Amount" },
         "type": { "type": "string", "description": "Ledger entry type" }
       }
+    },
+    "storefrontSessions": {
+      "title": "StorefrontVisitorSession",
+      "description": "Website storefront visitor sessions, dwell duration, search terms, and per-product engagement telemetry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Visit session ID" },
+        "visitorId": { "type": "string", "description": "Anonymous persistent visitor token" },
+        "isReturningVisitor": { "type": "boolean", "description": "Returning visitor flag" },
+        "startedAt": { "type": "string", "description": "Session start ISO timestamp" },
+        "lastActiveAt": { "type": "string", "description": "Last active heartbeat ISO timestamp" },
+        "durationSeconds": { "type": "number", "description": "Active dwell time on website in seconds" },
+        "deviceType": { "type": "string", "description": "mobile | tablet | desktop" },
+        "totalProductViews": { "type": "number", "description": "Count of product detail inspections" },
+        "totalInquiries": { "type": "number", "description": "Count of WhatsApp or branch chat inquiries" }
+      }
     }
   },
   "firestore": {
@@ -243,6 +259,10 @@
     "/supplierTransactions/{txId}": {
       "schema": "supplierTransactions",
       "description": "Vendor payable and settlement ledger entries"
+    },
+    "/storefrontSessions/{sessionId}": {
+      "schema": "storefrontSessions",
+      "description": "Website storefront visitor analytics sessions and product engagement stats"
     }
   }
 }

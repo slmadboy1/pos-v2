@@ -1,8 +1,9 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { FabricItem, BranchPhoneContact, HappyCustomerStory } from '../../types';
 import { DEFAULT_WEB_CUSTOMIZER, INITIAL_HAPPY_CUSTOMERS } from '../../data/initialData';
 import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
+import { detectDeviceType } from '../../utils/websiteAnalyticsUtils';
 import {
   Search,
   Tag,
@@ -42,7 +43,18 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
   onNavigateToLogin,
   onNavigateToTerminal,
 }) => {
-  const { locations, fabrics, sendWhatsAppNotification, storeSettings, isAuthenticated, currentUser } = useApp();
+  const {
+    locations,
+    fabrics,
+    sendWhatsAppNotification,
+    storeSettings,
+    isAuthenticated,
+    currentUser,
+    startOrResumeStorefrontSession,
+    updateStorefrontSessionDuration,
+    trackStorefrontProductView,
+    trackStorefrontFilterActivity,
+  } = useApp();
   const web = storeSettings.webCustomizer || DEFAULT_WEB_CUSTOMIZER;
   const currency = storeSettings.currencySymbol || 'Rs';
 
@@ -53,6 +65,158 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
   const [selectedCustomerForModal, setSelectedCustomerForModal] = useState<HappyCustomerStory | null>(null);
   const [chatFabric, setChatFabric] = useState<FabricItem | null>(null);
   const [showBranchPhonesDropdown, setShowBranchPhonesDropdown] = useState(false);
+
+  // Storefront Visitor Telemetry References
+  const sessionIdRef = useRef<string | null>(null);
+  const activeSecondsRef = useRef<number>(0);
+  const lastFlushedSecondsRef = useRef<number>(0);
+  const activeProductViewRef = useRef<{ fabric: FabricItem; startedAtMs: number } | null>(null);
+
+  // Initialize Visitor Session & Track Active Dwell Time
+  useEffect(() => {
+    let visitorId = '';
+    let isReturningVisitor = false;
+    let sessionId = '';
+    let initialSeconds = 0;
+
+    try {
+      const existingVisitorId = localStorage.getItem('takkufy_visitor_id');
+      const existingSessionId = sessionStorage.getItem('takkufy_active_session_id');
+      const savedSec = Number(sessionStorage.getItem('takkufy_active_session_seconds') || '0');
+      initialSeconds = Number.isFinite(savedSec) && savedSec > 0 ? Math.floor(savedSec) : 0;
+
+      if (existingVisitorId) {
+        visitorId = existingVisitorId;
+        if (!existingSessionId) {
+          isReturningVisitor = true;
+        }
+      } else {
+        visitorId = `vis_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        localStorage.setItem('takkufy_visitor_id', visitorId);
+      }
+
+      if (existingSessionId) {
+        sessionId = existingSessionId;
+      } else {
+        sessionId = `vs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        sessionStorage.setItem('takkufy_active_session_id', sessionId);
+      }
+    } catch {
+      visitorId = `vis_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      sessionId = `vs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    }
+
+    sessionIdRef.current = sessionId;
+    activeSecondsRef.current = initialSeconds;
+    lastFlushedSecondsRef.current = initialSeconds;
+
+    startOrResumeStorefrontSession({
+      sessionId,
+      visitorId,
+      isReturningVisitor,
+      deviceType: detectDeviceType(),
+      entryMode: isLandingPage ? 'landing_page' : 'embedded_tab',
+      isStaffPreview: isAuthenticated,
+    });
+
+    const flushDuration = () => {
+      if (!sessionIdRef.current) return;
+      const secs = activeSecondsRef.current;
+      if (secs > lastFlushedSecondsRef.current || secs === 0) {
+        lastFlushedSecondsRef.current = secs;
+        updateStorefrontSessionDuration(sessionIdRef.current, secs, isAuthenticated);
+      }
+      try {
+        sessionStorage.setItem('takkufy_active_session_seconds', String(secs));
+      } catch {}
+    };
+
+    const tickInterval = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        activeSecondsRef.current += 1;
+        if (activeSecondsRef.current - lastFlushedSecondsRef.current >= 5) {
+          flushDuration();
+        }
+      }
+    }, 1000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushDuration();
+      }
+    };
+
+    const handlePageHide = () => {
+      flushDuration();
+      if (activeProductViewRef.current && sessionIdRef.current) {
+        const { fabric, startedAtMs } = activeProductViewRef.current;
+        const deltaSec = Math.max(1, Math.round((Date.now() - startedAtMs) / 1000));
+        trackStorefrontProductView({
+          sessionId: sessionIdRef.current,
+          fabric,
+          durationDeltaSec: deltaSec,
+        });
+        activeProductViewRef.current = null;
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      window.clearInterval(tickInterval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      handlePageHide();
+    };
+  }, [isLandingPage]);
+
+  // Debounced Search Query Telemetry
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2 || !sessionIdRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (sessionIdRef.current) {
+        trackStorefrontFilterActivity({
+          sessionId: sessionIdRef.current,
+          searchQuery: trimmed,
+        });
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Track Product Modal Open/Close Dwell Duration
+  const flushActiveProductView = () => {
+    if (activeProductViewRef.current && sessionIdRef.current) {
+      const { fabric, startedAtMs } = activeProductViewRef.current;
+      const deltaSec = Math.max(1, Math.round((Date.now() - startedAtMs) / 1000));
+      trackStorefrontProductView({
+        sessionId: sessionIdRef.current,
+        fabric,
+        durationDeltaSec: deltaSec,
+      });
+      activeProductViewRef.current = null;
+    }
+  };
+
+  const openFabricModal = (fabric: FabricItem) => {
+    flushActiveProductView();
+    setSelectedFabricForModal(fabric);
+    if (sessionIdRef.current) {
+      activeProductViewRef.current = { fabric, startedAtMs: Date.now() };
+      trackStorefrontProductView({
+        sessionId: sessionIdRef.current,
+        fabric,
+        isNewView: true,
+      });
+    }
+  };
+
+  const closeFabricModal = () => {
+    flushActiveProductView();
+    setSelectedFabricForModal(null);
+  };
 
   // Happy Customers Stories List
   const happyCustomersList: HappyCustomerStory[] = useMemo(() => {
@@ -459,7 +623,12 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
 
             <button
               type="button"
-              onClick={() => setOnlyOffers(true)}
+              onClick={() => {
+                setOnlyOffers(true);
+                if (sessionIdRef.current) {
+                  trackStorefrontFilterActivity({ sessionId: sessionIdRef.current, offersOnly: true });
+                }
+              }}
               className="px-4 py-2 bg-white text-slate-900 hover:bg-slate-100 rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
             >
               <span>View Flash Offer Fabrics</span>
@@ -511,7 +680,13 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
             </div>
 
             <button
-              onClick={() => setOnlyOffers(!onlyOffers)}
+              onClick={() => {
+                const next = !onlyOffers;
+                setOnlyOffers(next);
+                if (next && sessionIdRef.current) {
+                  trackStorefrontFilterActivity({ sessionId: sessionIdRef.current, offersOnly: true });
+                }
+              }}
               className={`px-2.5 py-1 rounded text-xs font-bold flex items-center gap-1 transition-colors border shadow-xs ${
                 onlyOffers
                   ? 'bg-rose-600 text-white border-rose-700'
@@ -529,7 +704,12 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
           {categories.map((cat) => (
             <button
               key={cat}
-              onClick={() => setSelectedCategory(cat)}
+              onClick={() => {
+                setSelectedCategory(cat);
+                if (cat !== 'All' && sessionIdRef.current) {
+                  trackStorefrontFilterActivity({ sessionId: sessionIdRef.current, category: cat });
+                }
+              }}
               className={`px-2.5 py-1 rounded font-bold transition-colors whitespace-nowrap text-xs ${
                 selectedCategory === cat
                   ? 'bg-slate-900 text-white shadow-xs'
@@ -559,7 +739,10 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
               key={fabric.id}
               className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs hover:border-slate-300 hover:shadow-md transition-all flex flex-col justify-between"
             >
-              <div className="relative h-44 w-full bg-slate-100 overflow-hidden">
+              <div
+                onClick={() => openFabricModal(fabric)}
+                className="relative h-44 w-full bg-slate-100 overflow-hidden cursor-pointer"
+              >
                 <img
                   src={fabric.featuredImage}
                   alt={fabric.name}
@@ -592,9 +775,9 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
               </div>
 
               <div className="p-2.5 space-y-2 flex-1 flex flex-col justify-between text-xs">
-                <div>
+                <div onClick={() => openFabricModal(fabric)} className="cursor-pointer">
                   <div className="flex items-baseline justify-between gap-1">
-                    <h3 className="font-bold text-slate-900 text-xs line-clamp-1">
+                    <h3 className="font-bold text-slate-900 text-xs line-clamp-1 hover:text-indigo-700 transition-colors">
                       {fabric.name}
                     </h3>
                     <span className="text-[10px] text-slate-400 font-mono shrink-0">{fabric.code}</span>
@@ -639,8 +822,8 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
 
                   <div className="flex items-center gap-1.5">
                     <button
-                      onClick={() => setSelectedFabricForModal(fabric)}
-                      className="flex-1 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded text-xs transition-colors flex items-center justify-center gap-1"
+                      onClick={() => openFabricModal(fabric)}
+                      className="flex-1 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded text-xs transition-colors flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <Building2 className="w-3 h-3 text-slate-500" />
                       <span>Stores</span>
@@ -648,7 +831,17 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => setChatFabric(fabric)}
+                      onClick={() => {
+                        setChatFabric(fabric);
+                        if (sessionIdRef.current) {
+                          trackStorefrontProductView({
+                            sessionId: sessionIdRef.current,
+                            fabric,
+                            isNewView: true,
+                            isInquiry: true,
+                          });
+                        }
+                      }}
                       className="p-1.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition-colors flex items-center justify-center cursor-pointer"
                       title="Chat directly with Branch Cashier about this fabric"
                     >
@@ -658,6 +851,14 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
                     {web.enableWhatsAppInquiries && (
                       <button
                         onClick={() => {
+                          if (sessionIdRef.current) {
+                            trackStorefrontProductView({
+                              sessionId: sessionIdRef.current,
+                              fabric,
+                              isNewView: true,
+                              isInquiry: true,
+                            });
+                          }
                           const contactNum = primaryPhone?.phoneNumber || web.socialWhatsAppNumber || storeSettings.phone || '';
                           const text = `Hello! I would like to inquire about this product:\n🧵 *${fabric.name}* (Code: ${fabric.code})\nColor: ${fabric.color}\nPrice: ${currency} ${(discountedPrice || 0).toFixed(2)}/meter\nIs this available for delivery or pickup?`;
                           sendWhatsAppNotification(
@@ -669,7 +870,7 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
                             true
                           );
                         }}
-                        className="flex-1 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs transition-colors flex items-center justify-center gap-1 shadow-xs"
+                        className="flex-1 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs transition-colors flex items-center justify-center gap-1 shadow-xs cursor-pointer"
                         title="Order / Inquire on WhatsApp"
                       >
                         <Share2 className="w-3 h-3" />
@@ -686,16 +887,22 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
 
       {/* MODAL: BRANCH STORE AVAILABILITY */}
       {selectedFabricForModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
-          <div className="bg-white rounded-lg max-w-sm w-full p-4 shadow-lg border border-slate-200 space-y-3">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto"
+          onClick={closeFabricModal}
+        >
+          <div
+            className="bg-white rounded-lg max-w-sm w-full p-4 shadow-lg border border-slate-200 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-slate-200 pb-2">
               <div>
                 <h3 className="font-bold text-slate-900 text-sm">{selectedFabricForModal.name}</h3>
                 <p className="text-[11px] text-slate-500">Store Availability</p>
               </div>
               <button
-                onClick={() => setSelectedFabricForModal(null)}
-                className="p-1 rounded text-slate-400 hover:text-slate-600"
+                onClick={closeFabricModal}
+                className="p-1 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
               >
                 ✕
               </button>
@@ -735,8 +942,16 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setChatFabric(selectedFabricForModal);
-                  setSelectedFabricForModal(null);
+                  const current = selectedFabricForModal;
+                  if (sessionIdRef.current) {
+                    trackStorefrontProductView({
+                      sessionId: sessionIdRef.current,
+                      fabric: current,
+                      isInquiry: true,
+                    });
+                  }
+                  setChatFabric(current);
+                  closeFabricModal();
                 }}
                 className="w-full py-2 bg-gradient-to-r from-indigo-600 via-indigo-700 to-indigo-800 hover:from-indigo-700 hover:to-indigo-900 text-white font-bold rounded text-xs transition-all flex items-center justify-center gap-1.5 shadow-md cursor-pointer"
               >
@@ -746,6 +961,13 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
 
               <button
                 onClick={() => {
+                  if (sessionIdRef.current) {
+                    trackStorefrontProductView({
+                      sessionId: sessionIdRef.current,
+                      fabric: selectedFabricForModal,
+                      isInquiry: true,
+                    });
+                  }
                   const contactNum = primaryPhone?.phoneNumber || web.socialWhatsAppNumber || storeSettings.phone || '';
                   const text = `Hello! I would like to inquire about store availability for:\n🧵 *${selectedFabricForModal.name}* (${selectedFabricForModal.code})\nCould you check stock at the branch? Thank you!`;
                   sendWhatsAppNotification(

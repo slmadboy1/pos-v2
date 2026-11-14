@@ -424,7 +424,44 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 16. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
+    // 16. WEBSITE STOREFRONT VISITOR & ACTIVITY TELEMETRY
+    // =========================================================================
+    // - Public visitors can create/update their own bounded telemetry session doc
+    //   (strictly validated so it works even if Anonymous Auth is disabled)
+    // - Only verified staff can read visitor analytics for the ERP dashboard
+    match /storefrontSessions/{sessionId} {
+      allow read: if isStaff();
+      allow create: if isValidDocId(sessionId)
+                    && request.resource.data.id == sessionId
+                    && request.resource.data.visitorId is string
+                    && request.resource.data.visitorId.size() > 0
+                    && request.resource.data.visitorId.size() <= 100
+                    && request.resource.data.durationSeconds is number
+                    && request.resource.data.durationSeconds >= 0
+                    && request.resource.data.durationSeconds <= 86400
+                    && request.resource.data.deviceType in ['mobile', 'tablet', 'desktop'];
+      allow update: if isValidDocId(sessionId)
+                    && request.resource.data.id == resource.data.id
+                    && request.resource.data.visitorId == resource.data.visitorId
+                    && request.resource.data.durationSeconds is number
+                    && request.resource.data.durationSeconds >= 0
+                    && request.resource.data.durationSeconds <= 86400
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'lastActiveAt',
+                      'durationSeconds',
+                      'totalProductViews',
+                      'totalInquiries',
+                      'productViews',
+                      'categoriesBrowsed',
+                      'searchQueries',
+                      'offersFilterUsed',
+                      'isStaffPreview'
+                    ]);
+      allow delete: if isManager();
+    }
+
+    // =========================================================================
+    // 17. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
     // =========================================================================
     match /{document=**} {
       allow read, write: if false;

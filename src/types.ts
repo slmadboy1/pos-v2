@@ -1964,5 +1964,37 @@ export interface LocalStorageEstimate {
   };
 }
 
+// -------------------------------------------------------------
+// Website Storefront Visitor & Product Activity Analytics
+// -------------------------------------------------------------
+export interface StorefrontProductViewStat {
+  fabricId: string;
+  fabricCode: string;
+  fabricName: string;
+  category: string;
+  views: number;
+  durationSeconds: number;
+  inquiries: number;
+  lastViewedAt: string;
+}
+
+export interface StorefrontVisitorSession {
+  id: string;
+  visitorId: string;
+  isReturningVisitor: boolean;
+  startedAt: string;
+  lastActiveAt: string;
+  durationSeconds: number;
+  deviceType: 'mobile' | 'tablet' | 'desktop';
+  entryMode: 'landing_page' | 'embedded_tab';
+  isStaffPreview: boolean;
+  totalProductViews: number;
+  totalInquiries: number;
+  productViews: Record<string, StorefrontProductViewStat>;
+  categoriesBrowsed: string[];
+  searchQueries: string[];
+  offersFilterUsed: boolean;
+}
+
 
 

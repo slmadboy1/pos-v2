@@ -52,6 +52,7 @@ import {
   InterBranchSettlementEntry,
   SupplierTransaction,
   ActivityLog,
+  StorefrontVisitorSession,
 } from '../types';
 
 // Silence internal Firestore SDK retry and transient connection warnings so browser stays clean
@@ -104,14 +105,25 @@ ensureAuthReady();
 
 export const TERMINAL_SESSIONS_COLLECTION = 'terminalSessions';
 
+let terminalSessionSyncPromise: Promise<boolean> | null = null;
+let terminalSessionSynced = false;
+
+export function waitForTerminalSessionReady(): Promise<boolean> {
+  return terminalSessionSyncPromise || Promise.resolve(terminalSessionSynced);
+}
+
 /**
  * Synchronize the active terminal session with Firestore for database-level RBAC enforcement
  */
-export async function syncActiveTerminalSession(user: { id: string; username: string; role: string; assignedLocationId?: string }): Promise<void> {
-  if (!isFirestoreActive()) return;
-  try {
-    const firebaseUser = await ensureAuthReady();
-    if (firebaseUser?.uid) {
+export function syncActiveTerminalSession(user: { id: string; username: string; role: string; assignedLocationId?: string }): Promise<boolean> {
+  if (!isFirestoreActive()) return Promise.resolve(false);
+  const run = async (): Promise<boolean> => {
+    try {
+      const firebaseUser = await ensureAuthReady();
+      if (!firebaseUser?.uid) {
+        terminalSessionSynced = false;
+        return false;
+      }
       const sessionRef = doc(db, TERMINAL_SESSIONS_COLLECTION, firebaseUser.uid);
       await setDoc(
         sessionRef,
@@ -125,10 +137,16 @@ export async function syncActiveTerminalSession(user: { id: string; username: st
         },
         { merge: true }
       );
+      terminalSessionSynced = true;
+      return true;
+    } catch (err) {
+      terminalSessionSynced = false;
+      console.debug('[Firestore] Terminal session registration notice:', err);
+      return false;
     }
-  } catch (err) {
-    console.debug('[Firestore] Terminal session registration notice:', err);
-  }
+  };
+  terminalSessionSyncPromise = run();
+  return terminalSessionSyncPromise;
 }
 
 // Collection References
@@ -160,6 +178,7 @@ const DAY_CLOSING_COLLECTION = 'dayClosingReports';
 const INTER_BRANCH_COLLECTION = 'interBranchSettlements';
 const SUPPLIER_TXS_COLLECTION = 'supplierTransactions';
 const ACTIVITY_LOGS_COLLECTION = 'activityLogs';
+const STOREFRONT_SESSIONS_COLLECTION = 'storefrontSessions';
 
 // Timeout helper for graceful offline fallback (4s timeout) with Single-DB Isolation Guard
 function withTimeout<T>(promise: Promise<T>, timeoutMs = 4000): Promise<T> {
@@ -844,6 +863,183 @@ export function subscribeBranchChatsFromFirestore(
   } catch (err) {
     console.warn('[Firestore DB] Subscribe branchChats error:', err);
     return () => {};
+  }
+}
+
+// ============================================================================
+// WEBSITE STOREFRONT VISITOR & ACTIVITY TELEMETRY
+// ============================================================================
+
+let storefrontReadPermissionDeniedUntil = 0;
+let hasLoggedStorefrontReadWarning = false;
+
+function logStorefrontReadDiagnostic(operationType: 'get' | 'list', err: unknown) {
+  const msg = err instanceof Error ? err.message : String(err);
+  const isPermissionError =
+    msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient');
+  if (!isPermissionError) {
+    console.warn(`[Firestore DB] storefrontSessions ${operationType} notice:`, err);
+    return;
+  }
+  storefrontReadPermissionDeniedUntil = Date.now() + 60_000;
+  if (hasLoggedStorefrontReadWarning) return;
+  hasLoggedStorefrontReadWarning = true;
+  console.warn('[Firestore DB] Real-time storefrontSessions read paused (using local analytics):', {
+    error: msg,
+    projectId: firebaseConfig.projectId,
+    path: STOREFRONT_SESSIONS_COLLECTION,
+    operationType,
+    authUid: auth.currentUser?.uid || null,
+    isAnonymous: auth.currentUser?.isAnonymous ?? null,
+    terminalSessionSynced,
+    hint: !auth.currentUser
+      ? `Enable Anonymous Sign-in in Firebase Console (Authentication → Sign-in method) and publish firestore.rules for project "${firebaseConfig.projectId}".`
+      : `Publish firestore.rules (including /storefrontSessions/{sessionId}) in Firebase Console for project "${firebaseConfig.projectId}".`,
+  });
+}
+
+/**
+ * Fetch all website storefront visitor sessions from Firestore DB (Staff only)
+ */
+export async function fetchStorefrontSessionsFromFirestore(): Promise<StorefrontVisitorSession[] | null> {
+  if (Date.now() < storefrontReadPermissionDeniedUntil) {
+    return null;
+  }
+  try {
+    const firebaseUser = await ensureAuthReady();
+    await waitForTerminalSessionReady();
+    if (!firebaseUser?.uid) {
+      return null;
+    }
+    const colRef = collection(db, STOREFRONT_SESSIONS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    hasLoggedStorefrontReadWarning = false;
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as StorefrontVisitorSession);
+  } catch (err) {
+    logStorefrontReadDiagnostic('get', err);
+    return null;
+  }
+}
+
+let storefrontSyncPermissionDeniedUntil = 0;
+let hasLoggedStorefrontPermissionWarning = false;
+
+/**
+ * Save or update a visitor storefront session in Firestore DB
+ */
+export async function saveStorefrontSessionToFirestore(session: StorefrontVisitorSession): Promise<boolean> {
+  if (Date.now() < storefrontSyncPermissionDeniedUntil) {
+    return false;
+  }
+  try {
+    await ensureAuthReady();
+    const cleanSession = sanitizeFirestorePayload(session);
+    const docRef = doc(db, STOREFRONT_SESSIONS_COLLECTION, session.id);
+    await withTimeout(setDoc(docRef, cleanSession, { merge: true }), 4000);
+    hasLoggedStorefrontPermissionWarning = false;
+    return true;
+  } catch (err: any) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isPermissionError =
+      msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient');
+    if (isPermissionError) {
+      storefrontSyncPermissionDeniedUntil = Date.now() + 60_000;
+      if (!hasLoggedStorefrontPermissionWarning) {
+        hasLoggedStorefrontPermissionWarning = true;
+        console.warn('[Firestore DB] Failed to save storefrontSession to DB (paused cloud sync for 60s; local analytics active):', {
+          error: msg,
+          projectId: firebaseConfig.projectId,
+          path: `${STOREFRONT_SESSIONS_COLLECTION}/${session.id}`,
+          operationType: 'write',
+          authUid: auth.currentUser?.uid || null,
+          isAnonymous: auth.currentUser?.isAnonymous ?? null,
+          hint: `Publish the /storefrontSessions/{sessionId} rule from firestore.rules to Firebase Console (project "${firebaseConfig.projectId}").`,
+        });
+      }
+    } else {
+      console.warn('[Firestore DB] Failed to save storefrontSession to DB:', err);
+    }
+    return false;
+  }
+}
+
+/**
+ * Real-time listener for storefront visitor sessions (Staff Dashboard)
+ */
+export function subscribeStorefrontSessionsFromFirestore(
+  onUpdate: (sessions: StorefrontVisitorSession[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return () => {};
+  }
+  if (Date.now() < storefrontReadPermissionDeniedUntil) {
+    return () => {};
+  }
+
+  let disposed = false;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  (async () => {
+    try {
+      const firebaseUser = await ensureAuthReady();
+      await waitForTerminalSessionReady();
+      if (disposed) return;
+
+      if (!firebaseUser?.uid) {
+        logStorefrontReadDiagnostic(
+          'list',
+          new Error('Missing or insufficient permissions (Firebase Anonymous Auth unavailable).')
+        );
+        return;
+      }
+
+      const colRef = collection(db, STOREFRONT_SESSIONS_COLLECTION);
+      unsubscribeSnapshot = onSnapshot(
+        colRef,
+        (snapshot) => {
+          hasLoggedStorefrontReadWarning = false;
+          const list = snapshot.docs.map((d) => d.data() as StorefrontVisitorSession);
+          onUpdate(list);
+        },
+        (error) => {
+          if (onError) onError(error);
+          logStorefrontReadDiagnostic('list', error);
+        }
+      );
+    } catch (err) {
+      if (onError) onError(err);
+      logStorefrontReadDiagnostic('list', err);
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (unsubscribeSnapshot) {
+      unsubscribeSnapshot();
+      unsubscribeSnapshot = null;
+    }
+  };
+}
+
+/**
+ * Permanently clear all storefront visitor analytics sessions from Firestore DB
+ */
+export async function clearAllStorefrontSessionsFromFirestore(): Promise<boolean> {
+  try {
+    await ensureAuthReady();
+    const colRef = collection(db, STOREFRONT_SESSIONS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 4000);
+    if (snap.empty) return true;
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await withTimeout(batch.commit(), 5000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to clear storefrontSessions:', err);
+    return false;
   }
 }
 
@@ -1940,6 +2136,7 @@ export async function wipeFirestoreCollectionsExceptSettings(): Promise<{
     'dayClosingReports',
     'returns',
     'activityLogs',
+    STOREFRONT_SESSIONS_COLLECTION,
   ];
 
   let deletedCount = 0;

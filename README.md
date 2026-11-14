@@ -1,142 +1,77 @@
 # 🧵 Textile POS & Accounting Suite
 
-### *From Cut-Meter Counter to Consolidated Balance Sheet — The Unfair Advantage for Modern Textile Empires*
+> **From Cut-Meter Counter to Consolidated Balance Sheet & Live Storefront Intelligence**  
+> Built specifically for **fabric showrooms, multi-branch retail chains, bespoke tailoring workshops, and B2B textile wholesalers**.
 
-Most retail software treats fabric like canned soda. It breaks the moment you cut **2.75 meters** off a 40-meter silk bolt, leaves **1.2-meter remnants** rotting in a backroom bin, inflates revenue when credit customers return merchandise, and falls apart the second branch Wi-Fi blinks during festive rush hour.
+Retail POS tools break the moment you cut **2.75 meters** from a 40-meter bolt, recover **1.2-meter remnants** for clearance, reverse returned fabric cost out of COGS, track post-dated cheques, reconcile cross-branch returns, or keep billing during Wi-Fi outages.
 
-**Textile POS & Accounting Suite** is built from the loom up for **fabric showrooms, multi-branch retail chains, bespoke tailoring ateliers, and B2B textile wholesalers**. Every meter cut, every remnant recovered, every rupee in the drawer, every bounced cheque, and every rupee of true Net Profit is captured in real time—across every showroom, warehouse, counter, and customer screen.
+**Textile POS & Accounting Suite** unifies **POS Billing, Bolt & Remnant Inventory, Bespoke Tailoring, Vendor SCM, Multi-Branch Clearing, Full Double-Entry Style Accounting, and a Live Customer Storefront with Visitor Analytics** into one fast, offline-capable platform.
 
 ---
 
-## ⚡ Why Textile Leaders Refuse to Run Without It
+## ✨ Key System Highlights
 
-| What Kills Margin in Traditional Shops | How This Suite Turns It Into Profit |
+| Capability | How It Protects Revenue & Saves Hours |
 | :--- | :--- |
-| **Phantom Profit After Returns** | Every Cash Refund, POS Return, Exchange, and Credit-Note Adjustment deducts cleanly from Net Sales (`Gross Sales − Discounts − Returns`) while **automatically reversing returned fabric cost out of COGS**—giving owners 100% honest Net Profit. |
-| **Wasted Cutoff Remnants** | Short cutoffs (`<1.5m`) stop disappearing into scrap heaps. They flow straight into a dedicated **Remnants Clearance Marketplace** with instant markdown pricing. |
-| **Exposed Cost Prices at Counters** | Print a **Secret 10-Letter Wholesale Cost Cipher** right onto Code128 hang tags—your managers know the floor margin at a glance; competitors and floor shoppers see nothing. |
-| **Checkout Freezes During Outages** | Powered by a **Multi-GB IndexedDB Offline Vault**, cashiers ring up bills uninterrupted without internet and auto-sync seamlessly the moment connectivity returns. |
-| **Blind Multi-Branch Accounting** | Inter-branch stock transfers generate printable **Stock Transfer Notes (STN)** and automatically calculate **Inter-Branch Clearing Settlements**—even when a customer buys at Branch A and returns at Branch B. |
-| **Silent Counter Leakage** | Multi-device register shifts, denomination-level **Day Closing Z-Reports**, float variance alerts, PIN-gated overrides, and an immutable **Audit Trail** stop shrinkage before it compounds. |
+| **True Profit & COGS Reversal** | Net Sales (`Gross Sales − Discounts − Returns`) automatically reverses returned fabric cost out of **COGS**, preventing phantom margin inflation after returns or credit-note adjustments. |
+| **Cash Drawer & Equity Precision** | **Zero default phantom float** on drawer open; separates **Cash in Drawer**, **Card / Bank Transfers**, **Cheques**, and **Credit Collections** cleanly; computes verified **Net Owner Equity** across assets and liabilities. |
+| **Cash-Only Loyalty Protection** | Loyalty points accrue **exclusively on paid tenders** (`Cash`, `Card`, `Bank`, `Cheque`)—unpaid **Credit** invoices award zero points until settled. |
+| **Cheque Vault & Due Reminders** | Manages incoming and issued cheques across `Pending → Deposited → Cleared / Bounced` lifecycles with automatic maturity alerts and **cheque & vendor payable due reminders**. |
+| **Backup-First Vendor Deletion** | Enforces mandatory pre-deletion **account & ledger backup export** (`CSV` / `JSON`) before cascading vendor-scoped payables, POs, and GRNs—while keeping physical fabric stock intact. |
+| **Website Visitor & Product Analytics** | Captures live storefront **visitors, dwell time, search queries, device splits, conversion inquiries, Most Viewed / Least Viewed / Zero-View fabrics**, and filterable session logs with **CSV export**. |
+| **Atomic Multi-Counter Stock** | Uses **Firestore `runTransaction()`** stock deltas so simultaneous POS registers cutting from the same branch bolt never overwrite each other. |
+| **Offline-First IndexedDB Vault** | Stores multi-GB product catalogs and queues POS invoices locally during network drops, syncing automatically once back online. |
 
 ---
 
-## 🎯 Complete Functional Walkthrough
+## 🧭 Architecture & Module Suite
 
-### 1. Executive Command Center & 11-Role Operating System
-No two people in a textile business need the same screen. On sign-in, the workspace adapts automatically to **11 specialized industry roles**:
+### 1. ⚡ High-Speed Textile POS Counter
+- **Fractional Cut-Meter & Unit Billing**: Sell by meters, yards, pieces, or rolls with exact decimal deduction from bolts.
+- **Multi-Tender Split Payments**: Combine `Cash`, `Card`, `Bank/UPI`, `Cheque`, and `Store Credit` on a single bill.
+- **Multi-Device Register Shifts**: Shift locking, prior closing carry-forward suggestions (with clean `0` default when unconfigured), denomination counting (`Notes & Coins`), and automatic **Float Discrepancy Alerts**.
+- **Returns, Exchanges & Invoice Lookup**: Full cash refunds, exchanges, and customer credit-note adjustments with **Manager PIN Overrides** and automatic cross-branch inventory restocking.
+- **Print Studio (`58mm`, `80mm`, `A4`)**: Custom thermal headers/footers, monochrome logos, GST/VAT breakdowns, and uploaded **TTF / WOFF / WOFF2 Brand Fonts**.
 
-- **Super Admin** · **Branch Admin** · **Store Manager** · **Cashier** · **Accountant**
-- **Wholesale Manager** · **Inventory Manager** · **Cutting Master** · **Tailor Master** · **Auditor** · **Floor Staff**
+### 2. 📦 Bolt Inventory, Secret Cost-Cipher Barcodes & Remnants
+- **Multi-Branch Inventory Matrix**: Track roll meterage, weaves, grades, widths, finishes, wholesale/retail tiers, and branch stock allocations.
+- **13 Master Taxonomies**: Standardized Categories, Weaves, Units, Grades, Widths, Finishes, Tax Slabs, Counters, Petty Cash Heads, and Vendor Categories.
+- **10-Letter Secret Cost Cipher**: Encode wholesale cost digits (`0–9`) directly onto Code128 labels printed for **Zebra, TSC, Epson, and Star** hardware.
+- **Bulk CSV Importer & Bulk Image Auto-Matcher**: Match 10–200+ product photos automatically to SKUs and barcodes in batches.
+- **Fabric Remnants Clearance Marketplace**: Isolate short bolt ends (`<1.5m`) with instant markdown pricing to turn scrap cutoffs into revenue.
 
-**Command Center Highlights:**
-- **Role-Tailored Action Dashboards**: Every role lands directly on the shortcuts, alerts, and approvals that matter to their shift—zero clutter, zero training curve.
-- **Live Top-Navbar KPI Strip**: Real-time pills for **Sales, Returns, Expenses, Net Profit, and Drawer Cash**, governed by per-role visibility controls so sensitive margins stay private where required.
-- **Instant Float Discrepancy Resolution**: Opening or closing drawer mismatches trigger real-time alerts that managers can audit, annotate, and resolve in seconds.
-- **Adaptive Visual Ergonomics**: Built-in **Light, Dark, and System** themes designed for sunlit bridal showrooms and late-night warehouse stocktakes alike.
+### 3. ✂️ Bespoke Tailoring & Stitching Workshop
+- Store structured customer body measurements for suiting, bridal, and custom orders.
+- Assign job cards directly to **Cutting Masters** and **Tailor Masters** with delivery deadlines and live pipeline stages (`Intake → Cutting → Stitching → Fitting → Ready → Delivered`).
 
----
+### 4. 🚚 Supply Chain, Vendor Protection & Inter-Branch Clearing
+- **POs & Goods Received Notes (GRN)**: Verify bale deliveries against mill purchase orders and push approved meterage into branch stock.
+- **Safe Vendor Offboarding**: Before deleting a supplier, generates a downloadable **Vendor Archive Bundle** and cleanly cascades deletions across supplier transactions, inward POs, and GRNs without destroying physical inventory items.
+- **Stock Transfer Notes (STN) & Clearing Ledger**: Move fabric between branches with printable STNs and automated **Inter-Branch Settlement** tracking (including cross-branch customer returns).
+- **B2B Wholesale Desk**: Minimum Order Quantities (MOQ), tiered trade margins, bulk invoicing, and transport waybills.
 
-### 2. Lightning-Fast Textile POS Counter
-Engineered for high-volume festive rush hours where seconds at the billing desk make or break queue times:
+### 5. 💰 Accounting, Banking, Cheques & Credit Control
+- **Consolidated Statements**: Real-time **Profit & Loss**, **Balance Sheet**, **Cashflow**, and **GST/VAT Tax Schedules**.
+- **Drawer & Tender Separation**: Instant audit split between physical counter cash, card/bank deposits, cheque inflows, credit receivables, and petty cash expenses.
+- **Customer Credit Ledger**: Enforce credit limits, track invoice aging, record partial/full repayments (cash or bank), and trigger one-click **WhatsApp Payment Reminders**.
+- **Cheques Vault & Hand Exchanges**: Full bounce/clearance handling for post-dated cheques alongside informal **Textile Hand Exchanges** (weaver/karigar/merchant advances).
+- **Statutory Day Closing (Z-Report)**: Guided cash drawer reconciliation with **Super Admin–gated** closed-shift reopening.
 
-- **Precision Fractional Cut-Meter Billing**: Sell seamlessly by meters, yards, pieces, or rolls—auto-deducting exact fractional stock from bolts in real time.
-- **Rapid Barcode & SKU Lookup**: Instant scanner input across primary bolts, multi-tier price variants, and clearance remnants.
-- **Multi-Device Register Shifts**: Dedicated shift sessions lock cash drawers per terminal/cashier, suggest expected opening floats from the prior closing report, and flag discrepancies automatically.
-- **Split & Multi-Tender Checkout**: Accept **Cash, Card, Bank/UPI, Cheques, and Store Credit** in any combination on a single invoice.
-- **Customer Loyalty & Tiered Discounts**: Automatically accrue and redeem loyalty points at checkout alongside additional bill-level discounts—protected by **Manager PIN Override** modals whenever discounts exceed cashier limits.
-- **Full Returns, Exchanges & Bill Tracking**:
-  - **Live Bill Lookup & Invoice Revision**: Pull past invoices instantly to inspect tenders, edit details, or trigger post-sale workflows.
-  - **Seamless Return & Exchange Engine**: Process **Cash Refunds**, **Same/Different-Item Exchanges**, or **Instant Credit-Note Adjustments** that credit a customer's receivable ledger automatically—with automatic branch inventory restocking and cross-branch settlement tracking.
-- **Counter-to-Web Live Offers & Ticker**: Update showroom announcement banners or publish flash **Web Offers** directly to your public website straight from the POS counter.
-- **Thermal & A4 Brand Print Studio**:
-  - Supports **58mm, 80mm, and A4** layouts with GST/VAT tax breakdowns.
-  - Customize store headers, footers, monochrome thermal logos, and even upload custom **TTF / WOFF / WOFF2 Brand Fonts** via the built-in **Receipt Font Studio**.
+### 6. 🌐 Public Storefront, Live Branch Chat & Visitor Analytics
+- **Live Brand Storefront**: Customer-facing lookbook synced directly to branch stock, prices, hero banners, announcement tickers, and flash **Web Offers**.
+- **Real-Time Branch Live Chat**: Visitors chat directly with counter cashiers in an integrated inbox featuring **24-hour auto-cleanup** for resolved/unreplied chats.
+- **Website Visitor & Activity Analytics Dashboard**:
+  - Track **Unique Visitors, Returning vs. New Ratio, Avg. Time on Site, Product Views, and Inquiries**.
+  - Rank **Most Viewed, Least Viewed, and Unviewed Products** with total inspection time and inquiry conversion counts.
+  - Monitor **Top Search Queries, Browsed Categories, 7-Day Traffic Trends, Device Splits, and Recent Visitor Sessions** (with Staff Preview exclusion toggle and CSV export).
 
----
+### 7. 👥 11-Role RBAC & Database-Verified Security
+Tailored views, navbar KPI visibility, and per-user permission matrices across **11 industry roles**:
+`Super Admin` · `Branch Admin` · `Store Manager` · `Cashier` · `Accountant` · `Wholesale Manager` · `Inventory Manager` · `Cutting Master` · `Tailor Master` · `Auditor` · `Floor Staff`
 
-### 3. Smart Inventory, Cost-Cipher Barcodes & Remnant Recovery
-Turn thousands of fabric SKUs across bolts, showrooms, and warehouses into a precision-tracked asset catalog:
-
-- **Multi-Branch Bolt & Catalog Control**: Track roll lengths, weave structures, grades, widths, finishes, wholesale prices, retail tiers, and branch stock allocations from one unified screen.
-- **13 Master Catalog Taxonomies**: Centralize Categories, Weaves, Units, Grades, Widths, Finishes, Tax Slabs, Billing Counters, Petty Cash Heads, Vendor Categories, and more—ensuring clean reporting across every branch.
-- **Secret 10-Letter Cost Cipher Barcodes**: Map digits `0–9` to a custom 10-letter code (configurable in settings) and print Code128 hang tags via **Zebra, TSC, Epson, or Star** printers with live label pre-print dimension adjustment.
-- **Zero-Autofill Bulk CSV Importer**: Onboard entire warehouse catalogs in minutes with strict schema validation and clean manual field controls.
-- **Bulk Image Uploader & Auto-Tagger**: Drop **10 to 200+ fabric photographs** in a single batch and watch the engine auto-match photos directly to SKUs, barcodes, and product names with atomic cloud saves.
-- **Product Detail Audit Modal**: Inspect full stock history, pricing tiers, variants, and movements for any fabric in one click.
-- **Fabric Remnants Clearance Marketplace**: Automatically isolate short ends (`<1.5m`) out of active bolt footage and merchandise them at clearance prices to convert dead scraps directly into cash flow.
-
----
-
-### 4. Bespoke Tailoring & Stitching Workshop
-Bridge the gap between retail fabric sales and custom garment fulfillment without sticky notes or lost measurement books:
-
-- **Customer Body Measurement Vault**: Store structured customer measurements for repeat bridal, suiting, and ethnic wear orders.
-- **Job Cards & Master Assignment**: Route stitching and alteration tickets directly to **Cutting Masters** and **Tailor Masters** with target delivery dates.
-- **Live Workshop Pipeline**: Track every garment across intake, cutting, stitching, fitting, ready-for-pickup, and delivered milestones.
-
----
-
-### 5. Supply Chain, Inter-Branch Clearing & B2B Wholesale
-Take total command from textile mill intake to multi-branch distribution and bulk B2B trade:
-
-- **Textile Mill & Vendor Directory**: Maintain supplier contacts, purchase bill ledgers, payment vouchers, **Vendor Returns**, and deletion-protected audit records.
-- **Purchase Orders (PO) & Goods Received Notes (GRN)**: Draft supplier POs, verify incoming bale deliveries against ordered quantities, log fabric quality inspection notes, and push verified stock straight into branch inventory.
-- **Inter-Branch Stock Transfers & Printable STNs**: Move stock between Flagship Showrooms, Central Warehouses, and Mall Boutiques with formal, printable **Stock Transfer Notes (STN)**.
-- **Automated Inter-Branch Clearing Settlements**: Automatically tracks cross-branch financial debts—including stock transfers and cross-branch customer returns—so branch P&Ls stay balanced to the paisa/cent.
-- **B2B Wholesale Trade Desk**: Enforce **Minimum Order Quantities (MOQ)**, apply B2B margin tiers, generate bulk wholesale invoices, and issue transport waybills.
-
----
-
-### 6. Bulletproof Accounting, Credit Vault & True Profit Intelligence
-Stop guessing your numbers at month-end. Your P&L, Balance Sheet, Cashbook, and Tax schedules update the millisecond a bill clears:
-
-- **Honest-to-the-Cent P&L & COGS-Reversal Engine**:
-  - **Net Sales Formula**: `Gross Sales − Discounts − Returns (Cash Refunds + Credit Adjustments + POS Returns + Exchanges) = Net Sales`
-  - **True Gross & Net Profit**: Returned inventory cost is automatically **reversed out of COGS** when fabric returns to the shelf—eliminating artificial margin distortion.
-  - **Consolidated Statements**: Real-time **Profit & Loss**, **Balance Sheet**, **Cashflow**, and **Automated GST/VAT Tax Schedules**.
-- **Customer Credit & Receivables Ledger**: Track credit limits, invoice aging, partial/full repayments, automatic credit-note reductions on returns, and one-click **WhatsApp Payment Reminders**.
-- **Cheques Vault**: Track incoming and issued cheques across `Pending`, `Deposited`, `Cleared`, and `Bounced` lifecycles with maturity date tracking.
-- **Banking Ledger & Textile Hand Exchanges**: Reconcile Current and Overdraft bank accounts alongside informal **Hand Exchanges**—weaver advances, master karigar floats, and neighbor-merchant change exchanges.
-- **Petty Cash & Categorized Expenses**: Capture store overheads, staff tea/transport, and owner capital inflows/outflows with instant cash-drawer reconciliation.
-- **Day Closing & Statutory Z-Report**: Guided end-of-day denomination counting (`Notes & Coins`), expected vs. actual drawer balance comparison, tax totals, and Super-Admin-gated closed-shift reopening.
-- **Enterprise BI Analytics & Sales Reports**: Slice revenue, margin, product movement velocity, staff performance, and branch health by any date range—ready for CSV export or boardroom printing.
-
----
-
-### 7. Omnichannel Storefront, Live Branch Chat & WhatsApp Care
-Your back-office ERP powers a live digital storefront automatically—zero duplicate catalog entry:
-
-- **Instant Public Showroom Website**: Loads directly at your brand's root URL as an interactive, mobile-responsive fabric lookbook where customers browse live branch availability, pricing, and offers before stepping into the store.
-- **Visual Web Page Customizer**: Manage hero banners, announcement marquees, featured collections, flash promotions, and store branding without touching code.
-- **Real-Time Website-to-Cashier Live Chat**: Online shoppers message your branch counter directly via an embedded chat widget, handled by cashiers in a dedicated **Live Chat Inbox** with SLA controls and **24-hour TTL auto-cleanup**.
-- **WhatsApp Automation Center**: Dispatch formatted digital e-bills, tailoring/order readiness notifications, and polite credit due reminders straight to customers' phones.
-
----
-
-### 8. Zero-Lag Offline Engine, Hybrid Cloud/SQL & Fortress Security
-Built for real-world retail reliability and enterprise governance:
-
-- **Offline-First IndexedDB Engine**: Caches gigabytes of fabric catalogs and queues POS bills locally during internet blackouts, showing live sync indicators and pushing queued transactions cleanly when back online.
-- **28-Collection Real-Time Cloud Sync + One-Click SQL Migration**: Live multi-device synchronization backed by Cloud Firestore, paired with a built-in **Database Migration Center** supporting downloadable **MySQL / PostgreSQL `.sql` dumps** and live database bridging.
-- **OWASP-Hardened Server Architecture**: Enforces strict Content Security Policy (CSP), `HSTS`, `X-Frame-Options`, `X-Content-Type-Options`, IP rate limiting (`45 DB operations/min`), bounded JSON payloads, and an **SSRF Private-Host Firewall**.
-- **Granular RBAC & Per-User Feature Matrix**: Control access per user down to individual modules and sub-features, support rapid **PIN Switch-User** at shared counters, and guard destructive history purges with triple-confirmed **Activity Audit Logs**.
-- **Executive Audit & Compliance Masking Mode**: Super-Admin-controlled operational compliance controls with silent approval staging workflows and branch isolation.
-
----
-
-## 👥 What Every Role on Your Team Gets
-
-| Role | Everyday Superpowers |
-| :--- | :--- |
-| **Super Admin / Owner** | Multi-branch command view, live true Net Profit, inter-branch settlements, RBAC matrix, SQL export, compliance controls, closed-shift overrides, and audit logs. |
-| **Branch Admin / Store Manager** | Branch P&L, shift discrepancy resolution, manager discount PIN overrides, day closing Z-reports, and live customer chat supervision. |
-| **Cashier** | Ultra-fast cut-meter billing, barcode scan, split tenders, loyalty redemption, thermal/A4 print, returns/exchanges, and live web-offer publishing. |
-| **Accountant / Auditor** | Automated P&L, Balance Sheet, GST schedules, Cheques Vault, Hand Exchanges, Bank & Petty Cash ledgers, Vendor bills, and immutable audit trails. |
-| **Inventory Manager** | Multi-branch roll counts, PO/GRN bale intake, STN transfers, 13 catalog taxonomies, cost-cipher barcode printing, bulk CSV & bulk photo auto-matching. |
-| **Cutting Master / Tailor Master** | Customer measurement records, cutting instructions, stitching job cards, assignment queues, and delivery deadlines. |
-| **Wholesale Manager** | B2B buyer ledgers, MOQ validation, tiered wholesale pricing, bulk order invoicing, and transport waybills. |
-| **Floor Staff** | Instant stock/location lookups, fabric details, remnant availability, and showroom customer assistance. |
+- **Cryptographic Terminal Session Verification**: Staff sessions register into `/terminalSessions/{authUid}` and validate against server-side `/staffUsers/{staffId}` roles inside `firestore.rules`.
+- **Fault Isolation & Fast Load**: Code-split heavy analytics/settings modules via `React.lazy()` and isolated per-tab `ModuleErrorBoundary` wrappers so a fault in one screen never disrupts POS billing.
+- **OWASP Server Hardening (`server.ts`)**: Strict CSP, HSTS, `X-Frame-Options`, payload caps, IP rate limiting on SQL bridge endpoints, and SSRF protection blocking private IP/metadata ranges.
 
 ---
 
@@ -144,66 +79,69 @@ Built for real-world retail reliability and enterprise governance:
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Frontend Framework** | React 19, TypeScript (~5.8), Vite 6 |
-| **Styling & Motion** | Tailwind CSS v4, Lucide React, Motion |
-| **Cloud Real-Time Database** | Google Cloud Firestore (28 live synchronized collections) + Firebase Auth |
-| **Offline Persistence** | IndexedDB (Multi-GB local store & transaction sync queue) + LocalStorage |
-| **Server & SQL Bridge** | Node.js, Express, `tsx`, MySQL2 (plus PostgreSQL / MySQL `.sql` migration tooling) |
-| **Security Posture** | OWASP CSP / HSTS headers, IP rate limiter, SSRF host firewall, Firestore Security Rules |
+| **Frontend** | React 19, TypeScript (`~5.8`), Vite 6, Tailwind CSS v4, Lucide React, Motion |
+| **Cloud Database & Auth** | Google Cloud Firestore (**30 collections**), Firebase Auth, Hardened `firestore.rules` + ESLint Security Rules |
+| **Offline Persistence** | Multi-GB IndexedDB Engine (`src/utils/indexedDBStorage.ts`) + `localStorage` cache |
+| **Backend & SQL Bridge** | Node.js, Express, `tsx`, `mysql2`, MySQL / PostgreSQL `.sql` Schema & Dump Exporter |
+| **Testing & Quality** | Vitest (`src/__tests__/*`), TypeScript `tsc --noEmit`, `@firebase/eslint-plugin-security-rules` |
 
 ---
 
-## 🗄️ 28-Collection Enterprise Data Architecture
+## 🗄️ Data Architecture (30 Collections)
 
-The database layer is cleanly partitioned across **28 structured collections**, ready for real-time Cloud Firestore or relational SQL export:
+Defined in `firebase-blueprint.json` and governed by `firestore.rules`:
 
 | Domain | Collections |
 | :--- | :--- |
-| **Catalog & Pricing** | `fabrics`, `fabricRemnants` |
-| **POS & Counter Ops** | `sales`, `returns`, `posShifts`, `floatDiscrepancyAlerts`, `dayClosingReports` |
-| **Customers & Omnichannel** | `customers`, `branchChats`, `tailoringOrders` |
-| **Supply Chain & B2B** | `suppliers`, `supplierTransactions`, `purchaseOrders`, `inwardPurchaseOrders`, `goodsReceivedNotes`, `wholesaleOrders` |
-| **Multi-Branch Logistics** | `stockTransfers`, `stockTransferNotes`, `interBranchSettlements` |
-| **Accounting & Treasury** | `customerCreditAccounts`, `customerCreditTxs`, `bankAccounts`, `cashTransactions`, `cheques`, `handExchanges` |
-| **Governance & Security** | `staffUsers`, `storeSettings`, `activityLogs` |
+| **Catalog & Clearance** | `fabrics`, `fabricRemnants` |
+| **POS & Drawer Shifts** | `sales`, `returns`, `posShifts`, `floatDiscrepancyAlerts`, `dayClosingReports` |
+| **Storefront & Customers** | `customers`, `branchChats`, `tailoringOrders`, `storefrontSessions` |
+| **Vendors & B2B Trade** | `suppliers`, `supplierTransactions`, `purchaseOrders`, `inwardPurchaseOrders`, `goodsReceivedNotes`, `wholesaleOrders` |
+| **Inter-Branch Logistics** | `stockTransfers`, `stockTransferNotes`, `interBranchSettlements` |
+| **Accounting & Banking** | `customerCreditAccounts`, `customerCreditTxs`, `bankAccounts`, `cashTransactions`, `cheques`, `handExchanges` |
+| **Security & Governance** | `staffUsers`, `terminalSessions`, `storeSettings`, `activityLogs` |
 
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-- **Node.js**: `v18.x` or `v20.x+`
-- **npm**: `v9.x+`
+- **Node.js** `18+` or `20+`
+- **npm** `9+`
 
 ### 1. Install Dependencies
 ```bash
 npm install
 ```
 
-### 2. Configure Cloud Connection
-Place your `firebase-applet-config.json` in the project root:
+### 2. Configure Firebase (`firebase-applet-config.json`)
+Place your Firebase web configuration in `firebase-applet-config.json` at the project root:
 ```json
 {
   "apiKey": "YOUR_API_KEY",
   "authDomain": "YOUR_PROJECT.firebaseapp.com",
   "projectId": "YOUR_PROJECT_ID",
-  "storageBucket": "YOUR_PROJECT.appspot.com",
+  "storageBucket": "YOUR_PROJECT.firebasestorage.app",
   "messagingSenderId": "YOUR_SENDER_ID",
   "appId": "YOUR_APP_ID",
-  "firestoreDatabaseId": "YOUR_FIRESTORE_DATABASE_ID"
+  "firestoreDatabaseId": "(default)"
 }
 ```
+> **Important Firebase Console Setup:**
+> 1. Under **Authentication → Sign-in method**, enable **Anonymous** sign-in so staff terminal sessions and dashboard listeners verify cleanly.
+> 2. Under **Firestore Database → Rules**, publish the rules from `firestore.rules` (always review and tailor security rules before broad production rollout).
 
-### 3. Run in Development (Port `3000`)
-Starts the Express + Vite full-stack server with OWASP security headers and API routes:
+### 3. Start Development Server (Port `3000`)
 ```bash
 npm run dev
 ```
-Open `http://localhost:3000` in your browser.
+Runs Express + Vite middleware at `http://localhost:3000`.
 
-### 4. Type Check & Verify
+### 4. Verify Types, Tests & Security Rules
 ```bash
-npm run lint
+npm run lint                 # TypeScript type-check (tsc --noEmit)
+npm test                     # Vitest regression suite (P&L, RBAC, Loyalty/Equity/Vendor, Analytics)
+npx eslint firestore.rules   # Firestore security rules audit
 ```
 
 ### 5. Build & Run in Production
@@ -214,12 +152,10 @@ npm start
 
 ---
 
-## 🔒 Security & Statutory Compliance
+## 🗺️ Roadmap
 
-- **Database Rules (`firestore.rules`)**: Public storefront reads are strictly scoped to catalog and store presentation data; staff mutations validate types, non-negative monetary bounds, and branch context; destructive operations require explicit **Super Admin** authorization.
-- **API Hardening (`server.ts`)**: Enforces CSP, HSTS, `X-Frame-Options: SAMEORIGIN`, rate limiting on SQL bridge endpoints, and SSRF validation blocking loopback, link-local metadata (`169.254.169.254`), and RFC 1918 internal IP ranges.
-- **Tax Readiness**: Configure your localized GST/VAT registration numbers, invoice prefixes, custom receipt fonts, and branch tax slabs inside **Settings** before issuing statutory tax invoices.
+See [`FUTURE_PLANS.txt`](./FUTURE_PLANS.txt) for planned upcoming milestones including dye-lot shade batch tracking, blind mobile stocktake counts, parked cross-terminal carts, automated WhatsApp Business Cloud API alerts, and full storefront checkout.
 
 ---
 
-*Built for flagship textile showrooms, multi-city retail chains, bespoke tailoring houses, and high-volume fabric wholesalers ready to run on zero guesswork.*
+*Built for flagship fabric showrooms, multi-branch textile chains, bespoke tailoring houses, and B2B wholesalers operating on verified numbers.*

@@ -28,6 +28,10 @@ import {
   deleteBranchChatFromFirestore,
   clearAllBranchChatsFromFirestore,
   subscribeBranchChatsFromFirestore,
+  fetchStorefrontSessionsFromFirestore,
+  saveStorefrontSessionToFirestore,
+  subscribeStorefrontSessionsFromFirestore,
+  clearAllStorefrontSessionsFromFirestore,
   fetchCustomerCreditAccountsFromFirestore,
   saveCustomerCreditAccountToFirestore,
   fetchCustomerCreditTxsFromFirestore,
@@ -159,6 +163,8 @@ import {
   BranchChatMessage,
   LocalStorageEstimate,
   OfflineQueueItem,
+  StorefrontProductViewStat,
+  StorefrontVisitorSession,
 } from '../types';
 import {
   idbGet,
@@ -451,6 +457,32 @@ interface AppContextType {
   deleteBranchChatMessage: (inquiryId: string, messageId: string) => void;
   purgeExpiredBranchChats: () => { purgedCount: number };
   clearAllBranchChats: () => Promise<void>;
+
+  // Website Storefront Visitor & Product Activity Telemetry
+  storefrontSessions: StorefrontVisitorSession[];
+  startOrResumeStorefrontSession: (params: {
+    sessionId: string;
+    visitorId: string;
+    isReturningVisitor: boolean;
+    deviceType: 'mobile' | 'tablet' | 'desktop';
+    entryMode: 'landing_page' | 'embedded_tab';
+    isStaffPreview: boolean;
+  }) => void;
+  updateStorefrontSessionDuration: (sessionId: string, durationSeconds: number, isStaffPreview?: boolean) => void;
+  trackStorefrontProductView: (params: {
+    sessionId: string;
+    fabric: FabricItem;
+    durationDeltaSec?: number;
+    isNewView?: boolean;
+    isInquiry?: boolean;
+  }) => void;
+  trackStorefrontFilterActivity: (params: {
+    sessionId: string;
+    category?: string;
+    searchQuery?: string;
+    offersOnly?: boolean;
+  }) => void;
+  clearStorefrontAnalytics: () => Promise<void>;
 
   // Offline Mode & High-Capacity IndexedDB Architecture
   isOnline: boolean;
@@ -823,6 +855,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const cleaned = branchChats.filter((c) => c && c.id !== 'chat_sample_1' && c.id !== 'chat_sample_2');
     localStorage.setItem('textile_branch_chats', JSON.stringify(cleaned));
   }, [branchChats]);
+
+  // Website Storefront Visitor & Product Activity Sessions
+  const [storefrontSessions, setStorefrontSessions] = useState<StorefrontVisitorSession[]>(() => {
+    try {
+      const saved = localStorage.getItem('textile_storefront_sessions');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+      }
+    } catch {}
+    return [];
+  });
+
+  const storefrontSessionsRef = useRef<StorefrontVisitorSession[]>(storefrontSessions);
+
+  useEffect(() => {
+    storefrontSessionsRef.current = storefrontSessions;
+    try {
+      // Keep most recent 500 sessions cached locally
+      const capped = storefrontSessions.slice(-500);
+      localStorage.setItem('textile_storefront_sessions', JSON.stringify(capped));
+    } catch {}
+  }, [storefrontSessions]);
 
   // 24-Hour (Configurable) Auto-Deletion Worker for Unreplied Website Chats
   useEffect(() => {
@@ -1563,6 +1620,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncActiveTerminalSession(currentUser);
     }
   }, [currentUserId, currentUser?.role]);
+
+  // Sync Storefront Visitor Sessions from Firestore for authenticated staff dashboards
+  useEffect(() => {
+    const activeProvider = storeSettings.databaseConfig?.activeProvider || 'firestore';
+    if (activeProvider !== 'firestore' || !isAuthenticated || !currentUser) return;
+
+    let mounted = true;
+    let unsubscribe = () => {};
+
+    const mergeSessions = (remoteList: StorefrontVisitorSession[]) => {
+      if (!mounted) return;
+      setStorefrontSessions((prev) => {
+        const byId = new Map<string, StorefrontVisitorSession>();
+        for (const s of prev) {
+          if (s && s.id) byId.set(s.id, s);
+        }
+        for (const r of remoteList) {
+          if (!r || !r.id) continue;
+          const existing = byId.get(r.id);
+          if (!existing || (r.lastActiveAt || '') >= (existing.lastActiveAt || '') || r.durationSeconds > existing.durationSeconds) {
+            byId.set(r.id, r);
+          }
+        }
+        return Array.from(byId.values()).sort(
+          (a, b) => new Date(a.startedAt || 0).getTime() - new Date(b.startedAt || 0).getTime()
+        );
+      });
+    };
+
+    (async () => {
+      await syncActiveTerminalSession(currentUser);
+      if (!mounted) return;
+
+      fetchStorefrontSessionsFromFirestore()
+        .then((remote) => {
+          if (remote && remote.length > 0) {
+            mergeSessions(remote);
+          }
+        })
+        .catch(() => {});
+
+      unsubscribe = subscribeStorefrontSessionsFromFirestore((liveList) => {
+        if (liveList) {
+          mergeSessions(liveList);
+        }
+      });
+    })();
+
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, [isAuthenticated, currentUserId, currentUser?.role, storeSettings.databaseConfig?.activeProvider]);
 
   // Helper to stage a Dummy Admin approval entry
   const enqueueDummyApproval = (
@@ -5544,6 +5654,221 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  // =========================================================================
+  // WEBSITE STOREFRONT VISITOR & ACTIVITY TELEMETRY HANDLERS
+  // =========================================================================
+  const startOrResumeStorefrontSession = (params: {
+    sessionId: string;
+    visitorId: string;
+    isReturningVisitor: boolean;
+    deviceType: 'mobile' | 'tablet' | 'desktop';
+    entryMode: 'landing_page' | 'embedded_tab';
+    isStaffPreview: boolean;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const prev = storefrontSessionsRef.current;
+    const existingIdx = prev.findIndex((s) => s.id === params.sessionId);
+
+    let sessionToPersist: StorefrontVisitorSession;
+    let nextList: StorefrontVisitorSession[];
+
+    if (existingIdx >= 0) {
+      const existing = prev[existingIdx];
+      sessionToPersist = {
+        ...existing,
+        lastActiveAt: nowIso,
+        isStaffPreview: existing.isStaffPreview || params.isStaffPreview,
+      };
+      nextList = [...prev];
+      nextList[existingIdx] = sessionToPersist;
+    } else {
+      sessionToPersist = {
+        id: params.sessionId,
+        visitorId: params.visitorId,
+        isReturningVisitor: params.isReturningVisitor,
+        startedAt: nowIso,
+        lastActiveAt: nowIso,
+        durationSeconds: 0,
+        deviceType: params.deviceType,
+        entryMode: params.entryMode,
+        isStaffPreview: params.isStaffPreview,
+        totalProductViews: 0,
+        totalInquiries: 0,
+        productViews: {},
+        categoriesBrowsed: [],
+        searchQueries: [],
+        offersFilterUsed: false,
+      };
+      nextList = [...prev, sessionToPersist];
+    }
+
+    storefrontSessionsRef.current = nextList;
+    setStorefrontSessions(nextList);
+
+    if (isFirestoreActive()) {
+      saveStorefrontSessionToFirestore(sessionToPersist).catch(() => {});
+    }
+  };
+
+  const updateStorefrontSessionDuration = (
+    sessionId: string,
+    durationSeconds: number,
+    isStaffPreview?: boolean
+  ) => {
+    const nowIso = new Date().toISOString();
+    const clampedSec = Math.max(0, Math.min(86400, Math.round(durationSeconds)));
+    const prev = storefrontSessionsRef.current;
+    const idx = prev.findIndex((s) => s.id === sessionId);
+    if (idx < 0) return;
+
+    const existing = prev[idx];
+    const nextDuration = Math.max(existing.durationSeconds || 0, clampedSec);
+    const updated: StorefrontVisitorSession = {
+      ...existing,
+      lastActiveAt: nowIso,
+      durationSeconds: nextDuration,
+      ...(typeof isStaffPreview === 'boolean'
+        ? { isStaffPreview: existing.isStaffPreview || isStaffPreview }
+        : {}),
+    };
+
+    const nextList = [...prev];
+    nextList[idx] = updated;
+    storefrontSessionsRef.current = nextList;
+    setStorefrontSessions(nextList);
+
+    if (isFirestoreActive()) {
+      saveStorefrontSessionToFirestore(updated).catch(() => {});
+    }
+  };
+
+  const trackStorefrontProductView = (params: {
+    sessionId: string;
+    fabric: FabricItem;
+    durationDeltaSec?: number;
+    isNewView?: boolean;
+    isInquiry?: boolean;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const durDelta = Math.max(0, Math.round(params.durationDeltaSec || 0));
+    const viewDelta = params.isNewView ? 1 : 0;
+    const inquiryDelta = params.isInquiry ? 1 : 0;
+    if (durDelta === 0 && viewDelta === 0 && inquiryDelta === 0) return;
+
+    const prev = storefrontSessionsRef.current;
+    const idx = prev.findIndex((s) => s.id === params.sessionId);
+    if (idx < 0) return;
+
+    const existing = prev[idx];
+    const currentMap: Record<string, StorefrontProductViewStat> = existing.productViews || {};
+    const prevStat = currentMap[params.fabric.id];
+
+    const nextStat: StorefrontProductViewStat = {
+      fabricId: params.fabric.id,
+      fabricCode: params.fabric.code || prevStat?.fabricCode || '',
+      fabricName: params.fabric.name || prevStat?.fabricName || 'Fabric',
+      category: params.fabric.category || prevStat?.category || 'Uncategorized',
+      views: (prevStat?.views || 0) + viewDelta,
+      durationSeconds: Math.min(86400, (prevStat?.durationSeconds || 0) + durDelta),
+      inquiries: (prevStat?.inquiries || 0) + inquiryDelta,
+      lastViewedAt: nowIso,
+    };
+
+    const nextProductViews: Record<string, StorefrontProductViewStat> = {
+      ...currentMap,
+      [params.fabric.id]: nextStat,
+    };
+
+    const totalProductViews = Object.values(nextProductViews).reduce((sum, item) => sum + (item.views || 0), 0);
+    const totalInquiries = Object.values(nextProductViews).reduce((sum, item) => sum + (item.inquiries || 0), 0);
+
+    const updated: StorefrontVisitorSession = {
+      ...existing,
+      lastActiveAt: nowIso,
+      productViews: nextProductViews,
+      totalProductViews,
+      totalInquiries,
+    };
+
+    const nextList = [...prev];
+    nextList[idx] = updated;
+    storefrontSessionsRef.current = nextList;
+    setStorefrontSessions(nextList);
+
+    if (isFirestoreActive()) {
+      saveStorefrontSessionToFirestore(updated).catch(() => {});
+    }
+  };
+
+  const trackStorefrontFilterActivity = (params: {
+    sessionId: string;
+    category?: string;
+    searchQuery?: string;
+    offersOnly?: boolean;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const prev = storefrontSessionsRef.current;
+    const idx = prev.findIndex((s) => s.id === params.sessionId);
+    if (idx < 0) return;
+
+    const existing = prev[idx];
+    let nextCategories = existing.categoriesBrowsed || [];
+    if (params.category && params.category !== 'All' && !nextCategories.includes(params.category)) {
+      nextCategories = [...nextCategories, params.category].slice(-25);
+    }
+
+    let nextQueries = existing.searchQueries || [];
+    const cleanQ = (params.searchQuery || '').trim();
+    if (cleanQ.length >= 2 && !nextQueries.some((q) => q.toLowerCase() === cleanQ.toLowerCase())) {
+      nextQueries = [...nextQueries, cleanQ].slice(-25);
+    }
+
+    const nextOffers = Boolean(existing.offersFilterUsed || params.offersOnly);
+
+    if (
+      nextCategories === existing.categoriesBrowsed &&
+      nextQueries === existing.searchQueries &&
+      nextOffers === existing.offersFilterUsed
+    ) {
+      return;
+    }
+
+    const updated: StorefrontVisitorSession = {
+      ...existing,
+      lastActiveAt: nowIso,
+      categoriesBrowsed: nextCategories,
+      searchQueries: nextQueries,
+      offersFilterUsed: nextOffers,
+    };
+
+    const nextList = [...prev];
+    nextList[idx] = updated;
+    storefrontSessionsRef.current = nextList;
+    setStorefrontSessions(nextList);
+
+    if (isFirestoreActive()) {
+      saveStorefrontSessionToFirestore(updated).catch(() => {});
+    }
+  };
+
+  const clearStorefrontAnalytics = async () => {
+    setStorefrontSessions([]);
+    try {
+      localStorage.removeItem('textile_storefront_sessions');
+      sessionStorage.removeItem('takkufy_active_session_id');
+      sessionStorage.removeItem('takkufy_active_session_seconds');
+    } catch {}
+    if (isFirestoreActive()) {
+      await clearAllStorefrontSessionsFromFirestore().catch(() => {});
+    }
+    addActivityLog({
+      actionType: 'storefront_analytics_cleared',
+      summary: 'Website visitor and product analytics logs cleared',
+      details: 'Storefront visitor session records cleared across terminal storage and Firestore.',
+      isDeletedAction: true,
+    });
+  };
+
   // Database Migration & Connectivity (Super Admin Only)
   const updateDatabaseConfig = (configUpdates: Partial<DatabaseConfig>) => {
     const current = storeSettings.databaseConfig || INITIAL_STORE_SETTINGS.databaseConfig;
@@ -8327,6 +8652,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'textile_stock_transfer_notes',
       'textile_stock_transfers',
       'textile_branch_chats',
+      'textile_storefront_sessions',
     ];
     keysToRemove.forEach((k) => localStorage.removeItem(k));
 
@@ -8366,6 +8692,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setInterBranchSettlements([]);
     setReturns([]);
     setBranchChats([]);
+    setStorefrontSessions([]);
     setFloatDiscrepancyAlerts([]);
     setShifts([]);
     setCurrentShiftId(null);
@@ -8528,6 +8855,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteBranchChatMessage,
         purgeExpiredBranchChats,
         clearAllBranchChats,
+
+        // Website Storefront Visitor & Product Activity Telemetry
+        storefrontSessions,
+        startOrResumeStorefrontSession,
+        updateStorefrontSessionDuration,
+        trackStorefrontProductView,
+        trackStorefrontFilterActivity,
+        clearStorefrontAnalytics,
 
         // Offline Mode & High-Capacity IndexedDB Architecture
         isOnline,

@@ -5,6 +5,7 @@ import { TAB_PERMISSIONS_MAP } from '../Navbar';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { computePnlMetrics } from '../../utils/profitCalculation';
 import { ActivityLogsModal } from '../activity/ActivityLogsModal';
+import { WebsiteAnalyticsSection } from './WebsiteAnalyticsSection';
 import {
   Store,
   Layers,
@@ -69,6 +70,8 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     currentShift,
     floatDiscrepancyAlerts,
     resolveFloatDiscrepancyAlert,
+    storefrontSessions,
+    clearStorefrontAnalytics,
   } = useApp();
 
   const currency = getCurrencySymbol(storeSettings);
@@ -1282,6 +1285,25 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
           </div>
         </div>
       )}
+
+      {/* WEBSITE VISITOR & PRODUCT ACTIVITY ANALYTICS */}
+      {isStorefrontEnabled &&
+        (userRole === 'super_admin' ||
+          userRole === 'branch_admin' ||
+          userRole === 'store_manager' ||
+          userRole === 'auditor' ||
+          userRole === 'accountant' ||
+          checkPermission('canAccessStorefront') ||
+          checkPermission('canViewReports')) && (
+          <WebsiteAnalyticsSection
+            sessions={storefrontSessions || []}
+            fabrics={fabrics}
+            currency={currency}
+            canClearAnalytics={userRole === 'super_admin' || userRole === 'branch_admin'}
+            onClearAnalytics={clearStorefrontAnalytics}
+            onOpenStorefront={() => handleNavigate('storefront')}
+          />
+        )}
 
       {/* 8. GENERAL MODULE ACCESS GRID FOR ALL ROLES */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
