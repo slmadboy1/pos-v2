@@ -5,6 +5,7 @@ import {
   collection,
   doc,
   getDocs,
+  getDocsFromServer,
   getDoc,
   setDoc,
   deleteDoc,
@@ -2156,10 +2157,18 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
   let deletedCount = 0;
   const errors: string[] = [];
 
+  const getServerDocs = async (colRef: ReturnType<typeof collection>) => {
+    try {
+      return await withTimeout(getDocsFromServer(colRef), 10000);
+    } catch {
+      return await withTimeout(getDocs(colRef), 10000);
+    }
+  };
+
   for (const colName of collectionsToWipe) {
     try {
       const colRef = collection(db, colName);
-      const snap = await withTimeout(getDocs(colRef), 6000);
+      const snap = await getServerDocs(colRef);
       if (!snap.empty) {
         for (let i = 0; i < snap.docs.length; i += 450) {
           const chunk = snap.docs.slice(i, i + 450);
@@ -2168,7 +2177,7 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
             batch.delete(d.ref);
             deletedCount++;
           });
-          await withTimeout(batch.commit(), 8000);
+          await withTimeout(batch.commit(), 15000);
         }
       }
     } catch (err: any) {
@@ -2179,7 +2188,7 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
   // Purge all non-superadmin staff users (always keep usr_superadmin and active super admin)
   try {
     const staffRef = collection(db, STAFF_COLLECTION);
-    const snap = await withTimeout(getDocs(staffRef), 6000);
+    const snap = await getServerDocs(staffRef);
     if (!snap.empty) {
       const staffToDelete = snap.docs.filter(
         (d) => d.id !== 'usr_superadmin' && d.id !== preserveStaffId
@@ -2191,7 +2200,7 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
           batch.delete(d.ref);
           deletedCount++;
         });
-        await withTimeout(batch.commit(), 8000);
+        await withTimeout(batch.commit(), 15000);
       }
     }
   } catch (err: any) {

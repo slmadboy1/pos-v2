@@ -1968,10 +1968,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const sanitizedFabrics = remoteFabrics.map((f: any) => sanitizeFabricItem(f, locations));
             setFabrics(sanitizedFabrics);
           } else if (remoteFabrics && remoteFabrics.length === 0) {
-            // If remote database is fresh/empty, seed current fabrics to populate the new DB
-            if (fabrics && fabrics.length > 0) {
-              seedFabricsToFirestore(fabrics).catch(() => {});
-            }
+            setFabrics([]);
+            localStorage.setItem('textile_fabrics', JSON.stringify([]));
           }
         }
       } catch (err) {
@@ -2089,9 +2087,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setBankAccounts(remoteBankAccounts);
             localStorage.setItem('textile_bank_accounts', JSON.stringify(remoteBankAccounts));
           } else if (remoteBankAccounts && remoteBankAccounts.length === 0) {
-            if (bankAccounts && bankAccounts.length > 0) {
-              seedBankAccountsToFirestore(bankAccounts).catch(() => {});
-            }
+            setBankAccounts([]);
+            localStorage.setItem('textile_bank_accounts', JSON.stringify([]));
           }
         }
       } catch (err) {
@@ -2119,9 +2116,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             localStorage.setItem('textile_customers', JSON.stringify(remoteCustomers));
             activeCustList = remoteCustomers;
           } else if (remoteCustomers && remoteCustomers.length === 0) {
-            if (customers && customers.length > 0) {
-              seedCustomersToFirestore(customers).catch(() => {});
-            }
+            setCustomers([]);
+            localStorage.setItem('textile_customers', JSON.stringify([]));
+            activeCustList = [];
           }
 
           // Ensure customerCreditAccounts and customers are 100% synchronized in memory & storage
@@ -2171,9 +2168,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setSuppliers(remoteSuppliers);
             localStorage.setItem('textile_suppliers', JSON.stringify(remoteSuppliers));
           } else if (remoteSuppliers && remoteSuppliers.length === 0) {
-            if (suppliers && suppliers.length > 0) {
-              seedSuppliersToFirestore(suppliers).catch(() => {});
-            }
+            setSuppliers([]);
+            localStorage.setItem('textile_suppliers', JSON.stringify([]));
           }
         }
       } catch (err) {
@@ -8637,6 +8633,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'textile_suppliers',
       'textile_supplier_transactions',
       'textile_supplier_reminders',
+      'textile_vendor_returns',
       'textile_bank_accounts',
       'textile_returns',
       'textile_interbranch_settlements',
@@ -8675,13 +8672,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (savedAuth) localStorage.setItem('textile_auth_status', savedAuth);
     if (savedUserId) localStorage.setItem('textile_current_user_id', savedUserId);
 
-    // Clear operational caches and queued items in IndexedDB (preserving textile_settings & textile_locations)
+    // Clear ALL operational caches and queued items in IndexedDB (preserving textile_settings & textile_locations)
     try {
       await Promise.all([
-        idbDelete(STORES.KEYVAL, 'textile_sales'),
-        idbDelete(STORES.KEYVAL, 'textile_fabrics'),
-        idbDelete(STORES.KEYVAL, 'textile_customers'),
-        idbDelete(STORES.KEYVAL, 'textile_offline_queue'),
+        ...keysToRemove.map((k) => idbDelete(STORES.KEYVAL, k)),
         idbClear(STORES.OFFLINE_QUEUE),
         idbClear(STORES.IMAGES),
       ]);
@@ -8712,6 +8706,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSuppliers([]);
     setSupplierTransactions([]);
     setSupplierPaymentReminders([]);
+    setVendorReturns([]);
     setBankAccounts([]);
     setStaffUsers(preservedStaff);
     setCurrentUserId(activeSuperUser.id);

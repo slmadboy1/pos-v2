@@ -65,9 +65,14 @@ service cloud.firestore {
 
     // Mandatory Audit Trail for Voided / Destructive actions
     function hasValidVoidAudit(data) {
-      return (data.status != 'VOIDED' && data.paymentStatus != 'VOIDED') || (
+      return (
+        (!('status' in data) || data.status != 'VOIDED') &&
+        (!('paymentStatus' in data) || data.paymentStatus != 'VOIDED')
+      ) || (
+        'voidReason' in data &&
         data.voidReason is string &&
         data.voidReason.size() >= 3 &&
+        'authorizedBy' in data &&
         data.authorizedBy is string &&
         data.authorizedBy.size() >= 1
       );
@@ -194,7 +199,7 @@ service cloud.firestore {
       allow create, update: if isStaff()
                             && request.resource.data.shiftNumber is string
                             && isValidPrice(request.resource.data.openingFloat)
-                            && (request.resource.data.locationId == null || isValidBranch(request.resource.data.locationId));
+                            && (!('locationId' in request.resource.data) || request.resource.data.locationId == null || isValidBranch(request.resource.data.locationId));
       allow delete: if isSuperAdmin();
     }
 
