@@ -1,0 +1,120 @@
+================================================================================
+FIRST-TIME FIRESTORE SETUP — TEMPORARY SUPER ADMIN BOOTSTRAP TEMPLATE & GUIDE
+================================================================================
+
+Use this guide when setting up a brand-new Cloud Firestore database from scratch
+and you want to create the very first Super Admin user manually/custom in
+Firebase Console before signing in.
+
+--------------------------------------------------------------------------------
+1. PREREQUISITES IN FIREBASE CONSOLE
+--------------------------------------------------------------------------------
+Before launching the app against a fresh Firebase project:
+
+1) Enable Anonymous Authentication (required for staff terminal session RBAC):
+   Firebase Console -> Authentication -> Sign-in method -> Anonymous -> Enable
+
+2) Publish Security Rules:
+   Firebase Console -> Firestore Database -> Rules -> paste contents of
+   `firestore.rules` -> Click "Publish"
+
+   Note on Bootstrap Mode:
+   While `storeSettings/global_config` does NOT exist yet in Firestore,
+   `isBootstrapMode()` in `firestore.rules` temporarily permits creating the
+   initial `staffUsers` and `storeSettings` documents. Once `global_config` is
+   saved, strict database RBAC enforces that every terminal's role matches its
+   verified document in `/staffUsers/{staffId}`.
+
+--------------------------------------------------------------------------------
+2. CREATE THE TEMPORARY SUPER ADMIN DOCUMENT IN FIRESTORE
+--------------------------------------------------------------------------------
+Open: Firebase Console -> Firestore Database -> Data -> "+ Start collection"
+
+  Collection ID : staffUsers
+  Document ID   : usr_superadmin   (IMPORTANT: Document ID MUST match "id" field)
+
+Add the following fields with their exact Firestore data types:
+
+  Field Name          Firestore Type   Recommended Temp Value
+  ------------------- ---------------- -----------------------------------------
+  id                  string           "usr_superadmin"
+  name                string           "Primary Super Admin"
+  username            string           "superadmin"          (2 to 60 chars)
+  password            string           "TempAdmin@2026"      (CHANGE AFTER LOGIN)
+  pin                 string           "9999"                (CHANGE AFTER LOGIN)
+  role                string           "super_admin"         (EXACT value)
+  assignedLocationId  string           "all"
+  email               string           "owner@yourstore.com"
+  phone               string           "+10000000000"
+  active              boolean          true
+  isDummyAdmin        boolean          false
+  createdAt           string           "2026-01-01"
+  lastLogin           string           ""
+
+--------------------------------------------------------------------------------
+3. COPYABLE JSON TEMPLATE (FOR SCRIPTS / IMPORT / REFERENCE)
+--------------------------------------------------------------------------------
+Document Path: /staffUsers/usr_superadmin
+
+{
+  "id": "usr_superadmin",
+  "name": "Primary Super Admin",
+  "username": "superadmin",
+  "password": "TempAdmin@2026",
+  "pin": "9999",
+  "role": "super_admin",
+  "assignedLocationId": "all",
+  "email": "owner@yourstore.com",
+  "phone": "+10000000000",
+  "active": true,
+  "isDummyAdmin": false,
+  "createdAt": "2026-01-01",
+  "lastLogin": ""
+}
+
+--------------------------------------------------------------------------------
+4. IMPORTANT SECURITY RULES & FIRST-LOGIN STEPS
+--------------------------------------------------------------------------------
+1. Open the app and sign in with:
+     Username : superadmin
+     Password : TempAdmin@2026   (or PIN: 9999)
+
+2. IMMEDIATELY change the temporary password and PIN:
+     Go to Settings -> Staff & Users -> Edit "Primary Super Admin" ->
+     Set a strong private password and PIN -> Save.
+
+   Why this matters:
+   When you save from inside the app, `saveStaffUserToFirestore()` updates the
+   account and scrubs cleartext passwords/PINs (`[SECURED_...]`) before writing
+   to Firestore so raw credentials do not remain readable in cloud documents.
+
+3. Configure your organization & branches:
+     Go to Settings -> Global Organization & Branches -> Save.
+   Saving `storeSettings/global_config` completes bootstrap mode and locks all
+   database collections under full RBAC verification.
+
+--------------------------------------------------------------------------------
+5. VALID ROLE VALUES IN `firestore.rules` (REFERENCE)
+--------------------------------------------------------------------------------
+Only these exact `role` strings are accepted by `firestore.rules` and
+`terminalSessions`:
+
+  - super_admin
+  - branch_admin
+  - store_manager
+  - cashier
+  - accountant
+  - inventory_manager
+  - wholesale_manager
+  - cutting_master
+  - tailor_master
+  - auditor
+  - staff
+
+Rules reminder:
+- `Document ID` of `/staffUsers/{userId}` MUST equal the `id` field inside the
+  document (`usr_superadmin`), otherwise `/terminalSessions/{authUid}` role
+  verification will fail with "Missing or insufficient permissions".
+- `isDummyAdmin` MUST be `false` for the real Super Admin account so full
+  system settings, wipe actions, and cloud saves remain unlocked.
+================================================================================
