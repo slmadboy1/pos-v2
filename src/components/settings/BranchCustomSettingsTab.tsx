@@ -23,7 +23,7 @@ import {
   Compass,
 } from 'lucide-react';
 import { printTestReceipt, getPartStyle, RECEIPT_WEIGHT_MAP } from '../../utils/printReceipt';
-import { PRESET_RECEIPT_FONTS, resolveFontFamilyCss } from '../../utils/customFontManager';
+import { PRESET_RECEIPT_FONTS, resolveFontFamilyCss, getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import { extractCleanBranchCode } from '../../utils/invoiceNumberUtils';
 import { RECEIPT_ELEMENTS } from './SettingsManager';
 
@@ -610,17 +610,7 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                     {/* 1. Main Brand Name (Always Apex Title) */}
                     <div
                       className="font-black text-sm uppercase tracking-wide leading-tight mb-0.5 text-slate-900"
-                      style={{
-                        fontFamily: resolveFontFamilyCss(
-                          storeSettings.invoiceHeader?.orgNameFont?.fontFamily ||
-                            storeSettings.receiptOrgNameFont?.fontFamily ||
-                            'Playfair Display',
-                          storeSettings.customReceiptFonts,
-                          'serif'
-                        ),
-                        textTransform: storeSettings.invoiceHeader?.orgNameFont?.textTransform || 'uppercase',
-                        letterSpacing: storeSettings.invoiceHeader?.orgNameFont?.letterSpacing || '0.5px',
-                      }}
+                      style={getOrgNameFontCssStyle(storeSettings, { includeSize: true })}
                     >
                       {storeSettings.businessName || 'ROYAL SILK MILLS'}
                     </div>

@@ -29,11 +29,12 @@ export const PosTerminalsSettingsTab: React.FC = () => {
     deletePosTerminal,
     shifts,
     currentUser,
+    isDummyAdminActive,
     cloudDbSyncState,
   } = useApp();
 
   const currency = storeSettings.currencySymbol || 'Rs';
-  const isSuperAdmin = currentUser.role === 'super_admin';
+  const isSuperAdmin = currentUser.role === 'super_admin' || isDummyAdminActive;
 
   // Modal States
   const [showAddModal, setShowAddModal] = useState(false);

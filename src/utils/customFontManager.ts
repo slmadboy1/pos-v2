@@ -1,4 +1,5 @@
-import { CustomUploadedFont, ReceiptFontSource } from '../types';
+import React from 'react';
+import { CustomUploadedFont, ReceiptFontSource, StoreSettings, ReceiptElementFontSettings } from '../types';
 
 export interface PresetFontOption {
   id: string;
@@ -213,4 +214,92 @@ export function resolveFontFamilyCss(
   }
 
   return `'${family}', ${fallback}`;
+}
+
+/**
+ * Retrieves the active organization / brand name font configuration from store settings.
+ */
+export function getOrgNameFontSettings(settings?: StoreSettings | null): ReceiptElementFontSettings {
+  return (
+    settings?.invoiceHeader?.orgNameFont ||
+    settings?.receiptOrgNameFont || {
+      fontFamily: 'Playfair Display',
+      fontSource: 'preset',
+      fontSizePercent: 130,
+      fontWeight: 'extra_bold',
+      letterSpacing: '0.5px',
+      textTransform: 'uppercase',
+      fontStyle: 'normal',
+    }
+  );
+}
+
+/**
+ * Returns React inline CSS properties so the configured Organization / Brand font
+ * instantly reflects on any HTML/JSX element across the application.
+ */
+export function getOrgNameFontCssStyle(
+  settings?: StoreSettings | null,
+  options?: {
+    includeSize?: boolean;
+    includeWeight?: boolean;
+    includeTransform?: boolean;
+    includeSpacing?: boolean;
+    includeStyle?: boolean;
+  }
+): React.CSSProperties {
+  const orgFont = getOrgNameFontSettings(settings);
+  const customFonts = settings?.customReceiptFonts || [];
+  const cssFamily = resolveFontFamilyCss(orgFont.fontFamily, customFonts, "'Playfair Display', Georgia, serif");
+
+  const style: React.CSSProperties = {
+    fontFamily: cssFamily,
+  };
+
+  if (options?.includeSpacing !== false && orgFont.letterSpacing) {
+    style.letterSpacing = orgFont.letterSpacing;
+  }
+  if (options?.includeTransform !== false && orgFont.textTransform && orgFont.textTransform !== 'none') {
+    style.textTransform = orgFont.textTransform;
+  }
+  if (options?.includeStyle !== false && orgFont.fontStyle) {
+    style.fontStyle = orgFont.fontStyle;
+  }
+  if (options?.includeWeight !== false && orgFont.fontWeight) {
+    const weightMap: Record<string, number> = {
+      normal: 400,
+      '500': 500,
+      '600': 600,
+      bold: 700,
+      extra_bold: 800,
+    };
+    style.fontWeight = weightMap[orgFont.fontWeight] || 800;
+  }
+  if (options?.includeSize && orgFont.fontSizePercent) {
+    style.fontSize = `${orgFont.fontSizePercent}%`;
+  }
+
+  return style;
+}
+
+/**
+ * Returns an inline CSS style string for HTML generation (printing, invoices, PDF templates).
+ */
+export function getOrgNameFontInlineCssString(settings?: StoreSettings | null): string {
+  const orgFont = getOrgNameFontSettings(settings);
+  const customFonts = settings?.customReceiptFonts || [];
+  const cssFamily = resolveFontFamilyCss(orgFont.fontFamily, customFonts, "'Playfair Display', Georgia, serif");
+  const weightMap: Record<string, string> = {
+    normal: '400',
+    '500': '500',
+    '600': '600',
+    bold: '700',
+    extra_bold: '800',
+  };
+  const weight = weightMap[orgFont.fontWeight || 'extra_bold'] || '800';
+  const spacing = orgFont.letterSpacing || '0.5px';
+  const transform = orgFont.textTransform || 'uppercase';
+  const fStyle = orgFont.fontStyle || 'normal';
+
+  return `font-family: ${cssFamily}; font-weight: ${weight}; letter-spacing: ${spacing}; text-transform: ${transform}; font-style: ${fStyle};`;
 }

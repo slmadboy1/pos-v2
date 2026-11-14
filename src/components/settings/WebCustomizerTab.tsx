@@ -30,11 +30,19 @@ import {
   Clock,
   Share2,
   MapPin,
+  Heart,
+  Star,
+  Upload,
+  ArrowUp,
+  ArrowDown,
+  Camera,
+  Smile,
 } from 'lucide-react';
-import { StoreSettings, WebCustomizerSettings, BranchPhoneContact } from '../../types';
-import { DEFAULT_WEB_CUSTOMIZER, INITIAL_BRANCH_PHONE_CONTACTS } from '../../data/initialData';
+import { StoreSettings, WebCustomizerSettings, BranchPhoneContact, HappyCustomerStory } from '../../types';
+import { DEFAULT_WEB_CUSTOMIZER, INITIAL_BRANCH_PHONE_CONTACTS, INITIAL_HAPPY_CUSTOMERS } from '../../data/initialData';
 import { useApp } from '../../context/AppContext';
 import { optimizeLogoImage } from '../../utils/imageOptimizer';
+import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
 
 interface WebCustomizerTabProps {
   formSettings: StoreSettings;
@@ -84,7 +92,7 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
   };
 
   const [activeSection, setActiveSection] = useState<
-    'announcement' | 'header' | 'branch_phones' | 'hero' | 'badges' | 'offers' | 'catalog' | 'footer'
+    'announcement' | 'header' | 'branch_phones' | 'hero' | 'badges' | 'offers' | 'happy_customers' | 'catalog' | 'footer'
   >('header');
 
   // Handle image upload with canvas optimization and Cloud DB persistence
@@ -243,6 +251,157 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
     triggerSuccess('Primary contact phone updated.');
   };
 
+  // -------------------------------------------------------------
+  // Happy Customers (Patron Stories & Photo Gallery) Handlers
+  // -------------------------------------------------------------
+  const currentHappyCustomers: HappyCustomerStory[] = useMemo(() => {
+    if (Array.isArray(web.happyCustomers)) {
+      return web.happyCustomers;
+    }
+    return INITIAL_HAPPY_CUSTOMERS;
+  }, [web.happyCustomers]);
+
+  const [editingCustomerStory, setEditingCustomerStory] = useState<HappyCustomerStory | null>(null);
+  const [isAddingNewStory, setIsAddingNewStory] = useState(false);
+  const [confirmDeleteStoryId, setConfirmDeleteStoryId] = useState<string | null>(null);
+  const [isUploadingStoryPhoto, setIsUploadingStoryPhoto] = useState(false);
+  const storyImageInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [storyFormData, setStoryFormData] = useState<Omit<HappyCustomerStory, 'id'>>({
+    customerName: '',
+    imageUrl: '',
+    outfitType: 'Bridal Kanchipuram Silk & Zari Brocade',
+    quote: '',
+    rating: 5,
+    branchOrCity: locations[0]?.name || 'Heritage Flagship Showroom',
+    date: 'Wedding Season 2026',
+    isFeatured: true,
+  });
+
+  const handleOpenAddStory = () => {
+    setEditingCustomerStory(null);
+    setStoryFormData({
+      customerName: '',
+      imageUrl: '',
+      outfitType: 'Bridal Kanchipuram Silk Saree',
+      quote: '',
+      rating: 5,
+      branchOrCity: locations[0]?.name || 'Heritage Flagship Showroom',
+      date: 'Festival Season 2026',
+      isFeatured: true,
+    });
+    setIsAddingNewStory(true);
+  };
+
+  const handleOpenEditStory = (story: HappyCustomerStory) => {
+    setEditingCustomerStory(story);
+    setStoryFormData({
+      customerName: story.customerName,
+      imageUrl: story.imageUrl,
+      outfitType: story.outfitType,
+      quote: story.quote,
+      rating: story.rating || 5,
+      branchOrCity: story.branchOrCity || '',
+      date: story.date || '',
+      isFeatured: Boolean(story.isFeatured),
+    });
+    setIsAddingNewStory(true);
+  };
+
+  const handleStoryImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.size > 8 * 1024 * 1024) {
+      alert('Selected photo is too large! Please choose an image under 8MB.');
+      return;
+    }
+
+    setIsUploadingStoryPhoto(true);
+    try {
+      const optimized = await optimizeLogoImage(file, {
+        maxWidth: 800,
+        maxHeight: 800,
+        quality: 0.85,
+        outputFormat: 'image/webp',
+      });
+      setStoryFormData((prev) => ({ ...prev, imageUrl: optimized }));
+      triggerSuccess('Customer photo uploaded & compressed for high-speed web display!');
+    } catch (err) {
+      console.error('Error optimizing photo:', err);
+      alert('Could not process photo. Please select a valid JPG, PNG, or WebP photo.');
+    } finally {
+      setIsUploadingStoryPhoto(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleSaveStory = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!storyFormData.customerName.trim()) {
+      triggerSuccess('Please enter customer name(s).');
+      return;
+    }
+    if (!storyFormData.imageUrl.trim()) {
+      triggerSuccess('Please upload or provide an image URL of the happy customer wearing your fabric.');
+      return;
+    }
+    if (!storyFormData.quote.trim()) {
+      triggerSuccess('Please enter a brief testimonial quote or customer feedback.');
+      return;
+    }
+
+    let updatedList: HappyCustomerStory[];
+    if (editingCustomerStory) {
+      updatedList = currentHappyCustomers.map((s) => {
+        if (s.id === editingCustomerStory.id) {
+          return {
+            ...s,
+            ...storyFormData,
+          };
+        }
+        return s;
+      });
+      triggerSuccess(`Happy customer story for "${storyFormData.customerName}" updated successfully!`);
+    } else {
+      const newStory: HappyCustomerStory = {
+        id: `hc_${Date.now()}`,
+        ...storyFormData,
+      };
+      updatedList = [newStory, ...currentHappyCustomers];
+      triggerSuccess(`New customer story for "${storyFormData.customerName}" added to gallery!`);
+    }
+
+    updateWeb({ happyCustomers: updatedList });
+    setIsAddingNewStory(false);
+    setEditingCustomerStory(null);
+  };
+
+  const handleDeleteStory = (id: string, name: string) => {
+    const updatedList = currentHappyCustomers.filter((s) => s.id !== id);
+    updateWeb({ happyCustomers: updatedList });
+    setConfirmDeleteStoryId(null);
+    triggerSuccess(`Customer story for "${name}" removed.`);
+  };
+
+  const handleMoveStory = (index: number, direction: 'up' | 'down') => {
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= currentHappyCustomers.length) return;
+    const nextList = [...currentHappyCustomers];
+    const temp = nextList[index];
+    nextList[index] = nextList[targetIndex];
+    nextList[targetIndex] = temp;
+    updateWeb({ happyCustomers: nextList });
+  };
+
+  const handleToggleFeaturedStory = (id: string) => {
+    const updatedList = currentHappyCustomers.map((s) =>
+      s.id === id ? { ...s, isFeatured: !s.isFeatured } : s
+    );
+    updateWeb({ happyCustomers: updatedList });
+    triggerSuccess('Featured story status updated.');
+  };
+
   return (
     <div className="space-y-5 animate-fadeIn">
       {/* Top Banner */}
@@ -347,7 +506,12 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
                 <Sparkles className="w-3.5 h-3.5" />
               </div>
               <div>
-                <div className="font-bold text-slate-900 text-xs">{web.headerTitle}</div>
+                <div
+                  className="font-bold text-slate-900 text-xs"
+                  style={getOrgNameFontCssStyle(formSettings, { includeSize: false })}
+                >
+                  {web.headerTitle}
+                </div>
                 <div className="text-[10px] text-slate-500">{web.headerTagline}</div>
               </div>
             </div>
@@ -423,7 +587,9 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
             }}
           >
             <div className="flex items-center justify-between font-bold">
-              <span>{web.footerBrandTitle || web.headerTitle || formSettings.businessName}</span>
+              <span style={getOrgNameFontCssStyle(formSettings, { includeSize: false })}>
+                {web.footerBrandTitle || web.headerTitle || formSettings.businessName}
+              </span>
               <span className="text-[9px] opacity-75">{web.footerCopyrightText || '© All rights reserved'}</span>
             </div>
             <p className="line-clamp-1 opacity-80 text-[9px]">{web.footerAboutText}</p>
@@ -440,6 +606,7 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
           { id: 'hero', label: 'Hero Showcase', icon: Sparkles },
           { id: 'badges', label: 'Trust Badges (4)', icon: ShieldCheck },
           { id: 'offers', label: 'Flash Offers & Deals', icon: Tag },
+          { id: 'happy_customers', label: `Happy Customers (${currentHappyCustomers.length})`, icon: Heart },
           { id: 'catalog', label: 'Catalog Presentation', icon: ShoppingBag },
           { id: 'footer', label: 'Footer & Staff Access', icon: MessageCircle },
         ].map((tab) => {
@@ -1415,7 +1582,525 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
         </div>
       )}
 
-      {/* SECTION 6: CATALOG PRESENTATION */}
+      {/* SECTION 6: HAPPY CUSTOMERS SHOWCASE */}
+      {activeSection === 'happy_customers' && (
+        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-6">
+          <input
+            ref={storyImageInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleStoryImageUpload}
+            className="hidden"
+          />
+
+          {/* Section Header & Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Heart className="w-4 h-4 text-rose-500 fill-rose-500" />
+                <span>Happy Customers & Real Patron Showcase</span>
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Display genuine photos, reviews, and wedding/festive looks of customers wearing your fabrics to build powerful social proof.
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <label className="relative inline-flex items-center cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={web.happyCustomersEnabled !== false}
+                  onChange={(e) => updateWeb({ happyCustomersEnabled: e.target.checked })}
+                  className="sr-only peer"
+                />
+                <div className="w-9 h-5 bg-slate-200 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-rose-600"></div>
+                <span className="ml-2 text-xs font-semibold text-slate-700">
+                  {web.happyCustomersEnabled !== false ? 'Showcase Active' : 'Hidden'}
+                </span>
+              </label>
+
+              <button
+                type="button"
+                onClick={handleOpenAddStory}
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Customer Photo</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Global Section Copy & Toggles */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Section Heading Title *
+              </label>
+              <input
+                type="text"
+                value={web.happyCustomersTitle ?? 'Our Happy Patrons & Real Stories'}
+                onChange={(e) => updateWeb({ happyCustomersTitle: e.target.value })}
+                placeholder="e.g. Our Happy Patrons & Real Stories"
+                className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-hidden focus:border-rose-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Top Badge Tag
+              </label>
+              <input
+                type="text"
+                value={web.happyCustomersBadgeText ?? 'Real Customers • Real Elegance'}
+                onChange={(e) => updateWeb({ happyCustomersBadgeText: e.target.value })}
+                placeholder="e.g. Real Customers • Real Elegance"
+                className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-hidden focus:border-rose-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Display Options
+              </label>
+              <div className="space-y-1.5 text-xs text-slate-700 pt-0.5">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={web.happyCustomersShowRating !== false}
+                    onChange={(e) => updateWeb({ happyCustomersShowRating: e.target.checked })}
+                    className="w-3.5 h-3.5 text-rose-600 rounded border-slate-300"
+                  />
+                  <span>Show 5-Star Ratings</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={web.happyCustomersShowBranch !== false}
+                    onChange={(e) => updateWeb({ happyCustomersShowBranch: e.target.checked })}
+                    className="w-3.5 h-3.5 text-rose-600 rounded border-slate-300"
+                  />
+                  <span>Show Branch / Showroom Badges</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={web.happyCustomersEnableWhatsAppShare !== false}
+                    onChange={(e) => updateWeb({ happyCustomersEnableWhatsAppShare: e.target.checked })}
+                    className="w-3.5 h-3.5 text-rose-600 rounded border-slate-300"
+                  />
+                  <span>Enable &quot;Share Your Look on WhatsApp&quot; CTA</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Section Subtitle / Description
+              </label>
+              <input
+                type="text"
+                value={web.happyCustomersSubtitle ?? 'Cherished moments in handcrafted silks, festive weaves, and bespoke tailored fits.'}
+                onChange={(e) => updateWeb({ happyCustomersSubtitle: e.target.value })}
+                placeholder="e.g. Cherished moments in handcrafted silks, festive weaves, and bespoke tailored fits."
+                className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-hidden focus:border-rose-500"
+              />
+            </div>
+          </div>
+
+          {/* Add / Edit Customer Story Form Modal / Box */}
+          {isAddingNewStory && (
+            <div className="bg-rose-50/50 p-4 sm:p-5 rounded-2xl border-2 border-rose-300 space-y-4 animate-fadeIn">
+              <div className="flex items-center justify-between border-b border-rose-200 pb-3">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-lg bg-rose-600 text-white flex items-center justify-center font-bold">
+                    <Heart className="w-4 h-4 fill-white" />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-bold text-slate-900">
+                      {editingCustomerStory ? 'Edit Customer Story' : 'Add New Happy Customer Story'}
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Upload customer photo and write their outfit testimonial
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsAddingNewStory(false)}
+                  className="p-1 text-slate-400 hover:text-slate-600 rounded-lg"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveStory} className="space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {/* Photo Upload & Preview Container */}
+                  <div className="space-y-2">
+                    <label className="block text-xs font-bold text-slate-700">
+                      Customer Photo *
+                    </label>
+
+                    {storyFormData.imageUrl ? (
+                      <div className="relative rounded-xl overflow-hidden border border-rose-300 bg-slate-900 aspect-3/4 group max-h-56">
+                        <img
+                          src={storyFormData.imageUrl}
+                          alt={storyFormData.customerName || 'Happy Customer'}
+                          className="w-full h-full object-cover"
+                        />
+                        <div className="absolute inset-0 bg-slate-950/60 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2 p-2">
+                          <button
+                            type="button"
+                            onClick={() => storyImageInputRef.current?.click()}
+                            disabled={isUploadingStoryPhoto}
+                            className="px-2.5 py-1 bg-white text-slate-900 rounded-lg text-xs font-bold shadow-xs flex items-center gap-1 cursor-pointer"
+                          >
+                            <Camera className="w-3.5 h-3.5 text-rose-600" />
+                            <span>Change Photo</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setStoryFormData((prev) => ({ ...prev, imageUrl: '' }))}
+                            className="px-2 py-1 bg-rose-600 text-white rounded-lg text-[10px] font-bold"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        onClick={() => storyImageInputRef.current?.click()}
+                        className="rounded-xl border-2 border-dashed border-rose-300 bg-white hover:bg-rose-50/50 p-6 flex flex-col items-center justify-center gap-2 text-center cursor-pointer transition-colors"
+                      >
+                        <div className="w-10 h-10 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center">
+                          <Upload className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <p className="text-xs font-bold text-slate-800">
+                            {isUploadingStoryPhoto ? 'Compressing & uploading...' : 'Click to Upload Customer Photo'}
+                          </p>
+                          <p className="text-[10px] text-slate-400 mt-0.5">
+                            JPG, PNG, or WebP (auto-optimized)
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Direct Image URL input fallback */}
+                    <div>
+                      <input
+                        type="text"
+                        value={storyFormData.imageUrl}
+                        onChange={(e) => setStoryFormData({ ...storyFormData, imageUrl: e.target.value })}
+                        placeholder="Or paste direct image URL (https://...)"
+                        className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-[11px] font-mono text-slate-700"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Customer Details & Fields */}
+                  <div className="md:col-span-2 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          Customer Name(s) *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={storyFormData.customerName}
+                          onChange={(e) => setStoryFormData({ ...storyFormData, customerName: e.target.value })}
+                          placeholder="e.g. Priya & Anand Sharma"
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-hidden focus:border-rose-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          Outfit / Fabric Purchased *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={storyFormData.outfitType}
+                          onChange={(e) => setStoryFormData({ ...storyFormData, outfitType: e.target.value })}
+                          placeholder="e.g. Bridal Kanchipuram Silk Saree"
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-hidden focus:border-rose-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          Customer Star Rating
+                        </label>
+                        <div className="flex items-center gap-1 py-1.5 px-2 bg-white rounded-xl border border-slate-300">
+                          {[1, 2, 3, 4, 5].map((star) => (
+                            <button
+                              key={star}
+                              type="button"
+                              onClick={() => setStoryFormData({ ...storyFormData, rating: star })}
+                              className="cursor-pointer text-amber-400 hover:scale-110 transition-transform"
+                            >
+                              <Star
+                                className={`w-4 h-4 ${
+                                  star <= storyFormData.rating
+                                    ? 'fill-amber-400 text-amber-400'
+                                    : 'text-slate-300'
+                                }`}
+                              />
+                            </button>
+                          ))}
+                          <span className="text-[11px] font-bold text-slate-700 ml-1">
+                            {storyFormData.rating} Stars
+                          </span>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          Showroom / City Tag
+                        </label>
+                        <input
+                          type="text"
+                          value={storyFormData.branchOrCity || ''}
+                          onChange={(e) => setStoryFormData({ ...storyFormData, branchOrCity: e.target.value })}
+                          placeholder="e.g. Main Flagship Showroom"
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-hidden focus:border-rose-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          Occasion / Season
+                        </label>
+                        <input
+                          type="text"
+                          value={storyFormData.date || ''}
+                          onChange={(e) => setStoryFormData({ ...storyFormData, date: e.target.value })}
+                          placeholder="e.g. Wedding Season 2026"
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-hidden focus:border-rose-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Customer Testimonial Quote *
+                      </label>
+                      <textarea
+                        rows={3}
+                        required
+                        value={storyFormData.quote}
+                        onChange={(e) => setStoryFormData({ ...storyFormData, quote: e.target.value })}
+                        placeholder="e.g. &quot;The drape of the pure mulberry silk was divine! We received compliments from every wedding guest. Master tailor fitted it within 48 hours.&quot;"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-hidden focus:border-rose-500 leading-relaxed"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1">
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(storyFormData.isFeatured)}
+                          onChange={(e) => setStoryFormData({ ...storyFormData, isFeatured: e.target.checked })}
+                          className="w-4 h-4 text-rose-600 rounded border-slate-300"
+                        />
+                        <span>Feature this story on Homepage hero row</span>
+                      </label>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setIsAddingNewStory(false)}
+                          className="px-3.5 py-1.5 border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{editingCustomerStory ? 'Update Story' : 'Save & Publish Story'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* List of Existing Customer Stories */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                <span>Published Customer Stories</span>
+                <span className="px-1.5 py-0.2 rounded-full bg-slate-200 text-slate-700 font-mono text-[10px]">
+                  {currentHappyCustomers.length}
+                </span>
+              </h4>
+              <span className="text-[11px] text-slate-400">
+                Drag or use arrows to reorder how stories appear on your live storefront
+              </span>
+            </div>
+
+            {currentHappyCustomers.length === 0 ? (
+              <div className="p-8 text-center bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200 space-y-3">
+                <Smile className="w-8 h-8 text-slate-300 mx-auto" />
+                <p className="text-xs text-slate-600 font-semibold">No customer stories published yet.</p>
+                <div className="flex justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleOpenAddStory}
+                    className="px-3.5 py-1.5 bg-rose-600 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+                  >
+                    Add Your First Customer Photo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateWeb({ happyCustomers: INITIAL_HAPPY_CUSTOMERS })}
+                    className="px-3 py-1.5 bg-white border border-slate-300 text-slate-700 rounded-xl text-xs font-bold hover:bg-slate-100 cursor-pointer"
+                  >
+                    Load Sample Patron Stories
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {currentHappyCustomers.map((story, idx) => (
+                  <div
+                    key={story.id}
+                    className="bg-white rounded-xl border border-slate-200 shadow-xs hover:border-rose-200 hover:shadow-md transition-all p-3 flex flex-col justify-between space-y-3 group"
+                  >
+                    <div className="flex gap-3">
+                      <div className="w-20 h-24 rounded-lg bg-slate-900 overflow-hidden shrink-0 relative">
+                        <img
+                          src={story.imageUrl}
+                          alt={story.customerName}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                        {story.isFeatured && (
+                          <div className="absolute top-1 left-1 bg-amber-500 text-white text-[9px] font-bold px-1 rounded shadow-xs">
+                            ★ Top
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="flex items-start justify-between gap-1">
+                          <h5 className="font-bold text-xs text-slate-900 truncate">
+                            {story.customerName}
+                          </h5>
+                          <div className="flex text-amber-400 shrink-0">
+                            {Array.from({ length: story.rating || 5 }).map((_, i) => (
+                              <Star key={i} className="w-2.5 h-2.5 fill-amber-400" />
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="text-[10px] text-rose-700 font-semibold truncate bg-rose-50 px-1.5 py-0.5 rounded w-fit">
+                          {story.outfitType}
+                        </div>
+
+                        <p className="text-[11px] text-slate-600 line-clamp-2 italic leading-snug">
+                          &quot;{story.quote}&quot;
+                        </p>
+
+                        <div className="flex items-center gap-1.5 text-[9px] text-slate-400 pt-0.5">
+                          {story.branchOrCity && (
+                            <span className="truncate flex items-center gap-0.5">
+                              <MapPin className="w-2.5 h-2.5 text-slate-400" />
+                              {story.branchOrCity}
+                            </span>
+                          )}
+                          {story.date && <span>• {story.date}</span>}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Card Actions Toolbar */}
+                    <div className="flex items-center justify-between border-t border-slate-100 pt-2 text-[11px]">
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleMoveStory(idx, 'up')}
+                          disabled={idx === 0}
+                          className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
+                          title="Move Left / Earlier"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleMoveStory(idx, 'down')}
+                          disabled={idx === currentHappyCustomers.length - 1}
+                          className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
+                          title="Move Right / Later"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFeaturedStory(story.id)}
+                          className={`p-1 rounded cursor-pointer ${
+                            story.isFeatured ? 'text-amber-500 font-bold' : 'text-slate-400 hover:text-amber-500'
+                          }`}
+                          title={story.isFeatured ? 'Unpin Featured' : 'Pin to Featured'}
+                        >
+                          <Star className={`w-3.5 h-3.5 ${story.isFeatured ? 'fill-amber-400' : ''}`} />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditStory(story)}
+                          className="px-2 py-0.5 rounded text-indigo-600 hover:bg-indigo-50 font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit2 className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
+                        {confirmDeleteStoryId === story.id ? (
+                          <div className="flex items-center gap-1 animate-fadeIn">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteStory(story.id, story.customerName)}
+                              className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold text-[10px] cursor-pointer shadow-xs"
+                            >
+                              Confirm?
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteStoryId(null)}
+                              className="px-1.5 py-0.5 rounded text-slate-500 hover:bg-slate-100 text-[10px] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteStoryId(story.id)}
+                            className="px-2 py-0.5 rounded text-rose-600 hover:bg-rose-50 font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                            title="Delete this customer story"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 7: CATALOG PRESENTATION */}
       {activeSection === 'catalog' && (
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
           <div>

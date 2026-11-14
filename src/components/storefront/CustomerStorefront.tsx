@@ -1,7 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
-import { FabricItem, BranchPhoneContact } from '../../types';
-import { DEFAULT_WEB_CUSTOMIZER } from '../../data/initialData';
+import { FabricItem, BranchPhoneContact, HappyCustomerStory } from '../../types';
+import { DEFAULT_WEB_CUSTOMIZER, INITIAL_HAPPY_CUSTOMERS } from '../../data/initialData';
+import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import {
   Search,
   Tag,
@@ -23,6 +24,10 @@ import {
   LayoutDashboard,
   ChevronDown,
   Mail,
+  Heart,
+  Star,
+  Quote,
+  Camera,
 } from 'lucide-react';
 import { WebsiteCashierChatWidget } from '../chat/WebsiteCashierChatWidget';
 
@@ -45,8 +50,17 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
   const [onlyOffers, setOnlyOffers] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFabricForModal, setSelectedFabricForModal] = useState<FabricItem | null>(null);
+  const [selectedCustomerForModal, setSelectedCustomerForModal] = useState<HappyCustomerStory | null>(null);
   const [chatFabric, setChatFabric] = useState<FabricItem | null>(null);
   const [showBranchPhonesDropdown, setShowBranchPhonesDropdown] = useState(false);
+
+  // Happy Customers Stories List
+  const happyCustomersList: HappyCustomerStory[] = useMemo(() => {
+    if (Array.isArray(web.happyCustomers)) {
+      return web.happyCustomers;
+    }
+    return INITIAL_HAPPY_CUSTOMERS;
+  }, [web.happyCustomers]);
 
   // Multi-Branch Phone Directory
   const phoneContacts: BranchPhoneContact[] = useMemo(() => {
@@ -71,7 +85,12 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
     return phoneContacts.find((p) => p.isPrimary) || phoneContacts[0] || null;
   }, [phoneContacts]);
 
-  const categories = ['All', 'Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Georgette', 'Velvet', 'Denim'];
+  const categories = useMemo(() => {
+    const master = storeSettings.customCategories && storeSettings.customCategories.length > 0
+      ? storeSettings.customCategories
+      : ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Chiffon', 'Georgette', 'Denim', 'Velvet'];
+    return ['All', ...master];
+  }, [storeSettings.customCategories]);
 
   // Filter fabrics
   const filteredFabrics = useMemo(() => {
@@ -166,7 +185,10 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
                 );
               })()}
               <div>
-                <span className="text-lg sm:text-xl font-black tracking-tight text-slate-900 block leading-tight">
+                <span
+                  className="text-lg sm:text-xl font-black tracking-tight text-slate-900 block leading-tight"
+                  style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
+                >
                   {web.headerTitle || storeSettings.businessName || 'Takkufy Textiles'}
                 </span>
                 <span className="text-[11px] text-slate-500 font-medium">
@@ -746,6 +768,303 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
       )}
       </div>
 
+      {/* HAPPY CUSTOMERS SHOWCASE */}
+      {isLandingPage && web.happyCustomersEnabled !== false && happyCustomersList.length > 0 && (
+        <section
+          id="happy-customers"
+          className="py-12 px-4 sm:px-6 border-t border-slate-200/80 bg-gradient-to-b from-slate-50/60 via-white to-slate-50/40 relative overflow-hidden transition-colors"
+        >
+          {/* Subtle decorative background pattern */}
+          <div className="absolute inset-0 bg-[radial-gradient(#6366f1_1px,transparent_1px)] [background-size:24px_24px] opacity-5 pointer-events-none" />
+
+          <div className="max-w-7xl mx-auto relative z-10 space-y-8">
+            {/* Section Header */}
+            <div className="text-center max-w-2xl mx-auto space-y-2">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200/60 text-xs font-bold shadow-2xs">
+                <Heart className="w-3.5 h-3.5 fill-rose-500 text-rose-500" />
+                <span>{web.happyCustomersBadgeText || 'Real Patron Stories'}</span>
+              </div>
+              <h2 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
+                {web.happyCustomersTitle || 'Our Happy Customers'}
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
+                {web.happyCustomersSubtitle || 'From bespoke bridal sarees to tailored kurtas and festive lehengas, see how our patrons wear our handlooms.'}
+              </p>
+            </div>
+
+            {/* Customers Cards Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+              {happyCustomersList.map((story) => (
+                <div
+                  key={story.id}
+                  onClick={() => setSelectedCustomerForModal(story)}
+                  className="group bg-white rounded-2xl overflow-hidden border border-slate-200/80 hover:border-indigo-300 shadow-xs hover:shadow-xl transition-all duration-300 flex flex-col cursor-pointer"
+                >
+                  {/* Photo Container */}
+                  <div className="relative aspect-4/3 w-full bg-slate-100 overflow-hidden">
+                    <img
+                      src={story.imageUrl}
+                      alt={story.customerName}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      loading="lazy"
+                    />
+                    
+                    {/* Dark gradient vignette at bottom of photo */}
+                    <div className="absolute inset-0 bg-gradient-to-t from-slate-950/60 via-transparent to-transparent opacity-60 group-hover:opacity-40 transition-opacity" />
+
+                    {/* Top Badges */}
+                    <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2 pointer-events-none">
+                      {story.isFeatured ? (
+                        <span className="px-2.5 py-1 rounded-full bg-rose-600/90 backdrop-blur-xs text-white text-[10px] font-bold shadow-xs flex items-center gap-1">
+                          <Sparkles className="w-3 h-3 text-amber-300" />
+                          <span>Featured Look</span>
+                        </span>
+                      ) : (
+                        <span />
+                      )}
+                      {story.outfitType && (
+                        <span className="px-2.5 py-1 rounded-full bg-slate-900/80 backdrop-blur-xs text-white text-[10px] font-semibold shadow-xs">
+                          {story.outfitType}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Hover Click Hint */}
+                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-slate-950/30 backdrop-blur-2xs">
+                      <span className="px-3.5 py-1.5 rounded-full bg-white text-slate-900 text-xs font-bold shadow-lg flex items-center gap-1.5 transform translate-y-2 group-hover:translate-y-0 transition-transform">
+                        <Camera className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>View Photo & Story</span>
+                      </span>
+                    </div>
+
+                    {/* Bottom overlay: Name and Branch */}
+                    <div className="absolute bottom-2.5 left-3 right-3 text-white pointer-events-none">
+                      <div className="font-bold text-sm drop-shadow-sm flex items-center justify-between">
+                        <span>{story.customerName}</span>
+                        {web.happyCustomersShowBranch !== false && story.branchOrCity && (
+                          <span className="text-[10px] font-medium opacity-90 flex items-center gap-1 bg-black/40 px-2 py-0.5 rounded-md backdrop-blur-xs">
+                            <MapPin className="w-2.5 h-2.5 text-rose-300" />
+                            <span>{story.branchOrCity}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Body: Ratings & Quote */}
+                  <div className="p-4 flex-1 flex flex-col justify-between space-y-3">
+                    <div>
+                      {/* Star Rating */}
+                      {web.happyCustomersShowRating !== false && (
+                        <div className="flex items-center gap-1 mb-2">
+                          {[1, 2, 3, 4, 5].map((star) => (
+                            <Star
+                              key={star}
+                              className={`w-3.5 h-3.5 ${
+                                star <= story.rating
+                                  ? 'text-amber-400 fill-amber-400'
+                                  : 'text-slate-200 fill-slate-200'
+                              }`}
+                            />
+                          ))}
+                          <span className="text-[11px] font-bold text-slate-700 ml-1">
+                            {story.rating}.0
+                          </span>
+                          {story.date && (
+                            <span className="text-[10px] text-slate-400 ml-auto font-mono">
+                              {story.date}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Testimonial Quote */}
+                      <p className="text-xs text-slate-600 italic leading-relaxed line-clamp-3">
+                        <Quote className="w-3.5 h-3.5 text-indigo-400 inline mr-1 opacity-70" />
+                        {story.quote}
+                      </p>
+                    </div>
+
+                    {/* Card Footer Actions */}
+                    {web.happyCustomersEnableWhatsAppShare !== false && (
+                      <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-indigo-600 group-hover:text-indigo-700 flex items-center gap-1">
+                          <span>See look details</span>
+                          <ArrowRight className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const contactNum = primaryPhone?.phoneNumber || web.socialWhatsAppNumber || storeSettings.phone || '';
+                            const text = `Hello! I loved the look of *${story.customerName}* wearing *${story.outfitType}* (${story.branchOrCity || 'Showroom'}) on your website Happy Customers gallery. Do you have similar fabrics or colors available in stock? Thank you!`;
+                            sendWhatsAppNotification('Website Visitor', contactNum, 'quote_inquiry', text, undefined, true);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-bold border border-emerald-200 flex items-center gap-1 transition-colors cursor-pointer"
+                          title="Ask showroom about fabrics for this look"
+                        >
+                          <Share2 className="w-3 h-3 text-emerald-600" />
+                          <span>Inquire</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* "Wearing our fabric? Share your picture" Banner */}
+            <div className="bg-gradient-to-r from-indigo-900 via-slate-900 to-indigo-950 text-white rounded-2xl p-5 sm:p-6 shadow-md border border-indigo-800/40 flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="flex items-center gap-4 text-center sm:text-left">
+                <div className="w-12 h-12 rounded-2xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center shrink-0">
+                  <Camera className="w-6 h-6 text-indigo-300" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-bold text-white flex items-center justify-center sm:justify-start gap-1.5">
+                    <span>Wearing our fabric or wedding weave?</span>
+                    <Sparkles className="w-4 h-4 text-amber-300" />
+                  </h3>
+                  <p className="text-xs text-indigo-200/80 mt-0.5 max-w-xl">
+                    Share your outfit picture with our showroom team on WhatsApp to get featured in our official Happy Customers gallery!
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const contactNum = primaryPhone?.phoneNumber || web.socialWhatsAppNumber || storeSettings.phone || '';
+                  const text = `Hello! I would love to share my photo wearing your fabric to be featured in your Happy Customers gallery!\n\nCustomer Name: \nOutfit / Fabric: \nShowroom Branch: \nMy Review / Occasion: `;
+                  sendWhatsAppNotification('Happy Customer', contactNum, 'quote_inquiry', text, undefined, true);
+                }}
+                className="w-full sm:w-auto px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 shrink-0 cursor-pointer hover:shadow-emerald-500/20"
+              >
+                <Share2 className="w-4 h-4" />
+                <span>Share Your Look via WhatsApp</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* HAPPY CUSTOMER LIGHTBOX & STORY MODAL */}
+      {selectedCustomerForModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs animate-fadeIn"
+          onClick={() => setSelectedCustomerForModal(null)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-2xl w-full overflow-hidden shadow-2xl border border-slate-200 animate-scaleUp relative flex flex-col md:flex-row max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Close Button */}
+            <button
+              type="button"
+              onClick={() => setSelectedCustomerForModal(null)}
+              className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-slate-900/60 hover:bg-slate-900 text-white flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            {/* Left Photo */}
+            <div className="md:w-1/2 bg-slate-950 relative flex items-center justify-center overflow-hidden min-h-[260px] md:min-h-[420px]">
+              <img
+                src={selectedCustomerForModal.imageUrl}
+                alt={selectedCustomerForModal.customerName}
+                className="w-full h-full object-cover"
+              />
+              {selectedCustomerForModal.isFeatured && (
+                <div className="absolute top-3 left-3">
+                  <span className="px-2.5 py-1 rounded-full bg-rose-600 text-white text-[10px] font-bold shadow-md flex items-center gap-1">
+                    <Sparkles className="w-3 h-3 text-amber-300" />
+                    <span>Featured Look</span>
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Right Story & Details */}
+            <div className="md:w-1/2 p-6 flex flex-col justify-between overflow-y-auto space-y-4">
+              <div className="space-y-3">
+                <div className="space-y-1">
+                  <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100 inline-block">
+                    {selectedCustomerForModal.outfitType}
+                  </span>
+                  <h3 className="text-xl font-black text-slate-900">
+                    {selectedCustomerForModal.customerName}
+                  </h3>
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    {selectedCustomerForModal.branchOrCity && (
+                      <span className="flex items-center gap-1">
+                        <MapPin className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>{selectedCustomerForModal.branchOrCity}</span>
+                      </span>
+                    )}
+                    {selectedCustomerForModal.date && (
+                      <>
+                        <span>•</span>
+                        <span>{selectedCustomerForModal.date}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Rating */}
+                {web.happyCustomersShowRating !== false && (
+                  <div className="flex items-center gap-1 py-1 border-y border-slate-100">
+                    {[1, 2, 3, 4, 5].map((s) => (
+                      <Star
+                        key={s}
+                        className={`w-4 h-4 ${
+                          s <= selectedCustomerForModal.rating
+                            ? 'text-amber-400 fill-amber-400'
+                            : 'text-slate-200 fill-slate-200'
+                        }`}
+                      />
+                    ))}
+                    <span className="text-xs font-bold text-slate-700 ml-1">
+                      {selectedCustomerForModal.rating}.0 / 5.0
+                    </span>
+                  </div>
+                )}
+
+                {/* Quote */}
+                <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-100">
+                  <Quote className="w-5 h-5 text-indigo-400 mb-1 opacity-70" />
+                  <p className="text-xs text-slate-700 leading-relaxed italic">
+                    "{selectedCustomerForModal.quote}"
+                  </p>
+                </div>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="space-y-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const contactNum = primaryPhone?.phoneNumber || web.socialWhatsAppNumber || storeSettings.phone || '';
+                    const text = `Hello! I am inquiring about *${selectedCustomerForModal.customerName}*'s outfit style:\n👗 *${selectedCustomerForModal.outfitType}* (${selectedCustomerForModal.branchOrCity || 'Showroom'}).\nCan you recommend matching fabrics, silks, or unstitched sets currently in stock? Thank you!`;
+                    sendWhatsAppNotification('Website Visitor', contactNum, 'quote_inquiry', text, undefined, true);
+                  }}
+                  className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>Inquire for Similar Fabrics on WhatsApp</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedCustomerForModal(null)}
+                  className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition-colors cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* LANDING PAGE FOOTER */}
       {isLandingPage && (
         <footer
@@ -758,7 +1077,10 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 grid grid-cols-1 md:grid-cols-3 gap-6">
             {/* Column 1: Brand Info, About & Direct Contact */}
             <div className="space-y-3">
-              <span className="font-bold text-slate-900 text-sm block">
+              <span
+                className="font-bold text-slate-900 text-sm block"
+                style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
+              >
                 {web.footerBrandTitle || web.headerTitle || storeSettings.businessName || 'Takkufy Textiles'}
               </span>
               <p className="text-slate-500 text-[11px] leading-relaxed">

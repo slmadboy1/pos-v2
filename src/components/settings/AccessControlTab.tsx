@@ -381,9 +381,14 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   const [userPermSearch, setUserPermSearch] = useState('');
 
   // Manager restrictions & Superadmin detection
-  const isManagerRestricted = currentUser.role === 'store_manager' || currentUser.role === 'branch_admin';
+  const isTrueSuperAdmin =
+    currentUser.role === 'super_admin' && !currentUser.isDummyAdmin && !isDummyAdminActive && !currentUser.isStaged;
+  const isSuperAdmin = currentUser.role === 'super_admin' || isDummyAdminActive;
+  const isManagerRestricted = !isSuperAdmin && (currentUser.role === 'store_manager' || currentUser.role === 'branch_admin');
   const managerLocationId = currentUser.assignedLocationId || locations[0]?.id || 'loc_main';
-  const isSuperAdmin = currentUser.role === 'super_admin' && !currentUser.isDummyAdmin && !isDummyAdminActive;
+  const visiblePermissionDefinitions = isTrueSuperAdmin
+    ? PERMISSION_DEFINITIONS
+    : PERMISSION_DEFINITIONS.filter((p) => p.key !== 'canConfigureDummyAdmin');
 
   // Superadmin Password Manager Modal States
   const [passwordModalUser, setPasswordModalUser] = useState<StaffUser | null>(null);
@@ -480,7 +485,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
     if (!isSuperAdmin) return;
     const current = formSettings.rolePermissions?.[role] || DEFAULT_ROLE_PERMISSIONS[role];
     const updated: any = { ...current };
-    PERMISSION_DEFINITIONS.forEach((p) => {
+    visiblePermissionDefinitions.forEach((p) => {
       if (role === 'super_admin' && !grant && (p.key === 'canManageStaffAndRoles' || p.key === 'canManageSettings')) {
         return;
       }
@@ -720,14 +725,14 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                 <span>{currentUser.name}</span>
                 <span
                   className={`text-[9px] px-1.5 py-0.2 rounded font-mono uppercase ${
-                    currentUser.role === 'super_admin'
+                    currentUser.role === 'super_admin' || isDummyAdminActive
                       ? 'bg-purple-500/30 text-purple-300 border border-purple-400/40'
                       : currentUser.role === 'branch_admin'
                       ? 'bg-indigo-500/30 text-indigo-300 border border-indigo-400/40'
                       : 'bg-emerald-500/30 text-emerald-300 border border-emerald-400/40'
                   }`}
                 >
-                  {currentUser.role.replace('_', ' ')}
+                  {isDummyAdminActive ? 'super admin' : currentUser.role.replace('_', ' ')}
                 </span>
               </div>
             </div>
@@ -1079,7 +1084,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-slate-800">
-                {PERMISSION_DEFINITIONS.filter(
+                {visiblePermissionDefinitions.filter(
                   (p) =>
                     !permSearch.trim() ||
                     p.label.toLowerCase().includes(permSearch.toLowerCase()) ||
@@ -1120,7 +1125,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
           <div className="p-4 sm:p-5 space-y-4">
             {(() => {
               const currentRoleObj = ALL_SYSTEM_ROLES.find((r) => r.role === matrixViewRole)!;
-              const filteredPerms = PERMISSION_DEFINITIONS.filter(
+              const filteredPerms = visiblePermissionDefinitions.filter(
                 (p) =>
                   !permSearch.trim() ||
                   p.label.toLowerCase().includes(permSearch.toLowerCase()) ||
@@ -1303,7 +1308,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                 .filter((u) => {
                   if (isManagerRestricted) {
                     if (u.assignedLocationId !== managerLocationId) return false;
-                    if (u.role === 'super_admin') return false;
+                    if (u.role === 'super_admin' || u.isDummyAdmin) return false;
                   }
                   if (selectedRoleFilter !== 'all' && u.role !== selectedRoleFilter) return false;
                   if (selectedStatusFilter === 'active' && !u.active) return false;
@@ -1314,6 +1319,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                   const assignedLoc = locations.find((l) => l.id === user.assignedLocationId);
                   const isCurrent = user.id === currentUserId;
                   const isPinRevealed = revealedPins[user.id];
+                  const effectiveRowRole: UserRole = isDummyAdminActive && isCurrent ? 'super_admin' : user.role;
 
                   return (
                     <tr key={user.id} className={isCurrent ? 'bg-indigo-50/40 font-semibold' : 'hover:bg-slate-50'}>
@@ -1321,9 +1327,9 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                         <div className="flex items-center gap-2">
                           <div
                             className={`w-7 h-7 rounded-full flex items-center justify-center font-bold text-xs uppercase ${
-                              user.role === 'super_admin'
+                              effectiveRowRole === 'super_admin'
                                 ? 'bg-purple-100 text-purple-800'
-                                : user.role === 'branch_admin'
+                                : effectiveRowRole === 'branch_admin'
                                 ? 'bg-indigo-100 text-indigo-800'
                                 : 'bg-emerald-100 text-emerald-800'
                             }`}
@@ -1347,21 +1353,28 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
 
                       <td className="p-3">
                         {(() => {
-                          const roleInfo = ALL_SYSTEM_ROLES.find((r) => r.role === user.role);
+                          const roleInfo = ALL_SYSTEM_ROLES.find((r) => r.role === effectiveRowRole);
                           return (
                             <span
                               className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded uppercase font-mono border ${
                                 roleInfo?.badge || 'bg-slate-100 text-slate-700 border-slate-200'
                               }`}
                             >
-                              {roleInfo?.label || user.role.replace('_', ' ')}
+                              {roleInfo?.label || effectiveRowRole.replace('_', ' ')}
                             </span>
                           );
                         })()}
-                        {user.isDummyAdmin && isSuperAdmin && (
+                        {user.isDummyAdmin && isTrueSuperAdmin && (
                           <div className="mt-1">
                             <span className="text-[9px] px-1.5 py-0.2 rounded font-mono font-bold bg-amber-100 text-amber-900 border border-amber-300">
                               DUMMY ADMIN (AUDIT)
+                            </span>
+                          </div>
+                        )}
+                        {user.isStaged && isTrueSuperAdmin && (
+                          <div className="mt-1">
+                            <span className="text-[9px] px-1.5 py-0.2 rounded font-mono font-bold bg-amber-50 text-amber-800 border border-amber-300">
+                              STAGED • PENDING SUPER ADMIN APPROVAL
                             </span>
                           </div>
                         )}
@@ -1391,7 +1404,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                       </td>
 
                       <td className="p-3">
-                        {user.role === 'super_admin' || user.assignedLocationId === 'all' ? (
+                        {effectiveRowRole === 'super_admin' || user.assignedLocationId === 'all' ? (
                           <span className="text-slate-600 italic">All Branches (Global Access)</span>
                         ) : assignedLoc ? (
                           <div className="font-medium text-slate-800">
@@ -1467,12 +1480,12 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                               <span>Password</span>
                             </button>
                           )}
-                          {!isCurrent && (
+                          {!isCurrent && (isSuperAdmin || isDummyAdminActive || isManagerRestricted) && (
                             <button
                               type="button"
                               onClick={() => {
                                 if (!user.active) {
-                                  alert(`Cannot switch to deactivated account "${user.name}". Please activate this user account first.`);
+                                  triggerSuccess(`Cannot switch to deactivated account "${user.name}". Please activate this user account first.`);
                                   return;
                                 }
                                 handleQuickSwitchOperator(user.id);
@@ -1761,7 +1774,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                   </div>
 
                   {/* Dummy Admin Setting Option - strictly only for real Super Admin */}
-                  {isSuperAdmin && (
+                  {isTrueSuperAdmin && (
                     <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-lg">
                       <label className="flex items-start gap-2.5 cursor-pointer">
                         <input
@@ -1981,7 +1994,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 p-2.5 rounded-lg border border-slate-200">
                     <div>
                       <span className="text-xs font-semibold text-slate-800 block">
-                        Custom User Permissions ({PERMISSION_DEFINITIONS.length} System Rules)
+                        Custom User Permissions ({visiblePermissionDefinitions.length} System Rules)
                       </span>
                       <span className="text-[10px] text-slate-500 block">
                         Check/uncheck permissions to override role defaults for this specific employee.
@@ -1992,7 +2005,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                         type="button"
                         onClick={() => {
                           const allGranted: any = {};
-                          PERMISSION_DEFINITIONS.forEach((p) => {
+                          visiblePermissionDefinitions.forEach((p) => {
                             allGranted[p.key] = true;
                           });
                           setUserFormData({ ...userFormData, customPermissions: allGranted });
@@ -2006,7 +2019,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                         type="button"
                         onClick={() => {
                           const allRevoked: any = {};
-                          PERMISSION_DEFINITIONS.forEach((p) => {
+                          visiblePermissionDefinitions.forEach((p) => {
                             allRevoked[p.key] = false;
                           });
                           setUserFormData({ ...userFormData, customPermissions: allRevoked });
@@ -2038,7 +2051,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-80 overflow-y-auto p-1">
-                    {PERMISSION_DEFINITIONS.filter(
+                    {visiblePermissionDefinitions.filter(
                       (p) =>
                         !userPermSearch.trim() ||
                         p.label.toLowerCase().includes(userPermSearch.toLowerCase()) ||

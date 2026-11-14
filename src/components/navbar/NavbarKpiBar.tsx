@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { formatCurrency } from '../../utils/currencyUtils';
+import { computePnlMetrics } from '../../utils/profitCalculation';
 import {
   TrendingUp,
   DollarSign,
@@ -20,12 +21,14 @@ export const NavbarKpiBar: React.FC = () => {
   const {
     sales,
     returns,
+    fabrics,
     cashTransactions,
     currentShift,
     shifts,
     currentLocation,
     currentUser,
     storeSettings,
+    isDummyAdminActive,
   } = useApp();
 
   const [showVisibilityModal, setShowVisibilityModal] = useState(false);
@@ -36,23 +39,24 @@ export const NavbarKpiBar: React.FC = () => {
 
   const kpiConfig = storeSettings.navbarKpiSettings || {
     enabled: true,
-    salesVisibleRoles: ['super_admin', 'branch_admin', 'cashier', 'accountant', 'inventory_manager'],
-    returnsVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    expensesVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    profitVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    cashFlowVisibleRoles: ['super_admin', 'branch_admin', 'cashier', 'accountant'],
+    salesVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'inventory_manager', 'auditor'],
+    returnsVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    expensesVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    profitVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    cashFlowVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor'],
     cashierSeesOnlyOwnRegister: true,
   };
 
-  const isSuperAdmin = currentUser.role === 'super_admin';
-  const isCashier = currentUser.role === 'cashier';
+  const effectiveRole = isDummyAdminActive ? 'super_admin' : currentUser.role;
+  const isSuperAdmin = effectiveRole === 'super_admin';
+  const isCashier = effectiveRole === 'cashier';
 
   // Permission checks
-  const canSeeSales = kpiConfig.enabled && kpiConfig.salesVisibleRoles.includes(currentUser.role);
-  const canSeeReturns = kpiConfig.enabled && kpiConfig.returnsVisibleRoles.includes(currentUser.role);
-  const canSeeExpenses = kpiConfig.enabled && kpiConfig.expensesVisibleRoles.includes(currentUser.role);
-  const canSeeProfit = kpiConfig.enabled && kpiConfig.profitVisibleRoles.includes(currentUser.role);
-  const canSeeCashFlow = kpiConfig.enabled && kpiConfig.cashFlowVisibleRoles.includes(currentUser.role);
+  const canSeeSales = kpiConfig.enabled && kpiConfig.salesVisibleRoles.includes(effectiveRole);
+  const canSeeReturns = kpiConfig.enabled && kpiConfig.returnsVisibleRoles.includes(effectiveRole);
+  const canSeeExpenses = kpiConfig.enabled && kpiConfig.expensesVisibleRoles.includes(effectiveRole);
+  const canSeeProfit = kpiConfig.enabled && kpiConfig.profitVisibleRoles.includes(effectiveRole);
+  const canSeeCashFlow = kpiConfig.enabled && kpiConfig.cashFlowVisibleRoles.includes(effectiveRole);
 
   const hasAnyVisible = canSeeSales || canSeeReturns || canSeeExpenses || canSeeProfit || canSeeCashFlow;
 
@@ -68,12 +72,52 @@ export const NavbarKpiBar: React.FC = () => {
     // 1. Cashier view (scoped to active register if configured)
     if (isCashier && kpiConfig.cashierSeesOnlyOwnRegister) {
       const shift = currentShift;
-      const sVal = shift ? (shift.cashSales + (shift.cardSales || 0) + (shift.creditSales || 0) + (shift.chequeSales || 0)) : 0;
-      const rVal = shift ? shift.cashRefunds : 0;
-      const eVal = shift ? shift.cashExpenses : 0;
+      const shiftSales = shift ? sales.filter((s) => s.shiftId === shift.id) : [];
+      const shiftReturns = shift
+        ? returns.filter(
+            (r) =>
+              r.locationId === currentLocation.id &&
+              r.date.startsWith(todayStr) &&
+              (!currentUser?.name || r.processedBy === currentUser.name)
+          )
+        : [];
+      const shiftCashTx = shift
+        ? cashTransactions.filter(
+            (tx) =>
+              tx.locationId === currentLocation.id &&
+              (tx.shiftId === shift.id ||
+                (!tx.shiftId && tx.date.startsWith(todayStr) && tx.handledBy === currentUser?.name))
+          )
+        : [];
+
       const cashVal = shift ? shift.expectedCashAtClose : 0;
-      // Net cashier margin estimate: 28% gross margin minus cash expenses
-      const pVal = Math.max(0, sVal * 0.28 - eVal);
+
+      if (shift && (shiftSales.length > 0 || shiftReturns.length > 0)) {
+        const shiftPnl = computePnlMetrics({
+          sales: shiftSales,
+          returns: shiftReturns,
+          fabrics,
+          cashTransactions: shiftCashTx,
+        });
+        return {
+          salesVal: shiftPnl.netSalesExclTax,
+          returnsVal: Math.max(shiftPnl.totalReturns, shift.cashRefunds || 0),
+          expensesVal: shiftPnl.operatingExpenses || shift.cashExpenses || 0,
+          profitVal: shiftPnl.netProfit,
+          drawerCashVal: cashVal,
+          scopeLabel: `${shift.counterName || 'Counter 1'} (${shift.operatorName})`,
+          activeCounterCount: 1,
+        };
+      }
+
+      const rawShiftSales = shift
+        ? shift.cashSales + (shift.cardSales || 0) + (shift.creditSales || 0) + (shift.chequeSales || 0)
+        : 0;
+      const rVal = shift ? shift.cashRefunds : 0;
+      const sVal = rawShiftSales - rVal;
+      const eVal = shift ? shift.cashExpenses : 0;
+      // Fallback margin estimate when shift has legacy aggregate numbers without sale rows
+      const pVal = sVal * 0.28 - eVal;
 
       return {
         salesVal: sVal,
@@ -88,41 +132,32 @@ export const NavbarKpiBar: React.FC = () => {
 
     // 2. Branch-wide aggregate for managers, admins, accountants
     const locSales = sales.filter((s) => s.locationId === currentLocation.id && s.date.startsWith(todayStr));
-    const sVal = locSales.reduce((sum, s) => sum + s.grandTotal, 0);
-
     const locReturns = returns.filter((r) => r.locationId === currentLocation.id && r.date.startsWith(todayStr));
-    const rVal = locReturns.reduce((sum, r) => sum + (r.totalRefundValue || Math.abs(r.differenceAmount || 0)), 0);
-
-    const locExpenses = cashTransactions.filter(
-      (tx) => tx.locationId === currentLocation.id && tx.date.startsWith(todayStr) && tx.type === 'cash_out'
+    const locCashTx = cashTransactions.filter(
+      (tx) => tx.locationId === currentLocation.id && tx.date.startsWith(todayStr)
     );
-    const eVal = locExpenses.reduce((sum, tx) => sum + tx.amount, 0);
 
-    // COGS calculation
-    let cogs = 0;
-    locSales.forEach((s) => {
-      s.items?.forEach((item) => {
-        const cost = Number(item.fabric?.costPrice || 0);
-        cogs += cost * (item.quantity || 1);
-      });
+    const todayPnl = computePnlMetrics({
+      sales: locSales,
+      returns: locReturns,
+      fabrics,
+      cashTransactions: locCashTx,
     });
-
-    const pVal = Math.max(0, (sVal - cogs) - eVal);
 
     // Open shifts in branch
     const openShifts = shifts.filter((s) => s.locationId === currentLocation.id && s.status === 'open');
     const cashVal = openShifts.reduce((sum, s) => sum + s.expectedCashAtClose, 0);
 
     return {
-      salesVal: sVal,
-      returnsVal: rVal,
-      expensesVal: eVal,
-      profitVal: pVal,
+      salesVal: todayPnl.netSalesExclTax,
+      returnsVal: todayPnl.totalReturns,
+      expensesVal: todayPnl.operatingExpenses,
+      profitVal: todayPnl.netProfit,
       drawerCashVal: cashVal,
       scopeLabel: `${currentLocation.name} (${openShifts.length} Active Counter${openShifts.length === 1 ? '' : 's'})`,
       activeCounterCount: openShifts.length,
     };
-  }, [isCashier, kpiConfig, currentShift, sales, returns, cashTransactions, shifts, currentLocation.id, currentLocation.name, todayStr]);
+  }, [isCashier, kpiConfig, currentShift, sales, returns, fabrics, cashTransactions, shifts, currentLocation.id, currentLocation.name, currentUser?.name, todayStr]);
 
   if (!kpiConfig.enabled || !hasAnyVisible) {
     return null;
@@ -173,7 +208,7 @@ export const NavbarKpiBar: React.FC = () => {
           {canSeeSales && (
             <div
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 shrink-0"
-              title="Today's Total Sales Revenue"
+              title="Today's Net Sales Revenue (Gross Sales − Discounts − Returns)"
             >
               <span className="text-[10px] uppercase font-bold text-emerald-400/90 tracking-wider">Sales:</span>
               <span className="font-mono font-bold text-xs text-white">
@@ -188,7 +223,7 @@ export const NavbarKpiBar: React.FC = () => {
               className={`items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 shrink-0 ${
                 isMobileExpanded ? 'flex' : 'hidden sm:flex'
               }`}
-              title="Today's Refunds & Product Return Deductions"
+              title="Today's Refunds, Credit Adjustments & Product Return Deductions"
             >
               <span className="text-[10px] uppercase font-bold text-amber-400/90 tracking-wider">Returns:</span>
               <span className="font-mono font-bold text-xs text-amber-200">
@@ -203,7 +238,7 @@ export const NavbarKpiBar: React.FC = () => {
               className={`items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 shrink-0 ${
                 isMobileExpanded ? 'flex' : 'hidden md:flex'
               }`}
-              title="Today's Cash Expenses & Petty Cash Out"
+              title="Today's Operating & Petty Cash Expenses"
             >
               <span className="text-[10px] uppercase font-bold text-rose-400/90 tracking-wider">Expenses:</span>
               <span className="font-mono font-bold text-xs text-rose-200">
@@ -216,7 +251,7 @@ export const NavbarKpiBar: React.FC = () => {
           {canSeeProfit && (
             <div
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 shrink-0"
-              title="Estimated Today Net Profit (Revenue - Cost of Goods Sold - Expenses)"
+              title="Today's Net Profit (Net Sales − Net COGS after Returned Stock − Operating Expenses)"
             >
               <TrendingUp className="w-3 h-3 text-indigo-400" />
               <span className="text-[10px] uppercase font-bold text-indigo-300/90 tracking-wider">Profit:</span>

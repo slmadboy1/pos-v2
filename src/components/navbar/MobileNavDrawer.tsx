@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { ActiveTab, RolePermissions } from '../../types';
+import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import {
   X,
   Search,
@@ -302,6 +303,7 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
       label: 'Bill Tracking',
       category: 'admin',
       icon: <FileText className="w-4 h-4 text-sky-400" />,
+      requiredPerm: 'canManageBillTracking',
       isAction: true,
       onClick: () => {
         onOpenBillTracking();
@@ -315,6 +317,7 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
             label: 'Activity Logs',
             category: 'admin' as const,
             icon: <ListChecks className="w-4 h-4 text-purple-400" />,
+            requiredPerm: 'canViewAuditLogs' as const,
             isAction: true,
             onClick: () => {
               onOpenActivityLogs();
@@ -389,7 +392,10 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
               TX
             </div>
             <div>
-              <div className="font-bold text-sm text-white leading-tight">
+              <div
+                className="font-bold text-sm text-white leading-tight"
+                style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
+              >
                 {storeSettings.posHeading || storeSettings.businessName || 'Textile OS'}
               </div>
               <div className="text-[10px] text-slate-400">Mobile Navigation & Hub</div>
@@ -497,7 +503,8 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
             filteredNavItems.map((item) => {
               const isActive = item.tab && activeTab === item.tab;
               const isModuleAllowed = !item.tab || item.tab === 'dashboard' || !Array.isArray(currentUser.allowedModules) || currentUser.allowedModules.includes(item.tab);
-              const hasAccess = isModuleAllowed && (item.requiredPerm ? checkPermission(item.requiredPerm) : true);
+              const billTrackingOverrideOk = item.key !== 'bill_tracking' || currentUser.customFeatureOverrides?.['pos:bill_tracking'] !== false;
+              const hasAccess = isModuleAllowed && billTrackingOverrideOk && (item.requiredPerm ? checkPermission(item.requiredPerm) : true);
 
               return (
                 <button
@@ -647,7 +654,7 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <div className="flex items-center gap-2 min-w-0">
               <div className="w-7 h-7 rounded-full bg-indigo-600 flex items-center justify-center font-bold text-xs text-white shrink-0">
-                {currentUser.role === 'super_admin' ? (
+                {currentUser.role === 'super_admin' || isDummyAdminActive ? (
                   <ShieldCheck className="w-4 h-4" />
                 ) : (
                   <UserCheck className="w-4 h-4" />
@@ -656,7 +663,7 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
               <div className="min-w-0">
                 <div className="text-xs font-bold text-white truncate">{currentUser.name}</div>
                 <div className="text-[9px] text-slate-400 uppercase tracking-wider">
-                  {currentUser.role.replace('_', ' ')}
+                  {isDummyAdminActive ? 'super admin' : currentUser.role.replace('_', ' ')}
                 </div>
               </div>
             </div>

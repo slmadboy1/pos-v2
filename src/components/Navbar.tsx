@@ -1,5 +1,6 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
+import { getOrgNameFontCssStyle } from '../utils/customFontManager';
 import {
   Store,
   ShoppingCart,
@@ -40,6 +41,9 @@ import {
   Menu,
   LayoutDashboard,
   Database,
+  Clock,
+  CheckCircle2,
+  Trash2,
 } from 'lucide-react';
 import { RolePermissions, StaffUser, ActiveTab } from '../types';
 import { BillTrackingModal } from './pos/BillTrackingModal';
@@ -92,6 +96,11 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
     logout,
     checkPermission,
     isDummyAdminActive,
+    dummyPendingApprovals = [],
+    approveDummyChange,
+    rejectDummyChange,
+    approveAllDummyChanges,
+    rejectAllDummyChanges,
   } = useApp();
 
   const [deniedTabMeta, setDeniedTabMeta] = useState<{ tab: ActiveTab; label: string } | null>(null);
@@ -99,9 +108,37 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
   const [showActivityLogsModal, setShowActivityLogsModal] = useState(false);
   const [showMobileMenu, setShowMobileMenu] = useState(false);
   const [showOperatorDropdown, setShowOperatorDropdown] = useState(false);
+  const [showDummyApprovalsModal, setShowDummyApprovalsModal] = useState(false);
   const [switchingTargetUser, setSwitchingTargetUser] = useState<StaffUser | null>(null);
   const [switchPinInput, setSwitchPinInput] = useState('');
   const [switchPinError, setSwitchPinError] = useState<string | null>(null);
+
+  const pendingApprovalsList = useMemo(
+    () => (dummyPendingApprovals || []).filter((a) => a.status === 'pending'),
+    [dummyPendingApprovals]
+  );
+
+  // Role-based User Switcher Filtering:
+  // - superadmin (or dummy admin acting as superadmin): all users
+  // - manager (branch_admin / store_manager): only branch managers / staff under their branch management
+  // - others (cashier, accountant, cutting_master, tailor_master, auditor, staff, etc.): no one
+  const switchableUsers = useMemo(() => {
+    if (currentUser.role === 'super_admin' || isDummyAdminActive) {
+      return staffUsers;
+    }
+    if (currentUser.role === 'branch_admin' || currentUser.role === 'store_manager') {
+      return staffUsers.filter((u) => {
+        if (u.role === 'super_admin' || u.isDummyAdmin) return false;
+        if (!currentUser.assignedLocationId || currentUser.assignedLocationId === 'all') return true;
+        return u.assignedLocationId === currentUser.assignedLocationId;
+      });
+    }
+    return [];
+  }, [staffUsers, currentUser, isDummyAdminActive]);
+
+  const canSwitchUsers = switchableUsers.length > 0;
+  const isTrueSuperAdmin =
+    currentUser.role === 'super_admin' && !isDummyAdminActive && !currentUser.isDummyAdmin && !currentUser.isStaged;
 
   // Sidewards Scrollable Navigation State & Handlers
   const navScrollRef = useRef<HTMLElement>(null);
@@ -185,6 +222,27 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
     }
   };
 
+  const canOpenBillTracking =
+    checkPermission('canManageBillTracking') &&
+    currentUser.customFeatureOverrides?.['pos:bill_tracking'] !== false;
+  const canOpenAuditLogs = checkPermission('canViewAuditLogs');
+
+  const handleOpenBillTracking = () => {
+    if (!canOpenBillTracking) {
+      setDeniedTabMeta({ tab: 'dashboard', label: 'Bill Tracking' });
+      return;
+    }
+    setShowBillTrackingModal(true);
+  };
+
+  const handleOpenActivityLogs = () => {
+    if (!canOpenAuditLogs) {
+      setDeniedTabMeta({ tab: 'dashboard', label: 'Activity & Audit Logs' });
+      return;
+    }
+    setShowActivityLogsModal(true);
+  };
+
   // Branch switching is accessible to Super Admin and Dummy Admin (acting as Super Admin)
   const isSuperAdmin = currentUser.role === 'super_admin' || isDummyAdminActive;
 
@@ -230,7 +288,10 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
           )}
           <div>
             <div className="flex items-center gap-1.5">
-              <span className="font-semibold text-sm sm:text-base tracking-tight text-white whitespace-nowrap">
+              <span
+                className="font-semibold text-sm sm:text-base tracking-tight text-white whitespace-nowrap"
+                style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
+              >
                 {storeSettings.businessName ? storeSettings.businessName.split(' ')[0] + ' OS' : 'TEXTILE-OS'}
               </span>
               <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 hidden sm:inline-block">
@@ -238,9 +299,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  if (activeTab !== 'settings') setActiveTab('settings');
-                }}
+                onClick={() => handleTabClick('settings', 'System Settings')}
                 title={`Active Database: ${(storeSettings.databaseConfig?.activeProvider || 'firestore').toUpperCase()} (Click to open Database Settings)`}
                 className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hidden sm:inline-flex items-center gap-1 hover:bg-emerald-500/30 transition-colors cursor-pointer"
               >
@@ -535,23 +594,25 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
 
             {/* Navbar Direct Access: Bill Tracking */}
             <button
-              onClick={() => setShowBillTrackingModal(true)}
+              onClick={handleOpenBillTracking}
               className="px-2.5 py-1.5 rounded-md font-semibold tracking-tight text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap text-sky-300 hover:bg-slate-800 hover:text-white cursor-pointer"
               title="Search bills by branchcodeyymmddxxx, add custom notes, view audit timeline"
             >
               <FileText className="w-3.5 h-3.5 text-sky-400" />
               <span>BILL TRACKING</span>
+              {!canOpenBillTracking && <Lock className="w-2.5 h-2.5 text-amber-300 ml-0.5 opacity-80" />}
             </button>
 
             {/* Navbar Direct Access: Activity Logs */}
             {isActivityLogsEnabled && (
               <button
-                onClick={() => setShowActivityLogsModal(true)}
+                onClick={handleOpenActivityLogs}
                 className="px-2.5 py-1.5 rounded-md font-semibold tracking-tight text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap text-purple-300 hover:bg-slate-800 hover:text-white cursor-pointer"
                 title="View system activity audit trail & shift events"
               >
                 <ListChecks className="w-3.5 h-3.5 text-purple-400" />
                 <span>LOGS</span>
+                {!canOpenAuditLogs && <Lock className="w-2.5 h-2.5 text-amber-300 ml-0.5 opacity-80" />}
               </button>
             )}
 
@@ -662,18 +723,33 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
                 {currentUser.name.charAt(0).toUpperCase()}
               </div>
               <span className="text-[10px] font-mono text-slate-300 uppercase max-w-[50px] truncate">
-                {currentUser.role.split('_')[0]}
+                {isDummyAdminActive ? 'super' : currentUser.role.split('_')[0]}
               </span>
             </button>
           </div>
 
           {/* Desktop User Badge & Quick Switcher Dropdown (Hidden on mobile) */}
           <div className="hidden md:flex items-center gap-1.5 relative">
+            {isTrueSuperAdmin && pendingApprovalsList.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowDummyApprovalsModal(true)}
+                title="Review pending Dummy Admin staged changes and dummy users"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-xs font-bold transition-colors cursor-pointer animate-pulse"
+              >
+                <Clock className="w-3.5 h-3.5 text-amber-400" />
+                <span>Approvals ({pendingApprovalsList.length})</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setShowOperatorDropdown(!showOperatorDropdown)}
-              title="Click to quickly switch operator or role"
-              className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700/80 border border-slate-700 text-left transition-colors cursor-pointer"
+              onClick={() => {
+                if (canSwitchUsers) setShowOperatorDropdown(!showOperatorDropdown);
+              }}
+              title={canSwitchUsers ? 'Click to quickly switch operator or role' : `${currentUser.name} (${currentUser.role.replace('_', ' ')})`}
+              className={`flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-left transition-colors ${
+                canSwitchUsers ? 'hover:bg-slate-700/80 cursor-pointer' : 'cursor-default opacity-95'
+              }`}
             >
               <div
                 className={`w-6 h-6 rounded-full flex items-center justify-center font-bold text-[11px] text-white ${
@@ -695,7 +771,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
               <div>
                 <div className="text-[11px] font-bold text-white leading-tight flex items-center gap-1">
                   <span>{currentUser.name}</span>
-                  <ChevronDown className="w-3 h-3 text-slate-400" />
+                  {canSwitchUsers && <ChevronDown className="w-3 h-3 text-slate-400" />}
                 </div>
                 <div className="text-[9px] font-mono uppercase tracking-wider text-slate-400 flex items-center gap-1">
                   <span>{isDummyAdminActive ? 'super admin' : currentUser.role.replace('_', ' ')}</span>
@@ -704,11 +780,11 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
             </button>
 
             {/* Operator Quick Switcher Popover */}
-            {showOperatorDropdown && (
+            {showOperatorDropdown && canSwitchUsers && (
               <div className="absolute top-full right-0 mt-1 w-72 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-2 z-50 text-slate-100">
                 <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Switch Role / Operator ({staffUsers.length})
+                    Switch Role / Operator ({switchableUsers.length})
                   </span>
                   <button
                     type="button"
@@ -719,7 +795,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
                   </button>
                 </div>
                 <div className="max-h-72 overflow-y-auto py-1 divide-y divide-slate-850">
-                  {staffUsers.map((u) => {
+                  {switchableUsers.map((u) => {
                     const isActive = u.id === currentUser.id;
                     const loc = u.assignedLocationId === 'all'
                       ? 'All Branches'
@@ -1026,11 +1102,12 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
 
         <button
           type="button"
-          onClick={() => setShowBillTrackingModal(true)}
+          onClick={handleOpenBillTracking}
           className="px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors bg-slate-900 text-sky-300 hover:text-white border border-slate-800 cursor-pointer"
         >
           <FileText className="w-3.5 h-3.5 text-sky-400" />
           <span>Bills</span>
+          {!canOpenBillTracking && <Lock className="w-2.5 h-2.5 text-amber-300 opacity-80" />}
         </button>
 
         <button
@@ -1110,7 +1187,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
             <div className="space-y-1">
               <h3 className="font-bold text-base text-slate-900">Access Restricted</h3>
               <p className="text-xs text-slate-600">
-                Your role (<strong>{currentUser.role.replace('_', ' ')}</strong>) is not granted permission to access{' '}
+                Your role (<strong>{isDummyAdminActive ? 'super admin' : currentUser.role.replace('_', ' ')}</strong>) is not granted permission to access{' '}
                 <strong>{deniedTabMeta.label}</strong>.
               </p>
             </div>
@@ -1167,8 +1244,8 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
         onClose={() => setShowMobileMenu(false)}
         activeTab={activeTab}
         onSelectTab={(tab, label) => handleTabClick(tab, label)}
-        onOpenBillTracking={() => setShowBillTrackingModal(true)}
-        onOpenActivityLogs={() => setShowActivityLogsModal(true)}
+        onOpenBillTracking={handleOpenBillTracking}
+        onOpenActivityLogs={handleOpenActivityLogs}
         onNavigateToWebsite={onNavigateToWebsite}
       />
 
@@ -1336,6 +1413,107 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* SUPER ADMIN: DUMMY ADMIN STAGED APPROVALS CENTER MODAL */}
+      {showDummyApprovalsModal && isTrueSuperAdmin && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 text-white rounded-2xl max-w-2xl w-full p-5 shadow-2xl space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-amber-500/20 text-amber-400 flex items-center justify-center border border-amber-500/30">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold">Dummy Admin Pending Approvals ({pendingApprovalsList.length})</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Review staged users and setting changes created by Dummy Admin before committing permanently to database.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDummyApprovalsModal(false)}
+                className="text-slate-400 hover:text-white p-1 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+              {pendingApprovalsList.length === 0 ? (
+                <div className="p-8 text-center text-slate-400 text-xs">
+                  No pending Dummy Admin changes awaiting approval.
+                </div>
+              ) : (
+                pendingApprovalsList.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-3 rounded-xl bg-slate-800/80 border border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                          {item.actionType.replace('_', ' ')}
+                        </span>
+                        <span className="font-bold text-xs text-white truncate">{item.title}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-300 leading-snug">{item.description}</p>
+                      <div className="text-[10px] text-slate-400 font-mono">
+                        By {item.submittedBy} &bull; {item.createdAt}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => approveDummyChange(item.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Approve</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => rejectDummyChange(item.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 border border-rose-500/40 font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Reject</span>
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {pendingApprovalsList.length > 0 && (
+              <div className="flex items-center justify-between pt-3 border-t border-slate-800 shrink-0 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    rejectAllDummyChanges();
+                    setShowDummyApprovalsModal(false);
+                  }}
+                  className="px-3 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/40 text-xs font-bold cursor-pointer"
+                >
+                  Reject & Discard All
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await approveAllDummyChanges();
+                    setShowDummyApprovalsModal(false);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-lg cursor-pointer flex items-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Approve & Commit All ({pendingApprovalsList.length})</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

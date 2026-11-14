@@ -45,6 +45,7 @@ import {
   fetchSuppliersFromFirestore,
   saveSupplierToFirestore,
   deleteSupplierFromFirestore,
+  deleteSupplierCascadeFromFirestore,
   seedSuppliersToFirestore,
   seedBankAccountsToFirestore,
   executeAtomicCreditSettlement,
@@ -91,6 +92,7 @@ import {
   clearAllActivityLogsFromFirestore,
   bulkSaveFabricsToFirestore,
   syncActiveTerminalSession,
+  applyAtomicFabricStockDeltasToFirestore,
 } from '../lib/firebase';
 import {
   setActiveDatabaseProvider,
@@ -125,6 +127,7 @@ import {
   UserRole,
   RolePermissions,
   StaffUser,
+  DummyPendingApproval,
   PrinterModel,
   ReturnExchangeRecord,
   InterBranchSettlementEntry,
@@ -301,7 +304,10 @@ interface AppContextType {
   suppliers: Supplier[];
   addSupplier: (supplier: Omit<Supplier, 'id' | 'totalPurchases' | 'paidAmount' | 'outstandingPayable'>) => Supplier;
   updateSupplier: (id: string, updates: Partial<Supplier>) => void;
-  deleteSupplier: (id: string) => void;
+  deleteSupplier: (
+    id: string,
+    backupInfo?: { jsonFilename?: string; csvFilename?: string; totalRecordsArchived?: number; exportedAt?: string }
+  ) => void;
   supplierTransactions: SupplierTransaction[];
   addSupplierTransaction: (tx: Omit<SupplierTransaction, 'id' | 'date'>) => void;
   deleteSupplierTransaction: (id: string) => void;
@@ -327,6 +333,11 @@ interface AppContextType {
   allFabrics?: FabricItem[];
   allCashTransactions?: CashTransaction[];
   isDummyAdminActive: boolean;
+  dummyPendingApprovals: DummyPendingApproval[];
+  approveDummyChange: (approvalId: string) => Promise<void>;
+  rejectDummyChange: (approvalId: string) => void;
+  approveAllDummyChanges: () => Promise<void>;
+  rejectAllDummyChanges: () => void;
   completeSale: (saleData: {
     customerId?: string;
     customerName: string;
@@ -344,7 +355,8 @@ interface AppContextType {
     loyaltyPointsEarned: number;
     grandTotal: number;
     payments: PaymentBreakdown;
-    paymentStatus: 'paid' | 'partial' | 'credit';
+    paymentStatus: 'paid' | 'partial' | 'credit' | 'refunded' | 'credit_adjusted';
+    creditReturnAmount?: number;
     notes?: string;
     customNotes?: string;
     totalPaidAmount?: number;
@@ -482,6 +494,7 @@ interface AppContextType {
   handExchanges: HandExchange[];
   addHandExchange: (item: Omit<HandExchange, 'id' | 'date' | 'settledAmount' | 'status'>) => void;
   settleHandExchange: (id: string, settleAmount: number, notes?: string) => void;
+  deleteHandExchange: (id: string) => void;
 
   wholesaleOrders: WholesaleOrder[];
   addWholesaleOrder: (order: Omit<WholesaleOrder, 'id' | 'orderNumber' | 'orderDate'>) => WholesaleOrder;
@@ -495,6 +508,7 @@ interface AppContextType {
   vendorReturns: VendorReturn[];
   createVendorReturn: (returnData: Omit<VendorReturn, 'id' | 'returnNumber' | 'debitNoteNumber' | 'date'>) => VendorReturn;
   updateVendorReturnStatus: (id: string, status: VendorReturn['status']) => void;
+  deleteVendorReturn: (id: string) => void;
 
   stockTransfers: StockTransfer[];
   createStockTransfer: (fromLocId: string, toLocId: string, items: { fabricId: string; fabricName: string; quantity: number; unit: any }[], notes?: string) => void;
@@ -562,6 +576,13 @@ interface AppContextType {
     toDetails?: string,
     skipCashTransaction?: boolean
   ) => void;
+  recordCustomerCreditReturn: (
+    customerId: string,
+    amount: number,
+    referenceNumber: string,
+    originalInvoiceNumber?: string,
+    notes?: string
+  ) => { appliedCredit: number; excessRefund: number; newBalance: number };
   updateCustomerCreditLimit: (customerId: string, newLimit: number, newPeriodDays?: number) => void;
 
   inwardPurchaseOrders: InwardPurchaseOrder[];
@@ -697,6 +718,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return missingInitial.length > 0 ? [...parsed, ...missingInitial] : parsed;
     } catch {
       return INITIAL_STAFF_USERS;
+    }
+  });
+
+  // Dummy Admin Staging & Super Admin Approval Queue
+  const [dummyPendingApprovals, setDummyPendingApprovals] = useState<DummyPendingApproval[]>(() => {
+    try {
+      const saved = localStorage.getItem('textile_dummy_pending_approvals');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [dummyStagedSettings, setDummyStagedSettings] = useState<Partial<StoreSettings> | null>(() => {
+    try {
+      const saved = localStorage.getItem('textile_dummy_staged_settings');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const [dummyStagedUsers, setDummyStagedUsers] = useState<StaffUser[]>(() => {
+    try {
+      const saved = localStorage.getItem('textile_dummy_staged_users');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
     }
   });
 
@@ -1374,11 +1423,140 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     safeLocalStorageSet('textile_current_user_id', currentUserId);
   }, [currentUserId]);
 
-  const currentLocation = locations.find((l) => l.id === currentLocationId) || locations[0] || INITIAL_LOCATIONS[0];
+  useEffect(() => {
+    safeLocalStorageSet('textile_dummy_pending_approvals', JSON.stringify(dummyPendingApprovals));
+  }, [dummyPendingApprovals]);
+
+  useEffect(() => {
+    if (dummyStagedSettings) {
+      safeLocalStorageSet('textile_dummy_staged_settings', JSON.stringify(dummyStagedSettings));
+    } else {
+      try { localStorage.removeItem('textile_dummy_staged_settings'); } catch {}
+    }
+  }, [dummyStagedSettings]);
+
+  useEffect(() => {
+    safeLocalStorageSet('textile_dummy_staged_users', JSON.stringify(dummyStagedUsers));
+  }, [dummyStagedUsers]);
+
+  // Raw current user lookup (supports temporary staged dummy users)
+  const rawCurrentUser: StaffUser =
+    staffUsers.find((u) => u.id === currentUserId) ||
+    dummyStagedUsers.find((u) => u.id === currentUserId) ||
+    staffUsers[0] ||
+    INITIAL_STAFF_USERS[0];
+
+  // Dummy Admin / Audit Masking Check (ONLY accounts configured as Dummy Admin receive admin-level elevation)
+  const isDummyAdminActive =
+    rawCurrentUser.isDummyAdmin === true ||
+    (Boolean(storeSettings.dummyAdminSettings?.enabled) &&
+      Boolean(storeSettings.dummyAdminSettings?.username) &&
+      rawCurrentUser.username?.trim().toLowerCase() === storeSettings.dummyAdminSettings?.username?.trim().toLowerCase());
+
+  // Temporary/staged user created inside Dummy Admin sandbox keeps their own real assigned role
+  const isDummyUserActive = rawCurrentUser.isStaged === true && !isDummyAdminActive;
+
+  // Shared sandbox overlay for both Dummy Admin and Dummy Users
+  const isSandboxSession = isDummyAdminActive || isDummyUserActive;
+
+  // Effective Store Settings: Sandbox sessions see staged changes live without permanently mutating Firestore
+  const effectiveStoreSettings: StoreSettings = useMemo(() => {
+    if (!isSandboxSession || !dummyStagedSettings) {
+      return storeSettings;
+    }
+    return {
+      ...storeSettings,
+      ...dummyStagedSettings,
+      webCustomizer: dummyStagedSettings.webCustomizer
+        ? { ...(storeSettings.webCustomizer || DEFAULT_WEB_CUSTOMIZER), ...dummyStagedSettings.webCustomizer }
+        : storeSettings.webCustomizer,
+      invoiceHeader: dummyStagedSettings.invoiceHeader
+        ? { ...(storeSettings.invoiceHeader || INITIAL_STORE_SETTINGS.invoiceHeader || {}), ...dummyStagedSettings.invoiceHeader }
+        : storeSettings.invoiceHeader,
+      loyaltySettings: dummyStagedSettings.loyaltySettings
+        ? { ...(storeSettings.loyaltySettings || INITIAL_STORE_SETTINGS.loyaltySettings), ...dummyStagedSettings.loyaltySettings }
+        : storeSettings.loyaltySettings,
+      receiptColumns: dummyStagedSettings.receiptColumns
+        ? { ...(storeSettings.receiptColumns || INITIAL_STORE_SETTINGS.receiptColumns), ...dummyStagedSettings.receiptColumns }
+        : storeSettings.receiptColumns,
+      rolePermissions: dummyStagedSettings.rolePermissions
+        ? { ...(storeSettings.rolePermissions || {}), ...dummyStagedSettings.rolePermissions }
+        : storeSettings.rolePermissions,
+      roleModuleFeatures: dummyStagedSettings.roleModuleFeatures
+        ? { ...(storeSettings.roleModuleFeatures || {}), ...dummyStagedSettings.roleModuleFeatures }
+        : storeSettings.roleModuleFeatures,
+    };
+  }, [isSandboxSession, dummyStagedSettings, storeSettings]);
+
+  // Effective Staff Users: Sandbox sessions see newly created/edited dummy users temporarily until Super Admin approves
+  const effectiveStaffUsers: StaffUser[] = useMemo(() => {
+    if (!isSandboxSession) {
+      return staffUsers;
+    }
+    const pendingUserApprovals = dummyPendingApprovals.filter((a) => a.status === 'pending');
+    const deletedUserIds = new Set(
+      pendingUserApprovals.filter((a) => a.actionType === 'delete_user' && a.targetId).map((a) => a.targetId!)
+    );
+    const updateMap = new Map<string, Partial<StaffUser>>();
+    pendingUserApprovals
+      .filter((a) => a.actionType === 'update_user' && a.targetId)
+      .forEach((a) => {
+        updateMap.set(a.targetId!, { ...(updateMap.get(a.targetId!) || {}), ...(a.payload || {}) });
+      });
+
+    const baseMerged = staffUsers
+      .filter((u) => !deletedUserIds.has(u.id))
+      .map((u) => (updateMap.has(u.id) ? { ...u, ...updateMap.get(u.id)! } : u));
+
+    const existingIds = new Set(baseMerged.map((u) => u.id));
+    const stagedCreates = dummyStagedUsers
+      .filter((su) => !existingIds.has(su.id) && !deletedUserIds.has(su.id))
+      .map((su) => (updateMap.has(su.id) ? { ...su, ...updateMap.get(su.id)! } : su));
+
+    return [...baseMerged, ...stagedCreates];
+  }, [isSandboxSession, staffUsers, dummyStagedUsers, dummyPendingApprovals]);
+
+  // Effective Locations overlay for Sandbox Sessions
+  const effectiveLocations: Location[] = useMemo(() => {
+    if (!isSandboxSession) return locations;
+    let result = [...locations];
+    dummyPendingApprovals
+      .filter((a) => a.status === 'pending' && a.actionType === 'general_change' && a.payload?.entity === 'location')
+      .forEach((a) => {
+        if (a.payload.op === 'add' && a.payload.data) {
+          result = [...result, a.payload.data];
+        } else if (a.payload.op === 'update' && a.targetId) {
+          result = result.map((l) => (l.id === a.targetId ? { ...l, ...a.payload.data } : l));
+        } else if (a.payload.op === 'delete' && a.targetId) {
+          result = result.filter((l) => l.id !== a.targetId);
+        }
+      });
+    return result;
+  }, [isSandboxSession, locations, dummyPendingApprovals]);
+
+  // Effective Suppliers overlay for Sandbox Sessions
+  const effectiveSuppliers: Supplier[] = useMemo(() => {
+    if (!isSandboxSession) return suppliers;
+    let result = [...suppliers];
+    dummyPendingApprovals
+      .filter((a) => a.status === 'pending' && a.actionType === 'general_change' && a.payload?.entity === 'supplier')
+      .forEach((a) => {
+        if (a.payload.op === 'add' && a.payload.data) {
+          result = [a.payload.data, ...result];
+        } else if (a.payload.op === 'update' && a.targetId) {
+          result = result.map((s) => (s.id === a.targetId ? { ...s, ...a.payload.data } : s));
+        } else if (a.payload.op === 'delete' && a.targetId) {
+          result = result.filter((s) => s.id !== a.targetId);
+        }
+      });
+    return result;
+  }, [isSandboxSession, suppliers, dummyPendingApprovals]);
+
+  const currentLocation = effectiveLocations.find((l) => l.id === currentLocationId) || effectiveLocations[0] || INITIAL_LOCATIONS[0];
 
   // RBAC & Active User State
   const currentUser: StaffUser =
-    staffUsers.find((u) => u.id === currentUserId) || staffUsers[0] || INITIAL_STAFF_USERS[0];
+    effectiveStaffUsers.find((u) => u.id === currentUserId) || rawCurrentUser;
 
   useEffect(() => {
     if (currentUser) {
@@ -1386,45 +1564,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentUserId, currentUser?.role]);
 
-  // Dummy Admin / Audit Masking Check
-  const isDummyAdminActive =
-    currentUser.isDummyAdmin === true ||
-    (Boolean(storeSettings.dummyAdminSettings?.enabled) &&
-      Boolean(storeSettings.dummyAdminSettings?.username) &&
-      currentUser.username?.trim().toLowerCase() === storeSettings.dummyAdminSettings?.username?.trim().toLowerCase());
+  // Helper to stage a Dummy Admin approval entry
+  const enqueueDummyApproval = (
+    item: Omit<DummyPendingApproval, 'id' | 'createdAt' | 'status' | 'submittedBy'>
+  ) => {
+    const newApproval: DummyPendingApproval = {
+      ...item,
+      id: `dpa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      status: 'pending',
+      submittedBy: `${currentUser.name} (@${currentUser.username})`,
+    };
+    setDummyPendingApprovals((prev) => [newApproval, ...prev]);
+    return newApproval;
+  };
 
-  // Visible sales: if dummy admin is active, deterministically masks to show configured percentage (4-5 out of 10 sales)
+  // Visible sales: if sandbox session is active, deterministically masks to show configured percentage (4-5 out of 10 sales)
   // All underlying sales records remain completely intact and usual in storage & Firestore
   const visibleSales = useMemo(() => {
-    if (!isDummyAdminActive) {
+    if (!isSandboxSession) {
       return sales;
     }
-    const pct = storeSettings.dummyAdminSettings?.salesVisibilityPercentage ?? 45;
+    const pct = effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage ?? 45;
     return sales.filter((s) => isSaleVisibleToDummyAdmin(s.invoiceNumber || s.id, pct));
-  }, [sales, isDummyAdminActive, storeSettings.dummyAdminSettings?.salesVisibilityPercentage]);
+  }, [sales, isSandboxSession, effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage]);
 
-  // Visible fabrics: if dummy admin is active, deterministically masks to show configured percentage
-  // All underlying fabric and stock records remain completely intact and untouched in storage & Firestore
+  // Visible fabrics: if sandbox session is active, deterministically masks to show configured percentage + applies dummy staged fabric ops
   const visibleFabrics = useMemo(() => {
-    if (!isDummyAdminActive) {
+    if (!isSandboxSession) {
       return fabrics;
     }
-    const pct = storeSettings.dummyAdminSettings?.salesVisibilityPercentage ?? 50;
-    return fabrics.filter((f) => isItemVisibleToDummyAdmin(f.code || f.id || f.barcode, pct));
-  }, [fabrics, isDummyAdminActive, storeSettings.dummyAdminSettings?.salesVisibilityPercentage]);
+    const pct = effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage ?? 50;
+    let base = fabrics.filter((f) => isItemVisibleToDummyAdmin(f.code || f.id || f.barcode, pct));
+    dummyPendingApprovals
+      .filter((a) => a.status === 'pending' && a.actionType === 'general_change' && a.payload?.entity === 'fabric')
+      .slice()
+      .reverse()
+      .forEach((a) => {
+        if (a.payload.op === 'add' && a.payload.data) {
+          base = [a.payload.data, ...base];
+        } else if (a.payload.op === 'update' && a.targetId) {
+          base = base.map((f) => (f.id === a.targetId ? { ...f, ...a.payload.data } : f));
+        } else if (a.payload.op === 'delete' && a.targetId) {
+          base = base.filter((f) => f.id !== a.targetId);
+        }
+      });
+    return base;
+  }, [fabrics, isSandboxSession, effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage, dummyPendingApprovals]);
 
-  // Visible cash transactions: if dummy admin is active, deterministically masks to match sales ratio
+  // Visible cash transactions: if sandbox session is active, deterministically masks to match sales ratio
   const visibleCashTransactions = useMemo(() => {
-    if (!isDummyAdminActive) {
+    if (!isSandboxSession) {
       return cashTransactions;
     }
-    const pct = storeSettings.dummyAdminSettings?.salesVisibilityPercentage ?? 50;
+    const pct = effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage ?? 50;
     return cashTransactions.filter((tx) => isItemVisibleToDummyAdmin(tx.id || tx.description, pct));
-  }, [cashTransactions, isDummyAdminActive, storeSettings.dummyAdminSettings?.salesVisibilityPercentage]);
+  }, [cashTransactions, isSandboxSession, effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage]);
 
   // Restrict branch switching: super_admin or dummy_admin can switch branches
   const setCurrentLocationIdSafe = (locId: string) => {
-    const locExists = locations.some((l) => l.id === locId);
+    const locExists = effectiveLocations.some((l) => l.id === locId);
     if (!locExists) return;
     if (currentUser.role !== 'super_admin' && !isDummyAdminActive) {
       if (currentUser.assignedLocationId && currentUser.assignedLocationId !== 'all' && currentUser.assignedLocationId !== locId) {
@@ -2100,7 +2299,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
-    const user = staffUsers.find(
+    const loginCandidates: StaffUser[] = [
+      ...staffUsers,
+      ...dummyStagedUsers.filter((su) => !staffUsers.some((u) => u.id === su.id)),
+    ];
+    const user = loginCandidates.find(
       (u) =>
         (u.username && u.username.toLowerCase() === trimmed) ||
         (u.id && u.id.toLowerCase() === trimmed)
@@ -2165,8 +2368,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       user.role === 'cashier' ? 'pos' :
       user.role === 'accountant' ? 'accounting' :
       user.role === 'inventory_manager' ? 'inventory' :
-      user.role === 'tailor' ? 'tailoring' :
-      user.role === 'wholesale_buyer' || (user.role as any) === 'wholesale_manager' ? 'wholesale' :
+      user.role === 'tailor_master' || (user.role as string) === 'tailor' ? 'tailoring' :
+      user.role === 'wholesale_manager' || (user.role as string) === 'wholesale_buyer' ? 'wholesale' :
       'dashboard';
     setActiveTab(roleDefaultTab);
 
@@ -2177,8 +2380,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const nowStr = `${new Date().toISOString().slice(0, 10)} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     const updatedUser = { ...user, lastLogin: nowStr };
-    setStaffUsers((prev) => prev.map((u) => (u.id === user.id ? updatedUser : u)));
-    saveStaffUserToFirestore(updatedUser).catch(() => {});
+    if (user.isStaged) {
+      setDummyStagedUsers((prev) => prev.map((u) => (u.id === user.id ? updatedUser : u)));
+    } else {
+      setStaffUsers((prev) => prev.map((u) => (u.id === user.id ? updatedUser : u)));
+      saveStaffUserToFirestore(updatedUser).catch(() => {});
+    }
 
     if (typeof window !== 'undefined') {
       try {
@@ -2211,7 +2418,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const switchUser = (userId: string, pin?: string): boolean => {
-    const target = staffUsers.find((u) => u.id === userId);
+    const target = effectiveStaffUsers.find((u) => u.id === userId);
     if (!target) return false;
     if (target.active === false) {
       console.warn(`Cannot switch operator: User account ${target.name} (${target.username}) is deactivated.`);
@@ -2237,26 +2444,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     // Update lastLogin
     const nowStr = `${new Date().toISOString().slice(0, 10)} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-    setStaffUsers((prev) =>
-      prev.map((u) => (u.id === userId ? { ...u, lastLogin: nowStr } : u))
-    );
+    if (!target.isStaged) {
+      setStaffUsers((prev) =>
+        prev.map((u) => (u.id === userId ? { ...u, lastLogin: nowStr } : u))
+      );
+    }
     return true;
   };
 
   const toggleStaffUserStatus = (id: string): boolean => {
-    const target = staffUsers.find((u) => u.id === id);
+    const target = effectiveStaffUsers.find((u) => u.id === id);
     if (!target) return false;
 
     // Safety check: Prevent deactivating the last active super_admin
     if (target.role === 'super_admin' && target.active) {
-      const activeSuperAdmins = staffUsers.filter((u) => u.role === 'super_admin' && u.active);
+      const activeSuperAdmins = effectiveStaffUsers.filter((u) => u.role === 'super_admin' && u.active);
       if (activeSuperAdmins.length <= 1) {
-        alert('Cannot deactivate the sole active Super Admin account. Designate or activate another Super Admin first.');
         return false;
       }
     }
 
     const nextActive = !target.active;
+
+    if (isSandboxSession) {
+      if (target.isStaged) {
+        setDummyStagedUsers((prev) => prev.map((u) => (u.id === id ? { ...u, active: nextActive } : u)));
+        setDummyPendingApprovals((prev) =>
+          prev.map((a) =>
+            a.status === 'pending' && a.actionType === 'create_user' && a.targetId === id
+              ? { ...a, payload: { ...a.payload, active: nextActive } }
+              : a
+          )
+        );
+      } else {
+        enqueueDummyApproval({
+          actionType: 'update_user',
+          title: `${nextActive ? 'Enable' : 'Disable'} User: ${target.name}`,
+          description: `Toggled account status to ${nextActive ? 'Active' : 'Disabled'} for @${target.username}`,
+          targetId: id,
+          payload: { active: nextActive },
+        });
+      }
+      return true;
+    }
+
     setStaffUsers((prev) => {
       const updated = prev.map((u) => (u.id === id ? { ...u, active: nextActive } : u));
       const updatedTarget = updated.find((u) => u.id === id);
@@ -2268,7 +2499,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // If currently logged in as this user and account is deactivated, auto-switch to another active user
     if (currentUserId === id && !nextActive) {
-      const activeAlternative = staffUsers.find((u) => u.id !== id && u.active);
+      const activeAlternative = effectiveStaffUsers.find((u) => u.id !== id && u.active);
       if (activeAlternative) {
         setCurrentUserId(activeAlternative.id);
         try {
@@ -2281,6 +2512,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addStaffUser = (userData: Omit<StaffUser, 'id' | 'createdAt'>): StaffUser => {
+    if (isSandboxSession) {
+      const stagedUser: StaffUser = {
+        ...userData,
+        id: `usr_dummy_${Date.now()}`,
+        createdAt: new Date().toISOString().slice(0, 10),
+        isStaged: true,
+        stagedStatus: 'pending',
+      };
+      setDummyStagedUsers((prev) => [...prev, stagedUser]);
+      enqueueDummyApproval({
+        actionType: 'create_user',
+        title: `Create Dummy User: ${stagedUser.name}`,
+        description: `Role: ${stagedUser.role.replace('_', ' ')} | Username: @${stagedUser.username}`,
+        targetId: stagedUser.id,
+        payload: stagedUser,
+      });
+      return stagedUser;
+    }
+
     const newUser: StaffUser = {
       ...userData,
       id: `usr_${Date.now()}`,
@@ -2292,6 +2542,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateStaffUser = (id: string, updates: Partial<StaffUser>) => {
+    if (isSandboxSession) {
+      const existingStaged = dummyStagedUsers.find((u) => u.id === id);
+      if (existingStaged) {
+        setDummyStagedUsers((prev) => prev.map((u) => (u.id === id ? { ...u, ...updates } : u)));
+        setDummyPendingApprovals((prev) =>
+          prev.map((a) =>
+            a.status === 'pending' && a.actionType === 'create_user' && a.targetId === id
+              ? { ...a, payload: { ...a.payload, ...updates } }
+              : a
+          )
+        );
+      } else {
+        const target = staffUsers.find((u) => u.id === id);
+        enqueueDummyApproval({
+          actionType: 'update_user',
+          title: `Update Staff User: ${target?.name || id}`,
+          description: `Modified fields: ${Object.keys(updates).join(', ')}`,
+          targetId: id,
+          payload: updates,
+        });
+      }
+      return;
+    }
+
     setStaffUsers((prev) => {
       const updated = prev.map((u) => (u.id === id ? { ...u, ...updates } : u));
       const target = updated.find((u) => u.id === id);
@@ -2303,15 +2577,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteStaffUser = (id: string) => {
-    if (staffUsers.length <= 1) {
-      alert('At least one user account must remain in the system.');
+    const target = effectiveStaffUsers.find((u) => u.id === id);
+    if (isSandboxSession) {
+      if (target?.isStaged) {
+        setDummyStagedUsers((prev) => prev.filter((u) => u.id !== id));
+        setDummyPendingApprovals((prev) => prev.filter((a) => a.targetId !== id));
+      } else if (target) {
+        enqueueDummyApproval({
+          actionType: 'delete_user',
+          title: `Delete Staff User: ${target.name}`,
+          description: `Role: ${target.role.replace('_', ' ')} | @${target.username}`,
+          targetId: id,
+          payload: { id, name: target.name, username: target.username },
+        });
+      }
       return;
     }
-    const target = staffUsers.find((u) => u.id === id);
+
+    if (staffUsers.length <= 1) {
+      return;
+    }
     if (target?.role === 'super_admin') {
       const superAdmins = staffUsers.filter((u) => u.role === 'super_admin');
       if (superAdmins.length <= 1) {
-        alert('Cannot delete the sole Super Admin account. Designate another Super Admin first.');
         return;
       }
     }
@@ -2324,6 +2612,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateRolePermissions = (role: UserRole, permissions: Partial<RolePermissions>) => {
+    if (isSandboxSession) {
+      const currentRolePerms = effectiveStoreSettings.rolePermissions?.[role] || DEFAULT_ROLE_PERMISSIONS[role];
+      const nextRolePerms = {
+        ...effectiveStoreSettings.rolePermissions,
+        [role]: { ...currentRolePerms, ...permissions },
+      };
+      setDummyStagedSettings((prev) => ({ ...(prev || {}), rolePermissions: nextRolePerms }));
+      enqueueDummyApproval({
+        actionType: 'update_settings',
+        title: `Update Role Permissions (${role.replace('_', ' ')})`,
+        description: `Modified permissions: ${Object.keys(permissions).join(', ')}`,
+        payload: { rolePermissions: nextRolePerms },
+      });
+      return;
+    }
+
     setStoreSettings((prev) => {
       const currentRolePerms = prev.rolePermissions?.[role] || DEFAULT_ROLE_PERMISSIONS[role];
       return {
@@ -2348,7 +2652,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     // 2. Role-level permissions configured in store settings or factory defaults
-    const rolePerms = storeSettings.rolePermissions?.[currentUser.role] || DEFAULT_ROLE_PERMISSIONS[currentUser.role];
+    const rolePerms = effectiveStoreSettings.rolePermissions?.[currentUser.role] || DEFAULT_ROLE_PERMISSIONS[currentUser.role];
     return rolePerms ? Boolean(rolePerms[permission]) : false;
   };
 
@@ -2373,7 +2677,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     // 3. High-level module permissions check using checkPermission (respects user custom overrides and role matrix)
-    const rolePerms = storeSettings.rolePermissions?.[currentUser.role] || DEFAULT_ROLE_PERMISSIONS[currentUser.role];
+    const rolePerms = effectiveStoreSettings.rolePermissions?.[currentUser.role] || DEFAULT_ROLE_PERMISSIONS[currentUser.role];
     if (module === 'pos' && !checkPermission('canAccessPos')) return false;
     if (module === 'inventory' && !checkPermission('canManageInventory') && feature !== 'export_inventory') return false;
     if (module === 'transfers' && !checkPermission('canTransferStock')) return false;
@@ -2409,8 +2713,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     // 5. Configured store settings roleModuleFeatures
-    if (storeSettings.roleModuleFeatures?.[currentUser.role]?.[fullKey] !== undefined) {
-      return Boolean(storeSettings.roleModuleFeatures[currentUser.role]![fullKey]);
+    if (effectiveStoreSettings.roleModuleFeatures?.[currentUser.role]?.[fullKey] !== undefined) {
+      return Boolean(effectiveStoreSettings.roleModuleFeatures[currentUser.role]![fullKey]);
     }
 
     // 6. Direct rolePermissions.moduleFeatures if present
@@ -2453,6 +2757,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateRoleModuleFeature = (role: UserRole, module: string, feature: string, enabled: boolean) => {
+    if (isSandboxSession) {
+      const fullKey = `${module}:${feature}`;
+      const currentRoleFeatures = effectiveStoreSettings.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {};
+      const nextMap = {
+        ...effectiveStoreSettings.roleModuleFeatures,
+        [role]: { ...currentRoleFeatures, [fullKey]: enabled },
+      };
+      setDummyStagedSettings((prev) => ({ ...(prev || {}), roleModuleFeatures: nextMap }));
+      enqueueDummyApproval({
+        actionType: 'update_settings',
+        title: `Toggle Module Feature (${role.replace('_', ' ')})`,
+        description: `${fullKey} -> ${enabled ? 'Enabled' : 'Disabled'}`,
+        payload: { roleModuleFeatures: nextMap },
+      });
+      return;
+    }
+
     setStoreSettings((prev) => {
       const fullKey = `${module}:${feature}`;
       const currentRoleFeatures = prev.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {};
@@ -2470,6 +2791,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const setRoleAllModuleFeatures = (role: UserRole, moduleId: ActiveTab, enabled: boolean) => {
+    if (isSandboxSession) {
+      const currentRoleFeatures = { ...(effectiveStoreSettings.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {}) };
+      Object.keys(DEFAULT_ROLE_MODULE_FEATURES[role] || {}).forEach((key) => {
+        if (key.startsWith(`${moduleId}:`)) {
+          currentRoleFeatures[key] = enabled;
+        }
+      });
+      const nextMap = {
+        ...effectiveStoreSettings.roleModuleFeatures,
+        [role]: currentRoleFeatures,
+      };
+      setDummyStagedSettings((prev) => ({ ...(prev || {}), roleModuleFeatures: nextMap }));
+      enqueueDummyApproval({
+        actionType: 'update_settings',
+        title: `Bulk Module Features (${role.replace('_', ' ')})`,
+        description: `${moduleId} -> ${enabled ? 'Enable All' : 'Disable All'}`,
+        payload: { roleModuleFeatures: nextMap },
+      });
+      return;
+    }
+
     setStoreSettings((prev) => {
       const currentRoleFeatures = { ...(prev.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {}) };
       Object.keys(DEFAULT_ROLE_MODULE_FEATURES[role] || {}).forEach((key) => {
@@ -2490,10 +2832,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Common Hardware Printers
   const commonPrinters = COMMON_PRINTER_MODELS;
   const selectedReceiptPrinter: PrinterModel =
-    COMMON_PRINTER_MODELS.find((p) => p.id === storeSettings.selectedReceiptPrinterId) ||
+    COMMON_PRINTER_MODELS.find((p) => p.id === effectiveStoreSettings.selectedReceiptPrinterId) ||
     COMMON_PRINTER_MODELS[0];
   const selectedBarcodePrinter: PrinterModel =
-    COMMON_PRINTER_MODELS.find((p) => p.id === storeSettings.selectedBarcodePrinterId) ||
+    COMMON_PRINTER_MODELS.find((p) => p.id === effectiveStoreSettings.selectedBarcodePrinterId) ||
     COMMON_PRINTER_MODELS[3];
 
   const setReceiptPrinter = (printerId: string) => {
@@ -2510,19 +2852,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...locData,
       id: `loc_${Date.now()}`,
     };
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Add Showroom Branch: ${newLoc.name}`,
+        description: `Code: ${newLoc.code} | Type: ${newLoc.type}`,
+        targetId: newLoc.id,
+        payload: { entity: 'location', op: 'add', id: newLoc.id, data: newLoc },
+      });
+      return newLoc;
+    }
     setLocations((prev) => [...prev, newLoc]);
     return newLoc;
   };
 
   const updateLocation = (id: string, updates: Partial<Location>) => {
+    if (isSandboxSession) {
+      const existing = effectiveLocations.find((l) => l.id === id);
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Update Branch: ${existing?.name || id}`,
+        description: `Modified: ${Object.keys(updates).join(', ')}`,
+        targetId: id,
+        payload: { entity: 'location', op: 'update', id, data: updates },
+      });
+      return;
+    }
     setLocations((prev) =>
       prev.map((loc) => (loc.id === id ? { ...loc, ...updates } : loc))
     );
   };
 
   const deleteLocation = (id: string) => {
-    if (locations.length <= 1) {
-      alert('Cannot delete the primary location. At least one location must remain.');
+    if (effectiveLocations.length <= 1) {
+      return;
+    }
+    if (isSandboxSession) {
+      const existing = effectiveLocations.find((l) => l.id === id);
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Delete Branch: ${existing?.name || id}`,
+        description: `Branch removal requested`,
+        targetId: id,
+        payload: { entity: 'location', op: 'delete', id },
+      });
       return;
     }
     setLocations((prev) => prev.filter((loc) => loc.id !== id));
@@ -2532,8 +2905,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Settings Management - strictly persists to Cloud Firestore DB
+  // Settings Management - strictly persists to Cloud Firestore DB (or staged for sandbox session)
   const updateStoreSettings = async (updates: Partial<StoreSettings>): Promise<boolean> => {
+    if (isSandboxSession) {
+      const base = effectiveStoreSettings;
+      const mergedStage: Partial<StoreSettings> = {
+        ...(dummyStagedSettings || {}),
+        ...updates,
+        webCustomizer: updates.webCustomizer
+          ? {
+              ...(base.webCustomizer || DEFAULT_WEB_CUSTOMIZER),
+              ...updates.webCustomizer,
+            }
+          : dummyStagedSettings?.webCustomizer,
+        invoiceHeader: updates.invoiceHeader
+          ? {
+              ...(base.invoiceHeader || INITIAL_STORE_SETTINGS.invoiceHeader || {}),
+              ...updates.invoiceHeader,
+            }
+          : dummyStagedSettings?.invoiceHeader,
+        loyaltySettings: updates.loyaltySettings
+          ? {
+              ...(base.loyaltySettings || INITIAL_STORE_SETTINGS.loyaltySettings),
+              ...updates.loyaltySettings,
+            }
+          : dummyStagedSettings?.loyaltySettings,
+        receiptColumns: updates.receiptColumns
+          ? {
+              ...(base.receiptColumns || INITIAL_STORE_SETTINGS.receiptColumns),
+              ...updates.receiptColumns,
+            }
+          : dummyStagedSettings?.receiptColumns,
+      };
+      setDummyStagedSettings(mergedStage);
+
+      const changedKeys = Object.keys(updates).filter((k) => k !== 'themeMode');
+      if (changedKeys.length > 0) {
+        enqueueDummyApproval({
+          actionType: 'update_settings',
+          title: `Update Store Settings (${changedKeys.slice(0, 3).join(', ')}${changedKeys.length > 3 ? '...' : ''})`,
+          description: `Modified settings keys: ${changedKeys.join(', ')}`,
+          payload: updates,
+        });
+      }
+      return true;
+    }
+
     setCloudDbSyncState('syncing');
 
     const base = storeSettingsRef.current || storeSettings;
@@ -2908,6 +3325,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       addedDate: newFabric.addedDate || new Date().toISOString().slice(0, 10),
     };
 
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Add Inventory Item: ${fabricItem.name}`,
+        description: `Code: ${fabricItem.code} | Category: ${fabricItem.category}`,
+        targetId: id,
+        payload: { entity: 'fabric', op: 'add', id, data: fabricItem },
+      });
+      return fabricItem;
+    }
+
     setFabrics((prev) => [fabricItem, ...prev]);
     saveFabricToFirestore(fabricItem).catch((e) => console.warn('Firestore fabric save:', e));
 
@@ -3145,7 +3573,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateFabric = (id: string, updates: Partial<FabricItem>) => {
-    const existing = fabrics.find((f) => f.id === id);
+    const existing = visibleFabrics.find((f) => f.id === id) || fabrics.find((f) => f.id === id);
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Update Inventory Item: ${existing?.name || id}`,
+        description: `Modified: ${Object.keys(updates).join(', ')}`,
+        targetId: id,
+        payload: { entity: 'fabric', op: 'update', id, data: updates },
+      });
+      return;
+    }
     setFabrics((prev) => {
       const updated = prev.map((f) => (f.id === id ? { ...f, ...updates } : f));
       const target = updated.find((f) => f.id === id);
@@ -3186,7 +3624,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteFabric = (id: string) => {
-    const existing = fabrics.find((f) => f.id === id);
+    const existing = visibleFabrics.find((f) => f.id === id) || fabrics.find((f) => f.id === id);
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Delete Inventory Item: ${existing?.name || id}`,
+        description: `Code: ${existing?.code || ''}`,
+        targetId: id,
+        payload: { entity: 'fabric', op: 'delete', id },
+      });
+      return;
+    }
     setFabrics((prev) => prev.filter((f) => f.id !== id));
     deleteFabricFromFirestore(id).catch((e) => console.warn('Firestore fabric delete:', e));
 
@@ -3245,6 +3693,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       paidAmount: 0,
       outstandingPayable: 0,
     };
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Add Vendor/Supplier: ${newSupplier.name}`,
+        description: `Category: ${newSupplier.category} | Phone: ${newSupplier.phone || 'N/A'}`,
+        targetId: id,
+        payload: { entity: 'supplier', op: 'add', id, data: newSupplier },
+      });
+      return newSupplier;
+    }
     setSuppliers((prev) => [newSupplier, ...prev]);
 
     addActivityLog({
@@ -3258,7 +3716,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateSupplier = (id: string, updates: Partial<Supplier>) => {
-    const existing = suppliers.find((s) => s.id === id);
+    const existing = effectiveSuppliers.find((s) => s.id === id);
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Update Vendor: ${existing?.name || id}`,
+        description: `Modified: ${Object.keys(updates).join(', ')}`,
+        targetId: id,
+        payload: { entity: 'supplier', op: 'update', id, data: updates },
+      });
+      return;
+    }
     setSuppliers((prev) => prev.map((s) => (s.id === id ? { ...s, ...updates } : s)));
 
     addActivityLog({
@@ -3270,15 +3738,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const deleteSupplier = (id: string) => {
-    const existing = suppliers.find((s) => s.id === id);
+  const executeSupplierCascadeRemoval = (id: string, supplierName?: string) => {
+    const resolvedName = (supplierName || suppliers.find((s) => s.id === id)?.name || '').trim().toLowerCase();
     setSuppliers((prev) => prev.filter((s) => s.id !== id));
-    deleteSupplierFromFirestore(id).catch((e) => console.warn('Firestore supplier delete:', e));
+    setSupplierTransactions((prev) => prev.filter((t) => t.supplierId !== id));
+    setInwardPurchaseOrders((prev) => prev.filter((p) => p.supplierId !== id));
+    setPurchaseOrders((prev) =>
+      resolvedName
+        ? prev.filter((p) => (p.supplierName || '').trim().toLowerCase() !== resolvedName)
+        : prev
+    );
+    setGoodsReceivedNotes((prev) => prev.filter((g) => g.supplierId !== id));
+    setVendorReturns((prev) => prev.filter((r) => r.supplierId !== id));
+    setSupplierPaymentReminders((prev) => prev.filter((r) => r.supplierId !== id));
+    setFabrics((prev) =>
+      prev.map((f) =>
+        f.supplierId === id ? { ...f, supplierId: undefined, supplierName: undefined } : f
+      )
+    );
+    deleteSupplierCascadeFromFirestore(id, supplierName || suppliers.find((s) => s.id === id)?.name).catch((e) =>
+      console.warn('Firestore cascade supplier delete:', e)
+    );
+  };
+
+  const deleteSupplier = (
+    id: string,
+    backupInfo?: { jsonFilename?: string; csvFilename?: string; totalRecordsArchived?: number; exportedAt?: string }
+  ) => {
+    const existing = effectiveSuppliers.find((s) => s.id === id);
+    const supNameLower = (existing?.name || '').trim().toLowerCase();
+    const linkedTxCount = supplierTransactions.filter((t) => t.supplierId === id).length;
+    const linkedInwardCount = inwardPurchaseOrders.filter((p) => p.supplierId === id).length;
+    const linkedPoCount = supNameLower
+      ? purchaseOrders.filter((p) => (p.supplierName || '').trim().toLowerCase() === supNameLower).length
+      : 0;
+    const linkedGrnCount = goodsReceivedNotes.filter((g) => g.supplierId === id).length;
+    const linkedReturnCount = vendorReturns.filter((r) => r.supplierId === id).length;
+    const linkedReminderCount = supplierPaymentReminders.filter((r) => r.supplierId === id).length;
+
+    const cascadeSummary = `${linkedTxCount} ledger txs, ${linkedInwardCount + linkedPoCount} POs, ${linkedGrnCount} GRNs, ${linkedReturnCount} returns, ${linkedReminderCount} reminders`;
+    const backupDetails = backupInfo?.jsonFilename
+      ? `Pre-deletion backup downloaded: ${backupInfo.jsonFilename}${backupInfo.csvFilename ? ` + ${backupInfo.csvFilename}` : ''} (${backupInfo.totalRecordsArchived || 1} records archived)`
+      : 'Pre-deletion archive verified';
+
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Delete Vendor: ${existing?.name || id}`,
+        description: `${backupDetails}. Approving permanently removes supplier & linked records (${cascadeSummary}).`,
+        targetId: id,
+        payload: { entity: 'supplier', op: 'delete', id, supplierName: existing?.name, backupInfo, cascadeSummary },
+      });
+      return;
+    }
+
+    executeSupplierCascadeRemoval(id, existing?.name);
 
     addActivityLog({
       actionType: 'supplier_deleted',
-      summary: `Supplier "${existing?.name || id}" deleted`,
-      details: `Outstanding payable was: ${existing?.outstandingPayable || 0}`,
+      summary: `Supplier "${existing?.name || id}" and all linked account records deleted`,
+      details: `${backupDetails} | Purged: ${cascadeSummary} | Prior payable: ${existing?.outstandingPayable || 0}`,
       referenceId: id,
       isDeletedAction: true,
     });
@@ -3904,8 +4423,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     }
 
-    // 3. Financial accounting settlement in cash register
-    if (data.type === 'cash_refund' || (data.type === 'exchange' && data.differenceAmount < 0)) {
+    // 3. Financial accounting settlement in cash register OR customer credit ledger
+    let creditAdjustedAmount = 0;
+    const isCreditAdjustmentMode =
+      data.type === 'credit_adjustment' ||
+      (data.type === 'cash_refund' && data.settlementMethod === 'store_credit') ||
+      (data.type === 'exchange' && data.differenceAmount < 0 && data.settlementMethod === 'store_credit');
+
+    if (isCreditAdjustmentMode) {
+      const targetRefundAmount =
+        data.type === 'exchange' ? Math.abs(data.differenceAmount) : data.totalRefundValue;
+
+      const matchedCustId =
+        data.customerId ||
+        origSale?.customerId ||
+        customers.find(
+          (c) =>
+            (data.customerName && c.name.toLowerCase() === data.customerName.toLowerCase()) ||
+            (data.customerPhone && c.phone === data.customerPhone)
+        )?.id;
+
+      if (matchedCustId && targetRefundAmount > 0) {
+        const res = recordCustomerCreditReturn(
+          matchedCustId,
+          targetRefundAmount,
+          returnNumber,
+          data.originalInvoiceNumber,
+          data.notes || `Credit note for returned goods (${returnNumber}) on Bill #${data.originalInvoiceNumber}`
+        );
+        creditAdjustedAmount = res.appliedCredit;
+        newRecord.creditAdjustedAmount = res.appliedCredit;
+
+        if (res.excessRefund > 0) {
+          addCashTransaction({
+            locationId: data.locationId,
+            type: 'cash_out',
+            category: 'sale',
+            amount: res.excessRefund,
+            description: `Excess cash refund after clearing credit balance (Bill #${data.originalInvoiceNumber}, Ref: ${returnNumber})`,
+            handledBy: data.processedBy,
+            referenceId: returnNumber,
+          });
+          if (currentShiftId) {
+            setShifts((prev) =>
+              prev.map((s) =>
+                s.id === currentShiftId
+                  ? {
+                      ...s,
+                      cashRefunds: parseFloat((s.cashRefunds + res.excessRefund).toFixed(2)),
+                      expectedCashAtClose: parseFloat((s.expectedCashAtClose - res.excessRefund).toFixed(2)),
+                    }
+                  : s
+              )
+            );
+          }
+        }
+      }
+    } else if (data.type === 'cash_refund' || (data.type === 'exchange' && data.differenceAmount < 0)) {
       // Customer receives cash refund -> deducted from daily accounts / cash register
       const refundCash = data.type === 'cash_refund' ? data.totalRefundValue : Math.abs(data.differenceAmount);
       addCashTransaction({
@@ -3960,18 +4534,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     // 4. Update the original sale transaction returnStatus and tracking logs
+    const currSym = storeSettings.currencySymbol || 'Rs';
     setSales((prev) =>
       prev.map((sale) => {
         if (sale.invoiceNumber === data.originalInvoiceNumber) {
-          const logNote =
-            data.type === 'cash_refund'
-              ? `Cash refund issued (${returnNumber}): ${storeSettings.currencySymbol || 'Rs'}${data.totalRefundValue.toFixed(2)} for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
-              : `Product exchanged (${returnNumber}): Returned ${data.returnedItems.map((r) => `${r.quantity}m`).join(', ')}, Replacement: ${data.exchangeItems?.map((e) => `${e.quantity}m ${e.fabric.name}`).join(', ')}. Net diff: ${data.differenceAmount >= 0 ? '+' : ''}${storeSettings.currencySymbol || 'Rs'}${data.differenceAmount.toFixed(2)}`;
+          const logNote = isCreditAdjustmentMode
+            ? `Credit Note Adjustment (${returnNumber}): ${currSym}${(creditAdjustedAmount || data.totalRefundValue).toFixed(2)} reduced from Customer Credit Balance for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
+            : data.type === 'cash_refund'
+            ? `Cash refund issued (${returnNumber}): ${currSym}${data.totalRefundValue.toFixed(2)} for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
+            : `Product exchanged (${returnNumber}): Returned ${data.returnedItems.map((r) => `${r.quantity}m`).join(', ')}, Replacement: ${data.exchangeItems?.map((e) => `${e.quantity}m ${e.fabric.name}`).join(', ')}. Net diff: ${data.differenceAmount >= 0 ? '+' : ''}${currSym}${data.differenceAmount.toFixed(2)}`;
 
           const existingLogs = sale.trackingLogs || [];
           return {
             ...sale,
-            returnStatus: data.type === 'cash_refund' ? 'fully_returned' : 'exchanged',
+            returnStatus: data.type === 'exchange' ? 'exchanged' : 'fully_returned',
             trackingLogs: [
               ...existingLogs,
               {
@@ -3991,9 +4567,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // 6. Add Activity Log
     addActivityLog({
-      actionType: data.type === 'cash_refund' ? 'product_returned' : 'product_exchanged',
-      summary: `${data.type === 'cash_refund' ? 'Refund Processed' : 'Exchange Completed'} (${returnNumber})`,
-      details: `Original Bill: ${data.originalInvoiceNumber} • Handled by: ${data.processedBy} • Net: $${data.differenceAmount.toFixed(2)}`,
+      actionType: data.type === 'exchange' ? 'product_exchanged' : 'product_returned',
+      summary: `${
+        isCreditAdjustmentMode
+          ? 'Credit Return Adjusted'
+          : data.type === 'cash_refund'
+          ? 'Refund Processed'
+          : 'Exchange Completed'
+      } (${returnNumber})`,
+      details: `Original Bill: ${data.originalInvoiceNumber} • Handled by: ${data.processedBy} • Amount: ${currSym}${Math.abs(creditAdjustedAmount || data.differenceAmount || data.totalRefundValue).toFixed(2)}`,
       referenceId: returnNumber,
     });
 
@@ -4254,6 +4836,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     staffId: string,
     updates: { username?: string; password?: string; pin?: string; role?: UserRole }
   ) => {
+    if (isSandboxSession) {
+      const targetUser = effectiveStaffUsers.find((u) => u.id === staffId);
+      if (targetUser?.isStaged) {
+        setDummyStagedUsers((prev) => prev.map((u) => (u.id === staffId ? { ...u, ...updates } : u)));
+      } else {
+        enqueueDummyApproval({
+          actionType: 'update_user',
+          title: `Update Credentials: ${targetUser?.name || staffId}`,
+          description: `Updated attributes: ${Object.keys(updates).join(', ')}`,
+          targetId: staffId,
+          payload: updates,
+        });
+      }
+      return;
+    }
+
     setStaffUsers((prev) => {
       const updated = prev.map((u) => {
         if (u.id === staffId) {
@@ -5206,7 +5804,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     loyaltyPointsEarned: number;
     grandTotal: number;
     payments: PaymentBreakdown;
-    paymentStatus: 'paid' | 'partial' | 'credit';
+    paymentStatus: 'paid' | 'partial' | 'credit' | 'refunded' | 'credit_adjusted';
+    creditReturnAmount?: number;
     notes?: string;
     customNotes?: string;
     totalPaidAmount?: number;
@@ -5255,6 +5854,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       shifts.find((s) => s.operatorId === currentUserId && s.locationId === currentLocationId && s.status === 'open') ||
       null;
 
+    // Loyalty points can only be earned on positive cash payments (never credit, card/bank, or refunds)
+    const isCashPaymentLoyaltyEligible =
+      Number(saleData.payments?.cash || 0) > 0 &&
+      Number(saleData.payments?.creditHandExchange || 0) <= 0 &&
+      saleData.paymentStatus !== 'credit' &&
+      saleData.paymentStatus !== 'refunded' &&
+      saleData.paymentStatus !== 'credit_adjusted';
+    const effectiveLoyaltyPointsEarned = isCashPaymentLoyaltyEligible
+      ? Math.max(0, Number(saleData.loyaltyPointsEarned || 0))
+      : 0;
+
     const newSale: SaleTransaction = {
       id: `sale_${Date.now()}`,
       invoiceNumber,
@@ -5272,10 +5882,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       taxBreakdown: saleData.taxBreakdown,
       loyaltyPointsUsed: saleData.loyaltyPointsUsed,
       loyaltyDiscount: saleData.loyaltyDiscount,
-      loyaltyPointsEarned: saleData.loyaltyPointsEarned,
+      loyaltyPointsEarned: effectiveLoyaltyPointsEarned,
       grandTotal: saleData.grandTotal,
       payments: saleData.payments,
       paymentStatus: saleData.paymentStatus,
+      creditReturnAmount: saleData.creditReturnAmount,
       notes: saleData.notes,
       customNotes: saleData.customNotes || saleData.notes,
       cashierName,
@@ -5294,40 +5905,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     // 1. Update inventory at current location (deduct sold items, restore returned items)
-    const updatedFabricsForCloud: FabricItem[] = [];
-    setFabrics((prev) =>
-      prev.map((fab) => {
-        const fabricItems = saleData.items.filter((item) => item.fabric.id === fab.id);
-        if (fabricItems.length > 0) {
-          let netDelta = 0;
-          fabricItems.forEach((item) => {
-            if (item.isReturn) {
-              netDelta += item.quantity; // Returned product increases stock
-            } else {
-              netDelta -= item.quantity; // Sold product decreases stock
-            }
-          });
+    const deltasByFabricId: Record<string, number> = {};
+    saleData.items.forEach((item) => {
+      const fabId = item.fabric?.id;
+      if (!fabId) return;
+      const delta = item.isReturn ? Number(item.quantity || 0) : -Number(item.quantity || 0);
+      deltasByFabricId[fabId] = parseFloat(((deltasByFabricId[fabId] || 0) + delta).toFixed(2));
+    });
+
+    const fallbackFabricsById: Record<string, FabricItem> = {};
+    fabrics.forEach((fab) => {
+      const netDelta = deltasByFabricId[fab.id];
+      if (netDelta !== undefined && netDelta !== 0) {
+        const currentStock = fab.stockByLocation[currentLocationId] || 0;
+        const updatedStock = Math.max(0, currentStock + netDelta);
+        fallbackFabricsById[fab.id] = {
+          ...fab,
+          stockByLocation: {
+            ...fab.stockByLocation,
+            [currentLocationId]: parseFloat(updatedStock.toFixed(2)),
+          },
+        };
+      }
+    });
+
+    if (Object.keys(deltasByFabricId).length > 0) {
+      setFabrics((prev) =>
+        prev.map((fab) => {
+          const netDelta = deltasByFabricId[fab.id];
+          if (netDelta === undefined || netDelta === 0) return fab;
           const currentStock = fab.stockByLocation[currentLocationId] || 0;
           const updatedStock = Math.max(0, currentStock + netDelta);
-          const updatedFab = {
+          return {
             ...fab,
             stockByLocation: {
               ...fab.stockByLocation,
               [currentLocationId]: parseFloat(updatedStock.toFixed(2)),
             },
           };
-          updatedFabricsForCloud.push(updatedFab);
-          return updatedFab;
-        }
-        return fab;
-      })
-    );
+        })
+      );
 
-    // Sync live fabric inventory changes to Cloud Firestore
-    if (updatedFabricsForCloud.length > 0) {
-      updatedFabricsForCloud.forEach((f) => {
-        saveFabricToFirestore(f).catch((e) => console.warn('Firestore fabric stock sync on completeSale:', e));
-      });
+      // Sync live fabric inventory atomically to Cloud Firestore via runTransaction
+      applyAtomicFabricStockDeltasToFirestore(
+        deltasByFabricId,
+        currentLocationId,
+        fallbackFabricsById
+      ).catch((e) => console.warn('Firestore atomic fabric stock sync on completeSale:', e));
     }
 
     // 1b. If any returned item is a cross-branch return, automatically create Inter-Branch Settlement entries
@@ -5381,7 +6005,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // 2. Update customer loyalty points & credit balance (Accounts Receivable / Customer Ledger)
     const creditAmount = saleData.payments.creditHandExchange || 0;
     let effectiveCustomerId = saleData.customerId;
-    if (creditAmount > 0 && !effectiveCustomerId && saleData.customerName) {
+    if (creditAmount !== 0 && !effectiveCustomerId && saleData.customerName) {
       const matchCust = customers.find(
         (c) => c.name.toLowerCase() === saleData.customerName.toLowerCase() || (saleData.customerPhone && c.phone === saleData.customerPhone)
       );
@@ -5394,26 +6018,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCustomers((prev) =>
         prev.map((cust) => {
           if (cust.id === effectiveCustomerId) {
-            const nextPoints = Math.max(0, cust.loyaltyPoints - saleData.loyaltyPointsUsed + saleData.loyaltyPointsEarned);
+            const nextPoints = Math.max(0, cust.loyaltyPoints - saleData.loyaltyPointsUsed + effectiveLoyaltyPointsEarned);
             let nextTier = cust.loyaltyTier;
             if (nextPoints >= LOYALTY_TIERS['Platinum Brocade'].minPoints) nextTier = 'Platinum Brocade';
             else if (nextPoints >= LOYALTY_TIERS['Gold Silk'].minPoints) nextTier = 'Gold Silk';
             else if (nextPoints >= LOYALTY_TIERS['Silver Loom'].minPoints) nextTier = 'Silver Loom';
             else nextTier = 'Bronze Weaver';
 
+            // Note: negative creditAmount is handled via recordCustomerCreditReturn right below
+            const nextOutstanding =
+              creditAmount > 0
+                ? cust.outstandingBalance + creditAmount
+                : cust.outstandingBalance;
+
             return {
               ...cust,
               loyaltyPoints: nextPoints,
               loyaltyTier: nextTier,
-              totalPurchases: cust.totalPurchases + saleData.grandTotal,
-              outstandingBalance: cust.outstandingBalance + creditAmount,
+              totalPurchases: Math.max(0, cust.totalPurchases + saleData.grandTotal - (saleData.creditReturnAmount || 0)),
+              outstandingBalance: nextOutstanding,
             };
           }
           return cust;
         })
       );
 
-      // Record in customer credit ledger (Debit: Accounts Receivable, Credit: Sales Revenue)
+      // Record in customer credit ledger
       if (creditAmount > 0) {
         recordCustomerCreditSale(
           effectiveCustomerId,
@@ -5421,6 +6051,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           creditAmount,
           saleData.notes,
           saleData.creditDueDate
+        );
+      } else if (creditAmount < 0) {
+        recordCustomerCreditReturn(
+          effectiveCustomerId,
+          Math.abs(creditAmount),
+          invoiceNumber,
+          saleData.returnedInvoiceRef,
+          saleData.notes || `Credit Note Return on POS Receipt #${invoiceNumber}`
         );
       }
     }
@@ -5495,7 +6133,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const currSym = getCurrencySymbol(storeSettings);
     const isTaxBill = (saleData.taxTotal || 0) > 0;
     const taxLine = isTaxBill ? `\nTax: ${currSym} ${saleData.taxTotal.toFixed(2)}` : '';
-    const waText = `✨ *${currentLocation.name}*\n🧾 *${isTaxBill ? 'TAX INVOICE' : 'RETAIL INVOICE'}: ${invoiceNumber}*\nCustomer: ${saleData.customerName}\nItems: ${saleData.items.length} items (${saleData.items.map((i) => `${i.quantity}${i.fabric.unit} ${i.fabric.name}`).join(', ')})\nSubtotal: ${currSym} ${saleData.subtotal.toFixed(2)}${taxLine}\n*Grand Total: ${currSym} ${saleData.grandTotal.toFixed(2)}*\nLoyalty Points: +${saleData.loyaltyPointsEarned}\nThank you for choosing our textile boutique!`;
+    const waText = `✨ *${currentLocation.name}*\n🧾 *${isTaxBill ? 'TAX INVOICE' : 'RETAIL INVOICE'}: ${invoiceNumber}*\nCustomer: ${saleData.customerName}\nItems: ${saleData.items.length} items (${saleData.items.map((i) => `${i.quantity}${i.fabric.unit} ${i.fabric.name}`).join(', ')})\nSubtotal: ${currSym} ${saleData.subtotal.toFixed(2)}${taxLine}\n*Grand Total: ${currSym} ${saleData.grandTotal.toFixed(2)}*\nLoyalty Points: +${effectiveLoyaltyPointsEarned}\nThank you for choosing our textile boutique!`;
 
     sendWhatsAppNotification(
       saleData.customerName,
@@ -6020,6 +6658,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const deleteHandExchange = (id: string) => {
+    const targeted = handExchanges.find((h) => h.id === id);
+    setHandExchanges((prev) => {
+      const updated = prev.filter((item) => item.id !== id);
+      localStorage.setItem('textile_hand_exchanges', JSON.stringify(updated));
+      return updated;
+    });
+    deleteHandExchangeFromFirestore(id).catch((err) =>
+      console.warn('Firestore deleteHandExchange error:', err)
+    );
+    addActivityLog({
+      actionType: 'petty_cash_expense',
+      summary: `Hand exchange deleted (${targeted?.partyName || id})`,
+      details: `Amount: ${targeted?.amount || 0} | Purpose: ${targeted?.purpose || ''}`,
+      referenceId: id,
+      isDeletedAction: true,
+    });
+  };
+
   // Wholesale Orders
   const addWholesaleOrder = (orderData: Omit<WholesaleOrder, 'id' | 'orderNumber' | 'orderDate'>): WholesaleOrder => {
     const orderNumber = `WSO-2026-${Math.floor(100 + Math.random() * 900)}`;
@@ -6250,6 +6907,141 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
+  const deleteVendorReturn = (id: string) => {
+    const existing = vendorReturns.find((r) => r.id === id);
+    setVendorReturns((prev) => prev.filter((r) => r.id !== id));
+    addActivityLog({
+      actionType: 'product_returned',
+      summary: `Vendor return ${existing?.debitNoteNumber || id} deleted`,
+      details: `Supplier: ${existing?.supplierName || 'N/A'} | Debit amount: ${existing?.totalDebitAmount || 0}`,
+      referenceId: id,
+      isDeletedAction: true,
+    });
+  };
+
+  // Super Admin Approval Center Actions for Dummy Admin Staged Changes
+  const commitSingleApproval = async (approval: DummyPendingApproval) => {
+    if (approval.actionType === 'create_user' && approval.payload) {
+      const approvedUser: StaffUser = {
+        ...approval.payload,
+        isStaged: false,
+        stagedStatus: 'approved',
+      };
+      setStaffUsers((prev) => {
+        if (prev.some((u) => u.id === approvedUser.id)) return prev;
+        return [...prev, approvedUser];
+      });
+      setDummyStagedUsers((prev) => prev.filter((u) => u.id !== approvedUser.id));
+      await saveStaffUserToFirestore(approvedUser).catch((e) => console.warn('Approve create user Firestore err:', e));
+    } else if (approval.actionType === 'update_user' && approval.targetId && approval.payload) {
+      setStaffUsers((prev) => {
+        const updated = prev.map((u) => (u.id === approval.targetId ? { ...u, ...approval.payload } : u));
+        const target = updated.find((u) => u.id === approval.targetId);
+        if (target) saveStaffUserToFirestore(target).catch(() => {});
+        return updated;
+      });
+    } else if (approval.actionType === 'delete_user' && approval.targetId) {
+      setStaffUsers((prev) => prev.filter((u) => u.id !== approval.targetId));
+      deleteStaffUserFromFirestore(approval.targetId).catch(() => {});
+    } else if (approval.actionType === 'update_settings' && approval.payload) {
+      const base = storeSettingsRef.current || storeSettings;
+      const merged: StoreSettings = {
+        ...base,
+        ...approval.payload,
+        webCustomizer: approval.payload.webCustomizer
+          ? { ...(base.webCustomizer || DEFAULT_WEB_CUSTOMIZER), ...approval.payload.webCustomizer }
+          : base.webCustomizer,
+        invoiceHeader: approval.payload.invoiceHeader
+          ? { ...(base.invoiceHeader || INITIAL_STORE_SETTINGS.invoiceHeader || {}), ...approval.payload.invoiceHeader }
+          : base.invoiceHeader,
+        loyaltySettings: approval.payload.loyaltySettings
+          ? { ...(base.loyaltySettings || INITIAL_STORE_SETTINGS.loyaltySettings), ...approval.payload.loyaltySettings }
+          : base.loyaltySettings,
+        receiptColumns: approval.payload.receiptColumns
+          ? { ...(base.receiptColumns || INITIAL_STORE_SETTINGS.receiptColumns), ...approval.payload.receiptColumns }
+          : base.receiptColumns,
+        rolePermissions: approval.payload.rolePermissions
+          ? { ...(base.rolePermissions || {}), ...approval.payload.rolePermissions }
+          : base.rolePermissions,
+        roleModuleFeatures: approval.payload.roleModuleFeatures
+          ? { ...(base.roleModuleFeatures || {}), ...approval.payload.roleModuleFeatures }
+          : base.roleModuleFeatures,
+      };
+      storeSettingsRef.current = merged;
+      setStoreSettings(merged);
+      safeLocalStorageSet('textile_settings', JSON.stringify(merged));
+      idbSet(STORES.KEYVAL, 'textile_settings', merged);
+      await saveStoreSettingsToFirestore(merged).catch(() => {});
+    } else if (approval.actionType === 'general_change' && approval.payload) {
+      const { entity, op, id, data } = approval.payload;
+      if (entity === 'location') {
+        if (op === 'add' && data) setLocations((prev) => [...prev, data]);
+        else if (op === 'update' && id) setLocations((prev) => prev.map((l) => (l.id === id ? { ...l, ...data } : l)));
+        else if (op === 'delete' && id) setLocations((prev) => prev.filter((l) => l.id !== id));
+      } else if (entity === 'fabric') {
+        if (op === 'add' && data) {
+          setFabrics((prev) => [data, ...prev]);
+          saveFabricToFirestore(data).catch(() => {});
+        } else if (op === 'update' && id) {
+          setFabrics((prev) => {
+            const next = prev.map((f) => (f.id === id ? { ...f, ...data } : f));
+            const t = next.find((f) => f.id === id);
+            if (t) saveFabricToFirestore(t).catch(() => {});
+            return next;
+          });
+        } else if (op === 'delete' && id) {
+          setFabrics((prev) => prev.filter((f) => f.id !== id));
+          deleteFabricFromFirestore(id).catch(() => {});
+        }
+      } else if (entity === 'supplier') {
+        if (op === 'add' && data) setSuppliers((prev) => [data, ...prev]);
+        else if (op === 'update' && id) setSuppliers((prev) => prev.map((s) => (s.id === id ? { ...s, ...data } : s)));
+        else if (op === 'delete' && id) {
+          executeSupplierCascadeRemoval(id, approval.payload?.supplierName);
+        }
+      }
+    }
+  };
+
+  const approveDummyChange = async (approvalId: string) => {
+    const target = dummyPendingApprovals.find((a) => a.id === approvalId && a.status === 'pending');
+    if (!target) return;
+    await commitSingleApproval(target);
+    const remaining = dummyPendingApprovals.filter((a) => a.id !== approvalId);
+    setDummyPendingApprovals(remaining);
+    if (!remaining.some((a) => a.status === 'pending' && a.actionType === 'update_settings')) {
+      setDummyStagedSettings(null);
+    }
+  };
+
+  const rejectDummyChange = (approvalId: string) => {
+    const target = dummyPendingApprovals.find((a) => a.id === approvalId);
+    if (target?.actionType === 'create_user' && target.targetId) {
+      setDummyStagedUsers((prev) => prev.filter((u) => u.id !== target.targetId));
+    }
+    const remaining = dummyPendingApprovals.filter((a) => a.id !== approvalId);
+    setDummyPendingApprovals(remaining);
+    if (!remaining.some((a) => a.status === 'pending' && a.actionType === 'update_settings')) {
+      setDummyStagedSettings(null);
+    }
+  };
+
+  const approveAllDummyChanges = async () => {
+    const pending = dummyPendingApprovals.filter((a) => a.status === 'pending').slice().reverse();
+    for (const item of pending) {
+      await commitSingleApproval(item);
+    }
+    setDummyPendingApprovals([]);
+    setDummyStagedUsers([]);
+    setDummyStagedSettings(null);
+  };
+
+  const rejectAllDummyChanges = () => {
+    setDummyPendingApprovals([]);
+    setDummyStagedUsers([]);
+    setDummyStagedSettings(null);
+  };
+
   // Stock Transfers
   const createStockTransfer = (fromLocId: string, toLocId: string, items: { fabricId: string; fabricName: string; quantity: number; unit: any }[], notes?: string) => {
     const transferNumber = `TRF-2026-${Math.floor(100 + Math.random() * 900)}`;
@@ -6475,14 +7267,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.removeItem('textile_whatsapp_logs');
   };
 
-  // Register Balance calculation
+  // Register Balance calculation (starts at 0.00 — counts physical cash-drawer movements only)
   const getRegisterBalance = (locationId: string): number => {
-    let balance = 1000; // Base opening register float
+    let balance = 0;
     cashTransactions
       .filter((t) => t.locationId === locationId)
       .forEach((t) => {
-        if (t.type === 'cash_in') balance += t.amount;
-        else balance -= t.amount;
+        if (t.type === 'cash_in') {
+          if (t.toType !== 'bank') balance += Number(t.amount || 0);
+        } else {
+          if (t.fromType !== 'bank') balance -= Number(t.amount || 0);
+        }
       });
     return Math.max(0, balance);
   };
@@ -6714,6 +7509,112 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return updated;
       })
     );
+  };
+
+  const recordCustomerCreditReturn = (
+    customerId: string,
+    amount: number,
+    referenceNumber: string,
+    originalInvoiceNumber?: string,
+    notes?: string
+  ): { appliedCredit: number; excessRefund: number; newBalance: number } => {
+    const customer = customers.find((c) => c.id === customerId);
+    const existingAcc = customerCreditAccounts.find((a) => a.customerId === customerId);
+    const currentBal = Number(
+      existingAcc?.outstandingBalance !== undefined
+        ? existingAcc.outstandingBalance
+        : customer?.outstandingBalance || 0
+    );
+    const safeAmount = Math.max(0, Number(amount) || 0);
+    const appliedCredit = parseFloat(Math.min(currentBal, safeAmount).toFixed(2));
+    const excessRefund = parseFloat(Math.max(0, safeAmount - appliedCredit).toFixed(2));
+    const newBalance = parseFloat(Math.max(0, currentBal - appliedCredit).toFixed(2));
+    const dateStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+    const accToSave: CustomerCreditAccount | null = existingAcc
+      ? {
+          ...existingAcc,
+          customerName: customer?.name || existingAcc.customerName,
+          customerPhone: customer?.phone || existingAcc.customerPhone,
+          outstandingBalance: newBalance,
+          lastPaymentDate: dateStr.slice(0, 10),
+          lastPaymentAmount: appliedCredit,
+        }
+      : customer
+      ? {
+          customerId,
+          customerName: customer.name,
+          customerPhone: customer.phone,
+          creditLimit: customer.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+          creditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+          totalCreditSales: currentBal,
+          totalPaymentsReceived: 0,
+          outstandingBalance: newBalance,
+          isBlocked: false,
+          lastPaymentDate: dateStr.slice(0, 10),
+          lastPaymentAmount: appliedCredit,
+        }
+      : null;
+
+    setCustomerCreditAccounts((prev) => {
+      const found = prev.some((a) => a.customerId === customerId);
+      if (found) {
+        return prev.map((a) => (a.customerId === customerId && accToSave ? accToSave : a));
+      }
+      if (accToSave) {
+        return [...prev, accToSave];
+      }
+      return prev;
+    });
+
+    if (accToSave) {
+      saveCustomerCreditAccountToFirestore(accToSave).catch(() => {});
+    }
+
+    setCustomers((prev) =>
+      prev.map((c) => {
+        if (c.id !== customerId) return c;
+        const updatedCust = {
+          ...c,
+          outstandingBalance: newBalance,
+        };
+        saveCustomerToFirestore(updatedCust).catch(() => {});
+        return updatedCust;
+      })
+    );
+
+    if (appliedCredit > 0) {
+      const newTx: CustomerCreditTransaction = {
+        id: `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        customerId,
+        date: dateStr,
+        type: 'credit_note_return',
+        amount: appliedCredit,
+        balanceAfter: newBalance,
+        invoiceNumber: originalInvoiceNumber,
+        returnNumber: referenceNumber,
+        receiptNumber: referenceNumber,
+        notes:
+          notes ||
+          `Credit Note Return (${referenceNumber})${originalInvoiceNumber ? ` for Bill #${originalInvoiceNumber}` : ''} — deducted from outstanding balance`,
+        handledBy: currentUser.name,
+        fromType: 'customer',
+        fromDetails: `${customer?.name || 'Customer'} (Returned Goods)`,
+        toType: 'credit_ledger',
+        toDetails: `Credit Balance Adjustment (Bal: ${(storeSettings.currencySymbol || 'Rs')} ${newBalance.toFixed(2)})`,
+      };
+      setCustomerCreditTxs((prev) => [newTx, ...prev]);
+      saveCustomerCreditTxToFirestore(newTx).catch(() => {});
+    }
+
+    addActivityLog({
+      actionType: 'product_returned',
+      summary: `Credit Customer Return Adjusted: ${customer?.name || customerId}`,
+      details: `Ref: ${referenceNumber}${originalInvoiceNumber ? ` • Bill #${originalInvoiceNumber}` : ''} • Credit Deducted: ${(storeSettings.currencySymbol || 'Rs')} ${appliedCredit.toFixed(2)} • New Balance: ${(storeSettings.currencySymbol || 'Rs')} ${newBalance.toFixed(2)}`,
+      referenceId: referenceNumber,
+    });
+
+    return { appliedCredit, excessRefund, newBalance };
   };
 
   const recordCustomerCreditPayment = (
@@ -7500,13 +8401,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   return (
     <AppContext.Provider
       value={{
-        locations,
+        locations: effectiveLocations,
         currentLocation,
         setCurrentLocationId: setCurrentLocationIdSafe,
         addLocation,
         updateLocation,
         deleteLocation,
-        storeSettings,
+        storeSettings: effectiveStoreSettings,
         updateStoreSettings,
         exportAllData,
         importAllData,
@@ -7521,7 +8422,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isAuthenticated,
         login,
         logout,
-        staffUsers,
+        staffUsers: effectiveStaffUsers,
         currentUserId,
         currentUser,
         switchUser,
@@ -7550,7 +8451,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateFabric,
         deleteFabric,
         bulkUpdateFabricImages,
-        suppliers,
+        suppliers: effectiveSuppliers,
         addSupplier,
         updateSupplier,
         deleteSupplier,
@@ -7567,6 +8468,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         sales: visibleSales,
         allSales: sales,
         isDummyAdminActive,
+        dummyPendingApprovals,
+        approveDummyChange,
+        rejectDummyChange,
+        approveAllDummyChanges,
+        rejectAllDummyChanges,
         completeSale,
         addBillTrackingLog,
         deleteSale,
@@ -7592,11 +8498,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteActivityLog,
         clearAllActivityLogs,
         updateStaffCredentials,
-        pettyCashCategories: storeSettings.pettyCashCategories || [],
+        pettyCashCategories: effectiveStoreSettings.pettyCashCategories || [],
         addPettyCashCategory,
         updatePettyCashCategory,
         deletePettyCashCategory,
-        vendorCategories: storeSettings.vendorCategories || [],
+        vendorCategories: effectiveStoreSettings.vendorCategories || [],
         addVendorCategory,
         updateVendorCategory,
         deleteVendorCategory,
@@ -7660,6 +8566,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         handExchanges,
         addHandExchange,
         settleHandExchange,
+        deleteHandExchange,
         wholesaleOrders,
         addWholesaleOrder,
         updateWholesaleStatus,
@@ -7669,6 +8576,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         vendorReturns,
         createVendorReturn,
         updateVendorReturnStatus,
+        deleteVendorReturn,
         stockTransfers,
         createStockTransfer,
         receiveStockTransfer,
@@ -7701,6 +8609,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customerCreditTxs,
         recordCustomerCreditSale,
         recordCustomerCreditPayment,
+        recordCustomerCreditReturn,
         updateCustomerCreditLimit,
 
         inwardPurchaseOrders,

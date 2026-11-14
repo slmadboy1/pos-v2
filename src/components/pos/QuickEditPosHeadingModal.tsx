@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Sparkles, X, Check, RotateCcw, Type, Store } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
 
 interface QuickEditPosHeadingModalProps {
   isOpen: boolean;
@@ -207,7 +208,10 @@ export const QuickEditPosHeadingModal: React.FC<QuickEditPosHeadingModalProps> =
               </div>
               <div>
                 <div className="flex items-center gap-1.5">
-                  <span className="text-sm font-black tracking-tight text-slate-900">
+                  <span
+                    className="text-sm font-black tracking-tight text-slate-900"
+                    style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
+                  >
                     {posHeading || 'Takkufy POS'}
                   </span>
                   {posBadgeText && (

@@ -257,7 +257,8 @@ export interface SaleTransaction {
   loyaltyPointsEarned: number;
   grandTotal: number;
   payments: PaymentBreakdown;
-  paymentStatus: 'paid' | 'partial' | 'credit';
+  paymentStatus: 'paid' | 'partial' | 'credit' | 'refunded' | 'credit_adjusted';
+  creditReturnAmount?: number;
   notes?: string;
   customNotes?: string;
   cashierName: string;
@@ -300,7 +301,8 @@ export interface ReturnExchangeRecord {
   customerId?: string;
   customerName: string;
   customerPhone?: string;
-  type: 'cash_refund' | 'exchange';
+  type: 'cash_refund' | 'exchange' | 'credit_adjustment';
+  creditAdjustedAmount?: number;
   returnedItems: {
     fabricId: string;
     fabricName: string;
@@ -909,6 +911,18 @@ export interface BranchPhoneContact {
   isPrimary?: boolean; // primary number displayed in website header
 }
 
+export interface HappyCustomerStory {
+  id: string;
+  customerName: string;
+  imageUrl: string;
+  outfitType: string;
+  quote: string;
+  rating: number;
+  branchOrCity?: string;
+  date?: string;
+  isFeatured?: boolean;
+}
+
 export interface WebCustomizerSettings {
   // Top Announcement Bar
   announcementBarEnabled: boolean;
@@ -955,6 +969,16 @@ export interface WebCustomizerSettings {
   offersDiscountTag: string;
   offersExpiryNote: string;
   offersBgColor: string;
+
+  // Happy Customers & Real Patron Showcase
+  happyCustomersEnabled?: boolean;
+  happyCustomersTitle?: string;
+  happyCustomersSubtitle?: string;
+  happyCustomersBadgeText?: string;
+  happyCustomers?: HappyCustomerStory[];
+  happyCustomersShowRating?: boolean;
+  happyCustomersShowBranch?: boolean;
+  happyCustomersEnableWhatsAppShare?: boolean;
 
   // Product Catalog Display Options
   catalogTitle: string;
@@ -1242,6 +1266,22 @@ export interface StaffUser {
   shiftTiming?: string; // e.g. "Morning: 09:00 - 18:00"
   createdAt: string;
   lastLogin?: string;
+  isStaged?: boolean; // When created by dummy admin awaiting Super Admin approval
+  stagedStatus?: 'pending' | 'approved' | 'rejected';
+}
+
+export interface DummyPendingApproval {
+  id: string;
+  createdAt: string;
+  actionType: 'create_user' | 'update_settings' | 'update_user' | 'delete_user' | 'general_change';
+  title: string;
+  description: string;
+  targetId?: string;
+  payload: any;
+  status: 'pending' | 'approved' | 'rejected';
+  submittedBy: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
 }
 
 // -------------------------------------------------------------
@@ -1537,10 +1577,11 @@ export interface CustomerCreditTransaction {
   id: string;
   customerId: string;
   date: string;
-  type: 'sale_credit' | 'payment_received' | 'credit_note_return';
+  type: 'sale_credit' | 'payment_received' | 'credit_note_return' | 'adjustment';
   amount: number;
   balanceAfter: number;
   invoiceNumber?: string;
+  returnNumber?: string;
   receiptNumber?: string;
   paymentMode?: 'cash' | 'upi' | 'card' | 'bank_transfer' | 'cheque';
   creditDueDate?: string; // Cash return date

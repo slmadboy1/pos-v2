@@ -69,7 +69,7 @@ import { BranchChatManagementSettings } from '../chat/BranchChatManagementSettin
 import { OfflineStorageManagerTab } from './OfflineStorageManagerTab';
 import { BranchCustomSettingsTab } from './BranchCustomSettingsTab';
 import { InterBranchSettlementTab } from './InterBranchSettlementTab';
-import { resolveFontFamilyCss } from '../../utils/customFontManager';
+import { resolveFontFamilyCss, getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import { extractCleanBranchCode } from '../../utils/invoiceNumberUtils';
 import { PosTerminalsSettingsTab } from './PosTerminalsSettingsTab';
 import { ReceiptFontStudio } from './ReceiptFontStudio';
@@ -212,20 +212,22 @@ export const SettingsManager: React.FC = () => {
   const [isManualSyncing, setIsManualSyncing] = useState(false);
 
   const isDummyAdmin = currentUser.isDummyAdmin || isDummyAdminActive;
+  const isTrueSuperAdmin =
+    currentUser.role === 'super_admin' && !isDummyAdmin && !currentUser.isStaged;
+  const isSandboxAccount = isDummyAdmin || Boolean(currentUser.isStaged);
   const pendingInterBranchCount = (interBranchSettlements || []).filter((s) => s.status === 'pending').length;
   const [locationsSubTab, setLocationsSubTab] = useState<'directory' | 'branch_settings' | 'inter_branch'>('directory');
 
-  // Sensitive tabs strictly forbidden for Dummy Admin
+  // Sensitive tabs strictly forbidden for Dummy Admin & Dummy Users (never expose audit masking config)
   const DUMMY_ADMIN_FORBIDDEN_TABS: SettingsTab[] = [
     'dummy_admin',
-    'access_control',
     'backup',
     'database_migration',
   ];
 
   const canAccessSettingsTab = (tab: SettingsTab): boolean => {
-    // 1. If dummy admin, strictly deny sensitive tabs
-    if (isDummyAdmin && DUMMY_ADMIN_FORBIDDEN_TABS.includes(tab)) {
+    // 1. Dummy Admin and staged Dummy Users can NEVER access audit masking, backup, or migration tabs
+    if (isSandboxAccount && DUMMY_ADMIN_FORBIDDEN_TABS.includes(tab)) {
       return false;
     }
 
@@ -234,21 +236,32 @@ export const SettingsManager: React.FC = () => {
       return currentUser.allowedSettingsTabs.includes(tab);
     }
 
-    // 3. Super admin (non-dummy) can access everything
-    if (currentUser.role === 'super_admin' && !isDummyAdmin) {
+    // 3. True Super admin or Dummy Admin acting as Super Admin can access all permitted tabs
+    if (isTrueSuperAdmin || isDummyAdmin) {
       return true;
     }
 
     // 4. Sensitive tabs restricted from general non-super-admin staff:
-    if (tab === 'dummy_admin' || tab === 'database_migration' || tab === 'backup') {
+    if (tab === 'dummy_admin' || tab === 'database_migration') {
       return false;
     }
-
-    if (tab === 'access_control') {
-      return checkPermission('canManageStaffAndRoles');
+    if (tab === 'backup') {
+      return checkPermission('canExportOrResetDb');
     }
 
-    return true;
+    // 5. Granular permission checks for specialized settings tabs when a non-super-admin has Settings access
+    if (tab === 'access_control') return checkPermission('canManageStaffAndRoles');
+    if (tab === 'locations' || tab === 'inter_branch_clearing') return checkPermission('canManageLocations');
+    if (tab === 'categories') return checkPermission('canManageMasterCatalogs');
+    if (tab === 'printers') return checkPermission('canManagePrinters');
+    if (tab === 'barcodes') return checkPermission('canManageBarcodeCipher') || checkPermission('canPrintBarcodes');
+    if (tab === 'loyalty') return checkPermission('canManageLoyalty');
+    if (tab === 'web_customizer') return checkPermission('canManageWebCustomizer');
+    if (tab === 'bulk_images') return checkPermission('canManageBulkImages');
+    if (tab === 'banks') return checkPermission('canAccessAccounting');
+    if (tab === 'whatsapp') return checkPermission('canAccessPos') || checkPermission('canManageCustomerCredit');
+
+    return checkPermission('canManageSettings');
   };
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('company');
@@ -261,15 +274,16 @@ export const SettingsManager: React.FC = () => {
     if (!canAccessSettingsTab(activeTab)) {
       const allTabs: SettingsTab[] = [
         'company', 'pos_terminals', 'feature_modules', 'bulk_images', 'loyalty', 'logos', 'categories',
-        'printers', 'barcodes', 'locations', 'invoice', 'receipt_fonts', 'pos_rules', 'whatsapp', 'banks',
-        'access_control', 'web_customizer', 'dummy_admin', 'backup', 'database_migration'
+        'printers', 'barcodes', 'locations', 'inter_branch_clearing', 'invoice', 'receipt_fonts', 'pos_rules',
+        'branch_chat', 'whatsapp', 'banks', 'offline_storage', 'access_control', 'web_customizer',
+        'dummy_admin', 'backup', 'database_migration'
       ];
       const firstAllowed = allTabs.find((t) => canAccessSettingsTab(t));
       if (firstAllowed) {
         setActiveTab(firstAllowed);
       }
     }
-  }, [activeTab, isDummyAdmin, currentUser.allowedSettingsTabs, currentUser.role]);
+  }, [activeTab, isDummyAdmin, currentUser.allowedSettingsTabs, currentUser.role, currentUser.customPermissions]);
 
   // Deep linking to specific subTabs like Master Catalogue & Billing Counters
   useEffect(() => {
@@ -1811,7 +1825,10 @@ export const SettingsManager: React.FC = () => {
                   <span>Invoice Header Preview</span>
                 </div>
                 <div className="bg-white p-3 border border-slate-300 rounded shadow-2xs text-center max-w-sm mx-auto space-y-1 font-mono text-xs">
-                  <div className="font-bold text-sm text-slate-900 uppercase tracking-wide">
+                  <div
+                    className="font-bold text-sm text-slate-900 uppercase tracking-wide"
+                    style={getOrgNameFontCssStyle(formSettings, { includeSize: false })}
+                  >
                     {formSettings.businessName || 'Business Name'}
                   </div>
                   <div className="text-[10px] text-slate-500 italic">{formSettings.tagline}</div>
@@ -3072,17 +3089,7 @@ export const SettingsManager: React.FC = () => {
                       {getPartStyle(formSettings, 'storeName').visible && (
                         <div
                           className="text-[13px] uppercase tracking-wide leading-tight"
-                          style={{
-                            fontFamily: resolveFontFamilyCss(
-                              formSettings.invoiceHeader?.orgNameFont?.fontFamily ||
-                                formSettings.receiptOrgNameFont?.fontFamily ||
-                                'Playfair Display',
-                              formSettings.customReceiptFonts,
-                              'serif'
-                            ),
-                            letterSpacing: formSettings.invoiceHeader?.orgNameFont?.letterSpacing || '0.5px',
-                            fontWeight: Number(getPartStyle(formSettings, 'storeName').weight),
-                          }}
+                          style={getOrgNameFontCssStyle(formSettings, { includeSize: true })}
                         >
                           {formSettings.businessName || 'ROYAL SILK MILLS'}
                         </div>
@@ -3644,7 +3651,10 @@ export const SettingsManager: React.FC = () => {
                       </div>
                       <div>
                         <div className="flex items-center gap-1.5">
-                          <span className="text-base font-black tracking-tight text-slate-900">
+                          <span
+                            className="text-base font-black tracking-tight text-slate-900"
+                            style={getOrgNameFontCssStyle(formSettings, { includeSize: false })}
+                          >
                             {formSettings.posHeading || formSettings.businessName || 'Takkufy POS'}
                           </span>
                           <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 border border-emerald-300">

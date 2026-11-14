@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { CustomerCreditAccount, CustomerCreditTransaction, Customer } from '../../types';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { getOrgNameFontInlineCssString } from '../../utils/customFontManager';
 import {
   CreditCard,
   Search,
@@ -349,30 +350,41 @@ export const CustomerCreditLedger: React.FC = () => {
     }
 
     const rows = customerTxsWithRunningBalance.map((t) => {
+      const isCreditReduction = t.type === 'payment_received' || t.type === 'credit_note_return' || t.type === 'adjustment';
+      const typeLabel =
+        t.type === 'payment_received'
+          ? 'Payment Received'
+          : t.type === 'credit_note_return'
+          ? 'Credit Note (Return)'
+          : t.type === 'adjustment'
+          ? 'Balance Adjustment'
+          : 'Credit Sale';
       const fromStr =
         t.fromDetails ||
-        (t.type === 'payment_received' ? selectedCustomerForHistory.customerName : 'Store Sales');
+        (isCreditReduction ? selectedCustomerForHistory.customerName : 'Store Sales');
       const toStr =
         t.toDetails ||
         (t.type === 'payment_received'
           ? t.paymentMode === 'cash'
             ? 'Cash Drawer'
             : 'Bank Account'
+          : t.type === 'credit_note_return'
+          ? 'Credit Ledger Adjustment'
           : selectedCustomerForHistory.customerName);
       const routingStr = `${fromStr} ➔ ${toStr}`;
 
       return `
       <tr style="border-bottom: 1px solid #e2e8f0; font-size: 11px;">
         <td style="padding: 6px 8px;">${t.date.slice(0, 10)}</td>
-        <td style="padding: 6px 8px;">${t.receiptNumber || t.invoiceNumber || '-'}</td>
-        <td style="padding: 6px 8px;">${t.type === 'payment_received' ? 'Payment Received' : 'Credit Sale'}</td>
+        <td style="padding: 6px 8px;">${t.receiptNumber || t.returnNumber || t.invoiceNumber || '-'}</td>
+        <td style="padding: 6px 8px;">${typeLabel}</td>
         <td style="padding: 6px 8px; color: #334155; font-weight: 600;">${routingStr}</td>
         <td style="padding: 6px 8px; color: #555;">${t.notes || ''}</td>
         <td style="padding: 6px 8px; text-align: right; color: ${t.type === 'sale_credit' ? '#b91c1c' : '#555'}; font-weight: ${t.type === 'sale_credit' ? 'bold' : 'normal'};">
           ${t.type === 'sale_credit' ? `${currency}${t.amount.toFixed(2)}` : '-'}
         </td>
-        <td style="padding: 6px 8px; text-align: right; color: ${t.type === 'payment_received' ? '#047857' : '#555'}; font-weight: ${t.type === 'payment_received' ? 'bold' : 'normal'};">
-          ${t.type === 'payment_received' ? `${currency}${t.amount.toFixed(2)}` : '-'}
+        <td style="padding: 6px 8px; text-align: right; color: ${isCreditReduction ? '#047857' : '#555'}; font-weight: ${isCreditReduction ? 'bold' : 'normal'};">
+          ${isCreditReduction ? `${currency}${t.amount.toFixed(2)}` : '-'}
         </td>
         <td style="padding: 6px 8px; text-align: right; font-weight: bold;">${currency}${t.computedRunningBalance.toFixed(2)}</td>
       </tr>
@@ -398,7 +410,7 @@ export const CustomerCreditLedger: React.FC = () => {
         <body>
           <div class="header">
             <div>
-              <h1 style="margin: 0; font-size: 20px; font-weight: 800;">${storeSettings.businessName || 'TAKKUFY TEXTILES'}</h1>
+              <h1 style="margin: 0; font-size: 20px; ${getOrgNameFontInlineCssString(storeSettings)}">${storeSettings.businessName || 'TAKKUFY TEXTILES'}</h1>
               <div style="font-size: 12px; color: #64748b; margin-top: 3px;">${storeSettings.address || ''} | Ph: ${storeSettings.phone || ''}</div>
               <div style="font-size: 12px; color: #64748b;">STATEMENT OF CUSTOMER CREDIT ACCOUNT & AUDIT TRAIL</div>
             </div>
@@ -1235,66 +1247,100 @@ export const CustomerCreditLedger: React.FC = () => {
                   No recorded ledger transactions for this account yet.
                 </div>
               ) : (
-                customerTxsWithRunningBalance.map((tx) => (
-                  <div key={tx.id} className="py-3 flex items-center justify-between text-xs hover:bg-slate-50/50 dark:hover:bg-slate-800/30 px-2 rounded-lg transition-colors">
-                    <div className="flex items-start gap-3">
-                      <div
-                        className={`p-2 rounded-xl shrink-0 ${
-                          tx.type === 'payment_received'
-                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                            : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
-                        }`}
-                      >
-                        {tx.type === 'payment_received' ? (
-                          <ArrowDownLeft className="w-4 h-4" />
-                        ) : (
-                          <ArrowUpRight className="w-4 h-4" />
-                        )}
-                      </div>
-                      <div>
-                        <div className="font-bold text-slate-800 dark:text-slate-200">
-                          {tx.type === 'payment_received' ? 'Payment Received / Settlement' : 'POS Credit Sale Bill'}
-                        </div>
-                        <div className="text-[11px] text-slate-400 font-mono">
-                          {tx.date} | Ref: {tx.receiptNumber || tx.invoiceNumber || 'N/A'} {tx.paymentMode ? `(${tx.paymentMode.toUpperCase()})` : ''}
-                        </div>
-                        {/* Routing (From ➔ To) Badges */}
-                        <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
-                          <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider">Route:</span>
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                            <span className="text-slate-400 text-[9px]">FROM:</span>
-                            <span>{tx.fromDetails || (tx.type === 'payment_received' ? selectedCustomerForHistory.customerName : 'Store Goods')}</span>
-                          </span>
-                          <ArrowRight className="w-2.5 h-2.5 text-slate-400 shrink-0" />
-                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                            tx.type === 'payment_received'
-                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                              : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                          }`}>
-                            <span className="text-[9px] opacity-75">TO:</span>
-                            <span>{tx.toDetails || (tx.type === 'payment_received' ? (tx.paymentMode === 'cash' ? 'Cash Drawer' : 'Bank Account') : selectedCustomerForHistory.customerName)}</span>
-                          </span>
-                        </div>
-                        {tx.notes && <div className="text-[11px] text-slate-500 italic mt-1">{tx.notes}</div>}
-                      </div>
-                    </div>
+                customerTxsWithRunningBalance.map((tx) => {
+                  const isCreditNote = tx.type === 'credit_note_return';
+                  const isPayment = tx.type === 'payment_received';
+                  const isAdjustment = tx.type === 'adjustment';
+                  const isCreditReduction = isCreditNote || isPayment || isAdjustment;
 
-                    <div className="text-right">
-                      <div
-                        className={`font-black font-mono text-sm ${
-                          tx.type === 'payment_received' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
-                        }`}
-                      >
-                        {tx.type === 'payment_received' ? '-' : '+'}
-                        {currency}{tx.amount.toFixed(2)}
+                  return (
+                    <div key={tx.id} className="py-3 flex items-center justify-between text-xs hover:bg-slate-50/50 dark:hover:bg-slate-800/30 px-2 rounded-lg transition-colors">
+                      <div className="flex items-start gap-3">
+                        <div
+                          className={`p-2 rounded-xl shrink-0 ${
+                            isCreditNote
+                              ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                              : isPayment || isAdjustment
+                              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                          }`}
+                        >
+                          {isCreditReduction ? (
+                            <ArrowDownLeft className="w-4 h-4" />
+                          ) : (
+                            <ArrowUpRight className="w-4 h-4" />
+                          )}
+                        </div>
+                        <div>
+                          <div className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 flex-wrap">
+                            <span>
+                              {isCreditNote
+                                ? 'Credit Note Return (Goods Returned)'
+                                : isPayment
+                                ? 'Payment Received / Settlement'
+                                : isAdjustment
+                                ? 'Manual Balance Adjustment'
+                                : 'POS Credit Sale Bill'}
+                            </span>
+                            {isCreditNote && (
+                              <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">
+                                Credit Adjusted
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-400 font-mono">
+                            {tx.date} | Ref: {tx.receiptNumber || tx.returnNumber || tx.invoiceNumber || 'N/A'} {tx.paymentMode ? `(${tx.paymentMode.toUpperCase()})` : ''}
+                            {isCreditNote && tx.invoiceNumber ? ` • Orig Bill: #${tx.invoiceNumber}` : ''}
+                          </div>
+                          {/* Routing (From ➔ To) Badges */}
+                          <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                            <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider">Route:</span>
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                              <span className="text-slate-400 text-[9px]">FROM:</span>
+                              <span>{tx.fromDetails || (isCreditReduction ? selectedCustomerForHistory.customerName : 'Store Goods')}</span>
+                            </span>
+                            <ArrowRight className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                            <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                              isCreditNote
+                                ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                                : isCreditReduction
+                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                            }`}>
+                              <span className="text-[9px] opacity-75">TO:</span>
+                              <span>
+                                {tx.toDetails ||
+                                  (isPayment
+                                    ? tx.paymentMode === 'cash'
+                                      ? 'Cash Drawer'
+                                      : 'Bank Account'
+                                    : isCreditNote
+                                    ? 'Credit Balance Adjustment'
+                                    : selectedCustomerForHistory.customerName)}
+                              </span>
+                            </span>
+                          </div>
+                          {tx.notes && <div className="text-[11px] text-slate-500 italic mt-1">{tx.notes}</div>}
+                        </div>
                       </div>
-                      <div className="text-[10px] text-slate-400 font-mono">
-                        Bal: {currency}{tx.computedRunningBalance.toFixed(2)}
+
+                      <div className="text-right">
+                        <div
+                          className={`font-black font-mono text-sm ${
+                            isCreditReduction ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {isCreditReduction ? '-' : '+'}
+                          {currency}{tx.amount.toFixed(2)}
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-mono">
+                          Bal: {currency}{tx.computedRunningBalance.toFixed(2)}
+                        </div>
+                        <div className="text-[10px] text-slate-400">By: {tx.handledBy}</div>
                       </div>
-                      <div className="text-[10px] text-slate-400">By: {tx.handledBy}</div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 

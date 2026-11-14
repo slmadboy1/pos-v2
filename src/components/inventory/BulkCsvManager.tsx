@@ -548,8 +548,10 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 
       const totalCost = Number((costPrice * totalStock).toFixed(2));
 
-      // Category sanitization: keep empty if not in CSV (no auto-fill dummy)
-      const validCategories: FabricItem['category'][] = ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Chiffon', 'Georgette', 'Denim', 'Velvet'];
+      // Category sanitization: load from master categories
+      const validCategories: string[] = (storeSettings.customCategories && storeSettings.customCategories.length > 0)
+        ? storeSettings.customCategories
+        : ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Chiffon', 'Georgette', 'Denim', 'Velvet'];
       const category = (rawCategory ? (validCategories.find((c) => c.toLowerCase() === rawCategory.toLowerCase()) || rawCategory) : '') as any;
 
       // Weave sanitization: keep empty if not in CSV (no auto-fill dummy)
@@ -1772,15 +1774,14 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                 className="text-[11px] bg-white border border-indigo-200 rounded px-2 py-1 text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:opacity-40 cursor-pointer"
               >
                 <option value="">Set Category...</option>
-                <option value="Silk">Silk</option>
-                <option value="Cotton">Cotton</option>
-                <option value="Linen">Linen</option>
-                <option value="Wool">Wool</option>
-                <option value="Brocade">Brocade</option>
-                <option value="Chiffon">Chiffon</option>
-                <option value="Georgette">Georgette</option>
-                <option value="Denim">Denim</option>
-                <option value="Velvet">Velvet</option>
+                {(storeSettings.customCategories && storeSettings.customCategories.length > 0
+                  ? storeSettings.customCategories
+                  : ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Chiffon', 'Georgette', 'Denim', 'Velvet']
+                ).map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
               </select>
 
               {/* Set Supplier */}

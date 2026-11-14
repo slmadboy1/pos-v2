@@ -9,7 +9,7 @@ import {
   ReceiptPartPreference,
 } from '../types';
 import { getCurrencySymbol } from './currencyUtils';
-import { resolveFontFamilyCss } from './customFontManager';
+import { resolveFontFamilyCss, getOrgNameFontInlineCssString } from './customFontManager';
 
 export const RECEIPT_WEIGHT_MAP: Record<ReceiptFontWeightLevel, string> = {
   normal: '400',
@@ -1168,7 +1168,7 @@ export function generateDebitNoteHtml(
       <div class="header-box">
         <div>
           <span class="badge-dn">DEBIT NOTE / GOODS RETURN VOUCHER</span>
-          <h2 style="margin: 6px 0 2px 0; font-size: 18px; font-weight: 900; color: #0f172a;">
+          <h2 style="margin: 6px 0 2px 0; font-size: 18px; color: #0f172a; ${getOrgNameFontInlineCssString(settings)}">
             ${escapeHtml(settings.businessName?.trim() || location.name || 'ROYAL SILK MILLS')}
           </h2>
           <div style="font-size: 11px; color: #475569;">
@@ -1956,7 +1956,7 @@ export function generateChequeSlipHtml(
       <div>
         <div style="font-size: 10px; color: #666;">Cheque / Instrument No:</div>
         <div style="font-family: monospace; font-size: 14px; font-weight: bold;">${escapeHtml(data.chequeNumber)}</div>
-        <div style="font-size: 9px; color: #777;">Store: ${escapeHtml(settings.businessName || 'Takkufy Textiles')}</div>
+        <div style="font-size: 10px; color: #555; ${getOrgNameFontInlineCssString(settings)}">Store: ${escapeHtml(settings.businessName || 'Takkufy Textiles')}</div>
       </div>
       <div class="sign-box">
         AUTHORIZED SIGNATORY<br/>
@@ -2097,10 +2097,8 @@ export function generateProductAuditDossierHtml(
     }
     .biz-title {
       font-size: 18px;
-      font-weight: 800;
       color: #0f172a;
-      text-transform: uppercase;
-      letter-spacing: -0.5px;
+      ${getOrgNameFontInlineCssString(settings)}
     }
     .biz-sub {
       font-size: 10px;

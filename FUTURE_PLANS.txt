@@ -1,0 +1,99 @@
+================================================================================
+TEXTILE POS & MULTI-BRANCH ENTERPRISE ERP — FUTURE ROADMAP & EXPANSION PLANS
+================================================================================
+Generated: 2026-11-13
+Baseline Architecture Rating: 8.2 / 10 (targeting 9.5+ after Phase 1 hardening)
+
+--------------------------------------------------------------------------------
+PHASE 1 — IMMEDIATE ENGINEERING HARDENING (IN PROGRESS / CURRENT SPRINT)
+--------------------------------------------------------------------------------
+1. Firestore Security Rules Hardening & Blueprint Sync
+   - Replace broad `isStaff()` write rules on operational collections
+     (`tailoringOrders`, `inwardPurchaseOrders`, `goodsReceivedNotes`,
+     `stockTransferNotes`, `stockTransfers`, `returns`, `fabricRemnants`,
+     `interBranchSettlements`, `supplierTransactions`) with field-level schema
+     validation, size limits, and `isManager()` / `isSuperAdmin()` delete gates.
+   - Sync `firebase-blueprint.json` with all active collections.
+   - Align `inventory_manager` default permission (`canSetWebOffersFromPos: false`).
+
+2. Application Fault Isolation & Bundle Optimization
+   - Wrap every operational tab in a dedicated React `ModuleErrorBoundary`
+     so a runtime fault in one module never crashes the terminal shell.
+   - Code-split heavy secondary modules (`AnalyseDashboard`, `SettingsManager`,
+     `SalesReports`, `AccountingDashboard`, `BarcodePrinterManager`, etc.) via
+     `React.lazy()` + `<Suspense>` to keep POS checkout load fast.
+
+3. Atomic Firestore Stock & Sequence Safety
+   - Use `runTransaction()` (`applyAtomicFabricStockDeltasToFirestore`) when
+     committing POS sales stock changes so simultaneous registers at the same
+     branch never overwrite each other's remaining meterage.
+   - Standardize structured Firestore permission error diagnostics
+     (`handleFirestoreError`).
+
+4. Automated Regression Test Suite (`vitest`)
+   - Unit tests verifying `computePnlMetrics` (Gross Sales - Discounts - Returns
+     = Net Sales, COGS reversal on returns, petty cash vs sale refund filtering,
+     and margin calculations).
+   - Unit tests verifying 11-role RBAC invariants and `branchcodeyymmddxxx`
+     invoice numbering uniqueness.
+
+--------------------------------------------------------------------------------
+PHASE 2 — HIGH-IMPACT TEXTILE RETAIL & WORKSHOP FEATURES
+--------------------------------------------------------------------------------
+1. Dye-Lot / Shade Batch Tracking
+   - Track multiple bolts of the same SKU by Dye Lot & Shade Batch ID.
+   - Warn cashiers during POS cutting if a single order spans two different dye
+     lots, preventing subtle color mismatches on stitched garments.
+   - Support Mill Defect / Shortage Debit Notes tied directly to supplier POs.
+
+2. Mobile Blind Cycle Count & Physical Stocktake Audit Mode
+   - Dedicated phone/tablet barcode-scanning mode for aisle cycle counts.
+   - Operators enter physical remaining meterage without seeing system balance
+     ("blind count").
+   - Generate Shrinkage / Over-Length Variance Reports requiring `auditor` or
+     `store_manager` approval prior to posting inventory adjustments.
+
+3. Multi-Counter Parked Cart Sync & Offline Mutation Queue Monitor
+   - Share held/parked customer carts across POS terminals within a branch
+     (e.g., customer selects suiting at Counter 1 and lining at Counter 2).
+   - Surface a subtle retry drawer for any failed or queued offline mutations
+     with conflict resolution on reconnect.
+
+--------------------------------------------------------------------------------
+PHASE 3 — OMNICHANNEL COMMERCE, AUTOMATION & STATUTORY COMPLIANCE
+--------------------------------------------------------------------------------
+1. True Server-Side WhatsApp Business Cloud API & SMS Automation
+   - Automated background dispatch via server webhooks/queues (no manual click):
+     * Digital GST/Retail PDF invoice + fabric care guide immediately on sale
+     * Tailoring stage alerts ("Cutting Complete", "Trial Ready", "Ready for Pickup")
+     * Automated customer credit overdue reminders & mill PO confirmations
+
+2. Full Storefront E-Commerce Checkout & Live Tailoring Tracker
+   - Upgrade public Storefront from catalog & live inquiry chat to full cart
+     checkout with UPI / Card / Razorpay / Stripe payment links.
+   - Allow retail customers to look up live tailoring & dispatch status using
+     phone number + invoice/order code.
+
+3. Automated Tax Compliance Exports & External Accounting Bridges
+   - One-click HSN Summary and GSTR-1 JSON/CSV regulatory export bundles.
+   - Scheduled Tally XML / Zoho Books / QuickBooks CSV journal exports alongside
+     the existing MySQL / PostgreSQL migration suite.
+
+4. AI Dead-Stock Clearance & Reorder Intelligence (Optional Add-On)
+   - Flag bolts with >90 days zero velocity and recommend remnant bundling or
+     targeted markdown campaigns.
+   - Predict seasonal fabric demand per branch based on trailing 12-month sales
+     and custom tailoring lead times.
+
+--------------------------------------------------------------------------------
+PHASE 4 — LONGER-TERM ARCHITECTURAL REFACTORING
+--------------------------------------------------------------------------------
+- Split monolithic `AppContext.tsx` into domain-focused providers/hooks
+  (`AuthContext`, `InventoryContext`, `PosSalesContext`, `FinanceContext`,
+  `SettingsContext`) to minimize re-render scope on high-volume registers.
+- Migrate staff PIN verification to server-verified hashed claims / custom
+  auth tokens so `staffUsers` documents never expose credential hashes/PINs
+  to client browsers.
+- Add end-to-end Playwright test coverage for POS checkout, cross-branch
+  returns, and role login flows.
+================================================================================

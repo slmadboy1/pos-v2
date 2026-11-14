@@ -3,6 +3,11 @@ import { useApp } from '../../context/AppContext';
 import { printHtmlDocument } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
+  computePnlMetrics,
+  resolveCartItemCostPrice,
+  resolveReturnedItemCostPrice,
+} from '../../utils/profitCalculation';
+import {
   TrendingUp,
   TrendingDown,
   DollarSign,
@@ -37,6 +42,7 @@ import { escapeHtml, sanitizeCsvField } from '../../utils/securityUtils';
 export const AnalyseDashboard: React.FC = () => {
   const {
     sales,
+    returns,
     fabrics,
     suppliers,
     supplierTransactions,
@@ -202,11 +208,61 @@ export const AnalyseDashboard: React.FC = () => {
     });
   }, [sales, datePreset, dateBounds, timePeriod, selectedLocation, selectedStaff, selectedCategory, searchFilter]);
 
-  // Filter Expenses (cash_out from cash transactions)
+  // Filter Standalone Return & Exchange Records
+  const filteredReturns = useMemo(() => {
+    if (!Array.isArray(returns)) return [];
+    return returns.filter((ret) => {
+      if (!ret) return false;
+      const retDate = parseDateSafe(ret.date);
+
+      if (datePreset !== 'all' && retDate && (retDate < dateBounds.start || retDate > dateBounds.end)) {
+        return false;
+      }
+
+      if (retDate && timePeriod !== 'all') {
+        const hours = retDate.getHours();
+        if (timePeriod === 'morning' && hours >= 12) return false;
+        if (timePeriod === 'afternoon' && (hours < 12 || hours >= 17)) return false;
+        if (timePeriod === 'evening' && hours < 17) return false;
+      }
+
+      if (selectedLocation !== 'all' && ret.locationId !== selectedLocation) return false;
+
+      if (selectedStaff !== 'all') {
+        const staffObj = staffUsers.find((u) => u.id === selectedStaff);
+        if (staffObj && ret.processedBy && ret.processedBy !== staffObj.name) return false;
+      }
+
+      if (selectedCategory !== 'all') {
+        const hasCat = (ret.returnedItems || []).some((ri) => {
+          const f = fabrics.find((fab) => fab.id === ri.fabricId || fab.code === ri.fabricCode);
+          return f?.category === selectedCategory;
+        });
+        if (!hasCat) return false;
+      }
+
+      if (searchFilter.trim()) {
+        const q = searchFilter.toLowerCase().trim();
+        const matchesNum =
+          (ret.returnNumber && ret.returnNumber.toLowerCase().includes(q)) ||
+          (ret.originalInvoiceNumber && ret.originalInvoiceNumber.toLowerCase().includes(q));
+        const matchesCust = (ret.customerName || '').toLowerCase().includes(q);
+        const matchesItem = (ret.returnedItems || []).some(
+          (ri) => ri.fabricName && ri.fabricName.toLowerCase().includes(q)
+        );
+        if (!matchesNum && !matchesCust && !matchesItem) return false;
+      }
+
+      return true;
+    });
+  }, [returns, datePreset, dateBounds, timePeriod, selectedLocation, selectedStaff, staffUsers, selectedCategory, fabrics, searchFilter]);
+
+  // Filter Operating Expenses (strictly petty_cash & expense outflows; exclude cash refunds & transfers)
   const filteredExpenses = useMemo(() => {
     if (!Array.isArray(cashTransactions)) return [];
     return cashTransactions.filter((tx) => {
       if (!tx || tx.type !== 'cash_out') return false;
+      if (tx.category !== 'petty_cash' && tx.category !== 'expense') return false;
       const expDate = parseDateSafe(tx.date);
       if (datePreset !== 'all' && expDate && (expDate < dateBounds.start || expDate > dateBounds.end)) return false;
       if (selectedLocation !== 'all' && tx.locationId !== selectedLocation) return false;
@@ -226,58 +282,34 @@ export const AnalyseDashboard: React.FC = () => {
     });
   }, [supplierTransactions, datePreset, dateBounds, selectedVendor]);
 
-  // P&L Metrics
+  // P&L Metrics (Returns deducted from Net Sales & COGS reversed)
   const pnlMetrics = useMemo(() => {
-    let grossSales = 0;
-    let totalDiscount = 0;
-    let netSales = 0;
-    let costOfGoodsSold = 0;
-    let totalTaxCollected = 0;
-    let totalReturnsRefunds = 0;
-
-    filteredSales.forEach((sale) => {
-      if (!sale) return;
-      grossSales += Number(sale.subtotal) || 0;
-      totalDiscount += (Number(sale.discountTotal) || 0) + (Number(sale.loyaltyDiscount) || 0);
-      netSales += Number(sale.grandTotal) || 0;
-      totalTaxCollected += Number(sale.taxTotal) || 0;
-
-      if ((Number(sale.grandTotal) || 0) < 0) {
-        totalReturnsRefunds += Math.abs(Number(sale.grandTotal) || 0);
-      }
-
-      const items = Array.isArray(sale.items) ? sale.items : [];
-      items.forEach((item) => {
-        if (!item) return;
-        const costPerUnit = Number(item.fabric?.costPrice) || 0;
-        costOfGoodsSold += costPerUnit * (Number(item.quantity) || 0);
-      });
+    const metrics = computePnlMetrics({
+      sales: filteredSales,
+      returns: filteredReturns,
+      fabrics,
+      cashTransactions: filteredExpenses,
     });
 
-    const grossProfit = netSales - costOfGoodsSold;
-    const grossMarginPercent = netSales > 0 ? (grossProfit / netSales) * 100 : 0;
-
-    const totalOperatingExpenses = filteredExpenses.reduce((sum, exp) => sum + (Number(exp.amount) || 0), 0);
     const totalPurchasesProcured = filteredPurchases.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
-    const netProfitOrLoss = grossProfit - totalOperatingExpenses;
-    const netMarginPercent = netSales > 0 ? (netProfitOrLoss / netSales) * 100 : 0;
-
     return {
-      grossSales,
-      totalDiscount,
-      netSales,
-      costOfGoodsSold,
-      grossProfit,
-      grossMarginPercent,
-      totalTaxCollected,
-      totalOperatingExpenses,
+      grossSales: metrics.grossSales,
+      totalDiscount: metrics.totalDiscounts,
+      netSales: metrics.netSalesExclTax,
+      soldCogs: metrics.soldCogs,
+      returnedCogs: metrics.returnedCogs,
+      costOfGoodsSold: metrics.netCogs,
+      grossProfit: metrics.grossProfit,
+      grossMarginPercent: metrics.grossMarginPercent,
+      totalTaxCollected: metrics.totalTaxCollected,
+      totalOperatingExpenses: metrics.operatingExpenses,
       totalPurchasesProcured,
-      totalReturnsRefunds,
-      netProfitOrLoss,
-      netMarginPercent,
+      totalReturnsRefunds: metrics.totalReturns,
+      netProfitOrLoss: metrics.netProfit,
+      netMarginPercent: metrics.netMarginPercent,
     };
-  }, [filteredSales, filteredExpenses, filteredPurchases]);
+  }, [filteredSales, filteredReturns, fabrics, filteredExpenses, filteredPurchases]);
 
   // Product Movement (Top vs Low Moving)
   const productMovementStats = useMemo(() => {
@@ -333,15 +365,53 @@ export const AnalyseDashboard: React.FC = () => {
         }
         const row = map[fabricId];
         const itemUnitPrice = Number(it.unitPrice ?? (it as any).price ?? it.fabric?.retailPrice ?? 0);
-        const itRevenue = Number((it as any).total ?? ((Number(it.quantity) || 1) * itemUnitPrice));
         const itemQty = Number(it.quantity) || 0;
-        row.metersSold += itemQty;
-        row.revenue += itRevenue;
-        const itemCost = (Number(it.fabric?.costPrice) || 0) * itemQty;
-        row.cost += itemCost;
-        row.profit += itRevenue - itemCost;
-        row.txCount += 1;
+        const itRevenue = Number((it as any).total ?? (itemQty * itemUnitPrice));
+        const itemCost = resolveCartItemCostPrice(it, fabrics) * itemQty;
+
+        if (it.isReturn) {
+          row.metersSold -= itemQty;
+          row.revenue -= itRevenue;
+          row.cost -= itemCost;
+          row.profit = row.revenue - row.cost;
+        } else {
+          row.metersSold += itemQty;
+          row.revenue += itRevenue;
+          row.cost += itemCost;
+          row.profit = row.revenue - row.cost;
+          row.txCount += 1;
+        }
       });
+    });
+
+    filteredReturns.forEach((ret) => {
+      if (!ret) return;
+      (ret.returnedItems || []).forEach((ri) => {
+        if (!ri || !ri.fabricId || !map[ri.fabricId]) return;
+        const row = map[ri.fabricId];
+        const qty = Number(ri.quantity) || 0;
+        const rev = Number(ri.refundAmount) || 0;
+        const cost = resolveReturnedItemCostPrice(ri, fabrics) * qty;
+        row.metersSold -= qty;
+        row.revenue -= rev;
+        row.cost -= cost;
+        row.profit = row.revenue - row.cost;
+      });
+      if (ret.type === 'exchange' && Array.isArray(ret.exchangeItems)) {
+        ret.exchangeItems.forEach((ei) => {
+          const fabricId = ei?.fabric?.id;
+          if (!ei || !fabricId || !map[fabricId]) return;
+          const row = map[fabricId];
+          const qty = Number(ei.quantity) || 0;
+          const unitPrice = Number(ei.unitPrice ?? (ei as any).price ?? ei.fabric?.retailPrice ?? 0);
+          const rev = Number((ei as any).total ?? (qty * unitPrice));
+          const cost = resolveCartItemCostPrice(ei, fabrics) * qty;
+          row.metersSold += qty;
+          row.revenue += rev;
+          row.cost += cost;
+          row.profit = row.revenue - row.cost;
+        });
+      }
     });
 
     const allProducts = Object.values(map);
@@ -596,8 +666,11 @@ export const AnalyseDashboard: React.FC = () => {
       'ANALYTICS SUMMARY EXPORT',
       `Generated,${sanitizeCsvField(new Date().toLocaleString())}`,
       `Preset,${sanitizeCsvField(datePreset)}`,
+      `Gross Sales,${formatNum(pnlMetrics.grossSales, 2)}`,
+      `Discounts,${formatNum(pnlMetrics.totalDiscount, 2)}`,
+      `Returns & Credit Adjustments,${formatNum(pnlMetrics.totalReturnsRefunds, 2)}`,
       `Net Sales,${formatNum(pnlMetrics.netSales, 2)}`,
-      `COGS,${formatNum(pnlMetrics.costOfGoodsSold, 2)}`,
+      `Net COGS,${formatNum(pnlMetrics.costOfGoodsSold, 2)}`,
       `Gross Profit,${formatNum(pnlMetrics.grossProfit, 2)}`,
       `Operating Expenses,${formatNum(pnlMetrics.totalOperatingExpenses, 2)}`,
       `Net Profit/Loss,${formatNum(pnlMetrics.netProfitOrLoss, 2)}`,
@@ -703,8 +776,9 @@ export const AnalyseDashboard: React.FC = () => {
           <tbody>
             <tr><td>Total Gross Billed Sales</td><td>Operating Revenue</td><td class="text-right">${formatNum(pnlMetrics.grossSales, 2)}</td></tr>
             <tr><td>Promotional & Volume Discounts</td><td>Contra Revenue</td><td class="text-right">-${formatNum(pnlMetrics.totalDiscount, 2)}</td></tr>
-            <tr style="font-weight: 700; background: #f8fafc;"><td>Net Sales Realization</td><td>Net Revenue</td><td class="text-right">${formatNum(pnlMetrics.netSales, 2)}</td></tr>
-            <tr><td>Cost of Goods Sold (Fabric Purchase Cost)</td><td>Direct Cost</td><td class="text-right">-${formatNum(pnlMetrics.costOfGoodsSold, 2)}</td></tr>
+            <tr><td>Product Returns & Credit Adjustments</td><td>Contra Revenue</td><td class="text-right">-${formatNum(pnlMetrics.totalReturnsRefunds, 2)}</td></tr>
+            <tr style="font-weight: 700; background: #f8fafc;"><td>Net Sales Realization (Gross − Discounts − Returns)</td><td>Net Revenue</td><td class="text-right">${formatNum(pnlMetrics.netSales, 2)}</td></tr>
+            <tr><td>Cost of Goods Sold (Net of ${formatNum(pnlMetrics.returnedCogs, 2)} Returned Stock Cost)</td><td>Direct Cost</td><td class="text-right">-${formatNum(pnlMetrics.costOfGoodsSold, 2)}</td></tr>
             <tr style="font-weight: 700; background: #f8fafc;"><td>Gross Margin Contribution</td><td>Gross Profit</td><td class="text-right">${formatNum(pnlMetrics.grossProfit, 2)}</td></tr>
             <tr><td>Operating Expenses & Petty Cash</td><td>Indirect Expenses</td><td class="text-right">-${formatNum(pnlMetrics.totalOperatingExpenses, 2)}</td></tr>
             <tr style="font-weight: 800; background: #eef2ff;"><td>Final Bottom-Line Net Profit / (Loss)</td><td>Net Earnings</td><td class="text-right" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#047857' : '#be123c'};">${formatNum(pnlMetrics.netProfitOrLoss, 2)}</td></tr>
@@ -861,14 +935,14 @@ export const AnalyseDashboard: React.FC = () => {
               className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:bg-white"
             >
               <option value="all">All Categories</option>
-              <option value="Silk">Silk</option>
-              <option value="Cotton">Cotton</option>
-              <option value="Linen">Linen</option>
-              <option value="Wool">Wool</option>
-              <option value="Brocade">Brocade</option>
-              <option value="Georgette">Georgette</option>
-              <option value="Velvet">Velvet</option>
-              <option value="Denim">Denim</option>
+              {(storeSettings.customCategories && storeSettings.customCategories.length > 0
+                ? storeSettings.customCategories
+                : ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Georgette', 'Velvet', 'Denim']
+              ).map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -1028,7 +1102,7 @@ export const AnalyseDashboard: React.FC = () => {
                   {currency}{formatNum(pnlMetrics.netSales, 2)}
                 </span>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  Gross: {currency}{formatNum(pnlMetrics.grossSales, 2)} • Disc: {currency}{formatNum(pnlMetrics.totalDiscount, 2)}
+                  Gross: {currency}{formatNum(pnlMetrics.grossSales, 2)} • Disc: {currency}{formatNum(pnlMetrics.totalDiscount, 2)} • Ret: {currency}{formatNum(pnlMetrics.totalReturnsRefunds, 2)}
                 </div>
               </div>
             </div>
@@ -1043,7 +1117,9 @@ export const AnalyseDashboard: React.FC = () => {
                   {currency}{formatNum(pnlMetrics.costOfGoodsSold, 2)}
                 </span>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  Fabric procurement acquisition base
+                  {pnlMetrics.returnedCogs > 0
+                    ? `Net after -${currency}${formatNum(pnlMetrics.returnedCogs, 2)} returned stock cost`
+                    : 'Fabric procurement acquisition base'}
                 </div>
               </div>
             </div>
@@ -1097,19 +1173,30 @@ export const AnalyseDashboard: React.FC = () => {
 
               <div className="space-y-2 text-xs divide-y divide-slate-100">
                 <div className="flex justify-between py-1.5 font-medium text-slate-700">
-                  <span>Gross Retail Sales (Before Discounts)</span>
+                  <span>Gross Retail Sales (Before Discounts & Returns)</span>
                   <span className="font-mono font-bold text-slate-900">{currency}{formatNum(pnlMetrics.grossSales, 2)}</span>
                 </div>
                 <div className="flex justify-between py-1.5 text-rose-600">
                   <span>Less: Line & Bill Discounts + Loyalty</span>
                   <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.totalDiscount, 2)}</span>
                 </div>
+                <div className="flex justify-between py-1.5 text-amber-700">
+                  <span>Less: Product Returns & Credit Adjustments</span>
+                  <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.totalReturnsRefunds, 2)}</span>
+                </div>
                 <div className="flex justify-between py-1.5 font-bold text-slate-900 bg-slate-50/70 px-2 rounded">
-                  <span>Net Revenue from Operations</span>
+                  <span>Net Sales (Gross − Discounts − Returns)</span>
                   <span className="font-mono">{currency}{formatNum(pnlMetrics.netSales, 2)}</span>
                 </div>
                 <div className="flex justify-between py-1.5 text-amber-700">
-                  <span>Less: Cost of Goods Sold (Fabric Mill Cost)</span>
+                  <span>
+                    Less: Cost of Goods Sold (Net of Returned Stock)
+                    {pnlMetrics.returnedCogs > 0 && (
+                      <span className="text-[10px] text-emerald-700 ml-1">
+                        (-{currency}{formatNum(pnlMetrics.returnedCogs, 2)} reversed)
+                      </span>
+                    )}
+                  </span>
                   <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.costOfGoodsSold, 2)}</span>
                 </div>
                 <div className="flex justify-between py-1.5 font-bold text-emerald-800 bg-emerald-50/70 px-2 rounded">

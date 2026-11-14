@@ -97,6 +97,90 @@
         "discrepancyAmount": { "type": "number", "description": "Variance amount" },
         "resolved": { "type": "boolean", "description": "Whether manager/admin has resolved the alert" }
       }
+    },
+    "returns": {
+      "title": "ReturnExchangeRecord",
+      "description": "Standalone returns, refunds, and exchange transactions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Return record ID" },
+        "returnNumber": { "type": "string", "description": "Return voucher number" },
+        "originalInvoiceNumber": { "type": "string", "description": "Reference invoice" },
+        "type": { "type": "string", "description": "Return or exchange type" },
+        "totalRefundValue": { "type": "number", "description": "Total refund amount" },
+        "locationId": { "type": "string", "description": "Branch location ID" },
+        "date": { "type": "string", "description": "Transaction timestamp" }
+      }
+    },
+    "tailoringOrders": {
+      "title": "TailoringOrder",
+      "description": "Custom tailoring jobs, measurements, and stitching workflow",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Order ID" },
+        "orderNumber": { "type": "string", "description": "Job ticket number" },
+        "customerName": { "type": "string", "description": "Customer name" },
+        "status": { "type": "string", "description": "Workflow stage" },
+        "stitchingCharge": { "type": "number", "description": "Total tailoring fee" }
+      }
+    },
+    "fabricRemnants": {
+      "title": "FabricRemnant",
+      "description": "End-of-bolt cut-piece remnants and clearance inventory",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Remnant ID" },
+        "originalFabricId": { "type": "string", "description": "Source fabric SKU ID" },
+        "lengthMeters": { "type": "number", "description": "Cut length in meters" },
+        "totalDiscountedPrice": { "type": "number", "description": "Clearance selling price" },
+        "status": { "type": "string", "description": "Availability status" }
+      }
+    },
+    "stockTransfers": {
+      "title": "StockTransfer",
+      "description": "Inter-branch fabric stock transfer dispatches",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Transfer ID" },
+        "transferNumber": { "type": "string", "description": "Transfer note number" },
+        "fromLocationId": { "type": "string", "description": "Source branch" },
+        "toLocationId": { "type": "string", "description": "Destination branch" },
+        "status": { "type": "string", "description": "Transfer status" }
+      }
+    },
+    "inwardPurchaseOrders": {
+      "title": "InwardPurchaseOrder",
+      "description": "Supplier inward purchase orders and GRN receipts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "PO ID" },
+        "poNumber": { "type": "string", "description": "PO reference number" },
+        "supplierId": { "type": "string", "description": "Vendor ID" },
+        "status": { "type": "string", "description": "PO fulfillment status" }
+      }
+    },
+    "interBranchSettlements": {
+      "title": "InterBranchSettlementEntry",
+      "description": "Cross-branch return and stock clearing ledger",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Settlement ID" },
+        "originLocationId": { "type": "string", "description": "Origin branch" },
+        "returningLocationId": { "type": "string", "description": "Receiving branch" },
+        "amount": { "type": "number", "description": "Settlement value" },
+        "status": { "type": "string", "description": "pending | settled" }
+      }
+    },
+    "supplierTransactions": {
+      "title": "SupplierTransaction",
+      "description": "Vendor payable and payment ledger entries",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Transaction ID" },
+        "supplierId": { "type": "string", "description": "Vendor ID" },
+        "amount": { "type": "number", "description": "Amount" },
+        "type": { "type": "string", "description": "Ledger entry type" }
+      }
     }
   },
   "firestore": {
@@ -123,6 +207,42 @@
     "/floatDiscrepancyAlerts/{alertId}": {
       "schema": "floatDiscrepancyAlerts",
       "description": "Security alerts for manager/superadmin dashboard when float variance occurs"
+    },
+    "/returns/{returnId}": {
+      "schema": "returns",
+      "description": "Standalone returns, refunds, and exchange transactions"
+    },
+    "/tailoringOrders/{orderId}": {
+      "schema": "tailoringOrders",
+      "description": "Custom tailoring workflow orders"
+    },
+    "/fabricRemnants/{remnantId}": {
+      "schema": "fabricRemnants",
+      "description": "End-of-bolt cut-piece clearance remnants"
+    },
+    "/stockTransfers/{transferId}": {
+      "schema": "stockTransfers",
+      "description": "Inter-branch fabric stock transfers"
+    },
+    "/stockTransferNotes/{noteId}": {
+      "schema": "stockTransfers",
+      "description": "Inter-branch stock transfer notes"
+    },
+    "/inwardPurchaseOrders/{poId}": {
+      "schema": "inwardPurchaseOrders",
+      "description": "Mill inward purchase orders"
+    },
+    "/goodsReceivedNotes/{grnId}": {
+      "schema": "inwardPurchaseOrders",
+      "description": "Goods received notes for inward procurement"
+    },
+    "/interBranchSettlements/{settlementId}": {
+      "schema": "interBranchSettlements",
+      "description": "Cross-branch clearing settlement ledger"
+    },
+    "/supplierTransactions/{txId}": {
+      "schema": "supplierTransactions",
+      "description": "Vendor payable and settlement ledger entries"
     }
   }
 }

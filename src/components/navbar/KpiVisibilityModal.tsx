@@ -10,10 +10,16 @@ interface KpiVisibilityModalProps {
 
 const ALL_ROLES: { role: UserRole; label: string }[] = [
   { role: 'super_admin', label: 'Super Admin' },
-  { role: 'branch_admin', label: 'Branch Manager / Admin' },
-  { role: 'cashier', label: 'Cashier / Billing Staff' },
+  { role: 'branch_admin', label: 'Branch Admin' },
+  { role: 'store_manager', label: 'Store Manager' },
+  { role: 'cashier', label: 'Cashier' },
   { role: 'accountant', label: 'Accountant' },
-  { role: 'inventory_manager', label: 'Inventory Manager' },
+  { role: 'wholesale_manager', label: 'Wholesale Mgr' },
+  { role: 'inventory_manager', label: 'Inventory Mgr' },
+  { role: 'cutting_master', label: 'Cutting Master' },
+  { role: 'tailor_master', label: 'Tailor Master' },
+  { role: 'auditor', label: 'Auditor' },
+  { role: 'staff', label: 'Floor Staff' },
 ];
 
 export const KpiVisibilityModal: React.FC<KpiVisibilityModalProps> = ({ isOpen, onClose }) => {
@@ -21,11 +27,11 @@ export const KpiVisibilityModal: React.FC<KpiVisibilityModalProps> = ({ isOpen, 
 
   const currentSettings: NavbarKpiVisibilitySettings = storeSettings.navbarKpiSettings || {
     enabled: true,
-    salesVisibleRoles: ['super_admin', 'branch_admin', 'cashier', 'accountant', 'inventory_manager'],
-    returnsVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    expensesVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    profitVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    cashFlowVisibleRoles: ['super_admin', 'branch_admin', 'cashier', 'accountant'],
+    salesVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'inventory_manager', 'auditor'],
+    returnsVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    expensesVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    profitVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    cashFlowVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor'],
     cashierSeesOnlyOwnRegister: true,
   };
 

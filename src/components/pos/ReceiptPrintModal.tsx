@@ -21,7 +21,7 @@ import {
   downloadHtmlDocument,
 } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
-import { resolveFontFamilyCss } from '../../utils/customFontManager';
+import { resolveFontFamilyCss, getOrgNameFontCssStyle } from '../../utils/customFontManager';
 
 interface ReceiptPrintModalProps {
   isOpen: boolean;
@@ -271,17 +271,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
               {storeSettings.invoiceHeader?.showBusinessName !== false && (
                 <div
                   className="font-black text-sm tracking-wide text-black leading-tight mb-0.5"
-                  style={{
-                    fontFamily: resolveFontFamilyCss(
-                      storeSettings.invoiceHeader?.orgNameFont?.fontFamily ||
-                        storeSettings.receiptOrgNameFont?.fontFamily ||
-                        'Playfair Display',
-                      storeSettings.customReceiptFonts,
-                      'serif'
-                    ),
-                    letterSpacing: storeSettings.invoiceHeader?.orgNameFont?.letterSpacing || '0.5px',
-                    textTransform: (storeSettings.invoiceHeader?.orgNameFont?.textTransform as any) || 'uppercase',
-                  }}
+                  style={getOrgNameFontCssStyle(storeSettings, { includeSize: true })}
                 >
                   {brandName}
                 </div>

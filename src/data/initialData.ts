@@ -31,6 +31,7 @@ import {
   BranchChatSettings,
   BranchChatInquiry,
   BranchPhoneContact,
+  HappyCustomerStory,
 } from '../types';
 import { DEFAULT_ROLE_MODULE_FEATURES } from './moduleFeatures';
 export { DEFAULT_ROLE_MODULE_FEATURES };
@@ -452,7 +453,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canOverridePrices: false,
     canVoidReceipts: false,
     canManageWebCustomizer: false,
-    canSetWebOffersFromPos: true,
+    canSetWebOffersFromPos: false,
     canManageBulkImages: true,
     canEditSales: false,
     canApproveSaleEdits: false,
@@ -1282,11 +1283,11 @@ export const INITIAL_STORE_SETTINGS: StoreSettings = {
   // Navbar Live Performance KPI Settings (Super Admin Controlled)
   navbarKpiSettings: {
     enabled: true,
-    salesVisibleRoles: ['super_admin', 'branch_admin', 'cashier', 'accountant', 'inventory_manager'],
-    returnsVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    expensesVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    profitVisibleRoles: ['super_admin', 'branch_admin', 'accountant'],
-    cashFlowVisibleRoles: ['super_admin', 'branch_admin', 'cashier', 'accountant'],
+    salesVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'inventory_manager', 'auditor'],
+    returnsVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    expensesVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    profitVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'],
+    cashFlowVisibleRoles: ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor'],
     cashierSeesOnlyOwnRegister: true,
   },
 
@@ -1346,6 +1347,42 @@ export const INITIAL_BRANCH_PHONE_CONTACTS: BranchPhoneContact[] = [
   },
 ];
 
+export const INITIAL_HAPPY_CUSTOMERS: HappyCustomerStory[] = [
+  {
+    id: 'hc_1',
+    customerName: 'Aarav & Meera Sharma',
+    imageUrl: 'https://images.unsplash.com/photo-1583391733956-3750e0ff4e8b?auto=format&fit=crop&w=800&q=80',
+    outfitType: 'Bridal Kanchipuram Silk & Zari Brocade',
+    quote: 'The bridal silk saree and golden zari sherwani fabric were pure royalty! The weave quality and radiant fall received compliments from every single wedding guest.',
+    rating: 5,
+    branchOrCity: 'Heritage Flagship Showroom',
+    date: 'Wedding Season 2026',
+    isFeatured: true,
+  },
+  {
+    id: 'hc_2',
+    customerName: 'Pooja Venkatesh',
+    imageUrl: 'https://images.unsplash.com/photo-1610030469983-98e550d6193c?auto=format&fit=crop&w=800&q=80',
+    outfitType: 'Pure Banarasi Crimson Weave',
+    quote: 'Ordered 12 meters of raw festive silk. The master tailor at their boutique branch stitched my lehenga in 48 hours. Absolute perfection in drape and finish!',
+    rating: 5,
+    branchOrCity: 'Boutique Outlet',
+    date: 'Diwali Gala 2026',
+    isFeatured: true,
+  },
+  {
+    id: 'hc_3',
+    customerName: 'Devika & Rohit Patel',
+    imageUrl: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&w=800&q=80',
+    outfitType: 'Handloom Linen & Mulberry Silk Co-ord',
+    quote: 'Unbeatable breathability and rich texture. We bought matching anniversary fabrics; everyone asked where we sourced such authentic loom material!',
+    rating: 5,
+    branchOrCity: 'City Centre Showroom',
+    date: 'Anniversary 2026',
+    isFeatured: true,
+  },
+];
+
 export const DEFAULT_WEB_CUSTOMIZER: WebCustomizerSettings = {
   announcementBarEnabled: true,
   announcementText: '✨ Grand Festive Silk & Linen Exhibition — Special 20% Off on Selected Bolts across all showrooms! ✨',
@@ -1385,6 +1422,16 @@ export const DEFAULT_WEB_CUSTOMIZER: WebCustomizerSettings = {
   offersDiscountTag: 'Up to 40% OFF',
   offersExpiryNote: 'Limited Time Promotional Rates',
   offersBgColor: '#e11d48',
+
+  // Happy Customers Showcase Defaults
+  happyCustomersEnabled: true,
+  happyCustomersTitle: 'Our Happy Patrons & Real Stories',
+  happyCustomersSubtitle: 'Cherished moments in handcrafted silks, festive weaves, and bespoke tailored fits.',
+  happyCustomersBadgeText: 'Real Customers • Real Elegance',
+  happyCustomers: INITIAL_HAPPY_CUSTOMERS,
+  happyCustomersShowRating: true,
+  happyCustomersShowBranch: true,
+  happyCustomersEnableWhatsAppShare: true,
 
   catalogTitle: 'Curated Textile Gallery',
   catalogSubtitle: 'Browse our complete in-store catalog with real-time stock availability and rates.',

@@ -181,7 +181,7 @@ service cloud.firestore {
       allow create: if isStaff()
                     && request.resource.data.customerId is string
                     && isValidPrice(request.resource.data.amount)
-                    && request.resource.data.type in ['sale_credit', 'payment_received', 'adjustment'];
+                    && request.resource.data.type in ['sale_credit', 'payment_received', 'adjustment', 'credit_note_return'];
       allow update: if isManager();
       allow delete: if isSuperAdmin();
     }
@@ -327,40 +327,100 @@ service cloud.firestore {
       allow delete: if isManager();
     }
 
+    function isValidDocId(docId) {
+      return docId is string && docId.size() > 0 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     match /tailoringOrders/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && request.resource.data.customerName is string
+                            && request.resource.data.customerName.size() > 0
+                            && request.resource.data.customerName.size() <= 150
+                            && isValidPrice(request.resource.data.stitchingCharge);
+      allow delete: if isManager();
     }
 
     match /inwardPurchaseOrders/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && request.resource.data.poNumber is string
+                            && request.resource.data.poNumber.size() > 0
+                            && request.resource.data.poNumber.size() <= 80;
+      allow delete: if isSuperAdmin();
     }
 
     match /goodsReceivedNotes/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && request.resource.data.grnNumber is string
+                            && request.resource.data.grnNumber.size() > 0
+                            && request.resource.data.grnNumber.size() <= 80;
+      allow delete: if isManager();
     }
 
     match /stockTransferNotes/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && request.resource.data.stnNumber is string
+                            && request.resource.data.stnNumber.size() > 0
+                            && request.resource.data.stnNumber.size() <= 80;
+      allow delete: if isManager();
     }
 
     match /stockTransfers/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && isValidBranch(request.resource.data.fromLocationId)
+                            && isValidBranch(request.resource.data.toLocationId);
+      allow delete: if isManager();
     }
 
     match /returns/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && request.resource.data.returnNumber is string
+                            && request.resource.data.returnNumber.size() > 0
+                            && request.resource.data.returnNumber.size() <= 80
+                            && isValidPrice(request.resource.data.totalRefundValue);
+      allow delete: if isSuperAdmin();
     }
 
     match /fabricRemnants/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && request.resource.data.lengthMeters is number
+                            && request.resource.data.lengthMeters >= 0
+                            && isValidPrice(request.resource.data.totalDiscountedPrice);
+      allow delete: if isManager();
     }
 
     match /interBranchSettlements/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && isValidBranch(request.resource.data.originLocationId)
+                            && isValidBranch(request.resource.data.returningLocationId)
+                            && isValidPrice(request.resource.data.amount);
+      allow delete: if isSuperAdmin();
     }
 
     match /supplierTransactions/{id} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(id)
+                            && request.resource.data.supplierId is string
+                            && request.resource.data.supplierId.size() > 0
+                            && request.resource.data.supplierId.size() <= 128
+                            && isValidPrice(request.resource.data.amount);
+      allow delete: if isSuperAdmin();
     }
 
     // =========================================================================

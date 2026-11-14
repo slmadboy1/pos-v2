@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
+import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import {
   Lock,
   User,
@@ -116,7 +117,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
               <Sparkles className="w-7 h-7 text-white" />
             )}
           </div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">
+          <h1
+            className="text-2xl font-bold tracking-tight text-white"
+            style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
+          >
             {storeSettings.businessName || 'Textile & Fabric POS'}
           </h1>
           <p className="text-xs text-indigo-300/80 mt-1">

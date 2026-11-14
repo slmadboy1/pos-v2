@@ -95,6 +95,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     addActivityLog,
     currentUserId,
     currentUser,
+    checkPermission,
     checkModuleFeature,
   } = useApp();
 
@@ -309,17 +310,13 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const overseasTaxAmount = overseasBaseInDest * ((taxVatPercent + customsDutyPercent) / 100);
   const overseasLandedUnitCost = Math.round((overseasBaseInDest + overseasTaxAmount) * 100) / 100;
 
-  // Dynamic attribute options gathered from inventory and store settings
+  // Dynamic attribute options gathered strictly from master category settings
   const availableCategories = useMemo(() => {
-    const set = new Set<string>();
-    if (storeSettings?.customCategories && storeSettings.customCategories.length > 0) {
-      storeSettings.customCategories.forEach((c) => set.add(c));
-    }
-    fabrics.forEach((f) => {
-      if (f.category) set.add(f.category);
-    });
-    return ['All', ...Array.from(set).sort()];
-  }, [fabrics, storeSettings?.customCategories]);
+    const list = storeSettings?.customCategories && storeSettings.customCategories.length > 0
+      ? storeSettings.customCategories
+      : ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Chiffon', 'Georgette', 'Denim', 'Velvet'];
+    return ['All', ...list];
+  }, [storeSettings?.customCategories]);
 
   const availableWeaves = useMemo(() => {
     const set = new Set<string>();
@@ -2216,7 +2213,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                 <span>Delete</span>
                               </button>
                             )}
-                            {onOpenBarcodePrinter && checkModuleFeature('inventory', 'print_tags') && (
+                            {onOpenBarcodePrinter && checkPermission('canPrintBarcodes') && checkModuleFeature('barcodes', 'print_tags') && (
                               <button
                                 type="button"
                                 onClick={() => onOpenBarcodePrinter(fabric.id)}

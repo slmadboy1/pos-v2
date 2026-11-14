@@ -13,6 +13,8 @@ import {
   setLogLevel,
   runTransaction,
   increment,
+  query,
+  where,
 } from 'firebase/firestore';
 import { getAuth, signInAnonymously } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -1094,6 +1096,76 @@ export async function deleteSupplierFromFirestore(supplierId: string): Promise<b
 }
 
 /**
+ * Cascade-delete a supplier and all vendor-linked ledgers/orders from Firestore,
+ * and unlink supplierId/supplierName from any catalog fabrics referencing the vendor.
+ */
+export async function deleteSupplierCascadeFromFirestore(
+  supplierId: string,
+  supplierName?: string
+): Promise<boolean> {
+  try {
+    const batch = writeBatch(db);
+    let ops = 0;
+
+    // 1. Delete supplier master document
+    batch.delete(doc(db, SUPPLIERS_COLLECTION, supplierId));
+    ops += 1;
+
+    // 2. Delete all vendor-scoped operational collections keyed by supplierId
+    const vendorIdCollections = [
+      SUPPLIER_TXS_COLLECTION,
+      INWARD_PO_COLLECTION,
+      GRN_COLLECTION,
+    ];
+
+    for (const colName of vendorIdCollections) {
+      const snap = await withTimeout(
+        getDocs(query(collection(db, colName), where('supplierId', '==', supplierId))),
+        4000
+      );
+      snap.forEach((d) => {
+        if (ops < 480) {
+          batch.delete(d.ref);
+          ops += 1;
+        }
+      });
+    }
+
+    // Legacy PurchaseOrders are keyed by supplierName
+    if (supplierName) {
+      const poSnap = await withTimeout(
+        getDocs(query(collection(db, PURCHASE_ORDERS_COLLECTION), where('supplierName', '==', supplierName))),
+        4000
+      );
+      poSnap.forEach((d) => {
+        if (ops < 485) {
+          batch.delete(d.ref);
+          ops += 1;
+        }
+      });
+    }
+
+    // 3. Unlink supplier metadata on catalog fabrics (keep physical fabric stock intact)
+    const fabricSnap = await withTimeout(
+      getDocs(query(collection(db, FABRICS_COLLECTION), where('supplierId', '==', supplierId))),
+      4000
+    );
+    fabricSnap.forEach((d) => {
+      if (ops < 495) {
+        batch.set(d.ref, { supplierId: '', supplierName: '' }, { merge: true });
+        ops += 1;
+      }
+    });
+
+    await withTimeout(batch.commit(), 5000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed cascade supplier delete:', err);
+    return false;
+  }
+}
+
+/**
  * Seed customers to Firestore DB on first initialization
  */
 export async function seedCustomersToFirestore(custs: Customer[]): Promise<boolean> {
@@ -2009,3 +2081,109 @@ export async function pushAllLocalDataToFirestore(data: {
     errors,
   };
 }
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+/**
+ * Structured Firestore error logger & diagnostic formatter for permission/rule failures
+ */
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+/**
+ * Atomically apply stock deltas for one or more fabrics at a branch inside a Firestore runTransaction().
+ * Prevents multi-register race conditions from overwriting concurrent meterage deductions or returns.
+ */
+export async function applyAtomicFabricStockDeltasToFirestore(
+  deltasByFabricId: Record<string, number>,
+  locationId: string,
+  fallbackFabricsById?: Record<string, FabricItem>
+): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
+  const entries = Object.entries(deltasByFabricId).filter(([, delta]) => delta !== 0);
+  if (entries.length === 0) return true;
+
+  await ensureAuthReady();
+
+  try {
+    await withTimeout(
+      runTransaction(db, async (transaction) => {
+        const refs = entries.map(([id]) => doc(db, FABRICS_COLLECTION, id));
+        const snaps = await Promise.all(refs.map((r) => transaction.get(r)));
+
+        snaps.forEach((snap, idx) => {
+          const [fabricId, delta] = entries[idx];
+          const ref = refs[idx];
+          if (snap.exists()) {
+            const data = snap.data() as FabricItem;
+            const currentStock = Number(data.stockByLocation?.[locationId] || 0);
+            const nextStock = parseFloat(Math.max(0, currentStock + delta).toFixed(2));
+            transaction.update(ref, {
+              [`stockByLocation.${locationId}`]: nextStock,
+            });
+          } else if (fallbackFabricsById?.[fabricId]) {
+            transaction.set(ref, sanitizeFirestorePayload(fallbackFabricsById[fabricId]), {
+              merge: true,
+            });
+          }
+        });
+      }),
+      8000
+    );
+    return true;
+  } catch (err) {
+    console.warn('[Firestore Transaction] applyAtomicFabricStockDeltasToFirestore failed:', err);
+    return false;
+  }
+}
+

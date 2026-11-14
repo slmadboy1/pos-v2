@@ -4,6 +4,8 @@ import { ChequeRecord, HandExchange, Customer, CashTransaction, SaleTransaction,
 import { LOYALTY_TIERS } from '../../data/initialData';
 import { executePrintReceipt } from '../../utils/printReceipt';
 import { generateStandardInvoiceNumber } from '../../utils/invoiceNumberUtils';
+import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
+import { computePnlMetrics } from '../../utils/profitCalculation';
 import {
   Banknote,
   Users,
@@ -210,6 +212,7 @@ export const AccountingDashboard: React.FC = () => {
     handExchanges,
     addHandExchange,
     settleHandExchange,
+    deleteHandExchange,
     sales,
     deleteSale,
     updateSale,
@@ -221,6 +224,7 @@ export const AccountingDashboard: React.FC = () => {
     pettyCashCategories,
     fabrics,
     getRegisterBalance,
+    shifts,
     suppliers,
     bankAccounts,
     updateBankAccountBalance,
@@ -361,6 +365,8 @@ export const AccountingDashboard: React.FC = () => {
 
   const [editingCashTx, setEditingCashTx] = useState<CashTransaction | null>(null);
   const [cashTxToDelete, setCashTxToDelete] = useState<CashTransaction | null>(null);
+  const [chequeToDelete, setChequeToDelete] = useState<ChequeRecord | null>(null);
+  const [handExchangeToDelete, setHandExchangeToDelete] = useState<HandExchange | null>(null);
   const [editCashTxForm, setEditCashTxForm] = useState({
     type: 'cash_out' as 'cash_in' | 'cash_out',
     category: 'petty_cash' as any,
@@ -394,6 +400,7 @@ export const AccountingDashboard: React.FC = () => {
   const [showAddHandExchangeModal, setShowAddHandExchangeModal] = useState(false);
   const [showSettleModal, setShowSettleModal] = useState(false);
   const [showReceivePaymentModal, setShowReceivePaymentModal] = useState(false);
+  const [showEquityBreakdownModal, setShowEquityBreakdownModal] = useState(false);
 
   // -------------------------------------------------------------
   // Filtered Sales Logic
@@ -862,24 +869,23 @@ export const AccountingDashboard: React.FC = () => {
 
   // Calculations for Financial Reports
   const financialSummary = useMemo(() => {
-    // Total Revenue
-    const totalSalesRevenue = sales.reduce((sum, s) => sum + Number(s.grandTotal || 0), 0);
-    const totalTaxCollected = sales.reduce((sum, s) => sum + Number(s.taxTotal || 0), 0);
-    const totalDiscounts = sales.reduce((sum, s) => sum + Number(s.discountTotal || 0) + Number(s.loyaltyDiscount || 0), 0);
+    const pnl = computePnlMetrics({
+      sales,
+      returns,
+      fabrics,
+      cashTransactions,
+    });
 
-    // COGS estimate (around 60% of fabric price or exact cost)
-    const estimatedCOGS = sales.reduce((sum, s) => {
-      const saleCost = (s.items || []).reduce((itemSum, item) => itemSum + Number(item.quantity || 0) * Number(item.fabric?.costPrice || 0), 0);
-      return sum + saleCost;
-    }, 0);
-
-    // Operating expenses from cash outflows
-    const operatingExpenses = cashTransactions
-      .filter((t) => t.type === 'cash_out' && (t.category === 'petty_cash' || t.category === 'expense'))
-      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
-
-    const grossProfit = totalSalesRevenue - totalTaxCollected - estimatedCOGS;
-    const netProfit = grossProfit - operatingExpenses;
+    const totalSalesRevenue = pnl.netSalesExclTax;
+    const grossSales = pnl.grossSales;
+    const totalReturns = pnl.totalReturns;
+    const totalTaxCollected = pnl.totalTaxCollected;
+    const totalDiscounts = pnl.totalDiscounts;
+    const estimatedCOGS = pnl.netCogs;
+    const returnedCogs = pnl.returnedCogs;
+    const operatingExpenses = pnl.operatingExpenses;
+    const grossProfit = pnl.grossProfit;
+    const netProfit = pnl.netProfit;
 
     // Balance sheet elements:
     // Single unified source of truth for customer credit accounts across the entire application
@@ -997,16 +1003,51 @@ export const AccountingDashboard: React.FC = () => {
     const totalSupplierPayables = suppliers.reduce((sum, s) => sum + Number(s.outstandingPayable || 0), 0);
     const totalBankLiquidity = bankAccounts.reduce((sum, b) => sum + Number(b.currentBalance || 0), 0);
 
-    const cashInRegister = Number(getRegisterBalance(currentLocation.id) || 0);
-    const totalAssets = cashInRegister + totalBankLiquidity + totalChequesInHand + totalReceivables + handExchangeLentOutstanding + inventoryAssetValue;
-    const totalLiabilities = totalSupplierPayables + totalChequesIssued + handExchangeBorrowedOutstanding;
+    // Sum physical cash register balances across ALL branches so Net Owner Equity stays enterprise-wide
+    const cashByLocation = locations.map((loc) => ({
+      locationId: loc.id,
+      locationName: loc.name,
+      balance: Number(getRegisterBalance(loc.id) || 0),
+    }));
+    const knownLocationIds = new Set(locations.map((l) => l.id));
+    let unmappedLocationCash = 0;
+    cashTransactions
+      .filter((t) => !knownLocationIds.has(t.locationId))
+      .forEach((t) => {
+        if (t.type === 'cash_in') {
+          if (t.toType !== 'bank') unmappedLocationCash += Number(t.amount || 0);
+        } else {
+          if (t.fromType !== 'bank') unmappedLocationCash -= Number(t.amount || 0);
+        }
+      });
+    const totalCashInAllRegisters = Math.max(
+      0,
+      cashByLocation.reduce((sum, entry) => sum + entry.balance, 0) + Math.max(0, unmappedLocationCash)
+    );
+    const currentBranchCashBalance = Number(getRegisterBalance(currentLocation.id) || 0);
+    const cashInRegister = totalCashInAllRegisters;
+
+    const totalAssets =
+      totalCashInAllRegisters +
+      totalBankLiquidity +
+      totalChequesInHand +
+      totalReceivables +
+      handExchangeLentOutstanding +
+      inventoryAssetValue;
+    const totalLiabilities =
+      totalSupplierPayables +
+      totalChequesIssued +
+      handExchangeBorrowedOutstanding;
     const netOwnerEquity = totalAssets - totalLiabilities;
 
     return {
+      grossSales,
+      totalReturns,
       totalSalesRevenue,
       totalTaxCollected,
       totalDiscounts,
       estimatedCOGS,
+      returnedCogs,
       operatingExpenses,
       grossProfit,
       netProfit,
@@ -1022,12 +1063,15 @@ export const AccountingDashboard: React.FC = () => {
       handExchangeBorrowedOutstanding,
       inventoryAssetValue,
       cashInRegister,
+      totalCashInAllRegisters,
+      currentBranchCashBalance,
+      cashByLocation,
       totalAssets,
       totalLiabilities,
       netOwnerEquity,
       unifiedAccounts,
     };
-  }, [sales, cashTransactions, customers, customerCreditAccounts, cheques, handExchanges, fabrics, suppliers, bankAccounts, currentLocation.id, getRegisterBalance, storeSettings.featureModules]);
+  }, [sales, cashTransactions, customers, customerCreditAccounts, cheques, handExchanges, fabrics, suppliers, bankAccounts, locations, currentLocation.id, getRegisterBalance, storeSettings.featureModules]);
 
   // Cheque reminders due or imminent (within 3 days)
   const chequeReminderAlerts = useMemo(() => {
@@ -1499,16 +1543,23 @@ export const AccountingDashboard: React.FC = () => {
           </div>
         </div>
 
-        <div className="bg-white p-2.5 rounded-lg border border-slate-200 shadow-xs">
+        <button
+          type="button"
+          onClick={() => setShowEquityBreakdownModal(true)}
+          className="bg-white p-2.5 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/30 shadow-xs text-left transition-all cursor-pointer group"
+          title="Click to inspect full Assets vs. Liabilities breakdown"
+        >
           <div className="flex items-center justify-between text-slate-500 text-[10px] font-bold uppercase tracking-wider">
             <span>Net Owner Equity</span>
-            <ShieldCheck className="w-3.5 h-3.5 text-blue-500" />
+            <ShieldCheck className="w-3.5 h-3.5 text-blue-500 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-1 flex items-baseline gap-1.5">
-            <span className="text-lg font-bold font-mono text-slate-900">{currency} {Number(financialSummary.netOwnerEquity || 0).toFixed(2)}</span>
-            <span className="text-[10px] text-blue-600 font-semibold font-mono">Assets-Liab</span>
+            <span className={`text-lg font-bold font-mono ${financialSummary.netOwnerEquity >= 0 ? 'text-slate-900' : 'text-rose-700'}`}>
+              {currency} {Number(financialSummary.netOwnerEquity || 0).toFixed(2)}
+            </span>
+            <span className="text-[10px] text-blue-600 font-semibold font-mono underline decoration-dotted">Assets-Liab</span>
           </div>
-        </div>
+        </button>
       </div>
 
       {/* Main Tabs */}
@@ -2661,6 +2712,14 @@ export const AccountingDashboard: React.FC = () => {
                                 Bounce
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => setChequeToDelete(chq)}
+                              className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                              title="Delete Cheque Record"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -2675,10 +2734,26 @@ export const AccountingDashboard: React.FC = () => {
       {/* 3. CASH FLOW REGISTER (FROM - TO ROUTING) */}
       {activeTab === 'cashflow' && (
         <div className="space-y-2.5">
-          <div className="flex items-center justify-between bg-white p-3 rounded-lg border border-slate-200 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3 rounded-lg border border-slate-200 shadow-xs">
             <div>
-              <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-bold">Physical Cash Drawer Float</span>
-              <span className="text-xl font-bold font-mono text-emerald-700">{currency} {Number(getRegisterBalance(currentLocation.id) || 0).toFixed(2)}</span>
+              <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-bold">
+                Physical Cash Drawer Float ({currentLocation.name})
+              </span>
+              <span className="text-xl font-bold font-mono text-emerald-700">
+                {currency} {Number(getRegisterBalance(currentLocation.id) || 0).toFixed(2)}
+              </span>
+              <div className="text-[10px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2">
+                <span>All Branches Combined Cash: <strong className="font-mono text-slate-700">{currency} {Number(financialSummary.totalCashInAllRegisters || 0).toFixed(2)}</strong></span>
+                {(() => {
+                  const openShift = shifts.find((s) => s.locationId === currentLocation.id && s.status === 'open');
+                  if (!openShift) return <span>• No active POS shift open (starts at {currency} 0.00)</span>;
+                  return (
+                    <span>
+                      • Active Shift Opening Float: <strong className="font-mono text-indigo-700">{currency} {Number(openShift.openingFloat || 0).toFixed(2)}</strong> ({openShift.counterName})
+                    </span>
+                  );
+                })()}
+              </div>
             </div>
 
             <button
@@ -2686,7 +2761,8 @@ export const AccountingDashboard: React.FC = () => {
                 setNewCashTx({
                   type: 'cash_out',
                   category: 'petty_cash',
-                  amount: 25,
+                  categoryOption: 'Tea, Coffee & Staff Refreshments',
+                  amount: 0,
                   description: '',
                   handledBy: 'Cashier / Supervisor',
                   fromType: 'cash_drawer',
@@ -2694,6 +2770,9 @@ export const AccountingDashboard: React.FC = () => {
                   toType: 'expense',
                   toDetails: '',
                   bankAccountId: '',
+                  customerId: '',
+                  supplierId: '',
+                  applyLedgerCalculation: true,
                 });
                 setShowAddCashTxModal(true);
               }}
@@ -2716,6 +2795,7 @@ export const AccountingDashboard: React.FC = () => {
                     <th className="py-2.5 px-3">Description</th>
                     <th className="py-2.5 px-3">Handled By</th>
                     <th className="py-2.5 px-3 text-right">Amount</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
@@ -2753,6 +2833,16 @@ export const AccountingDashboard: React.FC = () => {
                         <span className={tx.type === 'cash_in' ? 'text-emerald-700' : 'text-rose-700'}>
                           {tx.type === 'cash_in' ? '+ ' : '- '}{currency} {Number(tx.amount || 0).toFixed(2)}
                         </span>
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setCashTxToDelete(tx)}
+                          className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                          title="Delete Cash Register Entry"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </td>
                     </tr>
                   ))}
@@ -2846,7 +2936,8 @@ export const AccountingDashboard: React.FC = () => {
                   setNewCashTx({
                     type: 'cash_out',
                     category: 'expense',
-                    amount: 50,
+                    categoryOption: 'Store Electricity & Commercial Power Bill',
+                    amount: 0,
                     description: '',
                     handledBy: 'Store Supervisor',
                     fromType: 'cash_drawer',
@@ -2854,6 +2945,9 @@ export const AccountingDashboard: React.FC = () => {
                     toType: 'expense',
                     toDetails: '',
                     bankAccountId: '',
+                    customerId: '',
+                    supplierId: '',
+                    applyLedgerCalculation: true,
                   });
                   setShowAddCashTxModal(true);
                 }}
@@ -2956,12 +3050,13 @@ export const AccountingDashboard: React.FC = () => {
                     <th className="py-2.5 px-3">Description / Payee</th>
                     <th className="py-2.5 px-3">Handled By</th>
                     <th className="py-2.5 px-3 text-right">Amount (${currency})</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
                   {filteredExpenses.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                      <td colSpan={7} className="py-8 text-center text-slate-400">
                         No expenses match the current filters.
                       </td>
                     </tr>
@@ -2989,6 +3084,16 @@ export const AccountingDashboard: React.FC = () => {
                         <td className="py-2 px-3 text-slate-500 text-[11px]">{exp.handledBy}</td>
                         <td className="py-2 px-3 text-right font-bold font-mono text-xs text-rose-600">
                           -{currency} {Number(exp.amount || 0).toFixed(2)}
+                        </td>
+                        <td className="py-2 px-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setCashTxToDelete(exp)}
+                            className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                            title="Delete Expense Record"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </td>
                       </tr>
                     ))
@@ -3105,19 +3210,29 @@ export const AccountingDashboard: React.FC = () => {
                             )}
                           </td>
                           <td className="py-2 px-3 text-right">
-                            {item.status !== 'settled' && (
+                            <div className="flex items-center justify-end gap-1.5">
+                              {item.status !== 'settled' && (
+                                <button
+                                  onClick={() => {
+                                    setSelectedHandExchange(item);
+                                    setSettleAmount(remaining);
+                                    setShowSettleModal(true);
+                                  }}
+                                  className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs transition-colors flex items-center gap-1 shadow-xs"
+                                >
+                                  <DollarSign className="w-3 h-3" />
+                                  Settle
+                                </button>
+                              )}
                               <button
-                                onClick={() => {
-                                  setSelectedHandExchange(item);
-                                  setSettleAmount(remaining);
-                                  setShowSettleModal(true);
-                                }}
-                                className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs transition-colors flex items-center gap-1 ml-auto shadow-xs"
+                                type="button"
+                                onClick={() => setHandExchangeToDelete(item)}
+                                className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                                title="Delete Hand Exchange Entry"
                               >
-                                <DollarSign className="w-3 h-3" />
-                                Settle
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                            )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -3178,8 +3293,8 @@ export const AccountingDashboard: React.FC = () => {
 
               <div className="space-y-1.5 text-xs divide-y divide-slate-100">
                 <div className="flex justify-between py-1">
-                  <span className="font-semibold text-slate-700">Gross Sales Revenue</span>
-                  <span className="font-bold font-mono text-slate-900">{currency} {Number(financialSummary.totalSalesRevenue || 0).toFixed(2)}</span>
+                  <span className="font-semibold text-slate-700">Gross Sales (Before Discounts & Returns)</span>
+                  <span className="font-bold font-mono text-slate-900">{currency} {Number(financialSummary.grossSales || 0).toFixed(2)}</span>
                 </div>
 
                 <div className="flex justify-between py-1 text-rose-600 font-mono">
@@ -3187,13 +3302,30 @@ export const AccountingDashboard: React.FC = () => {
                   <span>-{currency} {Number(financialSummary.totalDiscounts || 0).toFixed(2)}</span>
                 </div>
 
+                <div className="flex justify-between py-1 text-amber-700 font-mono">
+                  <span>Less: Product Returns & Credit Adjustments</span>
+                  <span>-{currency} {Number(financialSummary.totalReturns || 0).toFixed(2)}</span>
+                </div>
+
+                <div className="flex justify-between py-1.5 font-bold bg-slate-50 px-2 rounded font-mono text-slate-900">
+                  <span>Net Sales Revenue (Excl. Tax)</span>
+                  <span>{currency} {Number(financialSummary.totalSalesRevenue || 0).toFixed(2)}</span>
+                </div>
+
                 <div className="flex justify-between py-1 text-slate-500 font-mono">
-                  <span>Less: Sales Tax Collected (Remitted)</span>
-                  <span>-{currency} {Number(financialSummary.totalTaxCollected || 0).toFixed(2)}</span>
+                  <span>Sales Tax Collected (Remitted Separately)</span>
+                  <span>{currency} {Number(financialSummary.totalTaxCollected || 0).toFixed(2)}</span>
                 </div>
 
                 <div className="flex justify-between py-1 text-slate-700 font-medium font-mono">
-                  <span>Less: Cost of Goods Sold (COGS)</span>
+                  <span>
+                    Less: Net Cost of Goods Sold (COGS)
+                    {Number(financialSummary.returnedCogs || 0) > 0 && (
+                      <span className="text-[10px] text-emerald-700 ml-1">
+                        (Reversed {currency}{Number(financialSummary.returnedCogs || 0).toFixed(2)} returned stock)
+                      </span>
+                    )}
+                  </span>
                   <span>-{currency} {Number(financialSummary.estimatedCOGS || 0).toFixed(2)}</span>
                 </div>
 
@@ -5053,6 +5185,123 @@ export const AccountingDashboard: React.FC = () => {
         </div>
       )}
 
+      {/* MODAL: DELETE CASH / EXPENSE ENTRY CONFIRMATION */}
+      {cashTxToDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-lg max-w-sm w-full p-4 shadow-xl border border-rose-200 space-y-3 animate-in zoom-in duration-150">
+            <div className="flex items-center gap-2 text-rose-600 border-b border-rose-100 pb-2.5">
+              <AlertTriangle className="w-5 h-5" />
+              <h3 className="font-bold text-slate-900 text-sm">Delete Cash / Expense Entry?</h3>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Permanently delete <strong className="text-slate-900">{cashTxToDelete.description || cashTxToDelete.category}</strong> ({currency}{' '}
+              {Number(cashTxToDelete.amount || 0).toFixed(2)}) dated <span className="font-mono">{cashTxToDelete.date}</span>?
+            </p>
+            <div className="p-2.5 bg-rose-50 border border-rose-200 rounded text-[11px] text-rose-800">
+              This will remove the transaction from the Cash Flow Register, Expense Reports, and P&amp;L statements.
+            </div>
+            <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setCashTxToDelete(null)}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+              >
+                Keep Record
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const label = cashTxToDelete.description || cashTxToDelete.category;
+                  await deleteCashTransaction(cashTxToDelete.id);
+                  setCashTxToDelete(null);
+                  setAccountingPrintToast(`Deleted cash/expense entry: ${label}`);
+                  setTimeout(() => setAccountingPrintToast(null), 2500);
+                }}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE CHEQUE CONFIRMATION */}
+      {chequeToDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-lg max-w-sm w-full p-4 shadow-xl border border-rose-200 space-y-3 animate-in zoom-in duration-150">
+            <div className="flex items-center gap-2 text-rose-600 border-b border-rose-100 pb-2.5">
+              <AlertTriangle className="w-5 h-5" />
+              <h3 className="font-bold text-slate-900 text-sm">Delete Cheque Record?</h3>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Permanently remove Cheque <strong className="font-mono text-slate-900">#{chequeToDelete.chequeNumber}</strong> ({chequeToDelete.partyName},{' '}
+              {currency} {Number(chequeToDelete.amount || 0).toFixed(2)}) from the Cheque Registry?
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setChequeToDelete(null)}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+              >
+                Keep Record
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const num = chequeToDelete.chequeNumber;
+                  deleteCheque(chequeToDelete.id);
+                  setChequeToDelete(null);
+                  setAccountingPrintToast(`Deleted cheque #${num}`);
+                  setTimeout(() => setAccountingPrintToast(null), 2500);
+                }}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE HAND EXCHANGE CONFIRMATION */}
+      {handExchangeToDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-lg max-w-sm w-full p-4 shadow-xl border border-rose-200 space-y-3 animate-in zoom-in duration-150">
+            <div className="flex items-center gap-2 text-rose-600 border-b border-rose-100 pb-2.5">
+              <AlertTriangle className="w-5 h-5" />
+              <h3 className="font-bold text-slate-900 text-sm">Delete Hand Exchange Record?</h3>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Permanently remove hand exchange with <strong className="text-slate-900">{handExchangeToDelete.partyName}</strong> ({currency}{' '}
+              {Number(handExchangeToDelete.amount || 0).toFixed(2)})?
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setHandExchangeToDelete(null)}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+              >
+                Keep Record
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const party = handExchangeToDelete.partyName;
+                  await deleteHandExchange(handExchangeToDelete.id);
+                  setHandExchangeToDelete(null);
+                  setAccountingPrintToast(`Deleted hand exchange for ${party}`);
+                  setTimeout(() => setAccountingPrintToast(null), 2500);
+                }}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL: CLEAR ALL PURCHASES CONFIRMATION */}
       {showClearAllPurchasesConfirm && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -5123,7 +5372,10 @@ export const AccountingDashboard: React.FC = () => {
             {/* Thermal Receipt Paper Look */}
             <div className="p-4 bg-slate-50 font-mono text-xs space-y-3 max-h-[70vh] overflow-y-auto">
               <div className="text-center border-b border-dashed border-slate-300 pb-2.5">
-                <div className="font-black text-sm uppercase text-slate-900 tracking-wider">
+                <div
+                  className="font-black text-sm uppercase text-slate-900 tracking-wider"
+                  style={getOrgNameFontCssStyle(storeSettings)}
+                >
                   {storeSettings.businessName || 'ROYAL SILK MILLS'}
                 </div>
                 <div className="text-[10px] text-slate-500">{currentLocation.address}</div>
@@ -5228,6 +5480,128 @@ export const AccountingDashboard: React.FC = () => {
                   <span>WhatsApp</span>
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showEquityBreakdownModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between bg-slate-900 text-white">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-blue-400" />
+                <div>
+                  <h3 className="font-bold text-sm">Net Owner Equity — Balance Sheet Breakdown</h3>
+                  <p className="text-[10px] text-slate-300">Enterprise-wide Assets minus Liabilities across all branches</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEquityBreakdownModal(false)}
+                className="text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4 max-h-[75vh] overflow-y-auto text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {/* Assets */}
+                <div className="border border-emerald-200 rounded-lg bg-emerald-50/40 p-3 space-y-2">
+                  <div className="flex items-center justify-between border-b border-emerald-200 pb-1.5">
+                    <span className="font-extrabold text-emerald-900 uppercase text-[10px] tracking-wider">Total Assets (+)</span>
+                    <span className="font-mono font-bold text-emerald-700">{currency} {Number(financialSummary.totalAssets || 0).toFixed(2)}</span>
+                  </div>
+                  <div className="space-y-1.5 text-[11px]">
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Physical Cash Drawers (All Branches)</span>
+                      <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.totalCashInAllRegisters || 0).toFixed(2)}</span>
+                    </div>
+                    {financialSummary.cashByLocation.length > 1 && (
+                      <div className="pl-2.5 border-l-2 border-emerald-200 space-y-0.5 text-[10px] text-slate-500">
+                        {financialSummary.cashByLocation.map((loc) => (
+                          <div key={loc.locationId} className="flex justify-between">
+                            <span>{loc.locationName}</span>
+                            <span className="font-mono">{currency} {loc.balance.toFixed(2)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Bank Accounts Liquidity</span>
+                      <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.totalBankLiquidity || 0).toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Inventory Valuation (Cost Basis)</span>
+                      <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.inventoryAssetValue || 0).toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Customer Credit Receivables</span>
+                      <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.totalReceivables || 0).toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Cheques in Hand (Pending / Deposited)</span>
+                      <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.totalChequesInHand || 0).toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Hand Advances Lent</span>
+                      <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.handExchangeLentOutstanding || 0).toFixed(2)}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Liabilities */}
+                <div className="border border-rose-200 rounded-lg bg-rose-50/40 p-3 space-y-2 flex flex-col justify-between">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between border-b border-rose-200 pb-1.5">
+                      <span className="font-extrabold text-rose-900 uppercase text-[10px] tracking-wider">Total Liabilities (-)</span>
+                      <span className="font-mono font-bold text-rose-700">{currency} {Number(financialSummary.totalLiabilities || 0).toFixed(2)}</span>
+                    </div>
+                    <div className="space-y-1.5 text-[11px]">
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">Supplier / Vendor Payables</span>
+                        <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.totalSupplierPayables || 0).toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">Post-Dated Cheques Issued (Pending)</span>
+                        <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.totalChequesIssued || 0).toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">Hand Exchanges Borrowed</span>
+                        <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.handExchangeBorrowedOutstanding || 0).toFixed(2)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 p-2.5 rounded-lg bg-white border border-slate-200 text-[10px] text-slate-600 leading-relaxed">
+                    <strong className="text-slate-800 block mb-0.5">Accounting Integrity Formula</strong>
+                    Equity = (All-Branch Physical Cash + Bank Balances + Stock at Cost + Receivables + Cheques Receivable + Hand Advances) − (Supplier Payables + Issued Cheques + Hand Borrowings). Pure bank transfers never inflate physical drawer cash.
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-blue-700 block">Computed Net Owner Equity</span>
+                  <span className="text-[11px] font-mono text-slate-600">
+                    {currency} {Number(financialSummary.totalAssets || 0).toFixed(2)} − {currency} {Number(financialSummary.totalLiabilities || 0).toFixed(2)}
+                  </span>
+                </div>
+                <span className={`text-xl font-black font-mono ${financialSummary.netOwnerEquity >= 0 ? 'text-blue-900' : 'text-rose-700'}`}>
+                  {currency} {Number(financialSummary.netOwnerEquity || 0).toFixed(2)}
+                </span>
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 border-t border-slate-200 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowEquityBreakdownModal(false)}
+                className="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg text-xs cursor-pointer"
+              >
+                Close Breakdown
+              </button>
             </div>
           </div>
         </div>

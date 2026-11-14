@@ -32,10 +32,19 @@ import {
   Repeat,
   Trash2,
   Edit,
+  AlertTriangle,
+  Download,
+  FileCheck,
+  ShieldCheck,
 } from 'lucide-react';
 import { VendorReturnModal } from './VendorReturnModal';
 import { executePrintDebitNote } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import {
+  buildVendorDeletionImpact,
+  exportVendorFullArchive,
+  VendorBackupReceipt,
+} from '../../utils/vendorBackupUtils';
 
 export const VendorManager: React.FC = () => {
   const {
@@ -43,13 +52,17 @@ export const VendorManager: React.FC = () => {
     suppliers,
     addSupplier,
     updateSupplier,
+    deleteSupplier,
     supplierTransactions,
+    deleteSupplierTransaction,
     recordSupplierPayment,
     bankAccounts,
     addBankAccount,
     updateBankAccountBalance,
+    deleteBankAccount,
     vendorReturns,
     updateVendorReturnStatus,
+    deleteVendorReturn,
     currentLocation,
     sendWhatsAppNotification,
     supplierPaymentReminders = [],
@@ -58,6 +71,11 @@ export const VendorManager: React.FC = () => {
     deleteSupplierPaymentReminder,
     navigationTarget,
     clearNavigationTarget,
+    inwardPurchaseOrders = [],
+    purchaseOrders = [],
+    goodsReceivedNotes = [],
+    fabrics = [],
+    currentUser,
   } = useApp();
 
   const currency = getCurrencySymbol(storeSettings);
@@ -127,6 +145,47 @@ export const VendorManager: React.FC = () => {
 
   // Selected for modals
   const [selectedSupplier, setSelectedSupplier] = useState<Supplier | null>(null);
+
+  // Deletion & Notification States
+  const [supplierToDelete, setSupplierToDelete] = useState<Supplier | null>(null);
+  const [vendorBackupReceipt, setVendorBackupReceipt] = useState<VendorBackupReceipt | null>(null);
+  const [ackVendorCascade, setAckVendorCascade] = useState(false);
+  const [supplierTxToDelete, setSupplierTxToDelete] = useState<SupplierTransaction | null>(null);
+  const [bankToDelete, setBankToDelete] = useState<BankAccount | null>(null);
+  const [rtvToDelete, setRtvToDelete] = useState<VendorReturn | null>(null);
+  const [vendorToast, setVendorToast] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    setVendorBackupReceipt(null);
+    setAckVendorCascade(false);
+  }, [supplierToDelete?.id]);
+
+  const supplierDeletionImpact = useMemo(() => {
+    if (!supplierToDelete) return null;
+    return buildVendorDeletionImpact(supplierToDelete, {
+      supplierTransactions,
+      inwardPurchaseOrders,
+      purchaseOrders,
+      goodsReceivedNotes,
+      vendorReturns,
+      supplierPaymentReminders,
+      fabrics,
+    });
+  }, [
+    supplierToDelete,
+    supplierTransactions,
+    inwardPurchaseOrders,
+    purchaseOrders,
+    goodsReceivedNotes,
+    vendorReturns,
+    supplierPaymentReminders,
+    fabrics,
+  ]);
+
+  const showVendorToast = (msg: string) => {
+    setVendorToast(msg);
+    setTimeout(() => setVendorToast(null), 3000);
+  };
 
   // Payment Form State
   const [payAmount, setPayAmount] = useState<number>(0);
@@ -709,6 +768,15 @@ export const VendorManager: React.FC = () => {
                             <DollarSign className="w-3 h-3" />
                             <span>Disburse Pay</span>
                           </button>
+                          <button
+                            id={`btn-delete-supplier-${supplier.id}`}
+                            type="button"
+                            onClick={() => setSupplierToDelete(supplier)}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded transition-colors cursor-pointer"
+                            title="Delete Vendor / Supplier"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -748,6 +816,7 @@ export const VendorManager: React.FC = () => {
                   <th className="py-2.5 px-3">Payment Method</th>
                   <th className="py-2.5 px-3">Particulars / Items</th>
                   <th className="py-2.5 px-3 text-right">Amount</th>
+                  <th className="py-2.5 px-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 font-mono">
@@ -781,6 +850,16 @@ export const VendorManager: React.FC = () => {
                         }`}
                       >
                         {isBill ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}` : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setSupplierTxToDelete(tx)}
+                          className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                          title="Delete Ledger Entry"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </td>
                     </tr>
                   );
@@ -1345,6 +1424,14 @@ export const VendorManager: React.FC = () => {
                                 <Printer className="w-3 h-3" />
                                 <span>Debit Note</span>
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => setRtvToDelete(rtv)}
+                                className="p-1.5 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded transition-colors cursor-pointer"
+                                title="Delete Vendor Return"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           </td>
                         </tr>
@@ -1395,9 +1482,19 @@ export const VendorManager: React.FC = () => {
                       <span className="text-[10px] text-slate-500 font-mono">{acc.accountType}</span>
                     </div>
                   </div>
-                  <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-emerald-100 text-emerald-800">
-                    Active
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-emerald-100 text-emerald-800">
+                      Active
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBankToDelete(acc)}
+                      className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                      title="Delete Bank Account"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="border-t border-slate-200 pt-2 space-y-1">
@@ -2413,6 +2510,319 @@ export const VendorManager: React.FC = () => {
               </div>
             </form>
           </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE SUPPLIER CONFIRMATION (MANDATORY BACKUP + CASCADE PURGE) */}
+      {supplierToDelete && supplierDeletionImpact && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-lg w-full shadow-2xl border border-rose-200 overflow-hidden">
+            <div className="p-4 bg-rose-50 border-b border-rose-200 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-rose-700">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Delete Vendor & Cascade Account Data?</h3>
+                  <p className="text-[11px] text-rose-700 font-medium">
+                    {supplierToDelete.name} ({supplierToDelete.category})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSupplierToDelete(null)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3.5 text-xs max-h-[75vh] overflow-y-auto">
+              {/* Impact Audit */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-extrabold text-slate-800 uppercase text-[10px] tracking-wider">
+                    Account Deletion Impact Audit
+                  </span>
+                  <span className="font-mono font-bold text-rose-700 text-[11px]">
+                    Outstanding Payable: {currency} {supplierDeletionImpact.outstandingPayable.toFixed(2)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[11px]">
+                  <div className="bg-white px-2 py-1.5 rounded border border-slate-200 flex justify-between">
+                    <span className="text-slate-500">Ledger Entries</span>
+                    <span className="font-mono font-bold text-slate-900">{supplierDeletionImpact.transactions.length}</span>
+                  </div>
+                  <div className="bg-white px-2 py-1.5 rounded border border-slate-200 flex justify-between">
+                    <span className="text-slate-500">Purchase Orders</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {supplierDeletionImpact.inwardPOs.length + supplierDeletionImpact.purchaseOrders.length}
+                    </span>
+                  </div>
+                  <div className="bg-white px-2 py-1.5 rounded border border-slate-200 flex justify-between">
+                    <span className="text-slate-500">GRN Receipts</span>
+                    <span className="font-mono font-bold text-slate-900">{supplierDeletionImpact.grns.length}</span>
+                  </div>
+                  <div className="bg-white px-2 py-1.5 rounded border border-slate-200 flex justify-between">
+                    <span className="text-slate-500">Vendor Returns</span>
+                    <span className="font-mono font-bold text-slate-900">{supplierDeletionImpact.vendorReturns.length}</span>
+                  </div>
+                  <div className="bg-white px-2 py-1.5 rounded border border-slate-200 flex justify-between">
+                    <span className="text-slate-500">Reminders</span>
+                    <span className="font-mono font-bold text-slate-900">{supplierDeletionImpact.reminders.length}</span>
+                  </div>
+                  <div className="bg-white px-2 py-1.5 rounded border border-slate-200 flex justify-between" title="Physical fabric stock remains intact; supplier reference is unlinked">
+                    <span className="text-slate-500">Fabrics Unlinked</span>
+                    <span className="font-mono font-bold text-indigo-700">{supplierDeletionImpact.linkedFabrics.length}</span>
+                  </div>
+                </div>
+                <p className="text-[10.5px] text-slate-600 leading-relaxed">
+                  All {supplierDeletionImpact.totalLinkedRecords} linked vendor bills, payments, POs, GRNs, debit notes, and payment reminders will be permanently deleted alongside this supplier. Physical fabric stock in inventory will stay intact with the vendor link cleared.
+                </p>
+              </div>
+
+              {/* Step 1: Mandatory Pre-Deletion Archive Download */}
+              <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-extrabold text-indigo-950 flex items-center gap-1.5 text-xs">
+                    <Download className="w-4 h-4 text-indigo-600" />
+                    <span>Step 1: Mandatory Account Backup Download</span>
+                  </span>
+                  <span className="px-1.5 py-0.5 bg-indigo-200/80 text-indigo-900 text-[9.5px] font-black uppercase rounded">
+                    Required First
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Download a complete archive (<span className="font-mono font-semibold">.JSON</span> full structured backup + <span className="font-mono font-semibold">.CSV</span> statement) containing all bills, POs, GRNs, returns, and linked catalog references before deletion is unlocked.
+                </p>
+
+                {vendorBackupReceipt ? (
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-300 rounded-lg flex items-center justify-between gap-2 text-emerald-900">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <FileCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <span className="font-extrabold block text-[11px]">
+                          Backup Archived ({vendorBackupReceipt.totalRecordsArchived} records)
+                        </span>
+                        <span className="font-mono text-[10px] text-emerald-700 block truncate">
+                          {vendorBackupReceipt.jsonFilename} &bull; {vendorBackupReceipt.csvFilename}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const receipt = exportVendorFullArchive(
+                          supplierToDelete,
+                          {
+                            supplierTransactions,
+                            inwardPurchaseOrders,
+                            purchaseOrders,
+                            goodsReceivedNotes,
+                            vendorReturns,
+                            supplierPaymentReminders,
+                            fabrics,
+                          },
+                          currentUser?.name || 'Admin'
+                        );
+                        setVendorBackupReceipt(receipt);
+                      }}
+                      className="px-2 py-1 bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded text-[10px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Re-download
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const receipt = exportVendorFullArchive(
+                        supplierToDelete,
+                        {
+                          supplierTransactions,
+                          inwardPurchaseOrders,
+                          purchaseOrders,
+                          goodsReceivedNotes,
+                          vendorReturns,
+                          supplierPaymentReminders,
+                          fabrics,
+                        },
+                        currentUser?.name || 'Admin'
+                      );
+                      setVendorBackupReceipt(receipt);
+                      showVendorToast(`Downloaded backup archive for "${supplierToDelete.name}"`);
+                    }}
+                    className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download Vendor Account Backup (.JSON + Ledger CSV)</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Step 2: Explicit Confirmation */}
+              <label className={`flex items-start gap-2 p-2.5 rounded-lg border text-[11px] cursor-pointer ${
+                vendorBackupReceipt ? 'bg-white border-rose-200 text-slate-700' : 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+              }`}>
+                <input
+                  type="checkbox"
+                  disabled={!vendorBackupReceipt}
+                  checked={ackVendorCascade}
+                  onChange={(e) => setAckVendorCascade(e.target.checked)}
+                  className="w-4 h-4 rounded text-rose-600 focus:ring-rose-500 mt-0.5 cursor-pointer disabled:cursor-not-allowed"
+                />
+                <span className="font-semibold leading-snug">
+                  I confirm the vendor account backup has been saved and authorize permanent removal of <strong className="text-slate-900">{supplierToDelete.name}</strong> and all {supplierDeletionImpact.totalLinkedRecords} linked records.
+                </span>
+              </label>
+            </div>
+
+            <div className="p-3 bg-slate-50 flex items-center justify-between gap-2 border-t border-slate-200">
+              <div className="flex items-center gap-1 text-[10px] text-slate-500">
+                <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
+                <span>Audit trail &amp; approval rules enforced</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSupplierToDelete(null)}
+                  className="px-3 py-1.5 border border-slate-300 bg-white text-slate-700 font-bold rounded text-xs hover:bg-slate-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!vendorBackupReceipt || !ackVendorCascade}
+                  onClick={async () => {
+                    const name = supplierToDelete.name;
+                    await deleteSupplier(supplierToDelete.id, vendorBackupReceipt || undefined);
+                    setSupplierToDelete(null);
+                    showVendorToast(`Deleted supplier "${name}" & all linked records`);
+                  }}
+                  className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+                >
+                  Confirm Permanent Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE SUPPLIER TRANSACTION CONFIRMATION */}
+      {supplierTxToDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-sm w-full p-4 shadow-xl border border-rose-200 space-y-3">
+            <div className="flex items-center gap-2 text-rose-600 border-b border-rose-100 pb-2.5">
+              <AlertTriangle className="w-5 h-5" />
+              <h3 className="font-bold text-slate-900 text-sm">Delete Ledger Entry?</h3>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Permanently delete voucher <strong className="font-mono text-slate-900">#{supplierTxToDelete.referenceNumber || supplierTxToDelete.id}</strong> for{' '}
+              <strong className="text-slate-900">{supplierTxToDelete.supplierName}</strong> ({currency} {Number(supplierTxToDelete.amount || 0).toFixed(2)})?
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setSupplierTxToDelete(null)}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+              >
+                Keep Record
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ref = supplierTxToDelete.referenceNumber || supplierTxToDelete.id;
+                  await deleteSupplierTransaction(supplierTxToDelete.id);
+                  setSupplierTxToDelete(null);
+                  showVendorToast(`Deleted ledger voucher #${ref}`);
+                }}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE VENDOR RETURN (RTV) CONFIRMATION */}
+      {rtvToDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-sm w-full p-4 shadow-xl border border-rose-200 space-y-3">
+            <div className="flex items-center gap-2 text-rose-600 border-b border-rose-100 pb-2.5">
+              <AlertTriangle className="w-5 h-5" />
+              <h3 className="font-bold text-slate-900 text-sm">Delete Vendor Return (RTV)?</h3>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Remove Debit Note <strong className="font-mono text-slate-900">{rtvToDelete.debitNoteNumber}</strong> ({rtvToDelete.supplierName}, {currency}{' '}
+              {Number(rtvToDelete.totalDebitAmount || 0).toFixed(2)})?
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setRtvToDelete(null)}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const dn = rtvToDelete.debitNoteNumber;
+                  deleteVendorReturn(rtvToDelete.id);
+                  setRtvToDelete(null);
+                  showVendorToast(`Deleted vendor return ${dn}`);
+                }}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE BANK ACCOUNT CONFIRMATION */}
+      {bankToDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-sm w-full p-4 shadow-xl border border-rose-200 space-y-3">
+            <div className="flex items-center gap-2 text-rose-600 border-b border-rose-100 pb-2.5">
+              <AlertTriangle className="w-5 h-5" />
+              <h3 className="font-bold text-slate-900 text-sm">Remove Bank Account?</h3>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Permanently remove <strong className="text-slate-900">{bankToDelete.bankName}</strong> (A/C:{' '}
+              <span className="font-mono">{bankToDelete.accountNumber}</span>)?
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setBankToDelete(null)}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const bname = bankToDelete.bankName;
+                  await deleteBankAccount(bankToDelete.id);
+                  setBankToDelete(null);
+                  showVendorToast(`Removed bank account "${bname}"`);
+                }}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {vendorToast && (
+        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white px-4 py-2.5 rounded-xl shadow-2xl border border-slate-700 text-xs font-bold flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>{vendorToast}</span>
         </div>
       )}
     </div>

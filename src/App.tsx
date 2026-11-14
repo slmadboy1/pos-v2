@@ -1,25 +1,67 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Navbar, ActiveTab, TAB_PERMISSIONS_MAP } from './components/Navbar';
 import { PosTerminal } from './components/pos/PosTerminal';
-import { InventoryManager } from './components/inventory/InventoryManager';
-import { VendorManager } from './components/vendors/VendorManager';
-import { AccountingDashboard } from './components/accounting/AccountingDashboard';
-import { WholesaleManager } from './components/wholesale/WholesaleManager';
 import { CustomerStorefront } from './components/storefront/CustomerStorefront';
-import { SalesReports } from './components/reports/SalesReports';
-import { AnalyseDashboard } from './components/analyse/AnalyseDashboard';
 import { WhatsAppCenter } from './components/notifications/WhatsAppCenter';
-import { SettingsManager } from './components/settings/SettingsManager';
-import { BarcodePrinterManager } from './components/inventory/BarcodePrinterManager';
 import { LoginScreen } from './components/auth/LoginScreen';
-import { FabricRemnantsManager } from './components/remnants/FabricRemnantsManager';
-import { CustomerCreditLedger } from './components/credit/CustomerCreditLedger';
-import { InwardPOManager } from './components/inward/InwardPOManager';
-import { TailoringManager } from './components/tailoring/TailoringManager';
-import { DayClosingManager } from './components/closing/DayClosingManager';
-import { StockTransferManager } from './components/transfers/StockTransferManager';
 import { RoleDashboard } from './components/dashboard/RoleDashboard';
+import { ModuleErrorBoundary } from './components/common/ModuleErrorBoundary';
+
+// Code-split secondary ERP modules so POS & Storefront load fast
+const InventoryManager = lazy(() =>
+  import('./components/inventory/InventoryManager').then((m) => ({ default: m.InventoryManager }))
+);
+const VendorManager = lazy(() =>
+  import('./components/vendors/VendorManager').then((m) => ({ default: m.VendorManager }))
+);
+const AccountingDashboard = lazy(() =>
+  import('./components/accounting/AccountingDashboard').then((m) => ({ default: m.AccountingDashboard }))
+);
+const WholesaleManager = lazy(() =>
+  import('./components/wholesale/WholesaleManager').then((m) => ({ default: m.WholesaleManager }))
+);
+const SalesReports = lazy(() =>
+  import('./components/reports/SalesReports').then((m) => ({ default: m.SalesReports }))
+);
+const AnalyseDashboard = lazy(() =>
+  import('./components/analyse/AnalyseDashboard').then((m) => ({ default: m.AnalyseDashboard }))
+);
+const SettingsManager = lazy(() =>
+  import('./components/settings/SettingsManager').then((m) => ({ default: m.SettingsManager }))
+);
+const BarcodePrinterManager = lazy(() =>
+  import('./components/inventory/BarcodePrinterManager').then((m) => ({ default: m.BarcodePrinterManager }))
+);
+const FabricRemnantsManager = lazy(() =>
+  import('./components/remnants/FabricRemnantsManager').then((m) => ({ default: m.FabricRemnantsManager }))
+);
+const CustomerCreditLedger = lazy(() =>
+  import('./components/credit/CustomerCreditLedger').then((m) => ({ default: m.CustomerCreditLedger }))
+);
+const InwardPOManager = lazy(() =>
+  import('./components/inward/InwardPOManager').then((m) => ({ default: m.InwardPOManager }))
+);
+const TailoringManager = lazy(() =>
+  import('./components/tailoring/TailoringManager').then((m) => ({ default: m.TailoringManager }))
+);
+const DayClosingManager = lazy(() =>
+  import('./components/closing/DayClosingManager').then((m) => ({ default: m.DayClosingManager }))
+);
+const StockTransferManager = lazy(() =>
+  import('./components/transfers/StockTransferManager').then((m) => ({ default: m.StockTransferManager }))
+);
+
+function ModuleLoadingFallback() {
+  return (
+    <div className="flex items-center justify-center min-h-[50vh] p-8">
+      <div className="flex items-center gap-3 px-4 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xs text-xs font-semibold text-slate-600 dark:text-slate-300">
+        <span className="w-2.5 h-2.5 rounded-full bg-indigo-500 animate-pulse" />
+        <span>Loading module workspace...</span>
+      </div>
+    </div>
+  );
+}
 
 type AppRouteView = 'website' | 'login' | 'pos';
 
@@ -193,56 +235,64 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
       />
 
       <main className="flex-1 w-full pb-16 md:pb-0">
-        {activeTab === 'dashboard' && (
-          <RoleDashboard onNavigate={(tab) => handleTabChange(tab)} />
-        )}
-        {activeTab === 'pos' && (
-          <PosTerminal
-            onExit={() => {
-              if (onNavigateToWebsite) {
-                onNavigateToWebsite();
-              } else {
-                setActiveTab('storefront');
-              }
-            }}
-            onOpenBarcodePrinter={(fabricId) => {
-              setSelectedBarcodeFabricId(fabricId);
-              setActiveTab('barcodes');
-            }}
-          />
-        )}
-        {activeTab === 'inventory' && (
-          <InventoryManager
-            onOpenBarcodePrinter={(fabricId) => {
-              setSelectedBarcodeFabricId(fabricId);
-              setActiveTab('barcodes');
-            }}
-          />
-        )}
-        {activeTab === 'barcodes' && (
-          <BarcodePrinterManager
-            initialFabricId={selectedBarcodeFabricId}
-            onBackToInventory={() => setActiveTab('inventory')}
-          />
-        )}
-        {activeTab === 'remnants' && <FabricRemnantsManager />}
-        {activeTab === 'tailoring' && <TailoringManager />}
-        {activeTab === 'transfers' && <StockTransferManager />}
-        {activeTab === 'purchase_orders' && <InwardPOManager />}
-        {activeTab === 'credit_ledger' && <CustomerCreditLedger />}
-        {activeTab === 'day_closing' && <DayClosingManager />}
-        {activeTab === 'vendors' && <VendorManager />}
-        {activeTab === 'accounting' && <AccountingDashboard />}
-        {activeTab === 'wholesale' && <WholesaleManager />}
-        {activeTab === 'storefront' && (
-          <CustomerStorefront
-            isLandingPage={false}
-            onNavigateToTerminal={() => setActiveTab('pos')}
-          />
-        )}
-        {activeTab === 'reports' && <SalesReports />}
-        {activeTab === 'analyse' && <AnalyseDashboard />}
-        {activeTab === 'settings' && <SettingsManager />}
+        <ModuleErrorBoundary
+          resetKey={activeTab}
+          moduleName={activeTab.replace(/_/g, ' ').toUpperCase()}
+          onReturnHome={() => setActiveTab('dashboard')}
+        >
+          <Suspense fallback={<ModuleLoadingFallback />}>
+            {activeTab === 'dashboard' && (
+              <RoleDashboard onNavigate={(tab) => handleTabChange(tab)} />
+            )}
+            {activeTab === 'pos' && (
+              <PosTerminal
+                onExit={() => {
+                  if (onNavigateToWebsite) {
+                    onNavigateToWebsite();
+                  } else {
+                    setActiveTab('storefront');
+                  }
+                }}
+                onOpenBarcodePrinter={(fabricId) => {
+                  setSelectedBarcodeFabricId(fabricId);
+                  setActiveTab('barcodes');
+                }}
+              />
+            )}
+            {activeTab === 'inventory' && (
+              <InventoryManager
+                onOpenBarcodePrinter={(fabricId) => {
+                  setSelectedBarcodeFabricId(fabricId);
+                  setActiveTab('barcodes');
+                }}
+              />
+            )}
+            {activeTab === 'barcodes' && (
+              <BarcodePrinterManager
+                initialFabricId={selectedBarcodeFabricId}
+                onBackToInventory={() => setActiveTab('inventory')}
+              />
+            )}
+            {activeTab === 'remnants' && <FabricRemnantsManager />}
+            {activeTab === 'tailoring' && <TailoringManager />}
+            {activeTab === 'transfers' && <StockTransferManager />}
+            {activeTab === 'purchase_orders' && <InwardPOManager />}
+            {activeTab === 'credit_ledger' && <CustomerCreditLedger />}
+            {activeTab === 'day_closing' && <DayClosingManager />}
+            {activeTab === 'vendors' && <VendorManager />}
+            {activeTab === 'accounting' && <AccountingDashboard />}
+            {activeTab === 'wholesale' && <WholesaleManager />}
+            {activeTab === 'storefront' && (
+              <CustomerStorefront
+                isLandingPage={false}
+                onNavigateToTerminal={() => setActiveTab('pos')}
+              />
+            )}
+            {activeTab === 'reports' && <SalesReports />}
+            {activeTab === 'analyse' && <AnalyseDashboard />}
+            {activeTab === 'settings' && <SettingsManager />}
+          </Suspense>
+        </ModuleErrorBoundary>
       </main>
 
       {/* Persistent WhatsApp Stream Modal */}
@@ -401,8 +451,10 @@ function RootAppRouter() {
 
 export default function App() {
   return (
-    <AppProvider>
-      <RootAppRouter />
-    </AppProvider>
+    <ModuleErrorBoundary moduleName="Application Shell">
+      <AppProvider>
+        <RootAppRouter />
+      </AppProvider>
+    </ModuleErrorBoundary>
   );
 }

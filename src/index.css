@@ -8,8 +8,72 @@
   }
 
   html.dark body {
-    background-color: #020617;
-    color: #f8fafc;
+    background-color: #0b1120;
+    color: #f1f5f9;
+  }
+
+  /* Universal Dark Mode Cascading for POS, Settings, Storefront, Accounting, Modals, Drawers */
+  html.dark .bg-white {
+    background-color: #0f172a !important;
+  }
+
+  html.dark .bg-slate-50,
+  html.dark .bg-\[\#f8fafc\] {
+    background-color: #0b1120 !important;
+  }
+
+  html.dark .bg-slate-100 {
+    background-color: #1e293b !important;
+  }
+
+  html.dark .border-slate-200,
+  html.dark .border-slate-100,
+  html.dark .border-slate-300 {
+    border-color: #334155 !important;
+  }
+
+  html.dark .divide-slate-200 > :not([hidden]) ~ :not([hidden]),
+  html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+    border-color: #334155 !important;
+  }
+
+  html.dark .text-slate-900,
+  html.dark .text-slate-800 {
+    color: #f8fafc !important;
+  }
+
+  html.dark .text-slate-700 {
+    color: #e2e8f0 !important;
+  }
+
+  html.dark .text-slate-600,
+  html.dark .text-slate-500 {
+    color: #94a3b8 !important;
+  }
+
+  /* Dark mode table headers and hover */
+  html.dark thead.bg-slate-50,
+  html.dark th.bg-slate-50 {
+    background-color: #1e293b !important;
+    color: #cbd5e1 !important;
+  }
+
+  html.dark tbody tr:hover {
+    background-color: rgba(30, 41, 59, 0.6) !important;
+  }
+
+  /* Inputs, selects, and textareas in dark mode */
+  html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]),
+  html.dark select,
+  html.dark textarea {
+    background-color: #1e293b !important;
+    color: #f8fafc !important;
+    border-color: #475569 !important;
+  }
+
+  html.dark input::placeholder,
+  html.dark textarea::placeholder {
+    color: #64748b !important;
   }
 }
 

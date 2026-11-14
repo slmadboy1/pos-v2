@@ -16,6 +16,7 @@ import {
   Minus,
   Trash2,
   Printer,
+  Wallet,
 } from 'lucide-react';
 import { executePrintReceipt } from '../../utils/printReceipt';
 
@@ -34,6 +35,8 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
     sales,
     fabrics,
     locations,
+    customers,
+    customerCreditAccounts,
     currentLocation,
     currentUser,
     processReturnOrExchange,
@@ -50,7 +53,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   const [selectedSale, setSelectedSale] = useState<SaleTransaction | null>(null);
 
   // Return Configuration
-  const [mode, setMode] = useState<'cash_refund' | 'exchange'>('cash_refund');
+  const [mode, setMode] = useState<'cash_refund' | 'exchange' | 'credit_adjustment'>('cash_refund');
   // Map of itemIndex -> returned quantity
   const [returnQtys, setReturnQtys] = useState<Record<number, number>>({});
 
@@ -61,6 +64,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   // Settlement method when customer owes or store owes
   const [settlementMethod, setSettlementMethod] = useState<'cash' | 'card' | 'store_credit' | 'upi'>('cash');
   const [returnNotes, setReturnNotes] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Success summary
   const [completedRecord, setCompletedRecord] = useState<ReturnExchangeRecord | null>(null);
@@ -77,6 +81,38 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
     );
   }, [sales, invoiceQuery]);
 
+  // Match customer & credit balance for selected sale
+  const isCreditSale = useMemo(() => {
+    if (!selectedSale) return false;
+    return (
+      selectedSale.paymentStatus === 'credit' ||
+      (selectedSale.payments?.creditHandExchange || 0) > 0
+    );
+  }, [selectedSale]);
+
+  const matchedCustomer = useMemo(() => {
+    if (!selectedSale) return null;
+    return (
+      customers.find((c) => selectedSale.customerId && c.id === selectedSale.customerId) ||
+      customers.find(
+        (c) =>
+          (selectedSale.customerPhone && c.phone === selectedSale.customerPhone) ||
+          (selectedSale.customerName && c.name.toLowerCase() === selectedSale.customerName.toLowerCase())
+      ) ||
+      null
+    );
+  }, [selectedSale, customers]);
+
+  const matchedCreditBalance = useMemo(() => {
+    if (!matchedCustomer) return 0;
+    const acc = customerCreditAccounts.find((a) => a.customerId === matchedCustomer.id);
+    return Number(
+      acc?.outstandingBalance !== undefined
+        ? acc.outstandingBalance
+        : matchedCustomer.outstandingBalance || 0
+    );
+  }, [matchedCustomer, customerCreditAccounts]);
+
   // Handle select sale
   const handleSelectSale = (sale: SaleTransaction) => {
     setSelectedSale(sale);
@@ -87,6 +123,32 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
     });
     setReturnQtys(initQtys);
     setExchangeCart([]);
+    setFormError(null);
+
+    const saleIsCredit =
+      sale.paymentStatus === 'credit' ||
+      (sale.payments?.creditHandExchange || 0) > 0;
+    const cust =
+      customers.find((c) => sale.customerId && c.id === sale.customerId) ||
+      customers.find(
+        (c) =>
+          (sale.customerPhone && c.phone === sale.customerPhone) ||
+          (sale.customerName && c.name.toLowerCase() === sale.customerName.toLowerCase())
+      );
+    const custAcc = cust ? customerCreditAccounts.find((a) => a.customerId === cust.id) : null;
+    const custBal = Number(
+      custAcc?.outstandingBalance !== undefined
+        ? custAcc.outstandingBalance
+        : cust?.outstandingBalance || 0
+    );
+
+    if (saleIsCredit || (cust && custBal > 0)) {
+      setMode('credit_adjustment');
+      setSettlementMethod('store_credit');
+    } else {
+      setMode('cash_refund');
+      setSettlementMethod('cash');
+    }
     setStep('configure');
   };
 
@@ -131,7 +193,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   // <0: Replacement costs less -> Store refunds difference (cash back to customer)
   // =0: Even exchange
   const differenceAmount = useMemo(() => {
-    if (mode === 'cash_refund') {
+    if (mode === 'cash_refund' || mode === 'credit_adjustment') {
       return -totalRefundValue;
     }
     return parseFloat((exchangeItemsTotal - totalRefundValue).toFixed(2));
@@ -199,18 +261,24 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   const handleExecuteReturn = () => {
     if (!selectedSale) return;
     if (returnedItems.length === 0) {
-      alert('Please select at least one item and quantity to return.');
+      setFormError('Please select at least one item and quantity to return.');
       return;
     }
     if (mode === 'exchange' && exchangeCart.length === 0) {
-      alert('Please select at least one replacement item for product exchange.');
+      setFormError('Please select at least one replacement item for product exchange.');
       return;
     }
+    if (mode === 'credit_adjustment' && !matchedCustomer) {
+      setFormError('No registered customer account matches this bill. Use Cash Refund or Product Exchange instead.');
+      return;
+    }
+    setFormError(null);
 
     const record = processReturnOrExchange({
       originalInvoiceNumber: selectedSale.invoiceNumber,
       originalSaleId: selectedSale.id,
       locationId: currentLocation.id,
+      customerId: matchedCustomer?.id || selectedSale.customerId,
       customerName: selectedSale.customerName,
       customerPhone: selectedSale.customerPhone,
       type: mode,
@@ -219,7 +287,12 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       exchangeItems: mode === 'exchange' ? exchangeCart : undefined,
       exchangeItemsTotal: mode === 'exchange' ? exchangeItemsTotal : undefined,
       differenceAmount,
-      settlementMethod: mode === 'cash_refund' ? 'cash' : settlementMethod,
+      settlementMethod:
+        mode === 'credit_adjustment'
+          ? 'store_credit'
+          : mode === 'cash_refund'
+          ? 'cash'
+          : settlementMethod,
       notes: returnNotes,
       processedBy: currentUser?.name || 'Cashier',
     });
@@ -233,35 +306,43 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
 
   const handlePrintSlip = () => {
     if (!completedRecord || !selectedSale) return;
+    const isReturnOnly =
+      completedRecord.type === 'cash_refund' || completedRecord.type === 'credit_adjustment';
+    const voucherTitle =
+      completedRecord.type === 'credit_adjustment'
+        ? 'CREDIT NOTE VOUCHER'
+        : completedRecord.type === 'cash_refund'
+        ? 'RETURN VOUCHER'
+        : 'EXCHANGE VOUCHER';
+
     executePrintReceipt(
       {
         invoiceNumber: completedRecord.returnNumber,
         date: completedRecord.date,
-        customerName: `${completedRecord.customerName} (${completedRecord.type === 'cash_refund' ? 'RETURN VOUCHER' : 'EXCHANGE VOUCHER'})`,
+        customerName: `${completedRecord.customerName} (${voucherTitle})`,
         customerPhone: completedRecord.customerPhone,
-        items:
-          completedRecord.type === 'cash_refund'
-            ? completedRecord.returnedItems.map((ri) => ({
-                fabric: {
-                  id: ri.fabricId,
-                  code: ri.fabricCode,
-                  name: `[RETURNED] ${ri.fabricName}`,
-                  unit: 'meters',
-                  retailPrice: ri.unitPrice,
-                  taxRatePercent: 0,
-                } as any,
-                quantity: ri.quantity,
-                price: ri.unitPrice,
-                unitPrice: ri.unitPrice,
-                subtotal: ri.refundAmount,
-                discountAmount: 0,
-                discountPercent: 0,
+        items: isReturnOnly
+          ? completedRecord.returnedItems.map((ri) => ({
+              fabric: {
+                id: ri.fabricId,
+                code: ri.fabricCode,
+                name: `[RETURNED] ${ri.fabricName}`,
+                unit: 'meters',
+                retailPrice: ri.unitPrice,
                 taxRatePercent: 0,
-                taxAmount: 0,
-                total: ri.refundAmount,
-              }))
-            : (completedRecord.exchangeItems || []),
-        subtotal: completedRecord.type === 'cash_refund' ? completedRecord.totalRefundValue : (completedRecord.exchangeItemsTotal || 0),
+              } as any,
+              quantity: ri.quantity,
+              price: ri.unitPrice,
+              unitPrice: ri.unitPrice,
+              subtotal: ri.refundAmount,
+              discountAmount: 0,
+              discountPercent: 0,
+              taxRatePercent: 0,
+              taxAmount: 0,
+              total: ri.refundAmount,
+            }))
+          : (completedRecord.exchangeItems || []),
+        subtotal: isReturnOnly ? completedRecord.totalRefundValue : (completedRecord.exchangeItemsTotal || 0),
         taxTotal: 0,
         grandTotal: Math.abs(completedRecord.differenceAmount),
         paymentMethod: completedRecord.settlementMethod,
@@ -350,6 +431,11 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                             <span className="text-xs font-semibold text-slate-800">
                               {sale.customerName || 'Walk-in Retail'}
                             </span>
+                            {(sale.paymentStatus === 'credit' || (sale.payments?.creditHandExchange || 0) > 0) && (
+                              <span className="text-[10px] bg-indigo-100 text-indigo-800 font-bold px-1.5 py-0.5 rounded border border-indigo-300 uppercase">
+                                Credit Bill
+                              </span>
+                            )}
                             {isCrossBranch && (
                               <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-1.5 py-0.5 rounded border border-amber-300">
                                 🔄 From: {saleLoc?.name || 'Other Branch'}
@@ -400,6 +486,11 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                     <span className="text-sm font-semibold text-slate-800">
                       {selectedSale.customerName || 'Walk-in'}
                     </span>
+                    {isCreditSale && (
+                      <span className="text-[10px] bg-indigo-100 text-indigo-800 border border-indigo-300 font-bold px-2 py-0.5 rounded uppercase">
+                        Credit Bill
+                      </span>
+                    )}
                     <span className="text-xs text-slate-500">{selectedSale.date}</span>
                     {selectedSale.locationId && selectedSale.locationId !== currentLocation.id && (
                       <span className="text-[10px] bg-amber-100 text-amber-800 border border-amber-300 font-bold px-2 py-0.5 rounded">
@@ -420,6 +511,24 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                   Change Bill
                 </button>
               </div>
+
+              {/* Linked Credit Customer Info Banner */}
+              {(isCreditSale || matchedCreditBalance > 0) && matchedCustomer && (
+                <div className="p-3.5 bg-indigo-50 border border-indigo-200 rounded-xl flex items-start gap-3 text-xs text-indigo-950">
+                  <Wallet className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
+                  <div className="flex-1 space-y-1">
+                    <div className="font-bold text-sm flex items-center justify-between flex-wrap gap-2">
+                      <span>Credit Customer Account Linked: {matchedCustomer.name}</span>
+                      <span className="font-mono text-xs bg-indigo-100 text-indigo-900 px-2 py-0.5 rounded font-bold border border-indigo-200">
+                        Current Credit Due: {currency} {matchedCreditBalance.toFixed(2)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-indigo-800">
+                      Since this customer has an active credit ledger account{isCreditSale ? ' (and this bill was on credit)' : ''}, returning goods via <strong>Credit Balance Adjustment</strong> deducts the return value directly from their balance without taking cash from the drawer.
+                    </p>
+                  </div>
+                </div>
+              )}
 
               {/* Cross-Branch Alert Banner */}
               {selectedSale.locationId && selectedSale.locationId !== currentLocation.id && (
@@ -443,15 +552,49 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                 </div>
               )}
 
-              {/* Mode Toggle: Cash Refund vs Product Exchange */}
+              {/* Mode Toggle: Cash Refund vs Product Exchange vs Credit Adjustment */}
               <div>
                 <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">
                   Choose Customer Preference
                 </label>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <button
                     type="button"
-                    onClick={() => setMode('cash_refund')}
+                    onClick={() => {
+                      setMode('credit_adjustment');
+                      setSettlementMethod('store_credit');
+                      setFormError(null);
+                    }}
+                    disabled={!matchedCustomer}
+                    className={`p-3.5 rounded-xl border-2 text-left transition-all relative ${
+                      mode === 'credit_adjustment'
+                        ? 'border-indigo-500 bg-indigo-50/60 text-indigo-950 shadow-xs'
+                        : !matchedCustomer
+                        ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
+                        : 'border-slate-200 hover:border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    {(isCreditSale || matchedCreditBalance > 0) && matchedCustomer && (
+                      <span className="absolute top-2 right-2 text-[9px] uppercase font-bold px-1.5 py-0.5 rounded bg-indigo-600 text-white">
+                        Recommended
+                      </span>
+                    )}
+                    <div className="flex items-center gap-2 font-bold text-sm mb-1">
+                      <Wallet className="w-4 h-4 text-indigo-600" />
+                      <span>Credit Adjustment</span>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Deduct return value from customer's Credit Balance & issue a Credit Note (Cash drawer untouched).
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('cash_refund');
+                      setSettlementMethod('cash');
+                      setFormError(null);
+                    }}
                     className={`p-3.5 rounded-xl border-2 text-left transition-all ${
                       mode === 'cash_refund'
                         ? 'border-rose-500 bg-rose-50/50 text-rose-950 shadow-xs'
@@ -469,7 +612,10 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => setMode('exchange')}
+                    onClick={() => {
+                      setMode('exchange');
+                      setFormError(null);
+                    }}
                     className={`p-3.5 rounded-xl border-2 text-left transition-all ${
                       mode === 'exchange'
                         ? 'border-sky-500 bg-sky-50/50 text-sky-950 shadow-xs'
@@ -700,15 +846,41 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                       <span className="font-semibold font-mono">{currency} {exchangeItemsTotal.toFixed(2)}</span>
                     </div>
                   )}
+                  {mode === 'credit_adjustment' && matchedCustomer && (
+                    <>
+                      <div className="flex justify-between text-indigo-700">
+                        <span>Current Credit Balance:</span>
+                        <span className="font-semibold font-mono">{currency} {matchedCreditBalance.toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between text-emerald-700">
+                        <span>Deducted from Credit Balance:</span>
+                        <span className="font-bold font-mono">
+                          -{currency} {Math.min(totalRefundValue, matchedCreditBalance).toFixed(2)}
+                        </span>
+                      </div>
+                      {totalRefundValue > matchedCreditBalance && (
+                        <div className="flex justify-between text-rose-700">
+                          <span>Excess Refund Paid via Cash:</span>
+                          <span className="font-bold font-mono">
+                            {currency} {(totalRefundValue - matchedCreditBalance).toFixed(2)}
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  )}
                   <div className="pt-2 border-t border-slate-200 flex justify-between items-center font-bold text-base">
                     <span>Net Balance:</span>
-                    {differenceAmount > 0 ? (
+                    {mode === 'credit_adjustment' ? (
+                      <span className="text-indigo-800 bg-indigo-100 px-3 py-1 rounded-lg">
+                        New Credit Due: {currency} {Math.max(0, matchedCreditBalance - totalRefundValue).toFixed(2)}
+                      </span>
+                    ) : differenceAmount > 0 ? (
                       <span className="text-amber-800 bg-amber-100 px-3 py-1 rounded-lg">
                         Customer Pays Store: +{currency} {differenceAmount.toFixed(2)}
                       </span>
                     ) : differenceAmount < 0 ? (
                       <span className="text-rose-800 bg-rose-100 px-3 py-1 rounded-lg">
-                        Store Refunds Customer: -{currency} {Math.abs(differenceAmount).toFixed(2)} (from Daily Cash)
+                        Store Refunds Customer: -{currency} {Math.abs(differenceAmount).toFixed(2)} ({settlementMethod === 'store_credit' ? 'Credit Adjustment' : 'from Daily Cash'})
                       </span>
                     ) : (
                       <span className="text-emerald-800 bg-emerald-100 px-3 py-1 rounded-lg">
@@ -718,7 +890,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                   </div>
                 </div>
 
-                {differenceAmount !== 0 && (
+                {differenceAmount !== 0 && mode !== 'credit_adjustment' && (
                   <div className="pt-2 flex items-center justify-between text-xs">
                     <span className="text-slate-600 font-semibold">Payment / Refund Method:</span>
                     <div className="flex gap-2">
@@ -733,7 +905,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                               : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
                           }`}
                         >
-                          {m.replace('_', ' ')}
+                          {m === 'store_credit' ? 'credit balance' : m.replace('_', ' ')}
                         </button>
                       ))}
                     </div>
@@ -750,6 +922,13 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                   />
                 </div>
               </div>
+
+              {formError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-xs font-semibold text-rose-800">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
 
               {/* Action Buttons */}
               <div className="flex items-center justify-between pt-2">
@@ -768,7 +947,9 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                 >
                   <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                   <span>
-                    {mode === 'cash_refund'
+                    {mode === 'credit_adjustment'
+                      ? `Confirm Credit Note Adjustment (${currency} ${totalRefundValue.toFixed(2)})`
+                      : mode === 'cash_refund'
                       ? `Confirm Cash Refund (${currency} ${totalRefundValue.toFixed(2)})`
                       : `Complete Product Exchange (${differenceAmount >= 0 ? '+' : ''}${currency} ${differenceAmount.toFixed(2)})`}
                   </span>
@@ -785,14 +966,20 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
 
               <div>
                 <h3 className="text-xl font-bold text-slate-900">
-                  {completedRecord.type === 'cash_refund' ? 'Return Processed Successfully' : 'Exchange Completed'}
+                  {completedRecord.type === 'credit_adjustment'
+                    ? 'Credit Note Adjustment Recorded'
+                    : completedRecord.type === 'cash_refund'
+                    ? 'Return Processed Successfully'
+                    : 'Exchange Completed'}
                 </h3>
                 <p className="text-sm font-mono font-bold text-sky-700 mt-1">
                   Voucher #{completedRecord.returnNumber}
                 </p>
                 <p className="text-xs text-slate-500 mt-1">
                   Items replenished back to inventory stock at {currentLocation.name}.{' '}
-                  {completedRecord.type === 'cash_refund' || completedRecord.differenceAmount < 0
+                  {completedRecord.type === 'credit_adjustment' || completedRecord.settlementMethod === 'store_credit'
+                    ? `Adjusted ${currency} ${(completedRecord.creditAdjustedAmount ?? completedRecord.totalRefundValue).toFixed(2)} against customer's Credit Account Balance.`
+                    : completedRecord.type === 'cash_refund' || completedRecord.differenceAmount < 0
                     ? `Deducted ${currency} ${Math.abs(completedRecord.differenceAmount || completedRecord.totalRefundValue).toFixed(2)} from daily cash account.`
                     : ''}
                 </p>
@@ -821,11 +1008,17 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                     </span>
                   </div>
                 )}
+                {completedRecord.creditAdjustedAmount !== undefined && completedRecord.creditAdjustedAmount > 0 && (
+                  <div className="flex justify-between text-indigo-700 font-bold">
+                    <span>Credit Balance Deducted:</span>
+                    <span>-{currency} {completedRecord.creditAdjustedAmount.toFixed(2)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between border-t border-slate-200/60 pt-1 font-bold">
                   <span>Settlement:</span>
                   <span>
                     {completedRecord.differenceAmount >= 0 ? '+' : ''}{currency} {completedRecord.differenceAmount.toFixed(2)} (
-                    {completedRecord.settlementMethod})
+                    {completedRecord.settlementMethod === 'store_credit' ? 'credit adjustment' : completedRecord.settlementMethod})
                   </span>
                 </div>
               </div>

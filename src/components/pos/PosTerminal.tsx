@@ -12,6 +12,7 @@ import {
   executePrintChequeSlip,
 } from '../../utils/printReceipt';
 import { triggerCashDrawerKick } from '../../utils/hardwareBridge';
+import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import {
   Search,
   Plus,
@@ -224,6 +225,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   const [showActivityLogsModal, setShowActivityLogsModal] = useState(false);
   const [returnPrefillInvoice, setReturnPrefillInvoice] = useState<string | undefined>(undefined);
   const [customBillNotes, setCustomBillNotes] = useState('');
+  const [applyRefundToCredit, setApplyRefundToCredit] = useState<boolean>(true);
 
   // Handle incoming deep link navigation target (e.g. from Product Audit Modal)
   React.useEffect(() => {
@@ -708,7 +710,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   }, [customerCreditAccounts, selectedCustomer]);
 
   const customerCreditLimit = customerCreditAcc?.creditLimit ?? selectedCustomer?.creditLimit ?? 15000;
-  const customerOutstanding = customerCreditAcc?.outstandingBalance ?? selectedCustomer?.creditBalance ?? 0;
+  const customerOutstanding = customerCreditAcc?.outstandingBalance ?? selectedCustomer?.outstandingBalance ?? selectedCustomer?.creditBalance ?? 0;
 
   // Loyalty Program Rules & Calculations (Requirement 5)
   const loyaltySettings = storeSettings.loyaltySettings || {
@@ -732,17 +734,20 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       ? Math.min(maxLoyaltyDiscountAllowed, loyaltyPointsToRedeem * (loyaltySettings.currencyPerPoint || 1))
       : 0;
 
-  const loyaltyPointsToEarn =
-    loyaltySettings.enabled && loyaltySettings.pointsPerSpend > 0 && subtotal > 0
-      ? Math.floor(subtotal / loyaltySettings.pointsPerSpend)
-      : 0;
-
   // Net amount payable: sold goods - discounts - loyalty + tax - returned goods
   // Strictly enforce that if tax is disabled, 0 tax is added to the bill
   const appliedTax = isTaxEnabledForBill && storeSettings.isTaxEnabled !== false ? totalTax : 0;
   const netPayable = (salesSubtotal - totalDiscounts - loyaltyDiscountAmount + appliedTax) - returnsSubtotal;
   const totalAmount = Math.max(0, netPayable);
   const refundDue = netPayable < 0 ? Math.abs(netPayable) : 0;
+
+  // Loyalty Points Rule: ONLY cash purchases add loyalty points (0 pts for credit, non-cash, or refunds)
+  const isCashLoyaltyEligible =
+    paymentMethod === 'cash' && refundDue <= 0 && totalAmount > 0;
+  const loyaltyPointsToEarn =
+    loyaltySettings.enabled && loyaltySettings.pointsPerSpend > 0 && isCashLoyaltyEligible
+      ? Math.floor(totalAmount / loyaltySettings.pointsPerSpend)
+      : 0;
 
   // Total Paid Amount & Balance Given (Requirement 6)
   const paidAmount =
@@ -940,7 +945,22 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     }
 
     const isRefundTransaction = refundDue > 0;
-    const finalGrandTotal = isRefundTransaction ? -refundDue : totalAmount;
+    const shouldAdjustCreditBalance =
+      isRefundTransaction &&
+      !!selectedCustomer &&
+      applyRefundToCredit &&
+      customerOutstanding > 0;
+    const creditAppliedAmount = shouldAdjustCreditBalance
+      ? parseFloat(Math.min(refundDue, customerOutstanding).toFixed(2))
+      : 0;
+    const remainingCashRefund = isRefundTransaction
+      ? parseFloat(Math.max(0, refundDue - creditAppliedAmount).toFixed(2))
+      : 0;
+    const finalGrandTotal = shouldAdjustCreditBalance
+      ? 0
+      : isRefundTransaction
+      ? 0
+      : totalAmount;
 
     // Underpayment check for cash: prevent negative balance or cash drawer shortages
     if (paymentMethod === 'cash' && !isRefundTransaction && tenderedAmount.trim() !== '') {
@@ -960,11 +980,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     }
 
     const payments: PaymentBreakdown = {
-      cash: isRefundTransaction ? -refundDue : (paymentMethod === 'cash' ? totalAmount : 0),
+      cash: isRefundTransaction
+        ? (remainingCashRefund > 0 ? -remainingCashRefund : 0)
+        : (paymentMethod === 'cash' ? totalAmount : 0),
       card: !isRefundTransaction && paymentMethod === 'card' ? totalAmount : 0,
       upiOnline: 0,
       cheque: !isRefundTransaction && paymentMethod === 'cheque' ? totalAmount : 0,
-      creditHandExchange: !isRefundTransaction && paymentMethod === 'credit' ? totalAmount : 0,
+      creditHandExchange: shouldAdjustCreditBalance
+        ? -creditAppliedAmount
+        : (!isRefundTransaction && paymentMethod === 'credit' ? totalAmount : 0),
     };
 
     const isTaxActive = isTaxEnabledForBill && storeSettings.isTaxEnabled !== false;
@@ -991,14 +1015,27 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       loyaltyPointsEarned: loyaltyPointsToEarn,
       grandTotal: finalGrandTotal,
       totalPaidAmount: isRefundTransaction ? 0 : paymentMethod === 'credit' ? 0 : paidAmount,
-      balanceGiven: isRefundTransaction ? refundDue : paymentMethod === 'credit' ? 0 : balanceGiven,
+      balanceGiven: isRefundTransaction ? remainingCashRefund : paymentMethod === 'credit' ? 0 : balanceGiven,
       returnedInvoiceRef: returnedInvoiceRef.trim() || undefined,
       creditDueDate: paymentMethod === 'credit' ? creditDueDate : undefined,
-      customerCreditLimit: paymentMethod === 'credit' ? customerCreditLimit : undefined,
-      customerOutstandingBalance: paymentMethod === 'credit' ? customerOutstanding + totalAmount : undefined,
+      customerCreditLimit: paymentMethod === 'credit' || shouldAdjustCreditBalance ? customerCreditLimit : undefined,
+      customerOutstandingBalance: shouldAdjustCreditBalance
+        ? Math.max(0, customerOutstanding - creditAppliedAmount)
+        : paymentMethod === 'credit'
+        ? customerOutstanding + totalAmount
+        : undefined,
+      creditReturnAmount: shouldAdjustCreditBalance ? creditAppliedAmount : undefined,
       payments,
-      paymentStatus: isRefundTransaction ? 'refunded' : paymentMethod === 'credit' ? 'credit' : 'paid',
-      notes: isRefundTransaction
+      paymentStatus: shouldAdjustCreditBalance
+        ? 'credit_adjusted'
+        : isRefundTransaction
+        ? 'refunded'
+        : paymentMethod === 'credit'
+        ? 'credit'
+        : 'paid',
+      notes: shouldAdjustCreditBalance
+        ? `Credit Note Return Adjustment: ${currency} ${creditAppliedAmount.toFixed(2)} deducted from customer credit balance${remainingCashRefund > 0 ? ` + ${currency} ${remainingCashRefund.toFixed(2)} cash refund` : ''}`
+        : isRefundTransaction
         ? `POS Sale with Net Refund Out of ${currency} ${refundDue.toFixed(2)}`
         : `POS Terminal Sale (${paymentMethod.toUpperCase()})`,
       customNotes: finalCustomNotes,
@@ -1014,7 +1051,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setShowReceiptModal(true);
 
     // Automated Hardware Cash Drawer Kick Trigger for cash transactions
-    const isCashInvolved = paymentMethod === 'cash' || (payments && payments.cash !== 0) || isRefundTransaction;
+    const isCashInvolved = (!isRefundTransaction && paymentMethod === 'cash') || (payments && payments.cash !== 0);
     if (isCashInvolved && storeSettings.hardwareConfig?.autoDrawerKickOnCash !== false) {
       triggerCashDrawerKick(storeSettings.hardwareConfig).then((res) => {
         if (!res.simulated) {
@@ -1189,7 +1226,12 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     });
   }, [fabrics, catalogCategory, catalogSearch]);
 
-  const categories = ['All', 'Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Georgette', 'Velvet', 'Denim'];
+  const categories = useMemo(() => {
+    const master = storeSettings.customCategories && storeSettings.customCategories.length > 0
+      ? storeSettings.customCategories
+      : ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Chiffon', 'Georgette', 'Denim', 'Velvet'];
+    return ['All', ...master];
+  }, [storeSettings.customCategories]);
 
   return (
     <div className="w-full bg-[#f8fafc] min-h-screen text-slate-800 flex flex-col font-sans">
@@ -1202,7 +1244,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
           </div>
           <div className="flex flex-col">
             <div className="flex items-center gap-1.5">
-              <span className="text-base sm:text-lg font-black tracking-tight text-slate-900 leading-none">
+              <span
+                className="text-base sm:text-lg font-black tracking-tight text-slate-900 leading-none"
+                style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
+              >
                 {storeSettings.posHeading || storeSettings.businessName || 'Takkufy POS'}
               </span>
               {storeSettings.posBadgeText && (
@@ -2202,8 +2247,21 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] text-slate-600">
                       <span>Will earn this purchase:</span>
-                      <span className="font-mono font-bold text-emerald-700">+{loyaltyPointsToEarn} pts</span>
+                      <span
+                        className={`font-mono font-bold ${
+                          loyaltyPointsToEarn > 0 ? 'text-emerald-700' : 'text-slate-400'
+                        }`}
+                      >
+                        +{loyaltyPointsToEarn} pts
+                      </span>
                     </div>
+                    {paymentMethod !== 'cash' && totalAmount > 0 && (
+                      <div className="text-[10px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+                        {paymentMethod === 'credit'
+                          ? 'Credit sale: 0 pts earned (loyalty points apply to cash payments only).'
+                          : `${paymentMethod.toUpperCase()} payment: 0 pts earned (cash payments only).`}
+                      </div>
+                    )}
 
                     {checkModuleFeature('pos', 'loyalty_redeem') && availableLoyaltyPoints >= (loyaltySettings.minPointsToRedeem || 50) ? (
                       <div className="pt-1 border-t border-slate-200 flex items-center justify-between gap-1.5">
@@ -2256,7 +2314,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   </div>
                 ) : (
                   <div className="text-[10px] text-slate-600">
-                    Walk-in customer. Enter phone to award <strong>+{loyaltyPointsToEarn} pts</strong> for next visit!
+                    {paymentMethod === 'cash' ? (
+                      <>
+                        Walk-in customer. Enter phone to award <strong>+{loyaltyPointsToEarn} pts</strong> for next visit!
+                      </>
+                    ) : (
+                      <>Only cash payments award loyalty points ({paymentMethod.toUpperCase()} earns 0 pts).</>
+                    )}
                   </div>
                 )}
               </div>
@@ -2939,6 +3003,57 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               </button>
             )}
 
+            {/* Credit Account Refund Settlement Card (when returning goods for a credit customer) */}
+            {refundDue > 0 && selectedCustomer && customerOutstanding > 0 && (
+              <div className="p-3 bg-indigo-50 border border-indigo-300 rounded-xl space-y-2 animate-in fade-in duration-150">
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyRefundToCredit}
+                    onChange={(e) => setApplyRefundToCredit(e.target.checked)}
+                    className="mt-0.5 rounded border-indigo-400 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <div className="flex-1 text-xs">
+                    <div className="font-bold text-indigo-950">
+                      Deduct refund from {selectedCustomer.name}'s Credit Balance
+                    </div>
+                    <p className="text-[11px] text-indigo-700 mt-0.5">
+                      Cash Drawer stays untouched for the credit-adjusted amount.
+                    </p>
+                  </div>
+                </label>
+
+                {applyRefundToCredit && (
+                  <div className="grid grid-cols-2 gap-1.5 text-[10px] pt-1 border-t border-indigo-200/80">
+                    <div className="p-1.5 bg-white rounded border border-indigo-200">
+                      <span className="text-slate-500 block">Current Credit Due:</span>
+                      <span className="font-mono font-bold text-slate-900">
+                        {currency} {customerOutstanding.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="p-1.5 bg-white rounded border border-indigo-200">
+                      <span className="text-slate-500 block">Credit Deducted:</span>
+                      <span className="font-mono font-bold text-emerald-700">
+                        -{currency} {Math.min(refundDue, customerOutstanding).toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="p-1.5 bg-white rounded border border-indigo-200">
+                      <span className="text-slate-500 block">New Credit Balance:</span>
+                      <span className="font-mono font-bold text-indigo-900">
+                        {currency} {Math.max(0, customerOutstanding - refundDue).toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="p-1.5 bg-white rounded border border-indigo-200">
+                      <span className="text-slate-500 block">Cash Refund Out:</span>
+                      <span className="font-mono font-bold text-rose-700">
+                        {currency} {Math.max(0, refundDue - customerOutstanding).toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Large Process Sale Button */}
             <button
               onClick={handleProcessSale}
@@ -2948,7 +3063,9 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   ? 'bg-amber-600 hover:bg-amber-700 text-white cursor-pointer active:scale-[0.99] ring-2 ring-amber-400'
                   : cart.length > 0
                   ? refundDue > 0
-                    ? 'bg-rose-600 hover:bg-rose-700 text-white cursor-pointer active:scale-[0.99] ring-2 ring-rose-400/30'
+                    ? selectedCustomer && customerOutstanding > 0 && applyRefundToCredit
+                      ? 'bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer active:scale-[0.99] ring-2 ring-indigo-400/30'
+                      : 'bg-rose-600 hover:bg-rose-700 text-white cursor-pointer active:scale-[0.99] ring-2 ring-rose-400/30'
                     : 'bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer active:scale-[0.99] shadow-sm'
                   : 'bg-slate-300 text-slate-500 cursor-not-allowed'
               }`}
@@ -2959,10 +3076,20 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   <span>Start Shift to Bill</span>
                 </>
               ) : refundDue > 0 ? (
-                <>
-                  <RotateCcw className="w-4 h-4 text-rose-100" />
-                  <span>PROCESS REFUND OUT ({currency} {refundDue.toFixed(2)})</span>
-                </>
+                selectedCustomer && customerOutstanding > 0 && applyRefundToCredit ? (
+                  <>
+                    <RotateCcw className="w-4 h-4 text-indigo-100" />
+                    <span>
+                      ADJUST CREDIT BALANCE (-{currency} {Math.min(refundDue, customerOutstanding).toFixed(2)}
+                      {refundDue > customerOutstanding ? ` + ${currency} ${(refundDue - customerOutstanding).toFixed(2)} Cash` : ''})
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw className="w-4 h-4 text-rose-100" />
+                    <span>PROCESS REFUND OUT ({currency} {refundDue.toFixed(2)})</span>
+                  </>
+                )
               ) : (
                 <span>Process Sale ({currency} {totalAmount.toFixed(2)})</span>
               )}
@@ -3770,13 +3897,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             <div className="space-y-2 text-xs">
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5">
                 <div className="flex justify-between text-slate-600">
-                  <span>Opening Float:</span>
-                  <span className="font-mono font-bold text-slate-800">Rs 5,000.00</span>
+                  <span>Active Shift Opening Float:</span>
+                  <span className="font-mono font-bold text-slate-800">
+                    {currency} {(currentShift?.openingFloat || 0).toFixed(2)}
+                  </span>
                 </div>
                 <div className="flex justify-between text-slate-600">
-                  <span>Current Register Cash:</span>
+                  <span>Cash Ledger Drawer Balance:</span>
                   <span className="font-mono font-bold text-emerald-700">
-                    Rs {(getRegisterBalance(currentLocation.id) * 80).toFixed(2)}
+                    {currency} {Number(getRegisterBalance(currentLocation.id) || 0).toFixed(2)}
                   </span>
                 </div>
                 <div className="flex justify-between text-slate-600">
@@ -3811,7 +3940,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             {/* Thermal Slip Receipt */}
             <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 font-mono text-xs space-y-2">
               <div className="text-center border-b border-dashed border-slate-300 pb-2 text-[11px]">
-                <div className="font-bold text-slate-900 text-xs">
+                <div
+                  className="font-bold text-slate-900 text-xs"
+                  style={getOrgNameFontCssStyle(storeSettings)}
+                >
                   {(storeSettings.posHeading || storeSettings.businessName || 'TAKKUFY POS').toUpperCase()} • {currentLocation.name}
                 </div>
                 {storeSettings.posSubheading && (
@@ -3929,6 +4061,12 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                     {completedInvoice.grandTotal < 0 ? `-${currency} ${Math.abs(completedInvoice.grandTotal).toFixed(2)}` : `${currency} ${completedInvoice.grandTotal.toFixed(2)}`}
                   </span>
                 </div>
+                {completedInvoice.creditReturnAmount !== undefined && completedInvoice.creditReturnAmount > 0 && (
+                  <div className="flex justify-between text-indigo-700 font-bold bg-indigo-50 px-2 py-1 rounded border border-indigo-200 text-xs my-0.5">
+                    <span>Credit Balance Adjusted:</span>
+                    <span>-{currency} {completedInvoice.creditReturnAmount.toFixed(2)}</span>
+                  </div>
+                )}
                 {completedInvoice.totalPaidAmount !== undefined && (
                   <div className="flex justify-between text-slate-700 pt-1 border-t border-dashed border-slate-200">
                     <span>Total Paid:</span>
@@ -3937,7 +4075,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 )}
                 {completedInvoice.balanceGiven !== undefined && completedInvoice.balanceGiven > 0 && (
                   <div className="flex justify-between text-emerald-700 font-bold">
-                    <span>Balance Given:</span>
+                    <span>{completedInvoice.paymentStatus === 'credit_adjusted' || completedInvoice.paymentStatus === 'refunded' ? 'Cash Refunded:' : 'Balance Given:'}</span>
                     <span>{currency} {completedInvoice.balanceGiven.toFixed(2)}</span>
                   </div>
                 )}
@@ -4172,7 +4310,23 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
           setReturnPrefillInvoice(undefined);
         }}
         prefillInvoiceNumber={returnPrefillInvoice}
-        onProductTakenToReceipt={(fabricName, qty, deductedAmount, invoiceNum) => {
+        onProductTakenToReceipt={(fabricName, qty, deductedAmount, invoiceNum, saleInfo) => {
+          setReturnedInvoiceRef(invoiceNum);
+          if (saleInfo) {
+            const matched = customers.find(
+              (c) =>
+                (saleInfo.customerId && c.id === saleInfo.customerId) ||
+                (saleInfo.customerPhone && c.phone === saleInfo.customerPhone) ||
+                (saleInfo.customerName && c.name.toLowerCase() === saleInfo.customerName.toLowerCase())
+            );
+            if (matched) {
+              setSelectedCustomer(matched);
+            }
+            if (saleInfo.isCreditSale) {
+              setPaymentMethod('credit');
+              setApplyRefundToCredit(true);
+            }
+          }
           triggerPrintToast(
             `Added return for ${qty}m ${fabricName} (-${currency} ${deductedAmount.toFixed(2)}) from Bill #${invoiceNum}`
           );

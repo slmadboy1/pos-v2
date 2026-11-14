@@ -22,7 +22,18 @@ import {
 interface ReturnProductFromBillModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onProductTakenToReceipt: (fabricName: string, qty: number, deductedAmount: number, invoiceNum: string) => void;
+  onProductTakenToReceipt: (
+    fabricName: string,
+    qty: number,
+    deductedAmount: number,
+    invoiceNum: string,
+    saleInfo?: {
+      customerId?: string;
+      customerName?: string;
+      customerPhone?: string;
+      isCreditSale: boolean;
+    }
+  ) => void;
   prefillInvoiceNumber?: string;
 }
 
@@ -154,7 +165,15 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
       targetFabric.name,
       config.qty,
       deductedAmount,
-      selectedSale.invoiceNumber
+      selectedSale.invoiceNumber,
+      {
+        customerId: selectedSale.customerId,
+        customerName: selectedSale.customerName,
+        customerPhone: selectedSale.customerPhone,
+        isCreditSale:
+          selectedSale.paymentStatus === 'credit' ||
+          (selectedSale.payments?.creditHandExchange || 0) > 0,
+      }
     );
 
     onClose();
@@ -205,7 +224,15 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
       `All items from Bill #${selectedSale.invoiceNumber}`,
       selectedSale.items.length,
       totalDeducted,
-      selectedSale.invoiceNumber
+      selectedSale.invoiceNumber,
+      {
+        customerId: selectedSale.customerId,
+        customerName: selectedSale.customerName,
+        customerPhone: selectedSale.customerPhone,
+        isCreditSale:
+          selectedSale.paymentStatus === 'credit' ||
+          (selectedSale.payments?.creditHandExchange || 0) > 0,
+      }
     );
     onClose();
   };
@@ -309,6 +336,11 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
                             <span className="font-mono font-bold text-xs text-slate-900 group-hover:text-amber-700">
                               #{sale.invoiceNumber}
                             </span>
+                            {(sale.paymentStatus === 'credit' || (sale.payments?.creditHandExchange || 0) > 0) && (
+                              <span className="text-[9px] bg-indigo-100 text-indigo-800 font-bold px-1.5 py-0.2 rounded border border-indigo-200 uppercase">
+                                Credit Bill
+                              </span>
+                            )}
                             {isCrossBranch && (
                               <span className="text-[9px] bg-amber-100 text-amber-800 font-bold px-1.5 py-0.2 rounded border border-amber-200">
                                 🔄 Cross-Branch
@@ -347,10 +379,15 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
                     <FileText className="w-4 h-4" />
                   </div>
                   <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-bold text-xs text-slate-900">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-bold text-sm text-slate-900">
                         Bill #{selectedSale.invoiceNumber}
                       </span>
+                      {(selectedSale.paymentStatus === 'credit' || (selectedSale.payments?.creditHandExchange || 0) > 0) && (
+                        <span className="text-[10px] bg-indigo-100 text-indigo-800 border border-indigo-300 px-1.5 py-0.5 rounded font-bold uppercase">
+                          Credit Sale
+                        </span>
+                      )}
                       <span className="text-[10px] bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded font-semibold">
                         {selectedSale.date ? selectedSale.date.slice(0, 16) : ''}
                       </span>

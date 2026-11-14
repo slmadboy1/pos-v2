@@ -29,6 +29,12 @@ export const DummyAdminTab: React.FC = () => {
     switchUser,
     currentUser,
     locations,
+    isDummyAdminActive,
+    dummyPendingApprovals,
+    approveDummyChange,
+    rejectDummyChange,
+    approveAllDummyChanges,
+    rejectAllDummyChanges,
   } = useApp();
 
   const [savedSuccess, setSavedSuccess] = useState(false);
@@ -114,10 +120,92 @@ export const DummyAdminTab: React.FC = () => {
     isSaleVisibleToDummyAdmin(s.invoiceNumber || s.id, config.salesVisibilityPercentage)
   );
 
-  const isSuperAdmin = currentUser.role === 'super_admin';
+  const isSuperAdmin =
+    currentUser.role === 'super_admin' && !isDummyAdminActive && !currentUser.isDummyAdmin && !currentUser.isStaged;
+
+  if (!isSuperAdmin) {
+    return null;
+  }
 
   return (
     <div className="space-y-6">
+      {isSuperAdmin && (
+        <div className="bg-white p-5 rounded-xl border border-indigo-200 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">
+                  Dummy Admin Pending Approvals ({dummyPendingApprovals.length})
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  Review changes & temporary users staged by Dummy Admin before committing them permanently to Firestore.
+                </p>
+              </div>
+            </div>
+            {dummyPendingApprovals.length > 0 && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => rejectAllDummyChanges()}
+                  className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold cursor-pointer"
+                >
+                  Reject All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => approveAllDummyChanges()}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                >
+                  Approve & Commit All
+                </button>
+              </div>
+            )}
+          </div>
+
+          {dummyPendingApprovals.length === 0 ? (
+            <div className="py-4 text-center text-xs text-slate-500">
+              No pending changes from Dummy Admin awaiting approval.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200 max-h-72 overflow-y-auto">
+              {dummyPendingApprovals.map((item) => (
+                <div key={item.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-mono font-bold text-[10px] uppercase">
+                        {item.category} • {item.action}
+                      </span>
+                      <span className="text-xs font-bold text-slate-900">{item.summary}</span>
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
+                      By {item.createdByName} (@{item.createdByUsername}) • {new Date(item.createdAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => rejectDummyChange(item.id)}
+                      className="px-2.5 py-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold cursor-pointer"
+                    >
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => approveDummyChange(item.id)}
+                      className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      Approve
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       {/* Header Banner */}
       <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs">
         <div className="flex flex-wrap items-start justify-between gap-4">
