@@ -194,7 +194,7 @@ export const SettingsManager: React.FC = () => {
     updateBankAccountBalance,
     exportAllData,
     importAllData,
-    resetAllToDefault,
+    wipeAllDataExceptSettings,
     currentUser,
     staffUsers,
     checkPermission,
@@ -692,6 +692,13 @@ export const SettingsManager: React.FC = () => {
   };
 
   const handleOpenWipeSecurityModal = () => {
+    if (!isTrueSuperAdmin) {
+      setBackupStatus({
+        type: 'error',
+        message: 'Access Denied: Only the primary Super Admin account can perform a full operational data wipe.',
+      });
+      return;
+    }
     setWipeSecurityError(null);
     setSuperuserPasswordInput('');
     setShowSuperuserPassword(false);
@@ -706,6 +713,11 @@ export const SettingsManager: React.FC = () => {
   const handleExecuteAuthorizedWipe = async () => {
     setWipeSecurityError(null);
 
+    if (!isTrueSuperAdmin) {
+      setWipeSecurityError('Access Denied: Only the primary Super Admin can authorize an operational data wipe.');
+      return;
+    }
+
     // 1. Mandatory Superuser Password Check
     const trimmedPass = superuserPasswordInput.trim();
     if (!trimmedPass) {
@@ -714,12 +726,14 @@ export const SettingsManager: React.FC = () => {
     }
 
     const isMatch =
-      (currentUser.password && currentUser.password === trimmedPass) ||
-      (currentUser.pin && currentUser.pin === trimmedPass) ||
+      (currentUser.password && !currentUser.password.startsWith('[SECURED_') && currentUser.password === trimmedPass) ||
+      (currentUser.pin && !currentUser.pin.startsWith('[SECURED_PIN_') && currentUser.pin === trimmedPass) ||
       staffUsers.some(
         (u) =>
           u.role === 'super_admin' &&
-          ((u.password && u.password === trimmedPass) || (u.pin && u.pin === trimmedPass))
+          !u.isDummyAdmin &&
+          ((u.password && !u.password.startsWith('[SECURED_') && u.password === trimmedPass) ||
+            (u.pin && !u.pin.startsWith('[SECURED_PIN_') && u.pin === trimmedPass))
       );
 
     if (!isMatch) {
@@ -752,15 +766,27 @@ export const SettingsManager: React.FC = () => {
     // 5. Execute Permanent Cloud Database & Memory Wipe
     setIsWipingData(true);
     try {
-      await resetAllToDefault();
+      const result = await wipeAllDataExceptSettings();
       setFormSettings({ ...storeSettings });
-      setShowWipeSecurityModal(false);
-      triggerSuccess(
-        'HIGH SECURITY PROTOCOL COMPLETE: Mandatory backup downloaded and all operational data wiped clean. Store settings, branding, and branch locations preserved.'
-      );
+      if (!result.success && result.errors.length > 0) {
+        const previewErr = result.errors.slice(0, 2).join(' | ');
+        setWipeSecurityError(
+          `Local & IndexedDB data wiped (${result.deletedCount} cloud records removed), but ${result.errors.length} cloud collection(s) failed: ${previewErr}`
+        );
+        setBackupStatus({
+          type: 'error',
+          message: `Partial wipe: local storage cleared and ${result.deletedCount} cloud docs deleted, but ${result.errors.length} Firestore error(s) occurred (${previewErr}).`,
+        });
+      } else {
+        setShowWipeSecurityModal(false);
+        const msg = `HIGH SECURITY PROTOCOL COMPLETE: Mandatory backup downloaded, local & IndexedDB caches wiped, and ${result.deletedCount} cloud record(s) removed. Store settings, branding, and branch locations preserved.`;
+        setBackupStatus({ type: 'success', message: msg });
+        triggerSuccess(msg);
+      }
     } catch (err: any) {
-      triggerSuccess(`Wipe completed with notice: ${err?.message || 'Done'}`);
-      setShowWipeSecurityModal(false);
+      const errMsg = err?.message || 'Unknown error during wipe';
+      setWipeSecurityError(`Wipe failed: ${errMsg}`);
+      setBackupStatus({ type: 'error', message: `Wipe failed: ${errMsg}` });
     } finally {
       setIsWipingData(false);
     }

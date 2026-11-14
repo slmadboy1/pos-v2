@@ -169,6 +169,7 @@ import {
 import {
   idbGet,
   idbSet,
+  idbDelete,
   idbClear,
   STORES,
   isIndexedDBSupported,
@@ -8614,9 +8615,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deletedCount: number;
     errors: string[];
   }> => {
-    // Preserve store settings, locations, and authentication status
-    const savedSettings = localStorage.getItem('textile_store_settings');
+    // Preserve store settings, locations, branch selection, and authentication status
+    const savedSettings = localStorage.getItem('textile_settings');
     const savedLocations = localStorage.getItem('textile_locations');
+    const savedLocId = localStorage.getItem('textile_loc_id');
     const savedAuth = localStorage.getItem('textile_auth_status');
     const savedUserId = localStorage.getItem('textile_current_user_id');
 
@@ -8653,14 +8655,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'textile_stock_transfers',
       'textile_branch_chats',
       'textile_storefront_sessions',
+      'textile_offline_queue',
     ];
-    keysToRemove.forEach((k) => localStorage.removeItem(k));
+    keysToRemove.forEach((k) => {
+      try {
+        localStorage.removeItem(k);
+      } catch {}
+    });
+
+    try {
+      sessionStorage.removeItem('takkufy_active_session_id');
+      sessionStorage.removeItem('takkufy_active_session_seconds');
+    } catch {}
 
     // Ensure settings and locations remain preserved in localStorage
-    if (savedSettings) localStorage.setItem('textile_store_settings', savedSettings);
+    if (savedSettings) localStorage.setItem('textile_settings', savedSettings);
     if (savedLocations) localStorage.setItem('textile_locations', savedLocations);
+    if (savedLocId) localStorage.setItem('textile_loc_id', savedLocId);
     if (savedAuth) localStorage.setItem('textile_auth_status', savedAuth);
     if (savedUserId) localStorage.setItem('textile_current_user_id', savedUserId);
+
+    // Clear operational caches and queued items in IndexedDB (preserving textile_settings & textile_locations)
+    try {
+      await Promise.all([
+        idbDelete(STORES.KEYVAL, 'textile_sales'),
+        idbDelete(STORES.KEYVAL, 'textile_fabrics'),
+        idbDelete(STORES.KEYVAL, 'textile_customers'),
+        idbDelete(STORES.KEYVAL, 'textile_offline_queue'),
+        idbClear(STORES.OFFLINE_QUEUE),
+        idbClear(STORES.IMAGES),
+      ]);
+      setOfflineQueue([]);
+      await refreshStorageEstimate();
+    } catch (idbErr) {
+      console.warn('IndexedDB operational cache cleanup notice:', idbErr);
+    }
+
+    // Preserve active super admin account (and default superadmin baseline)
+    const activeSuperUser =
+      (currentUser?.role === 'super_admin' && !currentUser.isDummyAdmin && !currentUser.isStaged
+        ? currentUser
+        : staffUsers.find((u) => u.id === 'usr_superadmin')) ||
+      INITIAL_STAFF_USERS.find((u) => u.role === 'super_admin') ||
+      INITIAL_STAFF_USERS[0];
+    const preservedStaff = [activeSuperUser];
 
     // Reset all React state to completely empty arrays
     setFabrics([]);
@@ -8675,8 +8713,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSupplierTransactions([]);
     setSupplierPaymentReminders([]);
     setBankAccounts([]);
-    setStaffUsers(INITIAL_STAFF_USERS);
-    setCurrentUserId('usr_superadmin');
+    setStaffUsers(preservedStaff);
+    setCurrentUserId(activeSuperUser.id);
     setSales([]);
     setCart([]);
     setSelectedCustomer(null);
@@ -8698,9 +8736,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCurrentShiftId(null);
     setActivityLogs([]);
 
-    // Permanently wipe all transactional collections from Firestore
+    // Permanently wipe all transactional collections from Firestore (with terminal session verified)
     try {
-      const result = await wipeFirestoreCollectionsExceptSettings();
+      await syncActiveTerminalSession(activeSuperUser);
+      const result = await wipeFirestoreCollectionsExceptSettings(activeSuperUser.id);
       return result;
     } catch (err: any) {
       console.warn('wipeFirestoreCollectionsExceptSettings failed:', err);

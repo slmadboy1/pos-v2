@@ -2107,11 +2107,22 @@ export async function atomicIncrementShiftDrawer(shiftId: string, cashDelta: num
  * Permanently purge all transactional and sample records from Firestore collections,
  * leaving store settings, branding, locations, and superadmin account intact.
  */
-export async function wipeFirestoreCollectionsExceptSettings(): Promise<{
+export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: string): Promise<{
   success: boolean;
   deletedCount: number;
   errors: string[];
 }> {
+  if (!isFirestoreActive()) {
+    return { success: true, deletedCount: 0, errors: [] };
+  }
+
+  try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
+  } catch {
+    // Proceed cleanly; Firestore rules will report exact auth errors if missing
+  }
+
   const collectionsToWipe = [
     FABRICS_COLLECTION,
     SALES_COLLECTION,
@@ -2124,18 +2135,21 @@ export async function wipeFirestoreCollectionsExceptSettings(): Promise<{
     CASH_TRANSACTIONS_COLLECTION,
     CUSTOMERS_COLLECTION,
     SUPPLIERS_COLLECTION,
-    'cheques',
-    'handExchanges',
-    'wholesaleOrders',
-    'purchaseOrders',
-    'tailoringOrders',
-    'inwardPurchaseOrders',
-    'goodsReceivedNotes',
-    'stockTransferNotes',
-    'stockTransfers',
-    'dayClosingReports',
-    'returns',
-    'activityLogs',
+    REMNANTS_COLLECTION,
+    TAILORING_COLLECTION,
+    CHEQUES_COLLECTION,
+    HAND_EXCHANGES_COLLECTION,
+    WHOLESALE_COLLECTION,
+    PURCHASE_ORDERS_COLLECTION,
+    INWARD_PO_COLLECTION,
+    GRN_COLLECTION,
+    STOCK_TRANSFER_NOTES_COLLECTION,
+    STOCK_TRANSFERS_COLLECTION,
+    DAY_CLOSING_COLLECTION,
+    RETURNS_COLLECTION,
+    INTER_BRANCH_COLLECTION,
+    SUPPLIER_TXS_COLLECTION,
+    ACTIVITY_LOGS_COLLECTION,
     STOREFRONT_SESSIONS_COLLECTION,
   ];
 
@@ -2147,31 +2161,38 @@ export async function wipeFirestoreCollectionsExceptSettings(): Promise<{
       const colRef = collection(db, colName);
       const snap = await withTimeout(getDocs(colRef), 6000);
       if (!snap.empty) {
-        const batch = writeBatch(db);
-        snap.docs.forEach((d) => {
-          batch.delete(d.ref);
-          deletedCount++;
-        });
-        await withTimeout(batch.commit(), 8000);
+        for (let i = 0; i < snap.docs.length; i += 450) {
+          const chunk = snap.docs.slice(i, i + 450);
+          const batch = writeBatch(db);
+          chunk.forEach((d) => {
+            batch.delete(d.ref);
+            deletedCount++;
+          });
+          await withTimeout(batch.commit(), 8000);
+        }
       }
     } catch (err: any) {
       errors.push(`Error wiping ${colName}: ${err?.message || String(err)}`);
     }
   }
 
-  // Purge all staff users except usr_superadmin
+  // Purge all non-superadmin staff users (always keep usr_superadmin and active super admin)
   try {
     const staffRef = collection(db, STAFF_COLLECTION);
     const snap = await withTimeout(getDocs(staffRef), 6000);
     if (!snap.empty) {
-      const batch = writeBatch(db);
-      snap.docs.forEach((d) => {
-        if (d.id !== 'usr_superadmin') {
+      const staffToDelete = snap.docs.filter(
+        (d) => d.id !== 'usr_superadmin' && d.id !== preserveStaffId
+      );
+      for (let i = 0; i < staffToDelete.length; i += 450) {
+        const chunk = staffToDelete.slice(i, i + 450);
+        const batch = writeBatch(db);
+        chunk.forEach((d) => {
           batch.delete(d.ref);
           deletedCount++;
-        }
-      });
-      await withTimeout(batch.commit(), 8000);
+        });
+        await withTimeout(batch.commit(), 8000);
+      }
     }
   } catch (err: any) {
     errors.push(`Error cleaning staff: ${err?.message || String(err)}`);
