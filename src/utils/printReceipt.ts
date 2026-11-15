@@ -11,6 +11,8 @@ import {
 import { getCurrencySymbol } from './currencyUtils';
 import { resolveFontFamilyCss, getOrgNameFontInlineCssString } from './customFontManager';
 import { extractCleanBranchCode } from './invoiceNumberUtils';
+import { safeImageSrc } from './imageUtils';
+import { formatLiveReceiptDateTime, resolveReceiptFontSizes } from './liveDateTime';
 
 export const RECEIPT_WEIGHT_MAP: Record<ReceiptFontWeightLevel, string> = {
   normal: '400',
@@ -392,13 +394,11 @@ export function generateReceiptHtml(
   });
 
   const numCols = activeCols.length;
-  const tableFontSize = isA4
-    ? '11.5px'
-    : numCols >= 6
-    ? is58mm ? '8.5px' : '9px'
-    : numCols >= 5
-    ? is58mm ? '9px' : '9.5px'
-    : is58mm ? '9.5px' : '10.5px';
+  const resolvedFontSizes = resolveReceiptFontSizes(settings, location, reqPaper, numCols);
+  const receiptFontSize = `${resolvedFontSizes.basePx}px`;
+  const tableFontSize = `${resolvedFontSizes.tablePx}px`;
+  const metaFontSize = `${resolvedFontSizes.metaPx}px`;
+  const totalsFontSize = `${resolvedFontSizes.totalsPx}px`;
 
   const colGroupHtml = `<colgroup>${activeCols.map((c) => `<col style="width: ${c.widthPercent}%;" />`).join('')}</colgroup>`;
 
@@ -590,11 +590,12 @@ export function generateReceiptHtml(
     `;
   }
 
-  // Logo if available and enabled
+  // Logo if available and enabled (omit empty strings cleanly)
+  const safeLogoUrl = safeImageSrc(settings.printerLogoUrl);
   const logoHtml =
-    showLogo && settings.printerLogoUrl
+    showLogo && safeLogoUrl
       ? `<div style="text-align: ${headerAlign}; margin-bottom: 8px;">
-          <img src="${settings.printerLogoUrl}" style="max-width: 140px; max-height: 60px; object-fit: contain; filter: grayscale(100%) contrast(180%);" alt="Store Logo" />
+          <img src="${escapeHtml(safeLogoUrl)}" style="max-width: 140px; max-height: 60px; object-fit: contain; filter: grayscale(100%) contrast(180%);" alt="Store Logo" />
         </div>`
       : '';
 
@@ -647,7 +648,7 @@ export function generateReceiptHtml(
           }
           body {
             font-family: 'Courier New', Courier, monospace, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            font-size: ${fontSize};
+            font-size: ${receiptFontSize};
             font-weight: ${baseFontWeight};
             line-height: 1.35;
             color: #000000 !important;
@@ -805,16 +806,16 @@ export function generateReceiptHtml(
 
         ${
           stInvNumber.visible || stInvDate.visible
-            ? `<div style="display: flex; justify-content: space-between; font-size: 90%; color: #000;">
+            ? `<div style="display: flex; justify-content: space-between; font-size: ${metaFontSize}; color: #000;">
                 ${stInvNumber.visible ? `<span>${escapeHtml(invNumberLabel)}: <strong style="font-weight: ${stInvNumber.weight};">${escapeHtml(data.invoiceNumber)}</strong></span>` : '<span></span>'}
-                ${stInvDate.visible ? `<span>${escapeHtml(dateLabel)}: <span style="font-weight: ${stInvDate.weight};">${escapeHtml(data.date)}</span></span>` : '<span></span>'}
+                ${stInvDate.visible ? `<span>${escapeHtml(dateLabel)}: <span style="font-weight: ${stInvDate.weight};">${escapeHtml(formatLiveReceiptDateTime(data.date || new Date()))}</span></span>` : '<span></span>'}
               </div>`
             : ''
         }
 
         ${
           stCounterAndCashier.visible || stPaymentMethod.visible
-            ? `<div style="display: flex; justify-content: space-between; font-size: 90%; color: #000;">
+            ? `<div style="display: flex; justify-content: space-between; font-size: ${metaFontSize}; color: #000;">
                 ${stCounterAndCashier.visible && showTerminal ? `<span style="font-weight: ${stCounterAndCashier.weight};">Terminal: ${escapeHtml(location.name)}</span>` : `<span></span>`}
                 ${stPaymentMethod.visible ? `<span>Pay: <strong style="font-weight: ${stPaymentMethod.weight};">${escapeHtml((data.paymentMethod || 'CASH').toUpperCase())}</strong></span>` : '<span></span>'}
               </div>`
@@ -823,13 +824,13 @@ export function generateReceiptHtml(
 
         ${
           stCounterAndCashier.visible && showCashier && data.cashierName
-            ? `<div style="font-size: 85%; color: #000;">Cashier: <strong style="font-weight: ${stCounterAndCashier.weight};">${escapeHtml(data.cashierName)}</strong></div>`
+            ? `<div style="font-size: ${metaFontSize}; color: #000;">Cashier: <strong style="font-weight: ${stCounterAndCashier.weight};">${escapeHtml(data.cashierName)}</strong></div>`
             : ''
         }
 
         ${
           stCustomerDetails.visible && showCustomer
-            ? `<div style="font-size: 90%; margin-top: 2px; color: #000;">
+            ? `<div style="font-size: ${metaFontSize}; margin-top: 2px; color: #000;">
                 Customer: <strong style="font-weight: ${stCustomerDetails.weight};">${escapeHtml(data.customerName || 'Walk-in Retail')}</strong>
                 ${data.customerPhone ? `(${escapeHtml(data.customerPhone)})` : ''}
                 ${stCustomerTaxId.visible && showCustGstin && data.customerGstin ? `<div style="font-size: 85%; font-family: monospace; font-weight: ${stCustomerTaxId.weight};">Buyer Tax ID: ${escapeHtml(data.customerGstin)}</div>` : ''}
@@ -936,7 +937,7 @@ export function generateReceiptHtml(
           stGrandTotal.visible
             ? `
             <div class="double-divider"></div>
-            <div style="display: flex; justify-content: space-between; font-size: 130%; font-weight: ${stGrandTotal.weight}; color: #000;">
+            <div style="display: flex; justify-content: space-between; font-size: ${totalsFontSize}; font-weight: ${stGrandTotal.weight}; color: #000;">
               <span>TOTAL:</span>
               <span>${currency}${(data.grandTotal ?? 0).toFixed(2)}</span>
             </div>

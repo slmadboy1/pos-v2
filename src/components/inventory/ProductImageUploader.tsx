@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { Upload, Image as ImageIcon, X, Link, Check, Sparkles } from 'lucide-react';
+import { safeImageSrc } from '../../utils/imageUtils';
 
 interface ProductImageUploaderProps {
   value: string;
@@ -147,11 +148,11 @@ export const ProductImageUploader: React.FC<ProductImageUploaderProps> = ({
           className="hidden"
         />
 
-        {value ? (
+        {safeImageSrc(value) ? (
           <div className="flex items-center gap-4 text-left">
             <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-lg overflow-hidden border border-slate-300 bg-white shrink-0 shadow-xs relative group">
               <img
-                src={value}
+                src={safeImageSrc(value)}
                 alt="Product preview"
                 className="w-full h-full object-cover"
                 referrerPolicy="no-referrer"
@@ -214,12 +215,14 @@ export const ProductImageUploader: React.FC<ProductImageUploaderProps> = ({
               className="flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-indigo-50 hover:border-indigo-300 text-[11px] text-slate-700 shrink-0 transition-colors cursor-pointer"
               title={`Use ${swatch.name} sample`}
             >
-              <img
-                src={swatch.url}
-                alt=""
-                className="w-3.5 h-3.5 rounded object-cover"
-                referrerPolicy="no-referrer"
-              />
+              {safeImageSrc(swatch.url) && (
+                <img
+                  src={safeImageSrc(swatch.url)}
+                  alt=""
+                  className="w-3.5 h-3.5 rounded object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              )}
               <span>{swatch.name}</span>
             </button>
           ))}

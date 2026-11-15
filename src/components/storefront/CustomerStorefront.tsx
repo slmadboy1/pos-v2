@@ -4,6 +4,7 @@ import { FabricItem, BranchPhoneContact, HappyCustomerStory } from '../../types'
 import { DEFAULT_WEB_CUSTOMIZER, INITIAL_HAPPY_CUSTOMERS } from '../../data/initialData';
 import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import { detectDeviceType } from '../../utils/websiteAnalyticsUtils';
+import { safeImageSrc } from '../../utils/imageUtils';
 import {
   Search,
   Tag,
@@ -330,7 +331,7 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5">
               {(() => {
-                const websiteLogo = web.websiteLogoUrl || storeSettings.websiteLogoUrl || storeSettings.dashboardLogoUrl;
+                const websiteLogo = safeImageSrc(web.websiteLogoUrl || storeSettings.websiteLogoUrl || storeSettings.dashboardLogoUrl);
                 if (websiteLogo) {
                   return (
                     <div className="h-9 sm:h-10 max-w-[160px] flex items-center">
@@ -743,12 +744,18 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
                 onClick={() => openFabricModal(fabric)}
                 className="relative h-44 w-full bg-slate-100 overflow-hidden cursor-pointer"
               >
-                <img
-                  src={fabric.featuredImage}
-                  alt={fabric.name}
-                  className="w-full h-full object-cover hover:scale-105 transition-transform duration-300"
-                  referrerPolicy="no-referrer"
-                />
+                {safeImageSrc(fabric.featuredImage) ? (
+                  <img
+                    src={safeImageSrc(fabric.featuredImage)}
+                    alt={fabric.name}
+                    className="w-full h-full object-cover hover:scale-105 transition-transform duration-300"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center bg-slate-100 text-slate-400">
+                    <Sparkles className="w-8 h-8 opacity-40" />
+                  </div>
+                )}
 
                 {/* Offer Tag */}
                 {hasOffer && web.showDiscountBadges && (
@@ -1024,12 +1031,18 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
                 >
                   {/* Photo Container */}
                   <div className="relative aspect-4/3 w-full bg-slate-100 overflow-hidden">
-                    <img
-                      src={story.imageUrl}
-                      alt={story.customerName}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      loading="lazy"
-                    />
+                    {safeImageSrc(story.imageUrl) ? (
+                      <img
+                        src={safeImageSrc(story.imageUrl)}
+                        alt={story.customerName}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        loading="lazy"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center bg-slate-200 text-slate-400">
+                        <Camera className="w-8 h-8 opacity-50" />
+                      </div>
+                    )}
                     
                     {/* Dark gradient vignette at bottom of photo */}
                     <div className="absolute inset-0 bg-gradient-to-t from-slate-950/60 via-transparent to-transparent opacity-60 group-hover:opacity-40 transition-opacity" />
@@ -1190,11 +1203,17 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
 
             {/* Left Photo */}
             <div className="md:w-1/2 bg-slate-950 relative flex items-center justify-center overflow-hidden min-h-[260px] md:min-h-[420px]">
-              <img
-                src={selectedCustomerForModal.imageUrl}
-                alt={selectedCustomerForModal.customerName}
-                className="w-full h-full object-cover"
-              />
+              {safeImageSrc(selectedCustomerForModal.imageUrl) ? (
+                <img
+                  src={safeImageSrc(selectedCustomerForModal.imageUrl)}
+                  alt={selectedCustomerForModal.customerName}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-slate-500">
+                  <Camera className="w-10 h-10 opacity-40" />
+                </div>
+              )}
               {selectedCustomerForModal.isFeatured && (
                 <div className="absolute top-3 left-3">
                   <span className="px-2.5 py-1 rounded-full bg-rose-600 text-white text-[10px] font-bold shadow-md flex items-center gap-1">

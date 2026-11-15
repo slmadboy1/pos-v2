@@ -26,6 +26,8 @@ import {
   resolveFontFamilyCss,
   PRESET_RECEIPT_FONTS,
 } from '../../utils/customFontManager';
+import { safeImageSrc } from '../../utils/imageUtils';
+import { useLiveClock, formatLiveReceiptDateTime, resolveReceiptFontSizes } from '../../utils/liveDateTime';
 
 interface InvoiceHeaderCustomizerProps {
   settings: StoreSettings;
@@ -87,6 +89,7 @@ export const InvoiceHeaderCustomizer: React.FC<InvoiceHeaderCustomizerProps> = (
   const [previewPaperSize, setPreviewPaperSize] = useState<'80mm' | '58mm' | 'a4'>(getInitialPaper);
   const [isPrinting, setIsPrinting] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const liveClockNow = useLiveClock();
 
   // Sync state if external settings change
   useEffect(() => {
@@ -735,18 +738,18 @@ export const InvoiceHeaderCustomizer: React.FC<InvoiceHeaderCustomizerProps> = (
                 className="bg-white text-black font-mono shadow-2xl p-4 transition-all duration-200"
                 style={{
                   width: previewPaperSize === '58mm' ? '240px' : previewPaperSize === 'a4' ? '340px' : '290px',
-                  fontSize: previewPaperSize === '58mm' ? '10px' : '11px',
+                  fontSize: `${resolveReceiptFontSizes(settings, location, previewPaperSize).basePx}px`,
                   lineHeight: 1.35,
                 }}
               >
                 {/* Logo Preview */}
-                {headerState.showLogo && settings.printerLogoUrl && (
+                {headerState.showLogo && safeImageSrc(settings.printerLogoUrl) && (
                   <div
                     className="mb-2"
                     style={{ textAlign: headerState.headerAlignment as any }}
                   >
                     <img
-                      src={settings.printerLogoUrl}
+                      src={safeImageSrc(settings.printerLogoUrl)}
                       alt="Store Logo"
                       className="inline-block max-h-12 max-w-[130px] object-contain filter grayscale contrast-150"
                     />
@@ -883,11 +886,14 @@ export const InvoiceHeaderCustomizer: React.FC<InvoiceHeaderCustomizerProps> = (
                 />
 
                 {/* Invoice Meta */}
-                <div className="flex justify-between text-[10px] font-bold">
+                <div
+                  className="flex justify-between font-bold gap-2"
+                  style={{ fontSize: `${resolveReceiptFontSizes(settings, location, previewPaperSize).metaPx}px` }}
+                >
                   <span>
                     {headerState.invoiceNumberLabel}: {settings.invoicePrefix || 'INV-'}2026-8812
                   </span>
-                  <span>{headerState.dateLabel}: 10-Sep-2026</span>
+                  <span>{headerState.dateLabel}: {formatLiveReceiptDateTime(liveClockNow)}</span>
                 </div>
 
                 <div className="flex justify-between text-[10px]">

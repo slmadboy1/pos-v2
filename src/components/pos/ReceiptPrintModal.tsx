@@ -22,6 +22,7 @@ import {
 } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { resolveFontFamilyCss, getOrgNameFontCssStyle } from '../../utils/customFontManager';
+import { useLiveClock, formatLiveReceiptDateTime, resolveReceiptFontSizes } from '../../utils/liveDateTime';
 
 interface ReceiptPrintModalProps {
   isOpen: boolean;
@@ -61,6 +62,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [printStatus, setPrintStatus] = useState<string | null>(null);
   const [popupBlobUrl, setPopupBlobUrl] = useState<string | null>(null);
+  const liveClockNow = useLiveClock();
 
   if (!isOpen || !data) return null;
 
@@ -80,6 +82,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
     ...data,
     paperSizeOverride: paperFormat,
   };
+  const resolvedFontSizes = resolveReceiptFontSizes(effectiveSettings, currentLocation, paperFormat);
 
   const handlePrint = () => {
     try {
@@ -232,13 +235,14 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
         {/* Scrollable Receipt Slip Preview */}
         <div className="flex-1 overflow-y-auto pr-1">
           <div
-            className={`mx-auto bg-amber-50/20 border border-slate-300 rounded-xl p-4 shadow-xs font-mono text-[11px] space-y-2 text-slate-900 transition-all ${
+            className={`mx-auto bg-amber-50/20 border border-slate-300 rounded-xl p-4 shadow-xs font-mono space-y-2 text-slate-900 transition-all ${
               paperFormat === '58mm'
                 ? 'max-w-[270px]'
                 : paperFormat === 'a4'
-                ? 'max-w-full bg-white text-xs'
+                ? 'max-w-full bg-white'
                 : 'max-w-[340px]'
             }`}
+            style={{ fontSize: `${resolvedFontSizes.basePx}px` }}
           >
             {/* Header info */}
             <div className="text-center border-b border-dashed border-black pb-2 space-y-0.5 text-black">
@@ -322,10 +326,13 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
             </div>
 
             {/* Bill & Customer Meta */}
-            <div className="border-b border-dashed border-black pb-1.5 space-y-0.5 text-[10px] text-black">
+            <div
+              className="border-b border-dashed border-black pb-1.5 space-y-0.5 text-black"
+              style={{ fontSize: `${resolvedFontSizes.metaPx}px` }}
+            >
               <div className="flex justify-between">
                 <span>Bill No: <strong className="font-bold text-black">{data.invoiceNumber}</strong></span>
-                <span className="font-medium text-black">{data.date}</span>
+                <span className="font-medium text-black">{formatLiveReceiptDateTime(data.date || liveClockNow)}</span>
               </div>
               <div className="flex justify-between">
                 <span>Customer: <strong className="font-bold text-black">{data.customerName || 'Walk-in'}</strong></span>
@@ -337,8 +344,11 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
             </div>
 
             {/* Items list */}
-            <div className="border-b border-dashed border-black pb-2 space-y-1.5 text-black">
-              <div className="flex justify-between font-bold text-[10px] text-black pb-1 border-b-2 border-black">
+            <div
+              className="border-b border-dashed border-black pb-2 space-y-1.5 text-black"
+              style={{ fontSize: `${resolvedFontSizes.tablePx}px` }}
+            >
+              <div className="flex justify-between font-bold text-black pb-1 border-b-2 border-black">
                 <span className="w-1/2">Item</span>
                 <span className="w-1/4 text-center">Qty x Rate</span>
                 <span className="w-1/4 text-right">Net</span>
@@ -441,7 +451,10 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
                 </div>
               )}
 
-              <div className="flex justify-between font-black text-xs text-black pt-1 border-t-2 border-black">
+              <div
+                className="flex justify-between font-black text-black pt-1 border-t-2 border-black"
+                style={{ fontSize: `${resolvedFontSizes.totalsPx}px` }}
+              >
                 <span>{data.grandTotal < 0 ? 'NET REFUND DUE:' : 'NET TOTAL:'}</span>
                 <span className="font-black text-black">
                   {data.grandTotal < 0

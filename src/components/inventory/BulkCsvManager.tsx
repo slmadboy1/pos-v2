@@ -47,6 +47,7 @@ import {
 } from '../../utils/csvHelpers';
 import { FabricItem, Location, UnitOfMeasure, BarcodePriceVariant } from '../../types';
 import { sanitizeCsvField } from '../../utils/securityUtils';
+import { parseCsvNumber } from '../../utils/productInventoryUtils';
 
 interface BulkCsvManagerProps {
   onClose?: () => void;
@@ -127,6 +128,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 }) => {
   const {
     locations,
+    currentLocation,
     suppliers,
     fabrics,
     addSupplier,
@@ -170,6 +172,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   const [selectedProductRowNumbers, setSelectedProductRowNumbers] = useState<number[]>([]);
   const [detectedLocationCols, setDetectedLocationCols] = useState<Array<{ header: string; locName: string; shortCode: string }>>([]);
   const [showBulkImageModal, setShowBulkImageModal] = useState<boolean>(false);
+  const [previewPage, setPreviewPage] = useState<number>(1);
+  const PREVIEW_PAGE_SIZE = 50;
 
   const productColumnSpecs = getProductCsvColumnSpecs(locations);
   const transferColumnSpecs = getTransferCsvColumnSpecs(locations);
@@ -243,6 +247,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
     setParsedTransfers([]);
     setSelectedProductRowNumbers([]);
     setDetectedLocationCols([]);
+    setPreviewPage(1);
     setFileName(null);
     setPastedText('');
     setImportResult(null);
@@ -328,6 +333,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
     setDetectedLocationCols(matchedColsSummary);
 
     const parsedList: ParsedProductRow[] = [];
+    const batchTs = Date.now().toString().slice(-6);
+    const batchFallbackBillRef = `PB-CSV-${batchTs.slice(-5)}`;
 
     rows.forEach((row, idx) => {
       const rowNum = idx + 2; // header is row 1
@@ -363,10 +370,14 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         return '';
       };
 
-      const name = getVal(['name', 'fabricname', 'productname', 'itemname', 'title']);
+      const rawName = getVal(['name', 'fabricname', 'productname', 'itemname', 'title']);
+      const name = rawName.length > 200 ? rawName.slice(0, 200) : rawName;
+      if (rawName.length > 200) {
+        warnings.push('Product Name exceeded 200 characters and was trimmed for cloud sync compatibility.');
+      }
       const rawBarcode = getVal(['barcode', 'upc', 'bar_code', 'ean']);
       const rawCode = getVal(['code', 'sku', 'itemcode', 'productcode']);
-      const barcode = rawBarcode || `BAR-${Math.floor(8900000000 + Math.random() * 9999999)}`;
+      const barcode = rawBarcode || `BAR-${batchTs}-${String(idx + 1).padStart(4, '0')}`;
       const code = rawCode || barcode;
 
       const rawProductType = getVal(['producttype', 'classification', 'type', 'itemtype', 'prodtype']).toLowerCase();
@@ -374,8 +385,10 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       const rawWeave = getVal(['weave', 'weavetype', 'structure']);
       const color = getVal(['color', 'shade', 'colour']) || '';
       const colorHex = getVal(['colorhex', 'hex']) || '';
-      const widthInches = parseFloat(getVal(['widthinches', 'width', 'widthin'])) || 0;
-      const gsm = parseFloat(getVal(['gsm', 'weight'])) || 0;
+      const parsedWidth = parseCsvNumber(getVal(['widthinches', 'width', 'widthin']));
+      const widthInches = !isNaN(parsedWidth) && parsedWidth >= 0 ? parsedWidth : 0;
+      const parsedGsm = parseCsvNumber(getVal(['gsm', 'weight']));
+      const gsm = !isNaN(parsedGsm) && parsedGsm >= 0 ? parsedGsm : 0;
       const rollId = getVal(['rollid', 'roll', 'boltid', 'rollno']) || (code ? `ROL-${code}` : '');
       const batchNumber = getVal(['batchnumber', 'batch', 'batchno']) || '';
       const dyeLotNumber = getVal(['dyelotnumber', 'dyelot', 'lotnumber', 'shadebatch']) || '';
@@ -409,7 +422,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
           const normTarget = normalizeHeader(target);
           for (const rawKey of Object.keys(row)) {
             if (normalizeHeader(rawKey) === normTarget) {
-              const parsed = parseFloat(row[rawKey]);
+              const parsed = parseCsvNumber(row[rawKey]);
               if (!isNaN(parsed) && parsed >= 0) return { val: parsed, matchedHeader: rawKey };
             }
           }
@@ -422,7 +435,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             continue;
           }
           if (['cost', 'purchase', 'buy', 'inward', 'procure', 'cp'].some((kw) => normKey.includes(kw))) {
-            const parsed = parseFloat(row[rawKey]);
+            const parsed = parseCsvNumber(row[rawKey]);
             if (!isNaN(parsed) && parsed >= 0) return { val: parsed, matchedHeader: rawKey };
           }
         }
@@ -445,7 +458,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             // NEVER reuse the header that was already matched for cost
             if (rawKey === matchedCostHeader) continue;
             if (normalizeHeader(rawKey) === normTarget) {
-              const parsed = parseFloat(row[rawKey]);
+              const parsed = parseCsvNumber(row[rawKey]);
               if (!isNaN(parsed) && parsed >= 0) return { val: parsed, matchedHeader: rawKey };
             }
           }
@@ -459,7 +472,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             continue;
           }
           if (['retail', 'sale', 'sell', 'mrp', 'price', 'rate', 'sp'].some((kw) => normKey.includes(kw))) {
-            const parsed = parseFloat(row[rawKey]);
+            const parsed = parseCsvNumber(row[rawKey]);
             if (!isNaN(parsed) && parsed >= 0) return { val: parsed, matchedHeader: rawKey };
           }
         }
@@ -477,7 +490,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
           for (const rawKey of Object.keys(row)) {
             if (rawKey === matchedCostHeader || rawKey === matchedRetailHeader) continue;
             if (normalizeHeader(rawKey) === normTarget) {
-              const parsed = parseFloat(row[rawKey]);
+              const parsed = parseCsvNumber(row[rawKey]);
               if (!isNaN(parsed) && parsed >= 0) return parsed;
             }
           }
@@ -489,7 +502,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             continue;
           }
           if (['wholesale', 'bulk', 'dealer', 'b2b', 'ws'].some((kw) => normKey.includes(kw))) {
-            const parsed = parseFloat(row[rawKey]);
+            const parsed = parseCsvNumber(row[rawKey]);
             if (!isNaN(parsed) && parsed >= 0) return parsed;
           }
         }
@@ -518,17 +531,19 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 
       const wsRaw = extractWholesalePrice(costExtract.matchedHeader, retailExtract.matchedHeader);
       const wholesalePrice = wsRaw > 0 ? wsRaw : 0;
-      const parsedMinWsQty = parseFloat(getVal(['minwholesaleqty', 'moq', 'minwholesale', 'wholesaleminqty']));
+      const parsedMinWsQty = parseCsvNumber(getVal(['minwholesaleqty', 'moq', 'minwholesale', 'wholesaleminqty']));
       const minWholesaleQty = !isNaN(parsedMinWsQty) && parsedMinWsQty > 0 ? parsedMinWsQty : 30;
-      const parsedMinStockAlert = parseFloat(getVal(['minstockalert', 'minstock', 'reorderlevel', 'minalert']));
+      const parsedMinStockAlert = parseCsvNumber(getVal(['minstockalert', 'minstock', 'reorderlevel', 'minalert']));
       const minStockAlert = !isNaN(parsedMinStockAlert) && parsedMinStockAlert >= 0 ? parsedMinStockAlert : undefined;
 
-      const taxRatePercent = parseFloat(getVal(['taxratepercent', 'taxrate', 'gst', 'tax'])) || 0;
+      const parsedTax = parseCsvNumber(getVal(['taxratepercent', 'taxrate', 'gst', 'tax']));
+      const taxRatePercent = !isNaN(parsedTax) && parsedTax >= 0 ? parsedTax : 0;
       const hsnCode = getVal(['hsncode', 'hsn', 'hs']) || '';
 
       // Parse Barcode Auto-Discount (Percentage or Fixed Amount)
       const rawDiscType = getVal(['discounttype', 'disctype', 'discount_type', 'promotype']).toLowerCase();
-      const rawDiscVal = parseFloat(getVal(['discountvalue', 'discount', 'disc', 'discountamount', 'discountval', 'discountpercent', 'discount_val'])) || 0;
+      const parsedDisc = parseCsvNumber(getVal(['discountvalue', 'discount', 'disc', 'discountamount', 'discountval', 'discountpercent', 'discount_val']));
+      const rawDiscVal = !isNaN(parsedDisc) && parsedDisc > 0 ? parsedDisc : 0;
 
       let discountType: 'percentage' | 'fixed' | undefined = undefined;
       let discountValue: number | undefined = undefined;
@@ -559,7 +574,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 
       const rawSource = getVal(['sourcetype', 'source', 'origin']).toLowerCase();
       const supplierName = getVal(['suppliername', 'supplier', 'mill', 'vendor', 'party']);
-      const purchaseBillRef = getVal(['purchasebillref', 'billref', 'billno', 'invoiceno']) || `PB-${Date.now().toString().slice(-4)}-${idx + 1}`;
+      const purchaseBillRef = getVal(['purchasebillref', 'billref', 'billno', 'invoiceno']) || batchFallbackBillRef;
       const rawPayStatus = getVal(['paymentstatus', 'payment', 'billstatus']).toLowerCase();
       const rawPayMethod = getVal(['paymentmethod', 'paymethod', 'method', 'mode']).toLowerCase();
       const loomNumber = getVal(['loomnumber', 'loom', 'loomno']);
@@ -602,26 +617,26 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 
       // Extract from mapped system branch headers (e.g. Stock_MFS, Stock_CLW, etc.)
       Object.entries(locationHeaderMapping).forEach(([colHeader, locId]) => {
-        const val = parseFloat(row[colHeader]);
+        const val = parseCsvNumber(row[colHeader]);
         if (!isNaN(val) && val > 0) {
-          stockByLocation[locId] = (stockByLocation[locId] || 0) + val;
+          stockByLocation[locId] = parseFloat(((stockByLocation[locId] || 0) + val).toFixed(2));
           branchSumStock += val;
         }
       });
 
       const rawQtyStr = getVal(['quantity', 'totalquantity', 'qty', 'totalqty', 'stock', 'meters', 'initialstock', 'totalstock']);
-      const parsedQty = parseFloat(rawQtyStr);
+      const parsedQty = parseCsvNumber(rawQtyStr);
       const hasExplicitQty = !isNaN(parsedQty) && parsedQty > 0;
 
-      let totalStock = branchSumStock;
+      let totalStock = parseFloat(branchSumStock.toFixed(2));
       if (branchSumStock > 0 && hasExplicitQty && Math.abs(parsedQty - branchSumStock) > 0.05) {
         warnings.push(
           `Quantity column (${parsedQty}) differs from branch columns total (${branchSumStock.toFixed(1)}); using branch breakdown.`
         );
       } else if (branchSumStock === 0 && hasExplicitQty) {
-        const targetLocId = locations[0]?.id || 'loc_main';
-        stockByLocation[targetLocId] = parsedQty;
-        totalStock = parsedQty;
+        const targetLocId = currentLocation?.id || locations[0]?.id || 'loc_main';
+        stockByLocation[targetLocId] = parseFloat(parsedQty.toFixed(2));
+        totalStock = parseFloat(parsedQty.toFixed(2));
       }
 
       const totalCost = Number((costPrice * totalStock).toFixed(2));
@@ -722,6 +737,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
     });
 
     setParsedProducts(parsedList);
+    setPreviewPage(1);
     setSelectedProductRowNumbers(parsedList.filter((p) => p.isValid).map((p) => p.rowNumber));
   };
 
@@ -780,7 +796,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       const rawFrom = getVal(['fromlocation', 'from', 'source', 'origin', 'sourcelocation']);
       const rawTo = getVal(['tolocation', 'to', 'destination', 'dest', 'destinationlocation']);
       const fabricCodeOrRollId = getVal(['fabriccodeorrollid', 'fabriccode', 'code', 'sku', 'rollid', 'fabric', 'product']);
-      const quantityMeters = parseFloat(getVal(['quantitymeters', 'quantity', 'meters', 'qty'])) || 0;
+      const parsedTransferQty = parseCsvNumber(getVal(['quantitymeters', 'quantity', 'meters', 'qty']));
+      const quantityMeters = !isNaN(parsedTransferQty) && parsedTransferQty > 0 ? parsedTransferQty : 0;
       const rawStatus = getVal(['status', 'transferstatus']).toLowerCase();
       const transferredBy = getVal(['transferredby', 'user', 'dispatcher', 'by']) || 'CSV Batch Dispatch';
       const notes = getVal(['notes', 'reason', 'remarks']);
@@ -978,8 +995,12 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         referenceId: `CSV-IMP-${Date.now().toString().slice(-6)}`,
       });
 
-      // Financial stats for notification
-      const totalBills = validItems.filter((i) => i.sourceType === 'supplier').length;
+      // Financial stats for notification (bill-wise count)
+      const totalBills = new Set(
+        validItems
+          .filter((i) => i.sourceType === 'supplier')
+          .map((i) => `${i.supplierId || i.supplierName || 'default'}::${i.purchaseBillRef}`)
+      ).size;
       const creditPayable = validItems
         .filter((i) => i.sourceType === 'supplier' && i.paymentStatus === 'credit')
         .reduce((sum, i) => sum + i.totalCost, 0);
@@ -1000,6 +1021,9 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       });
 
       setParsedProducts([]);
+      setSelectedProductRowNumbers([]);
+      setDetectedLocationCols([]);
+      setPreviewPage(1);
       setFileName(null);
     } catch (err: any) {
       alert(`Import failed: ${err?.message || 'Unknown error'}`);
@@ -2035,7 +2059,9 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {parsedProducts.map((p) => {
+                {parsedProducts
+                  .slice((previewPage - 1) * PREVIEW_PAGE_SIZE, previewPage * PREVIEW_PAGE_SIZE)
+                  .map((p) => {
                   const marginPercent = p.costPrice > 0 ? Math.round(((p.retailPrice - p.costPrice) / p.costPrice) * 100) : 0;
                   const isSelected = selectedProductRowNumbers.includes(p.rowNumber);
 
@@ -2208,6 +2234,40 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
               </tbody>
             </table>
           </div>
+
+          {/* Preview Pagination Controls for large CSV files (1000+ rows) */}
+          {parsedProducts.length > PREVIEW_PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 text-xs text-slate-600">
+              <span>
+                Showing rows <strong>{(previewPage - 1) * PREVIEW_PAGE_SIZE + 1}</strong>–
+                <strong>{Math.min(previewPage * PREVIEW_PAGE_SIZE, parsedProducts.length)}</strong> of{' '}
+                <strong>{parsedProducts.length}</strong> uploaded rows
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={previewPage <= 1}
+                  onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 font-semibold cursor-pointer"
+                >
+                  Previous
+                </button>
+                <span className="font-mono font-bold px-2">
+                  Page {previewPage} / {Math.ceil(parsedProducts.length / PREVIEW_PAGE_SIZE)}
+                </span>
+                <button
+                  type="button"
+                  disabled={previewPage >= Math.ceil(parsedProducts.length / PREVIEW_PAGE_SIZE)}
+                  onClick={() =>
+                    setPreviewPage((p) => Math.min(Math.ceil(parsedProducts.length / PREVIEW_PAGE_SIZE), p + 1))
+                  }
+                  className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 font-semibold cursor-pointer"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

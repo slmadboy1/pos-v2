@@ -1,6 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import { buildVendorDeletionImpact } from '../utils/vendorBackupUtils';
 import {
+  supplierToFormState,
+  formStateToSupplierUpdates,
+  sanitizeUpdatedSupplier,
+  propagateSupplierRename,
+} from '../utils/vendorProfileUtils';
+import {
   CashTransaction,
   FabricItem,
   GoodsReceivedNote,
@@ -214,5 +220,105 @@ describe('Vendor Deletion Impact Audit', () => {
     expect(impact.reminders).toHaveLength(1);
     expect(impact.linkedFabrics).toHaveLength(1);
     expect(impact.totalLinkedRecords).toBe(6);
+  });
+});
+
+describe('Vendor Profile Editing & Rename Propagation', () => {
+  const baseVendor: Supplier = {
+    id: 'sup_edit_1',
+    name: 'Old Silk Mill',
+    companyName: 'Old Silk Mill Ltd',
+    category: 'Weaving Mill',
+    contactPerson: 'Rohan',
+    phone: '+94 77 111 2222',
+    email: 'old@silkmill.lk',
+    city: 'Colombo',
+    address: '10 Loom Lane',
+    taxNumber: 'VAT-1001',
+    bankDetails: {
+      bankName: 'Commercial Bank',
+      accountNumber: '1234567890',
+      accountHolder: 'Old Silk Mill Ltd',
+      ifscOrBranch: 'Colombo Main',
+    },
+    totalPurchases: 45000,
+    paidAmount: 20000,
+    outstandingPayable: 25000,
+    paymentTermsDays: 30,
+    notes: 'Original notes',
+  };
+
+  it('converts supplier to form state, updates fields, clears bank details when blank, and preserves financial balances', () => {
+    const form = supplierToFormState(baseVendor);
+    expect(form.name).toBe('Old Silk Mill');
+    expect(form.bankName).toBe('Commercial Bank');
+
+    const editedForm = {
+      ...form,
+      name: '  New Heritage Silk Mills  ',
+      companyName: 'Heritage Textile Group Pvt Ltd',
+      phone: '+94 77 999 8888',
+      paymentTermsDays: 0,
+      bankName: '',
+      accountNumber: '',
+      accountHolder: '',
+      ifscOrBranch: '',
+    };
+
+    const updates = formStateToSupplierUpdates(editedForm, baseVendor.name);
+    const updated = sanitizeUpdatedSupplier(baseVendor, updates);
+
+    expect(updated.id).toBe('sup_edit_1');
+    expect(updated.name).toBe('New Heritage Silk Mills');
+    expect(updated.companyName).toBe('Heritage Textile Group Pvt Ltd');
+    expect(updated.phone).toBe('+94 77 999 8888');
+    expect(updated.paymentTermsDays).toBe(0);
+    expect(updated.bankDetails).toBeUndefined();
+    expect(updated.totalPurchases).toBe(45000);
+    expect(updated.paidAmount).toBe(20000);
+    expect(updated.outstandingPayable).toBe(25000);
+  });
+
+  it('clamps vendor name to 150 chars to satisfy Firestore security rules', () => {
+    const longName = 'A'.repeat(210);
+    const updated = sanitizeUpdatedSupplier(baseVendor, { name: longName });
+    expect(updated.name.length).toBe(150);
+  });
+
+  it('propagates renamed vendor name across transactions, fabrics, RTVs, inward POs, GRNs, and reminders', () => {
+    const result = propagateSupplierRename({
+      supplierId: 'sup_edit_1',
+      oldName: 'Old Silk Mill',
+      newName: 'New Heritage Silk Mills',
+      supplierTransactions: [
+        { id: 'st1', supplierId: 'sup_edit_1', supplierName: 'Old Silk Mill', date: '2026-11-01', type: 'purchase_bill', amount: 1000 },
+        { id: 'st2', supplierId: 'sup_other', supplierName: 'Other Vendor', date: '2026-11-01', type: 'purchase_bill', amount: 500 },
+      ] as SupplierTransaction[],
+      fabrics: [
+        { id: 'fab1', supplierId: 'sup_edit_1', supplierName: 'Old Silk Mill', code: 'F1', barcode: 'B1', name: 'Silk', category: 'Silk', weave: 'Plain', color: 'Red', colorHex: '#f00', widthInches: 44, gsm: 100, rollId: 'R1', batchNumber: 'B1', unit: 'meters', costPrice: 100, retailPrice: 200, wholesalePrice: 160, minWholesaleQty: 5, taxRatePercent: 5, hsnCode: '5007', featuredImage: '', description: '', stockByLocation: { loc_main: 10 } },
+      ] as FabricItem[],
+      vendorReturns: [
+        { id: 'rtv1', returnNumber: 'RTV-1', debitNoteNumber: 'DN-1', date: '2026-11-03', supplierId: 'sup_edit_1', supplierName: 'Old Silk Mill', locationId: 'loc_main', locationName: 'Main', items: [], subtotal: 100, taxAdjustment: 0, totalDebitAmount: 100, settlementType: 'debit_note_payable_deduction', status: 'settled', createdBy: 'Admin' },
+      ] as VendorReturn[],
+      inwardPurchaseOrders: [
+        { id: 'ipo1', poNumber: 'IPO-1', date: '2026-11-01', supplierId: 'sup_edit_1', supplierName: 'Old Silk Mill', locationId: 'loc_main', items: [], subtotal: 500, taxTotal: 0, grandTotal: 500, status: 'draft', createdBy: 'Admin' },
+      ] as InwardPurchaseOrder[],
+      goodsReceivedNotes: [
+        { id: 'grn1', grnNumber: 'GRN-1', date: '2026-11-02', supplierId: 'sup_edit_1', supplierName: 'Old Silk Mill', locationId: 'loc_main', items: [], totalAcceptedAmount: 500, totalShortageMeters: 0, inspectedBy: 'Admin' },
+      ] as GoodsReceivedNote[],
+      supplierPaymentReminders: [
+        { id: 'rem1', supplierId: 'sup_edit_1', supplierName: 'Old Silk Mill', amount: 500, reminderType: 'one_time', dueDate: '2026-11-20', status: 'active', createdAt: '2026-11-13' },
+      ] as SupplierPaymentReminder[],
+    });
+
+    expect(result.changedTransactions).toHaveLength(1);
+    expect(result.supplierTransactions[0].supplierName).toBe('New Heritage Silk Mills');
+    expect(result.supplierTransactions[1].supplierName).toBe('Other Vendor');
+    expect(result.changedFabrics).toHaveLength(1);
+    expect(result.fabrics[0].supplierName).toBe('New Heritage Silk Mills');
+    expect(result.vendorReturns[0].supplierName).toBe('New Heritage Silk Mills');
+    expect(result.changedInwardPOs).toHaveLength(1);
+    expect(result.changedGrns).toHaveLength(1);
+    expect(result.supplierPaymentReminders[0].supplierName).toBe('New Heritage Silk Mills');
   });
 });

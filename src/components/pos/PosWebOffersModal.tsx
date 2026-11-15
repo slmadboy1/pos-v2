@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { DEFAULT_WEB_CUSTOMIZER } from '../../data/initialData';
 import { WebCustomizerSettings, FabricItem } from '../../types';
+import { safeImageSrc } from '../../utils/imageUtils';
 import {
   Globe,
   Tag,
@@ -444,11 +445,17 @@ export const PosWebOffersModal: React.FC<PosWebOffersModalProps> = ({ onClose, o
                     }`}
                   >
                     <div className="flex items-center gap-2.5">
-                      <img
-                        src={fabric.featuredImage}
-                        alt={fabric.name}
-                        className="w-10 h-10 rounded-lg object-cover border border-slate-200 shrink-0"
-                      />
+                      {safeImageSrc(fabric.featuredImage) ? (
+                        <img
+                          src={safeImageSrc(fabric.featuredImage)}
+                          alt={fabric.name}
+                          className="w-10 h-10 rounded-lg object-cover border border-slate-200 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center text-[10px] font-bold text-slate-400">
+                          {fabric.name.slice(0, 2).toUpperCase()}
+                        </div>
+                      )}
                       <div>
                         <div className="flex items-center gap-1.5">
                           <span className="font-bold text-slate-900">{fabric.name}</span>

@@ -205,15 +205,18 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs = 4000): Promise<T> {
  */
 export async function fetchFabricsFromFirestore(): Promise<FabricItem[] | null> {
   try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
     const colRef = collection(db, FABRICS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef));
+    const snap = await withTimeout(getDocs(colRef), 15000);
     if (snap.empty) return [];
     const items: FabricItem[] = [];
     snap.forEach((docSnap) => {
       items.push(docSnap.data() as FabricItem);
     });
     return items;
-  } catch {
+  } catch (err) {
+    console.warn('[Firestore DB] fetchFabrics notice:', err);
     // Seamless fallback to local storage
     return null;
   }
@@ -225,9 +228,10 @@ export async function fetchFabricsFromFirestore(): Promise<FabricItem[] | null> 
 export async function saveFabricToFirestore(fabric: FabricItem): Promise<boolean> {
   try {
     const docRef = doc(db, FABRICS_COLLECTION, fabric.id);
-    await withTimeout(setDoc(docRef, fabric, { merge: true }), 3000);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(fabric), { merge: true }), 4000);
     return true;
-  } catch {
+  } catch (err) {
+    console.warn('[Firestore DB] saveFabric error:', err);
     return false;
   }
 }
@@ -250,14 +254,19 @@ export async function deleteFabricFromFirestore(id: string): Promise<boolean> {
  */
 export async function seedFabricsToFirestore(fabrics: FabricItem[]): Promise<boolean> {
   try {
-    const batch = writeBatch(db);
-    fabrics.forEach((f) => {
-      const docRef = doc(db, FABRICS_COLLECTION, f.id);
-      batch.set(docRef, f);
-    });
-    await withTimeout(batch.commit(), 5000);
+    const chunkSize = 400;
+    for (let i = 0; i < fabrics.length; i += chunkSize) {
+      const chunk = fabrics.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      chunk.forEach((f) => {
+        const docRef = doc(db, FABRICS_COLLECTION, f.id);
+        batch.set(docRef, sanitizeFirestorePayload(f), { merge: true });
+      });
+      await withTimeout(batch.commit(), 8000);
+    }
     return true;
-  } catch {
+  } catch (err) {
+    console.warn('[Firestore DB] seedFabrics error:', err);
     return false;
   }
 }
@@ -1253,8 +1262,10 @@ export async function deleteCustomerFromFirestore(customerId: string): Promise<b
  */
 export async function fetchSuppliersFromFirestore(): Promise<Supplier[] | null> {
   try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
     const colRef = collection(db, SUPPLIERS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 4000);
+    const snap = await withTimeout(getDocs(colRef), 10000);
     if (snap.empty) return [];
     return snap.docs.map((d) => d.data() as Supplier);
   } catch (err) {
@@ -1268,9 +1279,14 @@ export async function fetchSuppliersFromFirestore(): Promise<Supplier[] | null> 
  */
 export async function saveSupplierToFirestore(sup: Supplier): Promise<boolean> {
   try {
-    const clean = sanitizeFirestorePayload(sup);
+    await ensureAuthReady();
+    const safeSup: Supplier = {
+      ...sup,
+      name: String(sup.name || 'Vendor').trim().slice(0, 150) || 'Vendor',
+    };
+    const clean = sanitizeFirestorePayload(safeSup);
     const docRef = doc(db, SUPPLIERS_COLLECTION, sup.id);
-    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
+    await withTimeout(setDoc(docRef, clean, { merge: true }), 8000);
     return true;
   } catch (err) {
     console.warn('[Firestore DB] Failed to save supplier:', err);
@@ -1756,8 +1772,9 @@ export async function saveInterBranchSettlementToFirestore(entry: InterBranchSet
 
 export async function fetchSupplierTransactionsFromFirestore(): Promise<SupplierTransaction[] | null> {
   try {
+    await ensureAuthReady();
     const colRef = collection(db, SUPPLIER_TXS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 4000);
+    const snap = await withTimeout(getDocs(colRef), 10000);
     if (snap.empty) return [];
     return snap.docs.map((d) => d.data() as SupplierTransaction);
   } catch (err) {
@@ -1768,11 +1785,44 @@ export async function fetchSupplierTransactionsFromFirestore(): Promise<Supplier
 
 export async function saveSupplierTransactionToFirestore(tx: SupplierTransaction): Promise<boolean> {
   try {
+    await ensureAuthReady();
+    const amt = Number(tx.amount);
+    const cleanTx: SupplierTransaction = {
+      ...tx,
+      supplierId: String(tx.supplierId || 'unknown').trim().slice(0, 128) || 'unknown',
+      amount: Number.isFinite(amt) && amt >= 0 ? Math.min(100000000, amt) : 0,
+    };
     const docRef = doc(db, SUPPLIER_TXS_COLLECTION, tx.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(tx), { merge: true }), 3500);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(cleanTx), { merge: true }), 12000);
     return true;
   } catch (err) {
     console.warn('[Firestore DB] saveSupplierTransaction error:', err);
+    return false;
+  }
+}
+
+export async function bulkSaveSupplierTransactionsToFirestore(txsList: SupplierTransaction[]): Promise<boolean> {
+  if (!txsList || txsList.length === 0) return true;
+  try {
+    await ensureAuthReady();
+    for (let i = 0; i < txsList.length; i += 200) {
+      const chunk = txsList.slice(i, i + 200);
+      const batch = writeBatch(db);
+      chunk.forEach((tx) => {
+        const amt = Number(tx.amount);
+        const cleanTx: SupplierTransaction = {
+          ...tx,
+          supplierId: String(tx.supplierId || 'unknown').trim().slice(0, 128) || 'unknown',
+          amount: Number.isFinite(amt) && amt >= 0 ? Math.min(100000000, amt) : 0,
+        };
+        const docRef = doc(db, SUPPLIER_TXS_COLLECTION, tx.id);
+        batch.set(docRef, sanitizeFirestorePayload(cleanTx), { merge: true });
+      });
+      await withTimeout(batch.commit(), 15000);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] bulkSaveSupplierTransactions error:', err);
     return false;
   }
 }
@@ -1790,12 +1840,16 @@ export async function deleteSupplierTransactionFromFirestore(id: string): Promis
 
 export async function clearAllSupplierTransactionsFromFirestore(): Promise<boolean> {
   try {
+    await ensureAuthReady();
     const colRef = collection(db, SUPPLIER_TXS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 6000);
+    const snap = await withTimeout(getDocs(colRef), 8000);
     if (!snap.empty) {
-      const batch = writeBatch(db);
-      snap.docs.forEach((d) => batch.delete(d.ref));
-      await withTimeout(batch.commit(), 8000);
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const chunk = snap.docs.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach((d) => batch.delete(d.ref));
+        await withTimeout(batch.commit(), 15000);
+      }
     }
     return true;
   } catch (err) {
@@ -1840,12 +1894,16 @@ export async function deleteActivityLogFromFirestore(id: string): Promise<boolea
 
 export async function clearAllActivityLogsFromFirestore(): Promise<boolean> {
   try {
+    await ensureAuthReady();
     const colRef = collection(db, ACTIVITY_LOGS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 6000);
+    const snap = await withTimeout(getDocs(colRef), 8000);
     if (!snap.empty) {
-      const batch = writeBatch(db);
-      snap.docs.forEach((d) => batch.delete(d.ref));
-      await withTimeout(batch.commit(), 8000);
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const chunk = snap.docs.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach((d) => batch.delete(d.ref));
+        await withTimeout(batch.commit(), 15000);
+      }
     }
     return true;
   } catch (err) {
@@ -1854,14 +1912,42 @@ export async function clearAllActivityLogsFromFirestore(): Promise<boolean> {
   }
 }
 
+export function sanitizeFabricForFirestoreRule(f: FabricItem): FabricItem {
+  const safeName = (String(f.name || '').trim() || 'Unnamed Fabric Item').slice(0, 200);
+  const rawRetail = Number(f.retailPrice);
+  const safeRetail = Number.isFinite(rawRetail) && rawRetail >= 0 ? Math.min(rawRetail, 100000000) : 0;
+  const rawCost = Number(f.costPrice);
+  const safeCost = Number.isFinite(rawCost) && rawCost >= 0 ? Math.min(rawCost, 100000000) : 0;
+  const rawWs = Number(f.wholesalePrice);
+  const safeWs = Number.isFinite(rawWs) && rawWs >= 0 ? Math.min(rawWs, 100000000) : 0;
+  return {
+    ...f,
+    name: safeName,
+    retailPrice: safeRetail,
+    costPrice: safeCost,
+    wholesalePrice: safeWs,
+  };
+}
+
 export async function bulkSaveFabricsToFirestore(fabricsList: FabricItem[]): Promise<boolean> {
+  if (!fabricsList || fabricsList.length === 0) return true;
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
   try {
-    const batch = writeBatch(db);
-    fabricsList.forEach((f) => {
-      const docRef = doc(db, FABRICS_COLLECTION, f.id);
-      batch.set(docRef, sanitizeFirestorePayload(f), { merge: true });
-    });
-    await withTimeout(batch.commit(), 10000);
+    await ensureAuthReady();
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < fabricsList.length; i += CHUNK_SIZE) {
+      const chunk = fabricsList.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      chunk.forEach((f) => {
+        if (!f || !f.id) return;
+        const docRef = doc(db, FABRICS_COLLECTION, f.id);
+        batch.set(docRef, sanitizeFirestorePayload(sanitizeFabricForFirestoreRule(f)), { merge: true });
+      });
+      await withTimeout(batch.commit(), 25000);
+    }
     return true;
   } catch (err) {
     console.warn('[Firestore DB] bulkSaveFabrics error:', err);

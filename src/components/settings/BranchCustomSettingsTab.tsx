@@ -25,6 +25,7 @@ import {
 import { printTestReceipt, getPartStyle, RECEIPT_WEIGHT_MAP } from '../../utils/printReceipt';
 import { PRESET_RECEIPT_FONTS, resolveFontFamilyCss, getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import { extractCleanBranchCode } from '../../utils/invoiceNumberUtils';
+import { useLiveClock, formatLiveReceiptDateTime, resolveReceiptFontSizes } from '../../utils/liveDateTime';
 import { RECEIPT_ELEMENTS } from './SettingsManager';
 
 interface BranchCustomSettingsTabProps {
@@ -48,6 +49,7 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
   const [previewPaper, setPreviewPaper] = useState<'80mm' | '58mm'>('80mm');
   const [isTestPrinting, setIsTestPrinting] = useState<boolean>(false);
   const [elementFilter, setElementFilter] = useState<string>('all');
+  const liveClockNow = useLiveClock();
 
   const selectedLoc = locations.find((l) => l.id === selectedBranchId) || currentLocation || locations[0];
   const bSettings: BranchCustomSettings = selectedLoc?.branchSettings || {};
@@ -476,6 +478,58 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                     </div>
                   </div>
 
+                  {/* Per-Branch Font Size px Overrides */}
+                  <div className="pt-2 border-t border-slate-100 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-slate-700">
+                        Branch Receipt Font Size Overrides (px)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateBranchSettings({
+                            branchBaseFontSizePx: undefined,
+                            branchTableFontSizePx: undefined,
+                            branchMetaFontSizePx: undefined,
+                            branchTotalsFontSizePx: undefined,
+                          })
+                        }
+                        className="text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
+                      >
+                        Inherit Global Auto
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {[
+                        { key: 'branchBaseFontSizePx', label: 'Base Body', fallback: storeSettings.receiptBaseFontSizePx ?? 11, min: 8, max: 18 },
+                        { key: 'branchTableFontSizePx', label: 'Items Table', fallback: storeSettings.receiptTableFontSizePx ?? 10, min: 8, max: 16 },
+                        { key: 'branchMetaFontSizePx', label: 'Meta / Time', fallback: storeSettings.receiptMetaFontSizePx ?? 10, min: 8, max: 16 },
+                        { key: 'branchTotalsFontSizePx', label: 'Grand Total', fallback: storeSettings.receiptTotalsFontSizePx ?? 13, min: 10, max: 22 },
+                      ].map((f) => {
+                        const val = (bSettings as any)[f.key] ?? f.fallback;
+                        return (
+                          <div key={f.key} className="p-2 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+                            <div className="flex justify-between text-[10px] font-bold text-slate-700">
+                              <span>{f.label}</span>
+                              <span className="font-mono text-indigo-700">{val}px</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={f.min}
+                              max={f.max}
+                              step={0.5}
+                              value={val}
+                              onChange={(e) =>
+                                handleUpdateBranchSettings({ [f.key]: Number(e.target.value) } as Partial<BranchCustomSettings>)
+                              }
+                              className="w-full accent-indigo-600 cursor-pointer"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {/* Test Print Action */}
                   <div className="pt-2 flex items-center justify-between border-t border-slate-100">
                     <span className="text-[11px] text-slate-500">
@@ -619,10 +673,14 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                   </div>
                 </div>
 
+                {(() => {
+                  const previewFontSizes = resolveReceiptFontSizes(storeSettings, selectedLoc, previewPaper);
+                  return (
                 <div
-                  className={`mx-auto bg-white p-4 rounded-xl border border-slate-300 shadow-md font-mono text-slate-900 text-xs transition-all ${
+                  className={`mx-auto bg-white p-4 rounded-xl border border-slate-300 shadow-md font-mono text-slate-900 transition-all ${
                     previewPaper === '58mm' ? 'max-w-[280px]' : 'max-w-[340px]'
                   }`}
+                  style={{ fontSize: `${previewFontSizes.basePx}px` }}
                 >
                   <div className="text-center border-b border-dashed border-slate-400 pb-2.5 space-y-0.5">
                     {/* 1. Main Brand Name (Always Apex Title) */}
@@ -664,10 +722,13 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                     </div>
                   </div>
 
-                  <div className="py-2 border-b border-dashed border-slate-400 text-[10px] space-y-0.5">
-                    <div className="flex justify-between">
+                  <div
+                    className="py-2 border-b border-dashed border-slate-400 space-y-0.5"
+                    style={{ fontSize: `${previewFontSizes.metaPx}px` }}
+                  >
+                    <div className="flex justify-between gap-2">
                       <span>Invoice #: {extractCleanBranchCode(selectedLoc)}261110001</span>
-                      <span>2026-11-10 14:30</span>
+                      <span>{formatLiveReceiptDateTime(liveClockNow)}</span>
                     </div>
                     <div className="flex justify-between text-slate-600">
                       <span>Customer: Sneha Patel</span>
@@ -676,7 +737,7 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                   </div>
 
                   <div className="py-2 border-b border-dashed border-slate-400">
-                    <table className="w-full text-[10px]">
+                    <table className="w-full" style={{ fontSize: `${previewFontSizes.tablePx}px` }}>
                       <thead>
                         <tr className="border-b border-slate-300 text-slate-700">
                           <th className="text-left py-0.5">Item</th>
@@ -711,7 +772,10 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                       <span>Discount (10%):</span>
                       <span>- {currency} 27.40</span>
                     </div>
-                    <div className="flex justify-between text-xs font-black border-t border-slate-300 pt-1">
+                    <div
+                      className="flex justify-between font-black border-t border-slate-300 pt-1"
+                      style={{ fontSize: `${previewFontSizes.totalsPx}px` }}
+                    >
                       <span>GRAND TOTAL:</span>
                       <span>{currency} 246.60</span>
                     </div>
@@ -727,6 +791,8 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                     </div>
                   </div>
                 </div>
+                  );
+                })()}
               </div>
             </div>
           )}

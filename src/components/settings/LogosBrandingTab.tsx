@@ -22,6 +22,7 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { useApp } from '../../context/AppContext';
 import { optimizeLogoImage } from '../../utils/imageOptimizer';
 import { resolveFontFamilyCss, getOrgNameFontCssStyle } from '../../utils/customFontManager';
+import { safeImageSrc } from '../../utils/imageUtils';
 
 interface LogosBrandingTabProps {
   formSettings: StoreSettings;
@@ -304,9 +305,9 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
             </div>
             <div className="bg-slate-900 px-3 py-2.5 rounded-lg flex items-center justify-between border border-slate-800">
               <div className="flex items-center gap-2">
-                {formSettings.dashboardLogoUrl ? (
+                {safeImageSrc(formSettings.dashboardLogoUrl) ? (
                   <img
-                    src={formSettings.dashboardLogoUrl}
+                    src={safeImageSrc(formSettings.dashboardLogoUrl)}
                     alt="Dashboard Logo Preview"
                     className="h-8 max-w-[140px] object-contain rounded bg-white/10 p-0.5"
                     referrerPolicy="no-referrer"
@@ -558,9 +559,9 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
               Storefront Header Preview
             </span>
             <div className="h-12 bg-slate-50 border border-slate-200 rounded flex items-center px-3 gap-2">
-              {formSettings.websiteLogoUrl ? (
+              {safeImageSrc(formSettings.websiteLogoUrl) ? (
                 <img
-                  src={formSettings.websiteLogoUrl}
+                  src={safeImageSrc(formSettings.websiteLogoUrl)}
                   alt="Website Header Preview"
                   className="max-h-8 max-w-[140px] object-contain"
                 />
@@ -677,9 +678,9 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
             </span>
             <div className="h-12 bg-slate-200/70 border border-slate-300 rounded flex items-center px-3">
               <div className="bg-white border border-slate-300 rounded-t px-2.5 py-1 flex items-center gap-1.5 shadow-2xs max-w-[200px]">
-                {formSettings.faviconUrl ? (
+                {safeImageSrc(formSettings.faviconUrl) ? (
                   <img
-                    src={formSettings.faviconUrl}
+                    src={safeImageSrc(formSettings.faviconUrl)}
                     alt="Favicon"
                     className="w-3.5 h-3.5 object-contain rounded-xs"
                   />
@@ -719,9 +720,9 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
             {/* Logo on thermal bill */}
             {formSettings.showLogoOnReceipt && (
               <div className="text-center pb-1">
-                {formSettings.printerLogoUrl || formSettings.dashboardLogoUrl ? (
+                {safeImageSrc(formSettings.printerLogoUrl || formSettings.dashboardLogoUrl) ? (
                   <img
-                    src={formSettings.printerLogoUrl || formSettings.dashboardLogoUrl}
+                    src={safeImageSrc(formSettings.printerLogoUrl || formSettings.dashboardLogoUrl)}
                     alt="Receipt Logo"
                     className="max-h-12 max-w-[180px] mx-auto object-contain filter grayscale contrast-150"
                     referrerPolicy="no-referrer"

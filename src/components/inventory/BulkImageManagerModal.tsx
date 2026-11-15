@@ -26,6 +26,7 @@ import {
   normalizeImageFilename,
   ImageMatchResult,
 } from '../../utils/imageMatchingEngine';
+import { safeImageSrc } from '../../utils/imageUtils';
 
 interface BulkImageManagerModalProps {
   isOpen: boolean;
@@ -753,12 +754,16 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
                 >
                   {/* Left: Uploaded File Thumbnail & Info */}
                   <div className="flex items-center gap-3 min-w-[260px] max-w-sm">
-                    <div className="relative w-14 h-14 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0">
-                      <img
-                        src={item.previewUrl}
-                        alt={item.originalFilename}
-                        className="w-full h-full object-cover"
-                      />
+                    <div className="relative w-14 h-14 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0 flex items-center justify-center">
+                      {safeImageSrc(item.previewUrl) ? (
+                        <img
+                          src={safeImageSrc(item.previewUrl)}
+                          alt={item.originalFilename}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <ImageIcon className="w-5 h-5 text-slate-300" />
+                      )}
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-bold text-slate-900 dark:text-white truncate" title={item.originalFilename}>
@@ -816,9 +821,9 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
                       <div className="flex items-center gap-3 flex-1 p-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60">
                         {/* Current Image vs New */}
                         <div className="w-10 h-10 rounded-md overflow-hidden bg-slate-200 dark:bg-slate-700 shrink-0 border border-slate-300 dark:border-slate-600">
-                          {item.matchedFabric.featuredImage ? (
+                          {safeImageSrc(item.matchedFabric.featuredImage) ? (
                             <img
-                              src={item.matchedFabric.featuredImage}
+                              src={safeImageSrc(item.matchedFabric.featuredImage)}
                               alt="Current"
                               className="w-full h-full object-cover"
                               title="Current Product Image"

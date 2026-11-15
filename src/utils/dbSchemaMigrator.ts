@@ -49,7 +49,8 @@ export function sanitizeFabricItem(raw: any, locations: Location[] = []): Fabric
   const stockMap: Record<string, number> = {};
   if (raw.stockByLocation && typeof raw.stockByLocation === 'object') {
     for (const [key, val] of Object.entries(raw.stockByLocation)) {
-      stockMap[key] = typeof val === 'number' && !isNaN(val) ? val : 0;
+      const parsed = Number(val);
+      stockMap[key] = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
     }
   }
   // Ensure default locations exist in stock map
@@ -59,34 +60,49 @@ export function sanitizeFabricItem(raw: any, locations: Location[] = []): Fabric
     }
   });
 
+  const resolvedId = String(raw.id || `fab_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
+  const rawCost = Number(raw.costPrice);
+  const rawRetail = Number(raw.retailPrice);
+  const rawWs = Number(raw.wholesalePrice);
+  const rawWidth = Number(raw.widthInches);
+  const rawGsm = Number(raw.gsm);
+  const rawMinWs = Number(raw.minWholesaleQty);
+  const rawTax = Number(raw.taxRatePercent);
+
   return {
-    id: String(raw.id || `fab_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`),
-    code: String(raw.code || 'SKU-000').toUpperCase(),
-    barcode: String(raw.barcode || '0000000000'),
+    ...raw,
+    id: resolvedId,
+    code: typeof raw.code === 'string' ? raw.code.trim() : '',
+    barcode: typeof raw.barcode === 'string' ? raw.barcode.trim() : '',
     name: String(raw.name || 'Unnamed Fabric Item'),
-    category: (raw.category || 'Cotton') as FabricItem['category'],
-    weave: (raw.weave || 'Plain') as FabricItem['weave'],
-    color: String(raw.color || 'Natural'),
+    category: (typeof raw.category === 'string' ? raw.category : '') as FabricItem['category'],
+    weave: (typeof raw.weave === 'string' ? raw.weave : '') as FabricItem['weave'],
+    color: typeof raw.color === 'string' ? raw.color : '',
     colorHex: String(raw.colorHex || '#4B5563'),
-    widthInches: Number(raw.widthInches) || 44,
-    gsm: Number(raw.gsm) || 120,
-    rollId: String(raw.rollId || 'R-001'),
-    batchNumber: String(raw.batchNumber || 'BT-2026-01'),
-    unit: raw.unit === 'meters' || raw.unit === 'yards' || raw.unit === 'pieces' || raw.unit === 'rolls' || raw.unit === 'kgs'
-      ? raw.unit
-      : 'meters',
+    widthInches: Number.isFinite(rawWidth) && rawWidth >= 0 ? rawWidth : 0,
+    gsm: Number.isFinite(rawGsm) && rawGsm >= 0 ? rawGsm : 0,
+    rollId: typeof raw.rollId === 'string' ? raw.rollId : '',
+    batchNumber: typeof raw.batchNumber === 'string' ? raw.batchNumber : '',
+    unit:
+      raw.unit === 'meters' ||
+      raw.unit === 'yards' ||
+      raw.unit === 'pieces' ||
+      raw.unit === 'rolls' ||
+      raw.unit === 'kgs'
+        ? raw.unit
+        : 'meters',
     stockByLocation: stockMap,
-    costPrice: typeof raw.costPrice === 'number' && !isNaN(raw.costPrice) ? raw.costPrice : 0,
-    retailPrice: typeof raw.retailPrice === 'number' && !isNaN(raw.retailPrice) ? raw.retailPrice : 0,
-    wholesalePrice: typeof raw.wholesalePrice === 'number' && !isNaN(raw.wholesalePrice) ? raw.wholesalePrice : 0,
-    minWholesaleQty: Number(raw.minWholesaleQty) || 20,
-    taxRatePercent: typeof raw.taxRatePercent === 'number' && !isNaN(raw.taxRatePercent) ? raw.taxRatePercent : 5,
-    hsnCode: String(raw.hsnCode || '5007'),
-    featuredImage: String(raw.featuredImage || 'https://images.unsplash.com/photo-1584917865442-de89df76afd3?w=800&auto=format&fit=crop&q=80'),
+    costPrice: Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : 0,
+    retailPrice: Number.isFinite(rawRetail) && rawRetail >= 0 ? rawRetail : 0,
+    wholesalePrice: Number.isFinite(rawWs) && rawWs >= 0 ? rawWs : 0,
+    minWholesaleQty: Number.isFinite(rawMinWs) && rawMinWs > 0 ? rawMinWs : 20,
+    taxRatePercent: Number.isFinite(rawTax) && rawTax >= 0 ? rawTax : 0,
+    hsnCode: typeof raw.hsnCode === 'string' ? raw.hsnCode : '',
+    featuredImage: typeof raw.featuredImage === 'string' ? raw.featuredImage.trim() : '',
     description: String(raw.description || ''),
     isOfferItem: Boolean(raw.isOfferItem),
     offerDiscountPercent: Number(raw.offerDiscountPercent) || 0,
-    minStockAlert: Number(raw.minStockAlert) || 10,
+    minStockAlert: raw.minStockAlert !== undefined && Number.isFinite(Number(raw.minStockAlert)) ? Number(raw.minStockAlert) : undefined,
     sourceType: raw.sourceType || 'supplier',
     supplierId: raw.supplierId,
     supplierName: raw.supplierName,

@@ -29,6 +29,8 @@ import {
   resolveFontFamilyCss,
 } from '../../utils/customFontManager';
 import { printTestReceipt } from '../../utils/printReceipt';
+import { safeImageSrc } from '../../utils/imageUtils';
+import { useLiveClock, formatLiveReceiptDateTime, resolveReceiptFontSizes } from '../../utils/liveDateTime';
 
 interface ReceiptFontStudioProps {
   settings: StoreSettings;
@@ -53,6 +55,7 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
   const [customFontNameInput, setCustomFontNameInput] = useState('');
   const [isTestPrinting, setIsTestPrinting] = useState(false);
+  const liveClockNow = useLiveClock();
 
   const customFonts = settings.customReceiptFonts || [];
   const header = settings.invoiceHeader;
@@ -932,20 +935,24 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
             </div>
 
             {/* Simulated Paper Roll */}
+            {(() => {
+              const studioFontSizes = resolveReceiptFontSizes(settings, location, previewPaperSize);
+              const safeLogo = safeImageSrc(settings.printerLogoUrl);
+              return (
             <div className="overflow-y-auto max-h-[540px] p-2 flex justify-center bg-slate-950/70 rounded-xl border border-slate-800">
               <div
                 className="bg-white text-black font-mono shadow-2xl p-4 transition-all duration-200"
                 style={{
                   width: previewPaperSize === '58mm' ? '240px' : previewPaperSize === 'a4' ? '330px' : '285px',
-                  fontSize: previewPaperSize === '58mm' ? '10px' : '11px',
+                  fontSize: `${studioFontSizes.basePx}px`,
                   lineHeight: 1.35,
                 }}
               >
                 {/* Logo Preview */}
-                {settings.printerLogoUrl && (
+                {safeLogo && (
                   <div className="text-center mb-2">
                     <img
-                      src={settings.printerLogoUrl}
+                      src={safeLogo}
                       alt="Logo"
                       className="inline-block max-h-11 max-w-[120px] object-contain filter grayscale contrast-150"
                     />
@@ -1042,10 +1049,13 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
                   }}
                 />
 
-                {/* Dummy Invoice Row */}
-                <div className="flex justify-between text-[10px] text-slate-700">
+                {/* Live Date & Time Row */}
+                <div
+                  className="flex justify-between text-slate-700"
+                  style={{ fontSize: `${resolveReceiptFontSizes(settings, location, previewPaperSize).metaPx}px` }}
+                >
                   <span>Bill No: <strong>INV-2026-0891</strong></span>
-                  <span>{new Date().toLocaleDateString()}</span>
+                  <span>{formatLiveReceiptDateTime(liveClockNow)}</span>
                 </div>
                 <div className="flex justify-between text-[9px] text-slate-600 mb-1.5">
                   <span>Terminal: Counter 01</span>
@@ -1053,7 +1063,10 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
                 </div>
 
                 {/* Table Simulation */}
-                <table className="w-full text-[10px] border-t border-b border-dashed border-black my-1">
+                <table
+                  className="w-full border-t border-b border-dashed border-black my-1"
+                  style={{ fontSize: `${resolveReceiptFontSizes(settings, location, previewPaperSize).tablePx}px` }}
+                >
                   <thead>
                     <tr className="border-b border-black">
                       <th className="text-left py-0.5">ITEM</th>
@@ -1079,7 +1092,10 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
                 </table>
 
                 {/* Totals Simulation */}
-                <div className="flex justify-between font-black text-xs pt-1 border-t border-black">
+                <div
+                  className="flex justify-between font-black pt-1 border-t border-black"
+                  style={{ fontSize: `${resolveReceiptFontSizes(settings, location, previewPaperSize).totalsPx}px` }}
+                >
                   <span>TOTAL PAYABLE</span>
                   <span>$ 213.50</span>
                 </div>
@@ -1090,6 +1106,8 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
                 </div>
               </div>
             </div>
+              );
+            })()}
           </div>
         </div>
       </div>

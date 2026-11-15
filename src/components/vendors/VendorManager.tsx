@@ -22,6 +22,7 @@ import {
   Receipt,
   ExternalLink,
   ChevronRight,
+  ChevronDown,
   Filter,
   RotateCcw,
   Printer,
@@ -45,6 +46,16 @@ import {
   exportVendorFullArchive,
   VendorBackupReceipt,
 } from '../../utils/vendorBackupUtils';
+import {
+  groupSupplierLedgerTransactions,
+  GroupedLedgerEntry,
+} from '../../utils/vendorLedgerUtils';
+import {
+  SupplierFormState,
+  createEmptySupplierFormState,
+  supplierToFormState,
+  formStateToSupplierUpdates,
+} from '../../utils/vendorProfileUtils';
 
 export const VendorManager: React.FC = () => {
   const {
@@ -139,21 +150,40 @@ export const VendorManager: React.FC = () => {
 
   // Modals
   const [showAddSupplierModal, setShowAddSupplierModal] = useState(false);
+  const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [showLedgerModal, setShowLedgerModal] = useState(false);
   const [showAddBankModal, setShowAddBankModal] = useState(false);
 
   // Selected for modals
   const [selectedSupplier, setSelectedSupplier] = useState<Supplier | null>(null);
+  const [editSupplierForm, setEditSupplierForm] = useState<SupplierFormState>(() =>
+    createEmptySupplierFormState()
+  );
 
   // Deletion & Notification States
   const [supplierToDelete, setSupplierToDelete] = useState<Supplier | null>(null);
   const [vendorBackupReceipt, setVendorBackupReceipt] = useState<VendorBackupReceipt | null>(null);
   const [ackVendorCascade, setAckVendorCascade] = useState(false);
-  const [supplierTxToDelete, setSupplierTxToDelete] = useState<SupplierTransaction | null>(null);
+  const [supplierTxToDelete, setSupplierTxToDelete] = useState<GroupedLedgerEntry | null>(null);
   const [bankToDelete, setBankToDelete] = useState<BankAccount | null>(null);
   const [rtvToDelete, setRtvToDelete] = useState<VendorReturn | null>(null);
   const [vendorToast, setVendorToast] = useState<string | null>(null);
+
+  // Bill-wise Ledger Filtering & Click-to-Expand Product Details
+  const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'all' | 'purchase_bill' | 'payment_made' | 'debit_note'>('all');
+  const [ledgerSearchQuery, setLedgerSearchQuery] = useState<string>('');
+  const [ledgerPage, setLedgerPage] = useState<number>(1);
+  const LEDGER_PAGE_SIZE = 50;
+  const [expandedTxIds, setExpandedTxIds] = useState<Record<string, boolean>>({});
+  const [expandedItemPageMap, setExpandedItemPageMap] = useState<Record<string, number>>({});
+  const EXPANDED_ITEMS_PAGE_SIZE = 25;
+  const toggleExpandTx = (txId: string) => {
+    setExpandedTxIds((prev) => ({ ...prev, [txId]: !prev[txId] }));
+  };
+  const setExpandedItemPage = (txKey: string, nextPage: number) => {
+    setExpandedItemPageMap((prev) => ({ ...prev, [txKey]: Math.max(1, nextPage) }));
+  };
 
   React.useEffect(() => {
     setVendorBackupReceipt(null);
@@ -195,39 +225,9 @@ export const VendorManager: React.FC = () => {
   const [payNotes, setPayNotes] = useState<string>('');
 
   // New Supplier Form State
-  const [newSupplier, setNewSupplier] = useState<{
-    name: string;
-    companyName: string;
-    category: Supplier['category'];
-    contactPerson: string;
-    phone: string;
-    email: string;
-    city: string;
-    address: string;
-    taxNumber: string;
-    bankName: string;
-    accountNumber: string;
-    accountHolder: string;
-    ifscOrBranch: string;
-    paymentTermsDays: number;
-    notes: string;
-  }>({
-    name: '',
-    companyName: '',
-    category: 'Weaving Mill',
-    contactPerson: '',
-    phone: '',
-    email: '',
-    city: '',
-    address: '',
-    taxNumber: '',
-    bankName: '',
-    accountNumber: '',
-    accountHolder: '',
-    ifscOrBranch: '',
-    paymentTermsDays: 30,
-    notes: '',
-  });
+  const [newSupplier, setNewSupplier] = useState<SupplierFormState>(() =>
+    createEmptySupplierFormState()
+  );
 
   // New Bank Form State
   const [newBank, setNewBank] = useState<{
@@ -317,50 +317,54 @@ export const VendorManager: React.FC = () => {
   const handleCreateSupplier = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newSupplier.name.trim()) {
-      alert('Please enter a supplier name');
+      showVendorToast('Please enter a vendor / supplier name');
       return;
     }
 
+    const createdPayload = formStateToSupplierUpdates(newSupplier);
     addSupplier({
-      name: newSupplier.name.trim(),
-      companyName: newSupplier.companyName.trim() || newSupplier.name.trim(),
-      category: newSupplier.category,
-      contactPerson: newSupplier.contactPerson.trim(),
-      phone: newSupplier.phone.trim(),
-      email: newSupplier.email.trim(),
-      city: newSupplier.city.trim(),
-      address: newSupplier.address.trim(),
-      taxNumber: newSupplier.taxNumber.trim(),
-      bankDetails: newSupplier.bankName.trim()
-        ? {
-            bankName: newSupplier.bankName.trim(),
-            accountNumber: newSupplier.accountNumber.trim(),
-            accountHolder: newSupplier.accountHolder.trim() || newSupplier.name.trim(),
-            ifscOrBranch: newSupplier.ifscOrBranch.trim(),
-          }
-        : undefined,
-      paymentTermsDays: newSupplier.paymentTermsDays,
-      notes: newSupplier.notes.trim(),
+      name: createdPayload.name || newSupplier.name.trim(),
+      companyName: createdPayload.companyName || newSupplier.name.trim(),
+      category: createdPayload.category || 'Weaving Mill',
+      contactPerson: createdPayload.contactPerson || '',
+      phone: createdPayload.phone || '',
+      email: createdPayload.email || '',
+      city: createdPayload.city || '',
+      address: createdPayload.address || '',
+      taxNumber: createdPayload.taxNumber || '',
+      bankDetails: createdPayload.bankDetails,
+      paymentTermsDays: createdPayload.paymentTermsDays,
+      notes: createdPayload.notes || '',
     });
 
     setShowAddSupplierModal(false);
-    setNewSupplier({
-      name: '',
-      companyName: '',
-      category: 'Weaving Mill',
-      contactPerson: '',
-      phone: '',
-      email: '',
-      city: '',
-      address: '',
-      taxNumber: '',
-      bankName: '',
-      accountNumber: '',
-      accountHolder: '',
-      ifscOrBranch: '',
-      paymentTermsDays: 30,
-      notes: '',
-    });
+    setNewSupplier(createEmptySupplierFormState());
+    showVendorToast(`Added vendor "${createdPayload.name}"`);
+  };
+
+  // Open Edit Supplier modal
+  const handleOpenEditSupplierModal = (supplier: Supplier) => {
+    setEditingSupplier(supplier);
+    setEditSupplierForm(supplierToFormState(supplier));
+  };
+
+  // Submit edited supplier
+  const handleSaveEditedSupplier = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSupplier) return;
+    if (!editSupplierForm.name.trim()) {
+      showVendorToast('Vendor / Mill Name is required');
+      return;
+    }
+
+    const updates = formStateToSupplierUpdates(editSupplierForm, editingSupplier.name);
+    updateSupplier(editingSupplier.id, updates);
+
+    setSelectedSupplier((prev) =>
+      prev && prev.id === editingSupplier.id ? { ...prev, ...updates } : prev
+    );
+    showVendorToast(`Updated vendor "${updates.name}"`);
+    setEditingSupplier(null);
   };
 
   // Submit new bank account
@@ -383,11 +387,47 @@ export const VendorManager: React.FC = () => {
     setShowAddBankModal(false);
   };
 
-  // Transactions for selected supplier
+  // Grouped Bill-Wise Ledger Entries (Purchases, Payments, Returns / Debit Notes)
+  const groupedLedgerEntries = useMemo(() => {
+    return groupSupplierLedgerTransactions(supplierTransactions, vendorReturns, currency);
+  }, [supplierTransactions, vendorReturns, currency]);
+
+  const filteredGroupedLedgerEntries = useMemo(() => {
+    const q = ledgerSearchQuery.trim().toLowerCase();
+    return groupedLedgerEntries.filter((entry) => {
+      const matchesType = ledgerTypeFilter === 'all' || entry.type === ledgerTypeFilter;
+      if (!matchesType) return false;
+      if (!q) return true;
+      return (
+        (entry.supplierName || '').toLowerCase().includes(q) ||
+        (entry.referenceNumber || '').toLowerCase().includes(q) ||
+        (entry.itemsSummary || '').toLowerCase().includes(q) ||
+        (entry.notes || '').toLowerCase().includes(q) ||
+        entry.resolvedLineItems.some(
+          (li) =>
+            (li.fabricName || '').toLowerCase().includes(q) ||
+            (li.fabricCode || '').toLowerCase().includes(q)
+        )
+      );
+    });
+  }, [groupedLedgerEntries, ledgerTypeFilter, ledgerSearchQuery]);
+
+  React.useEffect(() => {
+    setLedgerPage(1);
+  }, [ledgerTypeFilter, ledgerSearchQuery]);
+
+  const totalLedgerPages = Math.max(1, Math.ceil(filteredGroupedLedgerEntries.length / LEDGER_PAGE_SIZE));
+  const safeLedgerPage = Math.min(ledgerPage, totalLedgerPages);
+  const paginatedLedgerEntries = useMemo(() => {
+    const start = (safeLedgerPage - 1) * LEDGER_PAGE_SIZE;
+    return filteredGroupedLedgerEntries.slice(start, start + LEDGER_PAGE_SIZE);
+  }, [filteredGroupedLedgerEntries, safeLedgerPage]);
+
+  // Consolidated Transactions for selected supplier modal
   const supplierTransactionsList = useMemo(() => {
     if (!selectedSupplier) return [];
-    return supplierTransactions.filter((tx) => tx.supplierId === selectedSupplier.id);
-  }, [supplierTransactions, selectedSupplier]);
+    return groupedLedgerEntries.filter((tx) => tx.supplierId === selectedSupplier.id);
+  }, [groupedLedgerEntries, selectedSupplier]);
 
   const categories = useMemo(() => {
     const list = storeSettings?.vendorCategories || [
@@ -649,9 +689,11 @@ export const VendorManager: React.FC = () => {
                             GST: {supplier.taxNumber}
                           </span>
                         )}
-                        {supplier.paymentTermsDays && (
+                        {typeof supplier.paymentTermsDays === 'number' && (
                           <span className="text-[10px] text-slate-500">
-                            Terms: {supplier.paymentTermsDays} Days Credit
+                            {supplier.paymentTermsDays === 0
+                              ? 'Terms: Cash / Advance'
+                              : `Terms: ${supplier.paymentTermsDays} Days Credit`}
                           </span>
                         )}
                       </td>
@@ -769,6 +811,15 @@ export const VendorManager: React.FC = () => {
                             <span>Disburse Pay</span>
                           </button>
                           <button
+                            id={`btn-edit-supplier-${supplier.id}`}
+                            type="button"
+                            onClick={() => handleOpenEditSupplierModal(supplier)}
+                            className="p-1.5 text-indigo-600 hover:bg-indigo-50 border border-indigo-200 rounded transition-colors cursor-pointer"
+                            title="Edit Vendor / Supplier Details"
+                          >
+                            <Edit className="w-3.5 h-3.5" />
+                          </button>
+                          <button
                             id={`btn-delete-supplier-${supplier.id}`}
                             type="button"
                             onClick={() => setSupplierToDelete(supplier)}
@@ -788,87 +839,322 @@ export const VendorManager: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 2: VENDOR PURCHASE & PAYMENT LEDGER */}
-      {activeTab === 'ledger' && (
-        <div className="space-y-3 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-                Consolidated Supplier Accounts Ledger
-              </h3>
-              <p className="text-[11px] text-slate-500">
-                All purchase bills, payment vouchers, bank disbursements, and credit entries
-              </p>
-            </div>
-            <span className="text-xs font-mono font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
-              {supplierTransactions.length} Total Records
-            </span>
-          </div>
+      {/* TAB 2: VENDOR PURCHASE, PAYMENT & RETURN LEDGER (BILL-WISE EXPANDABLE) */}
+      {activeTab === 'ledger' && (() => {
+        const purchasesTotal = groupedLedgerEntries
+          .filter((e) => e.type === 'purchase_bill')
+          .reduce((s, e) => s + Number(e.amount || 0), 0);
+        const paymentsTotal = groupedLedgerEntries
+          .filter((e) => e.type === 'payment_made')
+          .reduce((s, e) => s + Number(e.amount || 0), 0);
+        const returnsTotal = groupedLedgerEntries
+          .filter((e) => e.type === 'debit_note')
+          .reduce((s, e) => s + Number(e.amount || 0), 0);
 
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
-                <tr>
-                  <th className="py-2.5 px-3">Date</th>
-                  <th className="py-2.5 px-3">Voucher / Bill #</th>
-                  <th className="py-2.5 px-3">Supplier Name</th>
-                  <th className="py-2.5 px-3">Type</th>
-                  <th className="py-2.5 px-3">Payment Method</th>
-                  <th className="py-2.5 px-3">Particulars / Items</th>
-                  <th className="py-2.5 px-3 text-right">Amount</th>
-                  <th className="py-2.5 px-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 font-mono">
-                {supplierTransactions.map((tx) => {
-                  const isBill = tx.type === 'purchase_bill';
-                  return (
-                    <tr key={tx.id} className="hover:bg-slate-50/70 transition-colors font-sans">
-                      <td className="py-2 px-3 text-slate-600 font-mono text-[11px]">{tx.date}</td>
-                      <td className="py-2 px-3 font-mono font-bold text-slate-900">{tx.referenceNumber || tx.id}</td>
-                      <td className="py-2 px-3 font-semibold text-slate-800">{tx.supplierName}</td>
-                      <td className="py-2 px-3">
-                        {isBill ? (
-                          <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                            Purchase Bill
-                          </span>
-                        ) : (
-                          <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                            Payment Settled
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 uppercase text-[10px] font-bold text-slate-600">
-                        {tx.paymentMethod || 'Credit'}
-                      </td>
-                      <td className="py-2 px-3 text-[11px] text-slate-600 max-w-xs truncate">
-                        {tx.itemsSummary || tx.notes}
-                      </td>
-                      <td
-                        className={`py-2 px-3 text-right font-mono font-bold text-xs ${
-                          isBill ? 'text-slate-900' : 'text-emerald-600'
-                        }`}
-                      >
-                        {isBill ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}` : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
-                      </td>
-                      <td className="py-2 px-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setSupplierTxToDelete(tx)}
-                          className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
-                          title="Delete Ledger Entry"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+        return (
+          <div className="space-y-3 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                  Consolidated Supplier Accounts Ledger (Bill-Wise)
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Purchases, payments settled, and vendor returns / debit notes grouped by bill. Click any row to expand line-item products.
+                </p>
+              </div>
+              <span className="text-xs font-mono font-bold text-slate-600 bg-slate-100 px-2.5 py-1 rounded">
+                {filteredGroupedLedgerEntries.length} Bills / Vouchers
+              </span>
+            </div>
+
+            {/* Summary KPIs */}
+            <div className="grid grid-cols-3 gap-2.5 text-xs">
+              <div className="p-2.5 rounded-lg bg-amber-50/70 border border-amber-200">
+                <span className="text-[10px] font-bold uppercase text-amber-700 block">Total Purchases</span>
+                <span className="font-mono font-black text-slate-900 text-sm">{currency} {purchasesTotal.toFixed(2)}</span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-emerald-50/70 border border-emerald-200">
+                <span className="text-[10px] font-bold uppercase text-emerald-700 block">Total Payments Settled</span>
+                <span className="font-mono font-black text-emerald-700 text-sm">{currency} {paymentsTotal.toFixed(2)}</span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-purple-50/70 border border-purple-200">
+                <span className="text-[10px] font-bold uppercase text-purple-700 block">Total Returns / Debit Notes</span>
+                <span className="font-mono font-black text-purple-700 text-sm">{currency} {returnsTotal.toFixed(2)}</span>
+              </div>
+            </div>
+
+            {/* Filter Pills & Search */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { id: 'all', label: 'All Activity' },
+                  { id: 'purchase_bill', label: 'Purchases' },
+                  { id: 'payment_made', label: 'Payments' },
+                  { id: 'debit_note', label: 'Returns / Debit Notes' },
+                ].map((pill) => (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    onClick={() => setLedgerTypeFilter(pill.id as any)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                      ledgerTypeFilter === pill.id
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+              <div className="relative w-full sm:w-64">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={ledgerSearchQuery}
+                  onChange={(e) => setLedgerSearchQuery(e.target.value)}
+                  placeholder="Search bill #, supplier, or product..."
+                  className="w-full pl-8 pr-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-900 focus:bg-white focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-lg border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
+                  <tr>
+                    <th className="py-2.5 px-2 w-7"></th>
+                    <th className="py-2.5 px-3">Date</th>
+                    <th className="py-2.5 px-3">Voucher / Bill #</th>
+                    <th className="py-2.5 px-3">Supplier Name</th>
+                    <th className="py-2.5 px-3">Type</th>
+                    <th className="py-2.5 px-3">Payment Method</th>
+                    <th className="py-2.5 px-3">Particulars / Bill Summary</th>
+                    <th className="py-2.5 px-3 text-right">Amount</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 font-mono">
+                  {paginatedLedgerEntries.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="py-8 text-center text-slate-400 italic font-sans">
+                        No ledger transactions match the selected filter.
                       </td>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  ) : (
+                    paginatedLedgerEntries.map((tx) => {
+                      const isBill = tx.type === 'purchase_bill';
+                      const isReturn = tx.type === 'debit_note';
+                      const isExpanded = !!expandedTxIds[tx.id];
+                      const hasDetails = tx.resolvedLineItems.length > 0 || Boolean(tx.linkedReturn);
+                      const subTotalPages = Math.max(1, Math.ceil(tx.resolvedLineItems.length / EXPANDED_ITEMS_PAGE_SIZE));
+                      const subPage = Math.min(expandedItemPageMap[tx.id] || 1, subTotalPages);
+                      const visibleSubItems = tx.resolvedLineItems.slice(
+                        (subPage - 1) * EXPANDED_ITEMS_PAGE_SIZE,
+                        subPage * EXPANDED_ITEMS_PAGE_SIZE
+                      );
+                      return (
+                        <React.Fragment key={tx.id}>
+                          <tr
+                            onClick={() => hasDetails && toggleExpandTx(tx.id)}
+                            className={`transition-colors font-sans ${
+                              hasDetails ? 'cursor-pointer hover:bg-indigo-50/40' : 'hover:bg-slate-50/70'
+                            } ${isExpanded ? 'bg-indigo-50/50' : ''}`}
+                          >
+                            <td className="py-2 px-2 text-center text-slate-400">
+                              {hasDetails ? (
+                                isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5 text-indigo-600 inline" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 inline" />
+                                )
+                              ) : null}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600 font-mono text-[11px]">{tx.date}</td>
+                            <td className="py-2 px-3 font-mono font-bold text-slate-900">
+                              {tx.referenceNumber || tx.id}
+                              {tx.resolvedLineItems.length > 0 && (
+                                <span className="ml-1.5 text-[9.5px] font-sans font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                  {tx.resolvedLineItems.length} item{tx.resolvedLineItems.length === 1 ? '' : 's'}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-semibold text-slate-800">{tx.supplierName}</td>
+                            <td className="py-2 px-3">
+                              {isBill ? (
+                                <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                  Purchase Bill
+                                </span>
+                              ) : isReturn ? (
+                                <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-50 text-purple-800 border border-purple-200">
+                                  Return / Debit Note
+                                </span>
+                              ) : (
+                                <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                  Payment Settled
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 uppercase text-[10px] font-bold text-slate-600">
+                              {tx.paymentMethod || (isReturn ? 'Debit Note' : 'Credit')}
+                            </td>
+                            <td className="py-2 px-3 text-[11px] text-slate-600 max-w-xs truncate">
+                              {tx.itemsSummary || tx.notes}
+                            </td>
+                            <td
+                              className={`py-2 px-3 text-right font-mono font-bold text-xs ${
+                                isBill
+                                  ? 'text-slate-900'
+                                  : isReturn
+                                  ? 'text-purple-700'
+                                  : 'text-emerald-600'
+                              }`}
+                            >
+                              {isBill
+                                ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}`
+                                : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
+                            </td>
+                            <td className="py-2 px-3 text-right" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                onClick={() => setSupplierTxToDelete(tx)}
+                                className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                                title="Delete Ledger Entry"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+
+                          {/* Expanded Product Breakdown Sub-Table */}
+                          {isExpanded && hasDetails && (
+                            <tr className="bg-slate-50/90 font-sans">
+                              <td colSpan={9} className="p-3 border-t border-slate-200">
+                                <div className="bg-white rounded-lg border border-slate-200 p-2.5 space-y-2 shadow-2xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                    <span className="font-bold text-slate-800">
+                                      Detailed Breakdown — Voucher #{tx.referenceNumber || tx.id}
+                                    </span>
+                                    {tx.linkedReturn && (
+                                      <span className="text-[10px] px-2 py-0.5 rounded bg-purple-100 text-purple-900 font-bold">
+                                        RTV Settlement: {tx.linkedReturn.settlementType.replace(/_/g, ' ')} • Status: {tx.linkedReturn.status}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {tx.resolvedLineItems.length > 0 ? (
+                                    <div className="overflow-x-auto rounded border border-slate-200">
+                                      <table className="w-full text-left text-[11px]">
+                                        <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[9.5px]">
+                                          <tr>
+                                            <th className="py-1.5 px-2">#</th>
+                                            <th className="py-1.5 px-2">Product</th>
+                                            <th className="py-1.5 px-2">Code / SKU</th>
+                                            <th className="py-1.5 px-2 text-right">Qty / Units</th>
+                                            <th className="py-1.5 px-2 text-right">Unit Cost</th>
+                                            <th className="py-1.5 px-2 text-right">Total Cost</th>
+                                            <th className="py-1.5 px-2">Reason / Notes</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                          {visibleSubItems.map((li, idx) => (
+                                            <tr key={`${tx.id}-li-${(subPage - 1) * EXPANDED_ITEMS_PAGE_SIZE + idx}`}>
+                                              <td className="py-1 px-2 font-mono text-slate-400">
+                                                {(subPage - 1) * EXPANDED_ITEMS_PAGE_SIZE + idx + 1}
+                                              </td>
+                                              <td className="py-1 px-2 font-semibold text-slate-900">{li.fabricName}</td>
+                                              <td className="py-1 px-2 font-mono text-slate-500">{li.fabricCode || '-'}</td>
+                                              <td className="py-1 px-2 text-right font-mono font-bold text-slate-700">
+                                                {Number(li.quantity || 0)} {li.unit || ''}
+                                              </td>
+                                              <td className="py-1 px-2 text-right font-mono text-slate-600">
+                                                {currency} {Number(li.unitCost || 0).toFixed(2)}
+                                              </td>
+                                              <td className="py-1 px-2 text-right font-mono font-bold text-slate-900">
+                                                {currency} {Number(li.totalCost || 0).toFixed(2)}
+                                              </td>
+                                              <td className="py-1 px-2 text-slate-500 text-[10px]">{li.reason || '-'}</td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                      {tx.resolvedLineItems.length > EXPANDED_ITEMS_PAGE_SIZE && (
+                                        <div className="px-2.5 py-1.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-600">
+                                          <span>
+                                            Items {(subPage - 1) * EXPANDED_ITEMS_PAGE_SIZE + 1}–{Math.min(subPage * EXPANDED_ITEMS_PAGE_SIZE, tx.resolvedLineItems.length)} of {tx.resolvedLineItems.length}
+                                          </span>
+                                          <div className="flex items-center gap-1">
+                                            <button
+                                              type="button"
+                                              disabled={subPage <= 1}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setExpandedItemPage(tx.id, subPage - 1);
+                                              }}
+                                              className="px-2 py-0.5 bg-white border border-slate-300 rounded font-semibold disabled:opacity-40 cursor-pointer"
+                                            >
+                                              Prev
+                                            </button>
+                                            <span className="font-mono font-bold px-1">{subPage}/{subTotalPages}</span>
+                                            <button
+                                              type="button"
+                                              disabled={subPage >= subTotalPages}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setExpandedItemPage(tx.id, subPage + 1);
+                                              }}
+                                              className="px-2 py-0.5 bg-white border border-slate-300 rounded font-semibold disabled:opacity-40 cursor-pointer"
+                                            >
+                                              Next
+                                            </button>
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <p className="text-[11px] text-slate-600 italic">{tx.notes || tx.itemsSummary}</p>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+              {filteredGroupedLedgerEntries.length > LEDGER_PAGE_SIZE && (
+                <div className="px-3 py-2 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                  <span>
+                    Showing <strong className="font-mono text-slate-900">{(safeLedgerPage - 1) * LEDGER_PAGE_SIZE + 1}–{Math.min(safeLedgerPage * LEDGER_PAGE_SIZE, filteredGroupedLedgerEntries.length)}</strong> of <strong className="font-mono text-slate-900">{filteredGroupedLedgerEntries.length}</strong> bills
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safeLedgerPage <= 1}
+                      onClick={() => setLedgerPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded font-semibold text-[11px] disabled:opacity-40 cursor-pointer"
+                    >
+                      Prev
+                    </button>
+                    <span className="font-mono text-[11px] font-bold text-slate-800 px-1.5">
+                      Page {safeLedgerPage} / {totalLedgerPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeLedgerPage >= totalLedgerPages}
+                      onClick={() => setLedgerPage((p) => Math.min(totalLedgerPages, p + 1))}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded font-semibold text-[11px] disabled:opacity-40 cursor-pointer"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB: SUPPLIER PAYMENT REMINDERS (SPECIFIC DATE OR RECURRENT) */}
       {activeTab === 'reminders' && (
@@ -1699,15 +1985,25 @@ export const VendorManager: React.FC = () => {
                   STATEMENT OF ACCOUNT: {selectedSupplier.name}
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  {selectedSupplier.category} • {selectedSupplier.city} • Contact: {selectedSupplier.contactPerson} ({selectedSupplier.phone})
+                  {selectedSupplier.category} • {selectedSupplier.city || 'No city'} • Contact: {selectedSupplier.contactPerson || 'Direct'} ({selectedSupplier.phone || 'N/A'})
                 </p>
               </div>
-              <button
-                onClick={() => setShowLedgerModal(false)}
-                className="p-1 rounded text-slate-400 hover:text-slate-600"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleOpenEditSupplierModal(selectedSupplier)}
+                  className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold rounded text-[11px] flex items-center gap-1 cursor-pointer"
+                >
+                  <Edit className="w-3 h-3" />
+                  <span>Edit Vendor</span>
+                </button>
+                <button
+                  onClick={() => setShowLedgerModal(false)}
+                  className="p-1 rounded text-slate-400 hover:text-slate-600"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {/* Summary metrics header */}
@@ -1732,11 +2028,12 @@ export const VendorManager: React.FC = () => {
               </div>
             </div>
 
-            {/* Transaction List */}
+            {/* Transaction List (Bill-Wise Expandable) */}
             <div className="overflow-y-auto flex-1 rounded-lg border border-slate-200">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
                   <tr>
+                    <th className="py-2 px-2 w-6"></th>
                     <th className="py-2 px-3">Date</th>
                     <th className="py-2 px-3">Ref / Voucher #</th>
                     <th className="py-2 px-3">Type</th>
@@ -1747,41 +2044,142 @@ export const VendorManager: React.FC = () => {
                 <tbody className="divide-y divide-slate-200">
                   {supplierTransactionsList.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-6 text-center text-slate-400 italic">
+                      <td colSpan={6} className="py-6 text-center text-slate-400 italic">
                         No transactions recorded for this supplier yet.
                       </td>
                     </tr>
                   ) : (
                     supplierTransactionsList.map((tx) => {
                       const isBill = tx.type === 'purchase_bill';
+                      const isReturn = tx.type === 'debit_note';
+                      const modalKey = `modal_${tx.id}`;
+                      const isExpanded = !!expandedTxIds[modalKey];
+                      const hasDetails = tx.resolvedLineItems.length > 0 || Boolean(tx.linkedReturn);
+                      const subTotalPages = Math.max(1, Math.ceil(tx.resolvedLineItems.length / EXPANDED_ITEMS_PAGE_SIZE));
+                      const subPage = Math.min(expandedItemPageMap[modalKey] || 1, subTotalPages);
+                      const visibleSubItems = tx.resolvedLineItems.slice(
+                        (subPage - 1) * EXPANDED_ITEMS_PAGE_SIZE,
+                        subPage * EXPANDED_ITEMS_PAGE_SIZE
+                      );
                       return (
-                        <tr key={tx.id} className="hover:bg-slate-50 transition-colors">
-                          <td className="py-2 px-3 font-mono text-slate-600 text-[11px]">{tx.date}</td>
-                          <td className="py-2 px-3 font-mono font-semibold text-slate-900">
-                            {tx.referenceNumber || tx.id}
-                          </td>
-                          <td className="py-2 px-3">
-                            <span
-                              className={`inline-block px-1.5 py-0.2 rounded text-[9px] font-bold ${
-                                isBill
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-emerald-100 text-emerald-800'
+                        <React.Fragment key={tx.id}>
+                          <tr
+                            onClick={() => hasDetails && toggleExpandTx(modalKey)}
+                            className={`transition-colors ${hasDetails ? 'cursor-pointer hover:bg-indigo-50/40' : 'hover:bg-slate-50'}`}
+                          >
+                            <td className="py-2 px-2 text-center">
+                              {hasDetails && (
+                                isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5 text-indigo-600 inline" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 inline" />
+                                )
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-600 text-[11px]">{tx.date}</td>
+                            <td className="py-2 px-3 font-mono font-semibold text-slate-900">
+                              {tx.referenceNumber || tx.id}
+                              {tx.resolvedLineItems.length > 0 && (
+                                <span className="ml-1 text-[9px] font-sans px-1 py-0.5 rounded bg-slate-100 text-slate-600">
+                                  {tx.resolvedLineItems.length} items
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3">
+                              <span
+                                className={`inline-block px-1.5 py-0.2 rounded text-[9px] font-bold ${
+                                  isBill
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : isReturn
+                                    ? 'bg-purple-100 text-purple-800'
+                                    : 'bg-emerald-100 text-emerald-800'
+                                }`}
+                              >
+                                {isBill ? 'Purchase Bill' : isReturn ? 'Return / Debit Note' : 'Disbursed'}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-slate-700 text-[11px]">
+                              {tx.itemsSummary || tx.notes}
+                            </td>
+                            <td
+                              className={`py-2 px-3 text-right font-mono font-bold text-xs ${
+                                isBill ? 'text-slate-900' : isReturn ? 'text-purple-700' : 'text-emerald-600'
                               }`}
                             >
-                              {isBill ? 'Purchase Bill' : 'Disbursed'}
-                            </span>
-                          </td>
-                          <td className="py-2 px-3 text-slate-700 text-[11px]">
-                            {tx.itemsSummary || tx.notes}
-                          </td>
-                          <td
-                            className={`py-2 px-3 text-right font-mono font-bold text-xs ${
-                              isBill ? 'text-slate-900' : 'text-emerald-600'
-                            }`}
-                          >
-                            {isBill ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}` : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
-                          </td>
-                        </tr>
+                              {isBill ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}` : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
+                            </td>
+                          </tr>
+                          {isExpanded && hasDetails && (
+                            <tr className="bg-slate-50">
+                              <td colSpan={6} className="p-2.5 border-t border-slate-200">
+                                {tx.resolvedLineItems.length > 0 ? (
+                                  <div className="bg-white rounded border border-slate-200 overflow-hidden">
+                                    <table className="w-full text-left text-[10.5px]">
+                                      <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[9px]">
+                                        <tr>
+                                          <th className="py-1 px-2">#</th>
+                                          <th className="py-1 px-2">Product</th>
+                                          <th className="py-1 px-2">Code</th>
+                                          <th className="py-1 px-2 text-right">Qty</th>
+                                          <th className="py-1 px-2 text-right">Unit Cost</th>
+                                          <th className="py-1 px-2 text-right">Total</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-slate-100">
+                                        {visibleSubItems.map((li, idx) => (
+                                          <tr key={`${tx.id}-mli-${(subPage - 1) * EXPANDED_ITEMS_PAGE_SIZE + idx}`}>
+                                            <td className="py-1 px-2 font-mono text-slate-400">
+                                              {(subPage - 1) * EXPANDED_ITEMS_PAGE_SIZE + idx + 1}
+                                            </td>
+                                            <td className="py-1 px-2 font-semibold text-slate-900">{li.fabricName}</td>
+                                            <td className="py-1 px-2 font-mono text-slate-500">{li.fabricCode || '-'}</td>
+                                            <td className="py-1 px-2 text-right font-mono">{li.quantity} {li.unit || ''}</td>
+                                            <td className="py-1 px-2 text-right font-mono">{currency} {Number(li.unitCost || 0).toFixed(2)}</td>
+                                            <td className="py-1 px-2 text-right font-mono font-bold">{currency} {Number(li.totalCost || 0).toFixed(2)}</td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                    {tx.resolvedLineItems.length > EXPANDED_ITEMS_PAGE_SIZE && (
+                                      <div className="px-2 py-1 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-[10px] text-slate-600">
+                                        <span>
+                                          {(subPage - 1) * EXPANDED_ITEMS_PAGE_SIZE + 1}–{Math.min(subPage * EXPANDED_ITEMS_PAGE_SIZE, tx.resolvedLineItems.length)} of {tx.resolvedLineItems.length} items
+                                        </span>
+                                        <div className="flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            disabled={subPage <= 1}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setExpandedItemPage(modalKey, subPage - 1);
+                                            }}
+                                            className="px-1.5 py-0.5 bg-white border border-slate-300 rounded font-semibold disabled:opacity-40 cursor-pointer"
+                                          >
+                                            Prev
+                                          </button>
+                                          <span className="font-mono font-bold">{subPage}/{subTotalPages}</span>
+                                          <button
+                                            type="button"
+                                            disabled={subPage >= subTotalPages}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setExpandedItemPage(modalKey, subPage + 1);
+                                            }}
+                                            className="px-1.5 py-0.5 bg-white border border-slate-300 rounded font-semibold disabled:opacity-40 cursor-pointer"
+                                          >
+                                            Next
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] text-slate-500 italic">{tx.notes}</span>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       );
                     })
                   )}
@@ -1938,6 +2336,46 @@ export const VendorManager: React.FC = () => {
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Email Address</label>
+                  <input
+                    type="email"
+                    placeholder="accounts@prestigemills.com"
+                    value={newSupplier.email}
+                    onChange={(e) => setNewSupplier({ ...newSupplier, email: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Credit Terms (Days)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={365}
+                    value={newSupplier.paymentTermsDays}
+                    onChange={(e) =>
+                      setNewSupplier({
+                        ...newSupplier,
+                        paymentTermsDays: Math.max(0, parseInt(e.target.value || '0', 10) || 0),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono focus:outline-none focus:bg-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Registered Address</label>
+                <input
+                  type="text"
+                  placeholder="12 Textile Park Road, Industrial Zone"
+                  value={newSupplier.address}
+                  onChange={(e) => setNewSupplier({ ...newSupplier, address: e.target.value })}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                />
+              </div>
+
               {/* Vendor Bank Details */}
               <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
                 <span className="text-[11px] font-bold text-slate-800 block">Supplier Bank Account (for Disbursements)</span>
@@ -2006,6 +2444,299 @@ export const VendorManager: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* MODAL: EDIT VENDOR / SUPPLIER DETAILS */}
+      {editingSupplier && (() => {
+        const baseCategories = storeSettings?.vendorCategories || [
+          'Weaving Mill',
+          'Yarn Supplier',
+          'Dyeing & Printing',
+          'Artisan Studio',
+          'Imported Fabrics',
+          'Wholesaler',
+          'Accessories',
+          'Handloom Cluster',
+          'Customer',
+        ];
+        const categoryOptions = baseCategories.includes(editSupplierForm.category)
+          ? baseCategories
+          : [editSupplierForm.category, ...baseCategories];
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+            <div className="bg-white rounded-xl max-w-lg w-full p-4 shadow-xl border border-slate-200 space-y-3 animate-in zoom-in duration-150 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
+                    <Edit className="w-4 h-4 text-indigo-600" />
+                    <span>EDIT VENDOR DETAILS</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Update profile, contact details, tax ID, credit terms, and bank account for{' '}
+                    <strong className="text-slate-800">{editingSupplier.name}</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingSupplier(null)}
+                  className="p-1 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 bg-slate-50 p-2 rounded-lg border border-slate-200 text-[11px]">
+                <div>
+                  <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Total Purchases</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {currency} {(editingSupplier.totalPurchases || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Paid Amount</span>
+                  <span className="font-mono font-bold text-emerald-700">
+                    {currency} {(editingSupplier.paidAmount || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Payable Balance</span>
+                  <span className="font-mono font-bold text-rose-700">
+                    {currency} {(editingSupplier.outstandingPayable || 0).toFixed(2)}
+                  </span>
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveEditedSupplier} className="space-y-2.5 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                      Vendor / Mill Name *
+                    </label>
+                    <input
+                      id="edit-supplier-name"
+                      type="text"
+                      required
+                      maxLength={150}
+                      placeholder="e.g. Prestige Textile Mills"
+                      value={editSupplierForm.name}
+                      onChange={(e) => setEditSupplierForm({ ...editSupplierForm, name: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                      Company / Legal Name
+                    </label>
+                    <input
+                      id="edit-supplier-company"
+                      type="text"
+                      maxLength={150}
+                      placeholder="Registered company name"
+                      value={editSupplierForm.companyName}
+                      onChange={(e) => setEditSupplierForm({ ...editSupplierForm, companyName: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Vendor Category</label>
+                    <select
+                      id="edit-supplier-category"
+                      value={editSupplierForm.category}
+                      onChange={(e) =>
+                        setEditSupplierForm({ ...editSupplierForm, category: e.target.value as Supplier['category'] })
+                      }
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                    >
+                      {categoryOptions.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Contact Person</label>
+                    <input
+                      id="edit-supplier-contact"
+                      type="text"
+                      placeholder="e.g. David Miller"
+                      value={editSupplierForm.contactPerson}
+                      onChange={(e) => setEditSupplierForm({ ...editSupplierForm, contactPerson: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Phone / Contact</label>
+                    <input
+                      id="edit-supplier-phone"
+                      type="text"
+                      placeholder="+94 77 123 4567"
+                      value={editSupplierForm.phone}
+                      onChange={(e) => setEditSupplierForm({ ...editSupplierForm, phone: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Email Address</label>
+                    <input
+                      id="edit-supplier-email"
+                      type="email"
+                      placeholder="accounts@vendor.com"
+                      value={editSupplierForm.email}
+                      onChange={(e) => setEditSupplierForm({ ...editSupplierForm, email: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">City / State</label>
+                    <input
+                      id="edit-supplier-city"
+                      type="text"
+                      placeholder="Colombo"
+                      value={editSupplierForm.city}
+                      onChange={(e) => setEditSupplierForm({ ...editSupplierForm, city: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Tax ID / GSTIN</label>
+                    <input
+                      id="edit-supplier-tax"
+                      type="text"
+                      placeholder="TAX-991283-A"
+                      value={editSupplierForm.taxNumber}
+                      onChange={(e) => setEditSupplierForm({ ...editSupplierForm, taxNumber: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono uppercase focus:outline-none focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Credit Terms (Days)</label>
+                    <input
+                      id="edit-supplier-terms"
+                      type="number"
+                      min={0}
+                      max={365}
+                      value={editSupplierForm.paymentTermsDays}
+                      onChange={(e) =>
+                        setEditSupplierForm({
+                          ...editSupplierForm,
+                          paymentTermsDays: Math.max(0, parseInt(e.target.value || '0', 10) || 0),
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono focus:outline-none focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Full Street Address</label>
+                  <input
+                    id="edit-supplier-address"
+                    type="text"
+                    placeholder="Street, Textile Market / Industrial Zone"
+                    value={editSupplierForm.address}
+                    onChange={(e) => setEditSupplierForm({ ...editSupplierForm, address: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                  />
+                </div>
+
+                {/* Vendor Bank Details */}
+                <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                  <span className="text-[11px] font-bold text-slate-800 block">
+                    Supplier Bank Account (for Disbursements)
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-slate-600 block mb-0.5 text-[10px]">Bank Name</label>
+                      <input
+                        id="edit-supplier-bank-name"
+                        type="text"
+                        placeholder="Commercial Bank"
+                        value={editSupplierForm.bankName}
+                        onChange={(e) => setEditSupplierForm({ ...editSupplierForm, bankName: e.target.value })}
+                        className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-slate-600 block mb-0.5 text-[10px]">Account Number</label>
+                      <input
+                        id="edit-supplier-bank-account"
+                        type="text"
+                        placeholder="50200088192019"
+                        value={editSupplierForm.accountNumber}
+                        onChange={(e) => setEditSupplierForm({ ...editSupplierForm, accountNumber: e.target.value })}
+                        className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs font-mono focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-slate-600 block mb-0.5 text-[10px]">Account Holder</label>
+                      <input
+                        id="edit-supplier-bank-holder"
+                        type="text"
+                        placeholder="Account holder name"
+                        value={editSupplierForm.accountHolder}
+                        onChange={(e) => setEditSupplierForm({ ...editSupplierForm, accountHolder: e.target.value })}
+                        className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-slate-600 block mb-0.5 text-[10px]">Routing / Swift / Branch</label>
+                      <input
+                        id="edit-supplier-bank-branch"
+                        type="text"
+                        placeholder="Branch / IFSC / SWIFT"
+                        value={editSupplierForm.ifscOrBranch}
+                        onChange={(e) => setEditSupplierForm({ ...editSupplierForm, ifscOrBranch: e.target.value })}
+                        className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs font-mono focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Internal Notes</label>
+                  <textarea
+                    id="edit-supplier-notes"
+                    rows={2}
+                    placeholder="Lead times, dyeing quality notes, special credit arrangements..."
+                    value={editSupplierForm.notes}
+                    onChange={(e) => setEditSupplierForm({ ...editSupplierForm, notes: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white resize-none"
+                  />
+                </div>
+
+                <div className="pt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingSupplier(null)}
+                    className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    id="btn-save-edit-supplier"
+                    type="submit"
+                    className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors cursor-pointer"
+                  >
+                    Save Vendor Changes
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* MODAL: ADD BANK ACCOUNT */}
       {showAddBankModal && (
@@ -2732,7 +3463,12 @@ export const VendorManager: React.FC = () => {
                 type="button"
                 onClick={async () => {
                   const ref = supplierTxToDelete.referenceNumber || supplierTxToDelete.id;
-                  await deleteSupplierTransaction(supplierTxToDelete.id);
+                  const ids = supplierTxToDelete.sourceTransactionIds?.length
+                    ? supplierTxToDelete.sourceTransactionIds
+                    : [supplierTxToDelete.id];
+                  for (const txId of ids) {
+                    await deleteSupplierTransaction(txId);
+                  }
                   setSupplierTxToDelete(null);
                   showVendorToast(`Deleted ledger voucher #${ref}`);
                 }}

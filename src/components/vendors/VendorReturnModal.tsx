@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { executePrintDebitNote } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { getFabricBranchStock } from '../../utils/productInventoryUtils';
 
 interface VendorReturnModalProps {
   isOpen: boolean;
@@ -75,6 +76,7 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
   const [items, setItems] = useState<VendorReturnItem[]>([]);
 
   // Item form state
+  const [fabricSearch, setFabricSearch] = useState<string>('');
   const [selectedFabricId, setSelectedFabricId] = useState<string>('');
   const [itemQty, setItemQty] = useState<number>(5);
   const [itemCostPrice, setItemCostPrice] = useState<number>(0);
@@ -84,13 +86,23 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
   // Created RTV for printing
   const [createdRtv, setCreatedRtv] = useState<VendorReturn | null>(null);
 
-  // Available fabrics for current location
+  // Available fabrics for current location (filtered by search when catalog is large)
   const availableFabrics = useMemo(() => {
-    return fabrics.map((f) => ({
+    const q = fabricSearch.trim().toLowerCase();
+    const mapped = fabrics.map((f) => ({
       ...f,
-      stockAtLocation: f.stockByLocation[selectedLocationId] || 0,
+      stockAtLocation: getFabricBranchStock(f, selectedLocationId),
     }));
-  }, [fabrics, selectedLocationId]);
+    const filtered = q
+      ? mapped.filter(
+          (f) =>
+            (f.name || '').toLowerCase().includes(q) ||
+            (f.code || '').toLowerCase().includes(q) ||
+            (f.barcode || '').toLowerCase().includes(q)
+        )
+      : mapped;
+    return filtered.slice(0, 150);
+  }, [fabrics, selectedLocationId, fabricSearch]);
 
   // Handle fabric selection in item builder
   const handleSelectFabric = (fabId: string) => {
@@ -98,7 +110,7 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
     const found = fabrics.find((f) => f.id === fabId);
     if (found) {
       setItemCostPrice(found.costPrice || 0);
-      const stock = found.stockByLocation[selectedLocationId] || 0;
+      const stock = getFabricBranchStock(found, selectedLocationId);
       if (stock > 0 && itemQty > stock) {
         setItemQty(Math.min(stock, 10));
       }
@@ -125,7 +137,8 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
       id: `ritem_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       fabricId: fabric.id,
       fabricName: fabric.name,
-      fabricSku: fabric.sku,
+      fabricCode: fabric.code || '',
+      fabricSku: fabric.code || '',
       metersOrUnits: Number(itemQty),
       unit: fabric.unit || 'meters',
       unitCostPrice: Number(itemCostPrice),
@@ -427,19 +440,26 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <div className="sm:col-span-4">
-                    <label className="font-semibold text-slate-700 block mb-1">
+                  <div className="sm:col-span-4 space-y-1">
+                    <label className="font-semibold text-slate-700 block">
                       Fabric / SKU Selection
                     </label>
+                    <input
+                      type="text"
+                      value={fabricSearch}
+                      onChange={(e) => setFabricSearch(e.target.value)}
+                      placeholder="Filter product name, SKU, barcode..."
+                      className="w-full px-2.5 py-1 border border-slate-300 rounded-lg text-[11px] bg-white text-slate-900 focus:ring-2 focus:ring-rose-500 focus:outline-none"
+                    />
                     <select
                       value={selectedFabricId}
                       onChange={(e) => handleSelectFabric(e.target.value)}
                       className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-900 font-semibold focus:ring-2 focus:ring-rose-500 focus:outline-none"
                     >
-                      <option value="">-- Choose Fabric to Return --</option>
+                      <option value="">-- Choose Fabric to Return ({availableFabrics.length}{fabrics.length > 150 && !fabricSearch ? '+' : ''}) --</option>
                       {availableFabrics.map((f) => (
                         <option key={f.id} value={f.id}>
-                          {f.name} ({f.code || (f as any).sku}) - {f.unit === 'pieces' ? `${Math.round(f.stockAtLocation)} pcs` : `${f.stockAtLocation}m`} in stock
+                          {f.name} ({f.code}) - {f.unit === 'pieces' ? `${Math.round(f.stockAtLocation)} pcs` : `${f.stockAtLocation}m`} in stock
                         </option>
                       ))}
                     </select>

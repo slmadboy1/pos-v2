@@ -31,6 +31,7 @@ import { FabricItem } from '../../types';
 import { useApp } from '../../context/AppContext';
 import { encodePriceToCipher } from '../../utils/printBarcodes';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { computeProductAuditMetrics } from '../../utils/productInventoryUtils';
 import {
   executePrintAuditDossier,
   generateProductAuditDossierHtml,
@@ -46,12 +47,13 @@ interface ProductDetailAuditModalProps {
 }
 
 export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = ({
-  fabric,
+  fabric: inputFabric,
   isOpen = true,
   onClose,
   onSelectForCart,
 }) => {
   const {
+    fabrics,
     locations,
     suppliers,
     sales,
@@ -63,6 +65,12 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
     checkPermission,
     navigateTo,
   } = useApp();
+
+  // Always resolve the latest live fabric record by exact ID so stock & edits stay accurate
+  const fabric = useMemo(() => {
+    if (!inputFabric) return null;
+    return fabrics.find((f) => f.id === inputFabric.id) || inputFabric;
+  }, [fabrics, inputFabric]);
 
   const currencySymbol = getCurrencySymbol(storeSettings);
 
@@ -119,200 +127,29 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
     return encodePriceToCipher(targetVal, activeConfig as any);
   }, [fabric, storeSettings?.barcodeCipher]);
 
-  // Calculations for Sales containing this fabric
-  const fabricSales = useMemo(() => {
-    if (!fabric) return [];
-    const matched: {
-      saleId: string;
-      invoiceNumber: string;
-      date: string;
-      customerName: string;
-      quantity: number;
-      unitPrice: number;
-      total: number;
-      cashier: string;
-    }[] = [];
-
-    sales.forEach((sale) => {
-      sale.items?.forEach((item) => {
-        if (!item) return;
-        const itemId = item.fabric?.id || (item as any).fabricId;
-        const itemCode = item.fabric?.code || (item as any).fabricCode;
-        const itemBarcode = item.fabric?.barcode || (item as any).barcode;
-
-        if (
-          (fabric.id && itemId === fabric.id) ||
-          (fabric.code && itemCode === fabric.code) ||
-          (fabric.barcode && (itemBarcode === fabric.barcode || itemCode === fabric.barcode))
-        ) {
-          const qty = Number(item.quantity || 0);
-          const price = Number(item.unitPrice || 0);
-          matched.push({
-            saleId: sale.id,
-            invoiceNumber: sale.invoiceNumber || 'INV',
-            date: sale.date || 'N/A',
-            customerName: sale.customerName || 'Walk-in Customer',
-            quantity: qty,
-            unitPrice: price,
-            total: qty * price,
-            cashier: sale.cashierName || 'Cashier',
-          });
-        }
-      });
+  // Strict, per-product isolated audit metrics (no cross-product color/code bleed)
+  const {
+    fabricSales,
+    totalSoldQty,
+    totalSalesRevenue,
+    fabricCustomerReturns,
+    totalCustomerReturnedQty,
+    fabricVendorReturns,
+    totalVendorReturnedQty,
+    totalReturnedQty,
+    fabricInwardPOs,
+    currentTotalStock,
+    totalCameQty,
+  } = useMemo(() => {
+    return computeProductAuditMetrics({
+      fabric,
+      sales,
+      returns,
+      vendorReturns,
+      inwardPurchaseOrders,
+      locations,
     });
-
-    return matched.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [fabric, sales]);
-
-  const totalSoldQty = useMemo(() => {
-    return fabricSales.reduce((acc, s) => acc + s.quantity, 0);
-  }, [fabricSales]);
-
-  const totalSalesRevenue = useMemo(() => {
-    return fabricSales.reduce((acc, s) => acc + s.total, 0);
-  }, [fabricSales]);
-
-  // Customer Returns (from sales returns)
-  const fabricCustomerReturns = useMemo(() => {
-    if (!fabric) return [];
-    const matched: {
-      returnId: string;
-      returnNumber: string;
-      originalInvoiceNumber: string;
-      date: string;
-      customerName: string;
-      quantity: number;
-      refundAmount: number;
-    }[] = [];
-
-    returns.forEach((ret) => {
-      ret.returnedItems?.forEach((item) => {
-        if (!item) return;
-        if (
-          (fabric.id && item.fabricId === fabric.id) ||
-          (fabric.code && item.fabricCode === fabric.code) ||
-          (fabric.barcode && item.fabricCode === fabric.barcode)
-        ) {
-          matched.push({
-            returnId: ret.id,
-            returnNumber: ret.returnNumber || 'RET',
-            originalInvoiceNumber: ret.originalInvoiceNumber || 'INV',
-            date: ret.date || 'N/A',
-            customerName: ret.customerName || 'Customer',
-            quantity: Number(item.quantity || 0),
-            refundAmount: Number(item.refundAmount || 0),
-          });
-        }
-      });
-    });
-
-    return matched;
-  }, [fabric, returns]);
-
-  const totalCustomerReturnedQty = useMemo(() => {
-    return fabricCustomerReturns.reduce((acc, r) => acc + r.quantity, 0);
-  }, [fabricCustomerReturns]);
-
-  // Vendor Returns (RTV - Return to Vendor)
-  const fabricVendorReturns = useMemo(() => {
-    if (!fabric) return [];
-    const matched: {
-      rtvId: string;
-      returnNumber: string;
-      debitNoteNumber: string;
-      date: string;
-      supplierName: string;
-      quantity: number;
-      reason: string;
-      totalDebit: number;
-    }[] = [];
-
-    vendorReturns.forEach((vr) => {
-      vr.items?.forEach((item) => {
-        if (!item) return;
-        if (
-          (fabric.id && item.fabricId === fabric.id) ||
-          (fabric.code && (item.fabricCode === fabric.code || item.fabricSku === fabric.code))
-        ) {
-          matched.push({
-            rtvId: vr.id,
-            returnNumber: vr.returnNumber || 'RTV',
-            debitNoteNumber: vr.debitNoteNumber || 'DN',
-            date: vr.date || 'N/A',
-            supplierName: vr.supplierName || 'Supplier',
-            quantity: Number(item.metersOrUnits || 0),
-            reason: item.returnReason || 'Return',
-            totalDebit: Number(item.totalDebitAmount || 0),
-          });
-        }
-      });
-    });
-
-    return matched;
-  }, [fabric, vendorReturns]);
-
-  const totalVendorReturnedQty = useMemo(() => {
-    return fabricVendorReturns.reduce((acc, vr) => acc + vr.quantity, 0);
-  }, [fabricVendorReturns]);
-
-  // Total Returns (Customer + Vendor)
-  const totalReturnedQty = totalCustomerReturnedQty + totalVendorReturnedQty;
-
-  // Inward Purchase Orders for this fabric
-  const fabricInwardPOs = useMemo(() => {
-    if (!fabric) return [];
-    const matched: {
-      poNumber: string;
-      date: string;
-      supplierName: string;
-      orderedQty: number;
-      receivedQty: number;
-      costRate: number;
-    }[] = [];
-
-    const fabName = (fabric.name || '').toLowerCase();
-    const fabColor = (fabric.color || '').toLowerCase();
-
-    inwardPurchaseOrders.forEach((po) => {
-      po.items?.forEach((it) => {
-        if (!it) return;
-        const itName = (it.fabricName || '').toLowerCase();
-        const itColor = (it.color || '').toLowerCase();
-
-        if (
-          (fabName && itName && itName === fabName) ||
-          (fabColor && itColor && itColor === fabColor)
-        ) {
-          matched.push({
-            poNumber: po.poNumber || 'PO',
-            date: po.date || 'N/A',
-            supplierName: po.supplierName || 'Supplier',
-            orderedQty: Number(it.orderedMeters || 0),
-            receivedQty: Number(it.receivedMeters || it.orderedMeters || 0),
-            costRate: Number(it.unitCostRate || 0),
-          });
-        }
-      });
-    });
-
-    return matched;
-  }, [fabric, inwardPurchaseOrders]);
-
-  // Current Stock breakdown across locations
-  const currentTotalStock = useMemo(() => {
-    if (!fabric) return 0;
-    return (Object.values(fabric.stockByLocation || {}) as number[]).reduce(
-      (sum: number, q: number) => sum + (Number(q) || 0),
-      0
-    );
-  }, [fabric]);
-
-  // Total Quantity Came / Inward:
-  // Derived from: Current Stock + Total Sold - Total Customer Returned + Total Vendor Returned
-  const totalCameQty = useMemo(() => {
-    const rawSum = currentTotalStock + totalSoldQty - totalCustomerReturnedQty + totalVendorReturnedQty;
-    return Math.max(currentTotalStock, rawSum);
-  }, [currentTotalStock, totalSoldQty, totalCustomerReturnedQty, totalVendorReturnedQty]);
+  }, [fabric, sales, returns, vendorReturns, inwardPurchaseOrders, locations]);
 
   // Purchase date and bill no
   const purchaseDate =
@@ -340,11 +177,15 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, fabric, onClose]);
 
-  // Print feedback state
+  // Print feedback state (reset cleanly when viewing a different product)
   const [printNotification, setPrintNotification] = useState<{
     type: 'success' | 'warning' | 'info';
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    setPrintNotification(null);
+  }, [fabric?.id]);
 
   // Helper to compile dossier data for printing or file export
   const buildPrintData = (): ProductAuditDossierPrintData => {

@@ -45,6 +45,10 @@ export interface BranchCustomSettings {
   branchReturnPolicyNote?: string;
   branchPaperSize?: 'thermal_80mm' | 'thermal_58mm' | 'a4_standard';
   branchFontWeight?: ReceiptFontWeightLevel;
+  branchBaseFontSizePx?: number;
+  branchTableFontSizePx?: number;
+  branchMetaFontSizePx?: number;
+  branchTotalsFontSizePx?: number;
   branchReceiptPartStyles?: Partial<Record<ReceiptPartKey, ReceiptPartPreference>>;
   branchNameFont?: ReceiptElementFontSettings;
   branchReceiptOrgNameFont?: ReceiptElementFontSettings;
@@ -633,6 +637,17 @@ export interface Supplier {
   notes?: string;
 }
 
+export interface SupplierTransactionLineItem {
+  fabricId?: string;
+  fabricName: string;
+  fabricCode: string;
+  quantity: number;
+  unit?: string;
+  unitCost: number;
+  totalCost: number;
+  reason?: string;
+}
+
 export interface SupplierTransaction {
   id: string;
   supplierId: string;
@@ -644,6 +659,8 @@ export interface SupplierTransaction {
   referenceNumber?: string; // Bill # or Transaction/Cheque #
   notes: string;
   itemsSummary?: string;
+  lineItems?: SupplierTransactionLineItem[];
+  vendorReturnId?: string;
   locationId?: string;
 }
 
@@ -726,8 +743,12 @@ export interface StoreSettings {
   // Invoice & Receipt Header Customization
   invoiceHeader?: InvoiceHeaderSettings;
 
-  // Receipt Text Bolding, Contrast & Column Typography Preferences
+  // Receipt Text Bolding, Font Sizes, Contrast & Column Typography Preferences
   receiptFontWeight?: 'normal' | 'medium' | 'bold' | 'extra_bold';
+  receiptBaseFontSizePx?: number;
+  receiptTableFontSizePx?: number;
+  receiptMetaFontSizePx?: number;
+  receiptTotalsFontSizePx?: number;
   receiptBoldStoreName?: boolean;
   receiptBoldStoreAddress?: boolean;
   receiptBoldItemNames?: boolean;

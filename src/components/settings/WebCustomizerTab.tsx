@@ -1,4 +1,5 @@
 import React, { useState, useRef, useMemo } from 'react';
+import { safeImageSrc } from '../../utils/imageUtils';
 import {
   Globe,
   Sparkles,
@@ -801,9 +802,9 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
 
               {/* Logo Preview Frame */}
               <div className="h-20 bg-white border border-dashed border-slate-300 rounded-xl flex items-center justify-center p-3 shadow-2xs">
-                {web.websiteLogoUrl || formSettings.websiteLogoUrl ? (
+                {safeImageSrc(web.websiteLogoUrl || formSettings.websiteLogoUrl) ? (
                   <img
-                    src={web.websiteLogoUrl || formSettings.websiteLogoUrl}
+                    src={safeImageSrc(web.websiteLogoUrl || formSettings.websiteLogoUrl)}
                     alt="Website Logo Preview"
                     className="max-h-16 max-w-full object-contain"
                   />
@@ -888,9 +889,9 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
               {/* Simulated Browser Tab Preview */}
               <div className="h-20 bg-slate-200/70 border border-slate-300 rounded-xl flex items-center justify-center p-3">
                 <div className="bg-white border border-slate-300 rounded-t-lg px-3 py-1.5 flex items-center gap-2 shadow-xs max-w-xs w-full">
-                  {web.faviconUrl || formSettings.faviconUrl ? (
+                  {safeImageSrc(web.faviconUrl || formSettings.faviconUrl) ? (
                     <img
-                      src={web.faviconUrl || formSettings.faviconUrl}
+                      src={safeImageSrc(web.faviconUrl || formSettings.faviconUrl)}
                       alt="Favicon"
                       className="w-4 h-4 object-contain rounded"
                     />
@@ -1740,10 +1741,10 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
                       Customer Photo *
                     </label>
 
-                    {storyFormData.imageUrl ? (
+                    {safeImageSrc(storyFormData.imageUrl) ? (
                       <div className="relative rounded-xl overflow-hidden border border-rose-300 bg-slate-900 aspect-3/4 group max-h-56">
                         <img
-                          src={storyFormData.imageUrl}
+                          src={safeImageSrc(storyFormData.imageUrl)}
                           alt={storyFormData.customerName || 'Happy Customer'}
                           className="w-full h-full object-cover"
                         />
@@ -1975,12 +1976,16 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
                     className="bg-white rounded-xl border border-slate-200 shadow-xs hover:border-rose-200 hover:shadow-md transition-all p-3 flex flex-col justify-between space-y-3 group"
                   >
                     <div className="flex gap-3">
-                      <div className="w-20 h-24 rounded-lg bg-slate-900 overflow-hidden shrink-0 relative">
-                        <img
-                          src={story.imageUrl}
-                          alt={story.customerName}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        />
+                      <div className="w-20 h-24 rounded-lg bg-slate-900 overflow-hidden shrink-0 relative flex items-center justify-center">
+                        {safeImageSrc(story.imageUrl) ? (
+                          <img
+                            src={safeImageSrc(story.imageUrl)}
+                            alt={story.customerName}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          />
+                        ) : (
+                          <ImageIcon className="w-5 h-5 text-slate-600" />
+                        )}
                         {story.isFeatured && (
                           <div className="absolute top-1 left-1 bg-amber-500 text-white text-[9px] font-bold px-1 rounded shadow-xs">
                             ★ Top

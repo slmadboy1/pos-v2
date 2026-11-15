@@ -74,6 +74,7 @@ import { extractCleanBranchCode } from '../../utils/invoiceNumberUtils';
 import { PosTerminalsSettingsTab } from './PosTerminalsSettingsTab';
 import { ReceiptFontStudio } from './ReceiptFontStudio';
 import { printTestReceipt, getPartStyle, RECEIPT_WEIGHT_MAP } from '../../utils/printReceipt';
+import { useLiveClock, formatLiveReceiptDateTime, resolveReceiptFontSizes } from '../../utils/liveDateTime';
 
 type SettingsTab =
   | 'company'
@@ -210,6 +211,7 @@ export const SettingsManager: React.FC = () => {
   } = useApp();
 
   const [isManualSyncing, setIsManualSyncing] = useState(false);
+  const liveClockNow = useLiveClock();
 
   const isDummyAdmin = currentUser.isDummyAdmin || isDummyAdminActive;
   const isTrueSuperAdmin =
@@ -2802,6 +2804,62 @@ export const SettingsManager: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Configurable Global Receipt Font Size Controls (px) */}
+                <div className="p-3 bg-white border border-slate-200 rounded-lg space-y-2.5 shadow-2xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Type className="w-4 h-4 text-indigo-600" />
+                      <div>
+                        <div className="text-xs font-bold text-slate-900">
+                          Receipt Font Size Controls (Global px Typography)
+                        </div>
+                        <div className="text-[10.5px] text-slate-500">
+                          Fine-tune printed &amp; preview text sizes across body copy, items table, bill metadata, and grand total.
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSetting('receiptBaseFontSizePx', undefined);
+                        updateSetting('receiptTableFontSizePx', undefined);
+                        updateSetting('receiptMetaFontSizePx', undefined);
+                        updateSetting('receiptTotalsFontSizePx', undefined);
+                      }}
+                      className="px-2 py-1 text-[10px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded border border-slate-300 cursor-pointer"
+                    >
+                      Reset Auto Sizes
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                    {[
+                      { key: 'receiptBaseFontSizePx', label: 'Base Body (px)', min: 8, max: 18, fallback: 11 },
+                      { key: 'receiptTableFontSizePx', label: 'Items Table (px)', min: 8, max: 16, fallback: 10 },
+                      { key: 'receiptMetaFontSizePx', label: 'Bill Meta / Date (px)', min: 8, max: 16, fallback: 10 },
+                      { key: 'receiptTotalsFontSizePx', label: 'Grand Total (px)', min: 10, max: 22, fallback: 13 },
+                    ].map((ctl) => {
+                      const currentVal = (formSettings as any)[ctl.key] ?? ctl.fallback;
+                      return (
+                        <div key={ctl.key} className="p-2 bg-slate-50 rounded border border-slate-200 space-y-1">
+                          <div className="flex items-center justify-between text-[10.5px] font-bold text-slate-700">
+                            <span>{ctl.label}</span>
+                            <span className="font-mono text-indigo-700">{currentVal}px</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={ctl.min}
+                            max={ctl.max}
+                            step={0.5}
+                            value={currentVal}
+                            onChange={(e) => updateSetting(ctl.key as keyof StoreSettings, Number(e.target.value) as any)}
+                            className="w-full accent-indigo-600 cursor-pointer"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {/* Total Saved Highlight Badge Toggle */}
                 <div className="p-3 bg-white border border-emerald-200 rounded-lg flex items-center justify-between gap-3 shadow-2xs">
                   <div className="flex items-center gap-2.5">
@@ -3084,11 +3142,19 @@ export const SettingsManager: React.FC = () => {
                   </div>
 
                   {/* Rendered Virtual Thermal Receipt Bill */}
+                  {(() => {
+                    const previewFontSizes = resolveReceiptFontSizes(
+                      formSettings,
+                      currentLocation,
+                      receiptPreviewPaper
+                    );
+                    return (
                   <div
-                    className={`p-3.5 bg-white text-black font-mono text-[11px] rounded shadow-inner mx-auto space-y-1.5 border border-slate-300 transition-all ${
-                      receiptPreviewPaper === '58mm' ? 'max-w-[280px] text-[10px]' : 'max-w-[340px]'
+                    className={`p-3.5 bg-white text-black font-mono rounded shadow-inner mx-auto space-y-1.5 border border-slate-300 transition-all ${
+                      receiptPreviewPaper === '58mm' ? 'max-w-[280px]' : 'max-w-[340px]'
                     }`}
                     style={{
+                      fontSize: `${previewFontSizes.basePx}px`,
                       fontWeight:
                         formSettings.receiptFontWeight === 'normal'
                           ? 400
@@ -3195,7 +3261,10 @@ export const SettingsManager: React.FC = () => {
 
                     {/* 2. Bill Meta & Customer */}
                     {(getPartStyle(formSettings, 'invoiceNumber').visible || getPartStyle(formSettings, 'invoiceDate').visible) && (
-                      <div className="flex justify-between text-[10px]">
+                      <div
+                        className="flex justify-between"
+                        style={{ fontSize: `${resolveReceiptFontSizes(formSettings, currentLocation, receiptPreviewPaper).metaPx}px` }}
+                      >
                         {getPartStyle(formSettings, 'invoiceNumber').visible && (
                           <span style={{ fontWeight: Number(getPartStyle(formSettings, 'invoiceNumber').weight) }}>
                             Bill: {formSettings.invoicePrefix || 'INV-'}2026-001
@@ -3203,7 +3272,7 @@ export const SettingsManager: React.FC = () => {
                         )}
                         {getPartStyle(formSettings, 'invoiceDate').visible && (
                           <span style={{ fontWeight: Number(getPartStyle(formSettings, 'invoiceDate').weight) }}>
-                            10-Oct-2026
+                            {formatLiveReceiptDateTime(liveClockNow)}
                           </span>
                         )}
                       </div>
@@ -3247,8 +3316,11 @@ export const SettingsManager: React.FC = () => {
                     {/* 3. Items Table Header Row */}
                     {getPartStyle(formSettings, 'tableHeaders').visible && (
                       <div
-                        className="flex justify-between text-[9.5px] border-b border-black pb-0.5 uppercase"
-                        style={{ fontWeight: Number(getPartStyle(formSettings, 'tableHeaders').weight) }}
+                        className="flex justify-between border-b border-black pb-0.5 uppercase"
+                        style={{
+                          fontWeight: Number(getPartStyle(formSettings, 'tableHeaders').weight),
+                          fontSize: `${previewFontSizes.tablePx}px`,
+                        }}
                       >
                         <span className="flex-1 text-left">ITEM</span>
                         {(formSettings.receiptColumns?.showCode ?? false) && getPartStyle(formSettings, 'itemCodes').visible && (
@@ -3270,7 +3342,10 @@ export const SettingsManager: React.FC = () => {
                     )}
 
                     {/* Item 1 */}
-                    <div className="flex justify-between text-[10px] items-center">
+                    <div
+                      className="flex justify-between items-center"
+                      style={{ fontSize: `${previewFontSizes.tablePx}px` }}
+                    >
                       <span
                         className="flex-1 truncate pr-1"
                         style={{ fontWeight: Number(getPartStyle(formSettings, 'itemNames').weight) }}
@@ -3305,7 +3380,10 @@ export const SettingsManager: React.FC = () => {
                     </div>
 
                     {/* Item 2 */}
-                    <div className="flex justify-between text-[10px] items-center">
+                    <div
+                      className="flex justify-between items-center"
+                      style={{ fontSize: `${previewFontSizes.tablePx}px` }}
+                    >
                       <span
                         className="flex-1 truncate pr-1"
                         style={{ fontWeight: Number(getPartStyle(formSettings, 'itemNames').weight) }}
@@ -3412,8 +3490,11 @@ export const SettingsManager: React.FC = () => {
                       <div>
                         <div className="border-b-2 border-black my-1" />
                         <div
-                          className="flex justify-between text-[12px]"
-                          style={{ fontWeight: Number(getPartStyle(formSettings, 'grandTotal').weight) }}
+                          className="flex justify-between"
+                          style={{
+                            fontWeight: Number(getPartStyle(formSettings, 'grandTotal').weight),
+                            fontSize: `${previewFontSizes.totalsPx}px`,
+                          }}
                         >
                           <span>GRAND TOTAL:</span>
                           <span>{getCurrencySymbol(formSettings)}336.00</span>
@@ -3467,6 +3548,8 @@ export const SettingsManager: React.FC = () => {
                       </div>
                     )}
                   </div>
+                    );
+                  })()}
                 </div>
               </div>
 

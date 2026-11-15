@@ -3,8 +3,10 @@ import { useApp } from '../../context/AppContext';
 import { FabricItem, Customer, CartItem, PaymentBreakdown, UnitOfMeasure, AdditionalDiscountConfig } from '../../types';
 import { distributeAdditionalDiscount } from '../../utils/discountUtils';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { safeImageSrc } from '../../utils/imageUtils';
 import { encodePriceToCipher } from '../../utils/printBarcodes';
 import { formatUnitQuantity, getUnitNoun } from '../../utils/unitUtils';
+import { getFabricBranchStock, getFabricTotalStock } from '../../utils/productInventoryUtils';
 import {
   executePrintReceipt,
   generateReceiptHtml,
@@ -421,15 +423,9 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       return;
     }
 
-    // Check stock level at current location and across branches
-    const branchStock = Number(
-      fabric.stockByLocation?.[currentLocation.id] ??
-      (fabric as any).stock ??
-      (fabric as any).quantity ??
-      0
-    );
-    const locSum = Object.values(fabric.stockByLocation || {}).reduce((sum, val) => sum + Number(val || 0), 0);
-    const totalStock = locSum > 0 ? locSum : branchStock;
+    // Check stock level STRICTLY at current branch location (no stale fallback fields)
+    const branchStock = getFabricBranchStock(fabric, currentLocation.id);
+    const totalStock = getFabricTotalStock(fabric, locations);
     const minStock = fabric.minStockAlert ?? 10;
     const cipherCode = getProductCipher(fabric);
 
@@ -498,10 +494,12 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   const [newCustEmail, setNewCustEmail] = useState('');
   const [newCustCity, setNewCustCity] = useState('');
 
-  // Find Product Modal Category Filter
+  // Find Product Modal Category Filter & Catalog Pagination
   const [catalogCategory, setCatalogCategory] = useState('All');
   const [catalogSearch, setCatalogSearch] = useState('');
   const [posViewMode, setPosViewMode] = useState<'catalog' | 'table'>('catalog');
+  const CATALOG_PAGE_SIZE = 24;
+  const [catalogPage, setCatalogPage] = useState(1);
 
   // Setup Clock timer
   useEffect(() => {
@@ -1128,7 +1126,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setNewCustCreditLimit('5000');
   };
 
-  // Instant Quick Walk-in enrollment (Phone only)
+  // Instant Quick Walk-in enrollment (Phone only, deduplicating by normalized phone digits)
   const handleQuickWalkInEnroll = (e: React.FormEvent) => {
     e.preventDefault();
     const phone = quickWalkInPhone.trim();
@@ -1136,11 +1134,32 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       alert('Phone number is required for customer loyalty tracking.');
       return;
     }
+    const cleanDigits = phone.replace(/\D/g, '');
+    const existingCustomer = customers.find((c) => {
+      const existingDigits = (c.phone || '').replace(/\D/g, '');
+      if (cleanDigits.length >= 7 && existingDigits.length >= 7) {
+        return existingDigits === cleanDigits || existingDigits.endsWith(cleanDigits) || cleanDigits.endsWith(existingDigits);
+      }
+      return (c.phone || '').trim().toLowerCase() === phone.toLowerCase();
+    });
+
+    if (existingCustomer) {
+      setSelectedCustomer(existingCustomer);
+      setShowQuickWalkInModal(false);
+      setQuickWalkInPhone('');
+      setQuickWalkInName('');
+      triggerPrintToast(
+        `Matched existing customer "${existingCustomer.name}" (${existingCustomer.loyaltyPoints || 0} pts)!`,
+        'success'
+      );
+      return;
+    }
+
     const name = quickWalkInName.trim() || `Walk-in (${phone.slice(-4)})`;
     const created = addCustomer({
       name,
       phone,
-      email: `${phone.replace(/\D/g, '')}@walkin.pos`,
+      email: `${cleanDigits || Date.now()}@walkin.pos`,
       city: currentLocation.name,
       creditLimit: 5000,
     });
@@ -1148,7 +1167,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setShowQuickWalkInModal(false);
     setQuickWalkInPhone('');
     setQuickWalkInName('');
-    triggerPrintToast(`Enrolled ${name} for Loyalty Rewards!`, 'success');
+    triggerPrintToast(`Added "${name}" to Customers & Loyalty Program!`, 'success');
   };
 
   // Add Non-Inventory / Custom Product to Bill
@@ -1212,12 +1231,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setShowAddNonInventoryModal(false);
   };
 
-  // Filter products for Find Product Modal
+  // Filter products for Find Product Modal & POS Catalog
   const catalogFilteredFabrics = useMemo(() => {
     return fabrics.filter((fabric) => {
       const matchesCat = catalogCategory === 'All' || fabric.category === catalogCategory;
-      const q = catalogSearch.toLowerCase();
+      const q = catalogSearch.toLowerCase().trim();
       const matchesSearch =
+        !q ||
         (fabric.name && fabric.name.toLowerCase().includes(q)) ||
         (fabric.code && fabric.code.toLowerCase().includes(q)) ||
         (fabric.barcode && fabric.barcode.toLowerCase().includes(q)) ||
@@ -1225,6 +1245,23 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       return matchesCat && matchesSearch;
     });
   }, [fabrics, catalogCategory, catalogSearch]);
+
+  const totalCatalogPages = Math.max(1, Math.ceil(catalogFilteredFabrics.length / CATALOG_PAGE_SIZE));
+  const safeCatalogPage = Math.min(catalogPage, totalCatalogPages);
+  const paginatedCatalogFabrics = useMemo(() => {
+    const start = (safeCatalogPage - 1) * CATALOG_PAGE_SIZE;
+    return catalogFilteredFabrics.slice(start, start + CATALOG_PAGE_SIZE);
+  }, [catalogFilteredFabrics, safeCatalogPage]);
+
+  useEffect(() => {
+    setCatalogPage(1);
+  }, [catalogCategory, catalogSearch]);
+
+  useEffect(() => {
+    if (catalogPage > totalCatalogPages) {
+      setCatalogPage(totalCatalogPages);
+    }
+  }, [catalogPage, totalCatalogPages]);
 
   const categories = useMemo(() => {
     const master = storeSettings.customCategories && storeSettings.customCategories.length > 0
@@ -1318,12 +1355,18 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                       className="p-2.5 hover:bg-slate-50 flex items-center justify-between gap-3 text-xs transition-colors"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <img
-                          src={f.featuredImage}
-                          alt={f.name}
-                          className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
-                          referrerPolicy="no-referrer"
-                        />
+                        {safeImageSrc(f.featuredImage) ? (
+                          <img
+                            src={safeImageSrc(f.featuredImage)}
+                            alt={f.name}
+                            className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
+                            referrerPolicy="no-referrer"
+                          />
+                        ) : (
+                          <div className="w-9 h-9 rounded-lg bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center text-[10px] font-bold text-slate-400">
+                            {f.name.slice(0, 2).toUpperCase()}
+                          </div>
+                        )}
                         <div className="min-w-0">
                           <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
                             <span>{f.name}</span>
@@ -1804,18 +1847,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               </div>
 
               {/* Products Grid */}
-              <div className="flex-1 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3 pr-1 max-h-[580px]">
-                {catalogFilteredFabrics.map((fabric) => {
-                  const branchStock = Number(
-                    fabric.stockByLocation?.[currentLocation.id] ??
-                    (fabric as any).stock ??
-                    (fabric as any).quantity ??
-                    0
-                  );
-                  const locValues = Object.values(fabric.stockByLocation || {});
-                  const totalStock = locValues.length > 0
-                    ? locValues.reduce<number>((sum, val) => sum + Number(val || 0), 0)
-                    : branchStock;
+              <div className="flex-1 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3 pr-1 max-h-[540px]">
+                {paginatedCatalogFabrics.map((fabric) => {
+                  const branchStock = getFabricBranchStock(fabric, currentLocation.id);
+                  const totalStock = getFabricTotalStock(fabric, locations);
                   const inStock = branchStock > 0;
                   const cipherCode = getProductCipher(fabric);
 
@@ -1825,13 +1860,17 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                       onClick={() => handleSelectFabricForCart(fabric, 1)}
                       className="bg-white rounded-xl border border-slate-200 hover:border-indigo-600 hover:shadow-md transition-all cursor-pointer p-2.5 flex flex-col justify-between group relative"
                     >
-                      <div className="relative h-28 w-full bg-slate-100 rounded-lg overflow-hidden mb-2">
-                        <img
-                          src={fabric.featuredImage}
-                          alt={fabric.name}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                          referrerPolicy="no-referrer"
-                        />
+                      <div className="relative h-28 w-full bg-slate-100 rounded-lg overflow-hidden mb-2 flex items-center justify-center">
+                        {safeImageSrc(fabric.featuredImage) ? (
+                          <img
+                            src={safeImageSrc(fabric.featuredImage)}
+                            alt={fabric.name}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            referrerPolicy="no-referrer"
+                          />
+                        ) : (
+                          <span className="text-xs font-bold text-slate-300 uppercase tracking-wider">{fabric.category || 'Fabric'}</span>
+                        )}
                         <span className="absolute top-1.5 left-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-900/80 text-white">
                           {fabric.category}
                         </span>
@@ -1887,6 +1926,34 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   );
                 })}
               </div>
+              {catalogFilteredFabrics.length > CATALOG_PAGE_SIZE && (
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
+                  <span>
+                    Showing <strong className="font-mono text-slate-900">{(safeCatalogPage - 1) * CATALOG_PAGE_SIZE + 1}–{Math.min(safeCatalogPage * CATALOG_PAGE_SIZE, catalogFilteredFabrics.length)}</strong> of <strong className="font-mono text-slate-900">{catalogFilteredFabrics.length}</strong>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safeCatalogPage <= 1}
+                      onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-[11px] disabled:opacity-40 cursor-pointer"
+                    >
+                      Prev
+                    </button>
+                    <span className="font-mono text-[11px] font-bold text-slate-800 px-1.5">
+                      {safeCatalogPage} / {totalCatalogPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeCatalogPage >= totalCatalogPages}
+                      onClick={() => setCatalogPage((p) => Math.min(totalCatalogPages, p + 1))}
+                      className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-[11px] disabled:opacity-40 cursor-pointer"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             /* DETAILED BILLING TABLE MODE */
@@ -1980,7 +2047,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
 
                           {/* Low Stock Indicator on Cart Item Row (only for sales) */}
                           {!isReturn && (() => {
-                            const bStock = item.fabric.stockByLocation?.[currentLocation.id] ?? (item.fabric as any).stock ?? 0;
+                            const bStock = getFabricBranchStock(item.fabric, currentLocation.id);
                             const mStock = item.fabric.minStockAlert ?? 10;
                             if (bStock <= 0) {
                               return (
@@ -3360,17 +3427,9 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
 
             {/* Products Grid */}
             <div className="flex-1 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 pr-1">
-              {catalogFilteredFabrics.map((fabric) => {
-                const branchStock = Number(
-                  fabric.stockByLocation?.[currentLocation.id] ??
-                  (fabric as any).stock ??
-                  (fabric as any).quantity ??
-                  0
-                );
-                const locValues = Object.values(fabric.stockByLocation || {});
-                const totalStock = locValues.length > 0
-                  ? locValues.reduce<number>((sum, val) => sum + Number(val || 0), 0)
-                  : branchStock;
+              {paginatedCatalogFabrics.map((fabric) => {
+                const branchStock = getFabricBranchStock(fabric, currentLocation.id);
+                const totalStock = getFabricTotalStock(fabric, locations);
                 const inStock = branchStock > 0;
                 const cipherCode = getProductCipher(fabric);
 
@@ -3382,13 +3441,17 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                     }}
                     className="bg-white rounded-xl border border-slate-200 p-2.5 hover:border-emerald-500 transition-all cursor-pointer flex flex-col justify-between shadow-2xs hover:shadow-sm group"
                   >
-                    <div className="relative h-28 w-full bg-slate-100 rounded-lg overflow-hidden mb-2">
-                      <img
-                        src={fabric.featuredImage}
-                        alt={fabric.name}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                        referrerPolicy="no-referrer"
-                      />
+                    <div className="relative h-28 w-full bg-slate-100 rounded-lg overflow-hidden mb-2 flex items-center justify-center">
+                      {safeImageSrc(fabric.featuredImage) ? (
+                        <img
+                          src={safeImageSrc(fabric.featuredImage)}
+                          alt={fabric.name}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                          referrerPolicy="no-referrer"
+                        />
+                      ) : (
+                        <span className="text-xs font-bold text-slate-300 uppercase tracking-wider">{fabric.category || 'Fabric'}</span>
+                      )}
                       <span className="absolute top-1.5 left-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-900/80 text-white">
                         {fabric.category}
                       </span>
@@ -3472,6 +3535,34 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 );
               })}
             </div>
+            {catalogFilteredFabrics.length > CATALOG_PAGE_SIZE && (
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                <span>
+                  Showing <strong className="font-mono text-slate-900">{(safeCatalogPage - 1) * CATALOG_PAGE_SIZE + 1}–{Math.min(safeCatalogPage * CATALOG_PAGE_SIZE, catalogFilteredFabrics.length)}</strong> of <strong className="font-mono text-slate-900">{catalogFilteredFabrics.length}</strong> products
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeCatalogPage <= 1}
+                    onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-[11px] disabled:opacity-40 cursor-pointer"
+                  >
+                    Prev
+                  </button>
+                  <span className="font-mono text-[11px] font-bold text-slate-800 px-1.5">
+                    Page {safeCatalogPage} / {totalCatalogPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeCatalogPage >= totalCatalogPages}
+                    onClick={() => setCatalogPage((p) => Math.min(totalCatalogPages, p + 1))}
+                    className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-[11px] disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -4615,7 +4706,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       {/* Product Lifecycle & Sourcing Audit Modal */}
       {auditProduct && (
         <ProductDetailAuditModal
-          fabric={auditProduct}
+          key={auditProduct.id}
+          fabric={fabrics.find((f) => f.id === auditProduct.id) || auditProduct}
           isOpen={true}
           onClose={() => setAuditProduct(null)}
           onSelectForCart={(fab, qty) => {

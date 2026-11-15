@@ -16,6 +16,7 @@ import {
   Clock,
 } from 'lucide-react';
 import { checkLoginLockout, recordFailedLogin, recordSuccessfulLogin } from '../../utils/securityUtils';
+import { safeImageSrc } from '../../utils/imageUtils';
 
 interface LoginScreenProps {
   onBackToWebsite?: () => void;
@@ -107,9 +108,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
         {/* Brand Header */}
         <div className="text-center mb-6">
           <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-indigo-600 text-white shadow-xl shadow-indigo-600/30 border border-indigo-400/30 mb-3">
-            {storeSettings.dashboardLogoUrl ? (
+            {safeImageSrc(storeSettings.dashboardLogoUrl) ? (
               <img
-                src={storeSettings.dashboardLogoUrl}
+                src={safeImageSrc(storeSettings.dashboardLogoUrl)}
                 alt="Logo"
                 className="w-10 h-10 object-contain rounded"
               />

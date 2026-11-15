@@ -1,10 +1,12 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { FabricItem, UnitOfMeasure } from '../../types';
 import { BulkCsvManager } from './BulkCsvManager';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { safeImageSrc } from '../../utils/imageUtils';
 import { requestPrintPreview } from '../../utils/printReceipt';
 import { generateInventoryStockSheetHtml } from '../../utils/printDocumentGenerators';
+import { getFabricBranchStock, getFabricTotalStock } from '../../utils/productInventoryUtils';
 import {
   UnitConverterModal,
   BoltSettlementModal,
@@ -85,6 +87,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     currentLocation,
     fabrics,
     addFabric,
+    bulkAddFabrics,
     updateFabric,
     deleteFabric,
     stockTransfers,
@@ -206,6 +209,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const [selectedColor, setSelectedColor] = useState<string>('All');
   const [sortBy, setSortBy] = useState<string>('stock_desc');
   const [showAdvancedFilters, setShowAdvancedFilters] = useState<boolean>(false);
+  const [matrixPage, setMatrixPage] = useState<number>(1);
+  const [matrixPageSize, setMatrixPageSize] = useState<number>(50);
 
   // Modals
   const [showAddFabricModal, setShowAddFabricModal] = useState(false);
@@ -222,6 +227,13 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const [productTypeFilter, setProductTypeFilter] = useState<'all' | 'yards' | 'ready_made'>('all');
   const [stagedProducts, setStagedProducts] = useState<StagedProductItem[]>([]);
   const [lastSequenceBarcode, setLastSequenceBarcode] = useState<string>('');
+  const [manualBatchBillRef, setManualBatchBillRef] = useState<string>(() => `PB-MAN-${Date.now().toString().slice(-5)}`);
+  const [inventoryToast, setInventoryToast] = useState<string | null>(null);
+
+  const showInventoryToast = (msg: string) => {
+    setInventoryToast(msg);
+    setTimeout(() => setInventoryToast(null), 3500);
+  };
 
   const [newFabric, setNewFabric] = useState<{
     code: string;
@@ -498,11 +510,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
         }
 
         // 8. Location & Branch Availability
-        const totalQty = (Object.values(fabric.stockByLocation) as number[]).reduce(
-          (a, b) => a + (Number(b) || 0),
-          0
-        );
-        const locStock = selectedLocation !== 'All' ? (fabric.stockByLocation[selectedLocation] || 0) : totalQty;
+        const totalQty = getFabricTotalStock(fabric, locations);
+        const locStock = selectedLocation !== 'All' ? getFabricBranchStock(fabric, selectedLocation) : totalQty;
 
         if (selectedLocation !== 'All' && locationInStockOnly && locStock <= 0) {
           return false;
@@ -518,8 +527,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       })
       .sort((a, b) => {
         const getQty = (f: FabricItem) => {
-          if (selectedLocation !== 'All') return f.stockByLocation[selectedLocation] || 0;
-          return (Object.values(f.stockByLocation) as number[]).reduce((x, y) => x + (Number(y) || 0), 0);
+          if (selectedLocation !== 'All') return getFabricBranchStock(f, selectedLocation);
+          return getFabricTotalStock(f, locations);
         };
 
         const qtyA = getQty(a);
@@ -531,21 +540,22 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
           case 'stock_asc':
             return qtyA - qtyB;
           case 'cost_val_desc':
-            return qtyB * b.costPrice - qtyA * a.costPrice;
+            return qtyB * (Number(b.costPrice) || 0) - qtyA * (Number(a.costPrice) || 0);
           case 'retail_val_desc':
-            return qtyB * b.retailPrice - qtyA * a.retailPrice;
+            return qtyB * (Number(b.retailPrice) || 0) - qtyA * (Number(a.retailPrice) || 0);
           case 'name_asc':
             return a.name.localeCompare(b.name);
           case 'cost_price_desc':
-            return b.costPrice - a.costPrice;
+            return (Number(b.costPrice) || 0) - (Number(a.costPrice) || 0);
           case 'retail_price_desc':
-            return b.retailPrice - a.retailPrice;
+            return (Number(b.retailPrice) || 0) - (Number(a.retailPrice) || 0);
           default:
             return 0;
         }
       });
   }, [
     fabrics,
+    locations,
     searchQuery,
     selectedSupplier,
     selectedCategory,
@@ -560,6 +570,36 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     suppliers,
   ]);
 
+  const totalMatrixPages = Math.max(1, Math.ceil(filteredFabrics.length / matrixPageSize));
+  const safeMatrixPage = Math.min(matrixPage, totalMatrixPages);
+  const paginatedFabrics = useMemo(() => {
+    const start = (safeMatrixPage - 1) * matrixPageSize;
+    return filteredFabrics.slice(start, start + matrixPageSize);
+  }, [filteredFabrics, safeMatrixPage, matrixPageSize]);
+
+  useEffect(() => {
+    setMatrixPage(1);
+  }, [
+    searchQuery,
+    selectedSupplier,
+    selectedCategory,
+    selectedWeave,
+    taxSlabFilter,
+    selectedWidth,
+    selectedColor,
+    selectedLocation,
+    locationInStockOnly,
+    stockStatusFilter,
+    sortBy,
+    matrixPageSize,
+  ]);
+
+  useEffect(() => {
+    if (matrixPage > totalMatrixPages) {
+      setMatrixPage(totalMatrixPages);
+    }
+  }, [matrixPage, totalMatrixPages]);
+
   // Overall grand total stock valuations (entire store inventory)
   const grandTotalValuations = useMemo(() => {
     let totalMeters = 0;
@@ -568,13 +608,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     let totalWholesaleValuation = 0;
 
     fabrics.forEach((f) => {
-      (Object.values(f.stockByLocation) as number[]).forEach((qty) => {
-        const num = Number(qty || 0);
-        totalMeters += num;
-        totalCostValuation += num * f.costPrice;
-        totalRetailValuation += num * f.retailPrice;
-        totalWholesaleValuation += num * f.wholesalePrice;
-      });
+      const qty = getFabricTotalStock(f, locations);
+      totalMeters += qty;
+      totalCostValuation += qty * (Number(f.costPrice) || 0);
+      totalRetailValuation += qty * (Number(f.retailPrice) || 0);
+      totalWholesaleValuation += qty * (Number(f.wholesalePrice) || 0);
     });
 
     return {
@@ -584,7 +622,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       totalWholesaleValuation: parseFloat(totalWholesaleValuation.toFixed(2)),
       productsCount: fabrics.length,
     };
-  }, [fabrics]);
+  }, [fabrics, locations]);
 
   // Filtered stock valuations (strictly for filtered products and optional location)
   const filteredValuations = useMemo(() => {
@@ -598,24 +636,22 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     let locationRetailValuation = 0;
 
     filteredFabrics.forEach((f) => {
-      // Global stock for this filtered fabric across all locations
-      let fabricGlobalMeters = 0;
-      (Object.values(f.stockByLocation) as number[]).forEach((qty) => {
-        const num = Number(qty || 0);
-        fabricGlobalMeters += num;
-      });
+      const fabricGlobalMeters = getFabricTotalStock(f, locations);
+      const costP = Number(f.costPrice) || 0;
+      const retP = Number(f.retailPrice) || 0;
+      const wsP = Number(f.wholesalePrice) || 0;
 
       totalMeters += fabricGlobalMeters;
-      totalCostValuation += fabricGlobalMeters * f.costPrice;
-      totalRetailValuation += fabricGlobalMeters * f.retailPrice;
-      totalWholesaleValuation += fabricGlobalMeters * f.wholesalePrice;
+      totalCostValuation += fabricGlobalMeters * costP;
+      totalRetailValuation += fabricGlobalMeters * retP;
+      totalWholesaleValuation += fabricGlobalMeters * wsP;
 
       // Location specific if location filter is active
       if (selectedLocation !== 'All') {
-        const locQty = Number(f.stockByLocation[selectedLocation] || 0);
+        const locQty = getFabricBranchStock(f, selectedLocation);
         locationMeters += locQty;
-        locationCostValuation += locQty * f.costPrice;
-        locationRetailValuation += locQty * f.retailPrice;
+        locationCostValuation += locQty * costP;
+        locationRetailValuation += locQty * retP;
       }
     });
 
@@ -645,7 +681,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
         ? parseFloat(((effectiveCostValuation / grandTotalValuations.totalCostValuation) * 100).toFixed(1))
         : 0,
     };
-  }, [filteredFabrics, selectedLocation, grandTotalValuations.totalCostValuation]);
+  }, [filteredFabrics, locations, selectedLocation, grandTotalValuations.totalCostValuation]);
 
   // Backward compatibility alias
   const valuations = filteredValuations;
@@ -658,7 +694,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     });
     filteredFabrics.forEach((f) => {
       locations.forEach((loc) => {
-        map[loc.id] += Number(f.stockByLocation[loc.id] || 0);
+        map[loc.id] += getFabricBranchStock(f, loc.id);
       });
     });
     return map;
@@ -787,6 +823,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     const totalCost = Number((newFabric.costPrice * totalUnits).toFixed(2));
     const matchedSupplier = suppliers.find((s) => s.id === newFabric.supplierId);
 
+    const effectiveBillRef = newFabric.purchaseBillRef.trim() || manualBatchBillRef;
     const payload: Omit<FabricItem, 'id'> = {
       code: finalCode,
       barcode: finalBarcode,
@@ -813,7 +850,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       sourceType: newFabric.sourceType,
       supplierId: newFabric.sourceType === 'supplier' ? newFabric.supplierId : undefined,
       supplierName: newFabric.sourceType === 'supplier' ? matchedSupplier?.name || 'Textile Mill' : undefined,
-      purchaseBillRef: newFabric.sourceType === 'supplier' ? newFabric.purchaseBillRef : undefined,
+      purchaseBillRef: newFabric.sourceType === 'supplier' ? effectiveBillRef : undefined,
       loomNumber: newFabric.sourceType === 'own' ? newFabric.loomNumber : undefined,
       overseasPricing: isOverseasProduct
         ? {
@@ -836,7 +873,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
           paymentStatus: newFabric.paymentStatus,
           paymentMethod: newFabric.paymentMethod,
           totalCost,
-          billRef: newFabric.purchaseBillRef || `PB-${Date.now().toString().slice(-6)}`,
+          billRef: effectiveBillRef,
           notes: newFabric.sourcingNotes || `Stock Inward: ${totalUnits} ${newFabric.unit} of ${newFabric.name} (${finalCode})`,
         }
       : undefined;
@@ -883,41 +920,126 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     setStagedProducts((prev) => prev.filter((p) => p.id !== stagedId));
   };
 
-  const handleConfirmAllStaged = () => {
-    if (stagedProducts.length === 0) return;
-    stagedProducts.forEach((item) => {
-      addFabric(item.fabricPayload, item.supplierBilling);
-    });
+  const handleEditStagedProduct = (stagedId: string) => {
+    const target = stagedProducts.find((p) => p.id === stagedId);
+    if (!target) return;
+    const f = target.fabricPayload;
+    setNewFabric((prev) => ({
+      ...prev,
+      code: f.code || '',
+      barcode: f.barcode || '',
+      name: f.name || '',
+      productType: f.productType === 'ready_made' ? 'ready_made' : 'yards',
+      category: f.category || 'Silk',
+      weave: f.weave || 'Jacquard',
+      color: f.color || '',
+      colorHex: f.colorHex || '#991B1B',
+      widthInches: f.widthInches || 0,
+      gsm: f.gsm || 0,
+      rollId: f.rollId || '',
+      batchNumber: f.batchNumber || '',
+      unit: f.unit || 'yards',
+      costPrice: f.costPrice || 0,
+      retailPrice: f.retailPrice || 0,
+      wholesalePrice: f.wholesalePrice || 0,
+      minWholesaleQty: f.minWholesaleQty || 1,
+      taxRatePercent: f.taxRatePercent || 0,
+      hsnCode: f.hsnCode || '',
+      featuredImage: f.featuredImage || '',
+      description: f.description || '',
+      stock: { ...(f.stockByLocation || {}) },
+      sourceType: f.sourceType === 'own_production' ? 'own' : 'supplier',
+      supplierId: f.supplierId || prev.supplierId,
+      purchaseBillRef: f.purchaseBillRef || prev.purchaseBillRef,
+      recordInSupplierAccount: target.supplierBilling?.recordInAccount ?? true,
+      paymentStatus: target.supplierBilling?.paymentStatus || 'credit',
+      paymentMethod: target.supplierBilling?.paymentMethod || 'bank_transfer',
+      loomNumber: f.loomNumber || '',
+      sourcingNotes: target.supplierBilling?.notes || '',
+    }));
+    setStagedProducts((prev) => prev.filter((p) => p.id !== stagedId));
+  };
+
+  const handleClearStagedProducts = () => {
     setStagedProducts([]);
+  };
+
+  const commitBatchProducts = (items: StagedProductItem[]) => {
+    if (items.length === 0) return;
+    const payload = items.map((item) => ({
+      fabric: item.fabricPayload,
+      supplierBilling: item.supplierBilling,
+    }));
+    const result = bulkAddFabrics(payload);
+    const uniqueBills = new Set(
+      items
+        .filter((i) => i.fabricPayload.sourceType === 'supplier' && i.supplierBilling?.recordInAccount !== false)
+        .map((i) => `${i.fabricPayload.supplierId || 'default'}::${i.supplierBilling?.billRef || manualBatchBillRef}`)
+    ).size;
+    showInventoryToast(
+      `Confirmed & added ${result.addedCount} product${result.addedCount === 1 ? '' : 's'} (${result.totalMeters} units)${
+        uniqueBills > 0 ? ` across ${uniqueBills} consolidated supplier bill${uniqueBills === 1 ? '' : 's'}` : ''
+      }.`
+    );
+    setStagedProducts([]);
+    setManualBatchBillRef(`PB-MAN-${Date.now().toString().slice(-5)}`);
     setShowAddFabricModal(false);
   };
 
-  // Handle Add Fabric directly or with staged items
+  const handleConfirmAllStaged = () => {
+    if (stagedProducts.length === 0) return;
+    commitBatchProducts(stagedProducts);
+  };
+
+  // Handle Add Fabric directly or with staged items atomically into bill-wise ledger entries
   const handleSaveNewFabric = (e: React.FormEvent) => {
     e.preventDefault();
+    const itemsToCommit: StagedProductItem[] = [...stagedProducts];
     if (newFabric.name.trim()) {
-      const { payload, supplierBilling } = buildCurrentFabricPayload();
-      addFabric(payload, supplierBilling);
-    }
-    if (stagedProducts.length > 0) {
-      stagedProducts.forEach((item) => {
-        addFabric(item.fabricPayload, item.supplierBilling);
+      const { payload, supplierBilling, totalUnits, totalCost } = buildCurrentFabricPayload();
+      itemsToCommit.push({
+        id: `staged_final_${Date.now()}`,
+        fabricPayload: payload,
+        supplierBilling,
+        totalUnits,
+        totalCost,
       });
-      setStagedProducts([]);
     }
-    setShowAddFabricModal(false);
+    if (itemsToCommit.length === 0) {
+      return;
+    }
+    commitBatchProducts(itemsToCommit);
+    setNewFabric((prev) => ({
+      ...prev,
+      name: '',
+      code: '',
+      barcode: '',
+      color: '',
+      stock: {},
+      purchaseBillRef: '',
+      sourcingNotes: '',
+    }));
   };
 
   const handleOpenAddModal = () => {
-    if (!newFabric.barcode) {
-      const nextBarcode = getNextSequentialBarcode();
-      setNewFabric((prev) => ({ ...prev, barcode: nextBarcode }));
-    }
+    const freshRef = `PB-MAN-${Date.now().toString().slice(-5)}`;
+    setManualBatchBillRef(freshRef);
+    setNewFabric((prev) => ({
+      ...prev,
+      barcode: prev.barcode || getNextSequentialBarcode(),
+      purchaseBillRef: prev.purchaseBillRef || freshRef,
+    }));
     setShowAddFabricModal(true);
   };
 
   return (
     <div className="w-full px-3 sm:px-4 py-3 space-y-3">
+      {inventoryToast && (
+        <div className="fixed bottom-4 right-4 z-[60] bg-emerald-700 text-white px-4 py-2.5 rounded-lg shadow-xl border border-emerald-500 text-xs font-bold flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-200 shrink-0" />
+          <span>{inventoryToast}</span>
+        </div>
+      )}
       {/* Top Header & Valuation Summary Cards */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-slate-200">
         <div>
@@ -1212,8 +1334,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                       <span>Matching Products ({filteredFabrics.length})</span>
                       <span className="text-indigo-600 font-semibold">Click View for Full Sourcing Audit</span>
                     </div>
-                    {filteredFabrics.slice(0, 5).map((f) => {
-                      const totalQty = (Object.values(f.stockByLocation) as number[]).reduce((a, b) => a + Number(b || 0), 0);
+                    {filteredFabrics.slice(0, 8).map((f) => {
+                      const totalQty = getFabricTotalStock(f, locations);
                       return (
                         <div
                           key={f.id}
@@ -1223,8 +1345,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                             className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer"
                             onClick={() => setAuditFabric(f)}
                           >
-                            <div className="w-7 h-7 rounded bg-slate-100 overflow-hidden shrink-0 border border-slate-200">
-                              <img src={f.featuredImage} alt={f.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                            <div className="w-7 h-7 rounded bg-slate-100 overflow-hidden shrink-0 border border-slate-200 flex items-center justify-center">
+                              {safeImageSrc(f.featuredImage) ? (
+                                <img src={safeImageSrc(f.featuredImage)} alt={f.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                              ) : (
+                                <ImageIcon className="w-3.5 h-3.5 text-slate-300" />
+                              )}
                             </div>
                             <div className="truncate">
                               <span className="font-bold text-slate-900 block truncate">{f.name}</span>
@@ -1866,21 +1992,25 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {filteredFabrics.map((fabric) => {
-                    const totalQty = (Object.values(fabric.stockByLocation) as number[]).reduce((a, b) => a + Number(b || 0), 0);
+                  {paginatedFabrics.map((fabric) => {
+                    const totalQty = getFabricTotalStock(fabric, locations);
 
                     return (
                       <tr key={fabric.id} className="hover:bg-slate-50/70 transition-colors">
                         {/* Fabric Info */}
                         <td className="py-2 px-3">
                           <div className="flex items-center gap-2.5">
-                            <div className="w-8 h-8 rounded bg-slate-100 overflow-hidden shrink-0 border border-slate-200">
-                              <img
-                                src={fabric.featuredImage}
-                                alt={fabric.name}
-                                className="w-full h-full object-cover"
-                                referrerPolicy="no-referrer"
-                              />
+                            <div className="w-8 h-8 rounded bg-slate-100 overflow-hidden shrink-0 border border-slate-200 flex items-center justify-center">
+                              {safeImageSrc(fabric.featuredImage) ? (
+                                <img
+                                  src={safeImageSrc(fabric.featuredImage)}
+                                  alt={fabric.name}
+                                  className="w-full h-full object-cover"
+                                  referrerPolicy="no-referrer"
+                                />
+                              ) : (
+                                <ImageIcon className="w-4 h-4 text-slate-300" />
+                              )}
                             </div>
                             <div>
                               <div className="flex items-center gap-1.5">
@@ -2049,7 +2179,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
 
                         {/* Location Stocks */}
                         {locations.map((loc) => {
-                          const stock = fabric.stockByLocation[loc.id] || 0;
+                          const stock = getFabricBranchStock(fabric, loc.id);
                           const isLow = stock < 25;
                           const isSelected = selectedLocation === loc.id;
                           const isEditing = editingStockCell?.fabricId === fabric.id && editingStockCell?.locationId === loc.id;
@@ -2296,6 +2426,70 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                 )}
               </table>
             </div>
+            {filteredFabrics.length > 0 && (
+              <div className="px-3 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="text-slate-600 font-medium">
+                  Showing{' '}
+                  <strong className="font-mono text-slate-900">
+                    {(safeMatrixPage - 1) * matrixPageSize + 1}–
+                    {Math.min(safeMatrixPage * matrixPageSize, filteredFabrics.length)}
+                  </strong>{' '}
+                  of <strong className="font-mono text-slate-900">{filteredFabrics.length}</strong> product{filteredFabrics.length === 1 ? '' : 's'}
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-[11px] text-slate-500 flex items-center gap-1">
+                    <span>Rows:</span>
+                    <select
+                      value={matrixPageSize}
+                      onChange={(e) => setMatrixPageSize(Number(e.target.value) || 50)}
+                      className="px-1.5 py-1 bg-white border border-slate-300 rounded text-xs font-mono font-semibold text-slate-800 cursor-pointer"
+                    >
+                      <option value={25}>25</option>
+                      <option value={50}>50</option>
+                      <option value={100}>100</option>
+                      <option value={250}>250</option>
+                    </select>
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={safeMatrixPage <= 1}
+                      onClick={() => setMatrixPage(1)}
+                      className="px-2 py-1 bg-white border border-slate-300 rounded text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                    >
+                      First
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safeMatrixPage <= 1}
+                      onClick={() => setMatrixPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                    >
+                      Prev
+                    </button>
+                    <span className="px-2 py-1 font-mono text-[11px] font-bold text-slate-800">
+                      Page {safeMatrixPage} / {totalMatrixPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeMatrixPage >= totalMatrixPages}
+                      onClick={() => setMatrixPage((p) => Math.min(totalMatrixPages, p + 1))}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                    >
+                      Next
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safeMatrixPage >= totalMatrixPages}
+                      onClick={() => setMatrixPage(totalMatrixPages)}
+                      className="px-2 py-1 bg-white border border-slate-300 rounded text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                    >
+                      Last
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2539,7 +2733,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       {/* MODAL: ADD NEW FABRIC ITEM */}
       {showAddFabricModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
-          <div className="bg-white rounded-lg max-w-xl w-full p-4 shadow-xl border border-slate-200 space-y-3 animate-in zoom-in duration-150 max-h-[90vh] overflow-y-auto">
+          <div className="bg-white rounded-xl max-w-5xl w-full p-4 shadow-2xl border border-slate-200 space-y-3 animate-in zoom-in duration-150 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
               <div className="flex items-center gap-2">
                 <h3 className="font-bold text-slate-900 text-sm">REGISTER NEW PRODUCT (FABRIC / READY-MADE)</h3>
@@ -3341,60 +3535,169 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                 })()}
               </div>
 
-              {/* STAGED QUEUE OF PRODUCTS */}
-              {stagedProducts.length > 0 && (
-                <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5 text-indigo-600" />
-                      <span className="text-xs font-bold text-slate-900">
-                        Queued Items Ready to Inward ({stagedProducts.length})
-                      </span>
-                    </div>
-                    <span className="text-[11px] font-mono font-bold text-emerald-700">
-                      Total Queue Valuation: {currencySymbol}
-                      {stagedProducts.reduce((acc, it) => acc + it.totalCost, 0).toFixed(2)}
-                    </span>
-                  </div>
+              {/* CSV-STYLE TEMPORARY STAGING LIST & BILL SUMMARY */}
+              {stagedProducts.length > 0 && (() => {
+                const totalStagedUnits = stagedProducts.reduce((acc, it) => acc + it.totalUnits, 0);
+                const totalStagedValuation = stagedProducts.reduce((acc, it) => acc + it.totalCost, 0);
+                const uniqueBillKeys = new Set(
+                  stagedProducts
+                    .filter((it) => it.fabricPayload.sourceType === 'supplier')
+                    .map((it) => `${it.fabricPayload.supplierId || 'default'}::${it.supplierBilling?.billRef || manualBatchBillRef}`)
+                );
+                const stagedCreditPayable = stagedProducts
+                  .filter((it) => it.fabricPayload.sourceType === 'supplier' && it.supplierBilling?.paymentStatus === 'credit')
+                  .reduce((acc, it) => acc + it.totalCost, 0);
+                const stagedPaidNow = stagedProducts
+                  .filter((it) => it.fabricPayload.sourceType === 'supplier' && it.supplierBilling?.paymentStatus === 'paid')
+                  .reduce((acc, it) => acc + it.totalCost, 0);
 
-                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                    {stagedProducts.map((staged, idx) => (
-                      <div
-                        key={staged.id}
-                        className="bg-white p-2 rounded border border-slate-200 flex items-center justify-between text-xs"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="w-4 h-4 rounded-full bg-slate-100 text-slate-600 flex items-center justify-center font-bold text-[10px]">
-                            {idx + 1}
+                return (
+                  <div className="p-3 bg-indigo-50/40 rounded-xl border border-indigo-200 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Layers className="w-4 h-4 text-indigo-600" />
+                        <div>
+                          <span className="text-xs font-extrabold text-slate-900 block">
+                            Temporary Product Staging List ({stagedProducts.length} Item{stagedProducts.length === 1 ? '' : 's'})
                           </span>
-                          <div>
-                            <span className="font-semibold text-slate-800">{staged.fabricPayload.name}</span>
-                            <span className="ml-1.5 font-mono text-[10px] text-indigo-600 font-bold">
-                              BAR: {staged.fabricPayload.barcode}
-                            </span>
-                            <span className="ml-1.5 text-[10px] text-slate-500">
-                              ({staged.totalUnits} {staged.fabricPayload.unit} @ {currencySymbol}{staged.fabricPayload.costPrice})
-                            </span>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono font-bold text-slate-700 text-[11px]">
-                            {currencySymbol}{staged.totalCost.toFixed(2)}
+                          <span className="text-[10px] text-slate-500">
+                            Review, edit, or remove staged rows before final confirmation. Supplier items sharing the same bill post as 1 consolidated ledger entry.
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveStagedProduct(staged.id)}
-                            className="p-1 text-slate-400 hover:text-rose-600 rounded transition-colors cursor-pointer"
-                            title="Remove item from queue"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
                         </div>
                       </div>
-                    ))}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleClearStagedProducts}
+                          className="px-2 py-1 text-[10px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors cursor-pointer"
+                        >
+                          Clear All
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Bill Summary Ribbon */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                      <div className="bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                        <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Staged Units</span>
+                        <span className="font-mono font-extrabold text-slate-900">{totalStagedUnits}</span>
+                      </div>
+                      <div className="bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                        <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Total Inward Cost</span>
+                        <span className="font-mono font-extrabold text-emerald-700">{currencySymbol}{totalStagedValuation.toFixed(2)}</span>
+                      </div>
+                      <div className="bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                        <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Supplier Bills</span>
+                        <span className="font-mono font-extrabold text-indigo-700">
+                          {uniqueBillKeys.size} Bill{uniqueBillKeys.size === 1 ? '' : 's'}
+                        </span>
+                      </div>
+                      <div className="bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                        <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Credit / Immediate Paid</span>
+                        <span className="font-mono font-bold text-slate-700 text-[10.5px]">
+                          {currencySymbol}{stagedCreditPayable.toFixed(0)} Cr / {currencySymbol}{stagedPaidNow.toFixed(0)} Pd
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* CSV-Style Data Grid Table */}
+                    <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white max-h-56 overflow-y-auto">
+                      <table className="w-full text-left text-[11px] whitespace-nowrap">
+                        <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[9.5px] border-b border-slate-200 sticky top-0">
+                          <tr>
+                            <th className="py-1.5 px-2">#</th>
+                            <th className="py-1.5 px-2">Product</th>
+                            <th className="py-1.5 px-2">SKU / Barcode</th>
+                            <th className="py-1.5 px-2">Type / Unit</th>
+                            <th className="py-1.5 px-2">Color</th>
+                            <th className="py-1.5 px-2">Branch Stock</th>
+                            <th className="py-1.5 px-2 text-right">Cost</th>
+                            <th className="py-1.5 px-2 text-right">Wholesale</th>
+                            <th className="py-1.5 px-2 text-right">Retail</th>
+                            <th className="py-1.5 px-2 text-right">Tax %</th>
+                            <th className="py-1.5 px-2">Supplier / Bill Ref / Status</th>
+                            <th className="py-1.5 px-2 text-right">Line Total</th>
+                            <th className="py-1.5 px-2 text-center">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {stagedProducts.map((staged, idx) => {
+                            const f = staged.fabricPayload;
+                            const branchSummary = Object.entries(f.stockByLocation || {})
+                              .filter(([, q]) => Number(q) > 0)
+                              .map(([locId, q]) => {
+                                const locObj = locations.find((l) => l.id === locId);
+                                return `${locObj?.code || locObj?.name || locId}: ${q}`;
+                              })
+                              .join(', ');
+                            return (
+                              <tr key={staged.id} className="hover:bg-slate-50/80">
+                                <td className="py-1.5 px-2 font-mono text-slate-500">{idx + 1}</td>
+                                <td className="py-1.5 px-2 font-bold text-slate-900 max-w-[160px] truncate">{f.name}</td>
+                                <td className="py-1.5 px-2 font-mono text-[10px]">
+                                  <span className="text-slate-700 font-semibold">{f.code}</span>
+                                  <span className="text-slate-400 block">{f.barcode}</span>
+                                </td>
+                                <td className="py-1.5 px-2">
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[9.5px]">
+                                    {f.productType === 'ready_made' ? 'Ready-Made' : 'Fabric'} • {f.unit}
+                                  </span>
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-600">{f.color || '-'}</td>
+                                <td className="py-1.5 px-2 font-mono text-[10px] text-indigo-700">
+                                  {branchSummary || `Total: ${staged.totalUnits}`}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono">{currencySymbol}{Number(f.costPrice || 0).toFixed(2)}</td>
+                                <td className="py-1.5 px-2 text-right font-mono">{currencySymbol}{Number(f.wholesalePrice || 0).toFixed(2)}</td>
+                                <td className="py-1.5 px-2 text-right font-mono font-bold text-slate-900">{currencySymbol}{Number(f.retailPrice || 0).toFixed(2)}</td>
+                                <td className="py-1.5 px-2 text-right font-mono text-slate-500">{Number(f.taxRatePercent || 0)}%</td>
+                                <td className="py-1.5 px-2 text-[10px]">
+                                  {f.sourceType === 'own_production' ? (
+                                    <span className="text-purple-700 font-bold">Own Mill {f.loomNumber ? `(${f.loomNumber})` : ''}</span>
+                                  ) : (
+                                    <div>
+                                      <span className="font-semibold text-slate-800">{f.supplierName || 'Supplier'}</span>
+                                      <span className="block font-mono text-slate-500">
+                                        #{staged.supplierBilling?.billRef || manualBatchBillRef} •{' '}
+                                        <span className={staged.supplierBilling?.paymentStatus === 'paid' ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>
+                                          {staged.supplierBilling?.paymentStatus === 'paid' ? 'PAID' : 'CREDIT'}
+                                        </span>
+                                      </span>
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono font-bold text-emerald-700">
+                                  {currencySymbol}{staged.totalCost.toFixed(2)}
+                                </td>
+                                <td className="py-1.5 px-2 text-center">
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleEditStagedProduct(staged.id)}
+                                      className="p-1 text-indigo-600 hover:bg-indigo-50 rounded transition-colors cursor-pointer"
+                                      title="Load row back into editor"
+                                    >
+                                      <Edit2 className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveStagedProduct(staged.id)}
+                                      className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                                      title="Remove row from staging list"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* ACTION BUTTONS */}
               <div className="pt-2 flex flex-col sm:flex-row items-center gap-2">
@@ -3413,11 +3716,23 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                   type="button"
                   onClick={handleQueueAnotherProduct}
                   className="w-full sm:flex-1 py-2 bg-slate-100 hover:bg-indigo-50 border border-indigo-200 text-indigo-700 font-bold rounded-md text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                  title="Save current item to queue and increment barcode for the next product"
+                  title="Stage current item into temporary list and auto-increment barcode for next item"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>+ Add Another Product (Queue & Next Barcode)</span>
+                  <span>+ Add to Temporary List &amp; Next Barcode</span>
                 </button>
+
+                {stagedProducts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleConfirmAllStaged}
+                    className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-md text-xs shadow-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+                    title="Commit only staged rows without adding empty current form"
+                  >
+                    <CheckCheck className="w-3.5 h-3.5" />
+                    <span>Confirm Temp List ({stagedProducts.length})</span>
+                  </button>
+                )}
 
                 <button
                   type="submit"
@@ -3427,9 +3742,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                   <span>
                     {stagedProducts.length > 0
                       ? newFabric.name.trim()
-                        ? `Save All (${stagedProducts.length + 1} Products)`
-                        : `Save Queued (${stagedProducts.length} Products)`
-                      : 'Save & Inward Product'}
+                        ? `Final Confirm All (${stagedProducts.length + 1} Products)`
+                        : `Final Confirm (${stagedProducts.length} Staged Products)`
+                      : 'Final Confirm & Inward Product'}
                   </span>
                 </button>
               </div>
@@ -3501,7 +3816,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       {/* Product Lifecycle & Sourcing Audit Modal */}
       {auditFabric && (
         <ProductDetailAuditModal
-          fabric={auditFabric}
+          key={auditFabric.id}
+          fabric={fabrics.find((f) => f.id === auditFabric.id) || auditFabric}
           isOpen={true}
           onClose={() => setAuditFabric(null)}
         />

@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { FabricItem, Location, UserRole } from '../../types';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { safeImageSrc } from '../../utils/imageUtils';
 import {
   Scissors,
   Building2,
@@ -423,13 +424,17 @@ export const InterBranchStockModal: React.FC<InterBranchStockModalProps> = ({
 
         {/* Fabric Header */}
         <div className="flex items-center gap-3 p-3 bg-slate-50 rounded-xl border border-slate-200">
-          <div className="w-12 h-12 rounded-lg bg-slate-100 overflow-hidden border border-slate-200 shrink-0">
-            <img
-              src={fabric.featuredImage}
-              alt={fabric.name}
-              className="w-full h-full object-cover"
-              referrerPolicy="no-referrer"
-            />
+          <div className="w-12 h-12 rounded-lg bg-slate-100 overflow-hidden border border-slate-200 shrink-0 flex items-center justify-center">
+            {safeImageSrc(fabric.featuredImage) ? (
+              <img
+                src={safeImageSrc(fabric.featuredImage)}
+                alt={fabric.name}
+                className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <Scissors className="w-5 h-5 text-slate-400" />
+            )}
           </div>
           <div className="flex-1">
             <div className="font-bold text-slate-900 text-xs sm:text-sm">{fabric.name}</div>

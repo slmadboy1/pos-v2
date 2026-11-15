@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { BranchChatInquiry, BranchChatMessage, FabricItem } from '../../types';
+import { safeImageSrc } from '../../utils/imageUtils';
 import {
   MessageSquare,
   X,
@@ -395,9 +396,9 @@ export const CashierLiveChatModal: React.FC<CashierLiveChatModalProps> = ({
                     {/* Product context badge */}
                     {chat.fabricName && (
                       <div className="flex items-center gap-1.5 mb-1.5 text-[11px] text-indigo-900 bg-indigo-100/60 rounded px-1.5 py-0.5 truncate">
-                        {chat.fabricImageUrl && (
+                        {safeImageSrc(chat.fabricImageUrl) && (
                           <img
-                            src={chat.fabricImageUrl}
+                            src={safeImageSrc(chat.fabricImageUrl)}
                             alt=""
                             className="w-4 h-4 rounded object-cover shrink-0"
                           />
@@ -559,9 +560,9 @@ export const CashierLiveChatModal: React.FC<CashierLiveChatModalProps> = ({
               {activeChat.fabricName && (
                 <div className="p-3 bg-slate-50/80 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    {activeChat.fabricImageUrl && (
+                    {safeImageSrc(activeChat.fabricImageUrl) && (
                       <img
-                        src={activeChat.fabricImageUrl}
+                        src={safeImageSrc(activeChat.fabricImageUrl)}
                         alt=""
                         className="w-12 h-12 rounded-lg object-cover border border-slate-300 shrink-0 shadow-2xs"
                       />

@@ -1,5 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
 import { isSaleVisibleToDummyAdmin, isItemVisibleToDummyAdmin } from '../utils/dummyAdminUtils';
+import { mergeAndDedupeFabrics } from '../utils/productInventoryUtils';
+import { sanitizeUpdatedSupplier, propagateSupplierRename } from '../utils/vendorProfileUtils';
 import {
   fetchFabricsFromFirestore,
   saveFabricToFirestore,
@@ -88,6 +90,7 @@ import {
   saveInterBranchSettlementToFirestore,
   fetchSupplierTransactionsFromFirestore,
   saveSupplierTransactionToFirestore,
+  bulkSaveSupplierTransactionsToFirestore,
   deleteSupplierTransactionFromFirestore,
   clearAllSupplierTransactionsFromFirestore,
   fetchActivityLogsFromFirestore,
@@ -126,6 +129,7 @@ import {
   PaymentBreakdown,
   Supplier,
   SupplierTransaction,
+  SupplierTransactionLineItem,
   BankAccount,
   StoreSettings,
   UserRole,
@@ -807,11 +811,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [currentLocationId, setCurrentLocationId] = useState<string>(() => {
     return localStorage.getItem('textile_loc_id') || 'loc_main';
   });
+  const currentLocationIdRef = useRef<string>(currentLocationId);
+  useEffect(() => {
+    currentLocationIdRef.current = currentLocationId;
+  }, [currentLocationId]);
 
   const [fabrics, setFabrics] = useState<FabricItem[]>(() => {
-    const saved = localStorage.getItem('textile_fabrics');
-    return saved ? JSON.parse(saved) : INITIAL_FABRICS;
+    try {
+      const saved = localStorage.getItem('textile_fabrics');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return INITIAL_FABRICS;
   });
+  const fabricsRef = useRef<FabricItem[]>(fabrics);
+  useEffect(() => {
+    fabricsRef.current = fabrics;
+  }, [fabrics]);
 
   const [sales, setSales] = useState<SaleTransaction[]>(() => {
     const saved = localStorage.getItem('textile_sales');
@@ -827,8 +845,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   const [customers, setCustomers] = useState<Customer[]>(() => {
-    const saved = localStorage.getItem('textile_customers');
-    return saved ? JSON.parse(saved) : INITIAL_CUSTOMERS;
+    try {
+      const saved = localStorage.getItem('textile_customers');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return INITIAL_CUSTOMERS;
   });
 
   // Website-to-Branch-Cashier Chat System with Cross-Device Cloud Sync
@@ -989,14 +1013,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Suppliers & Bank Accounts
   const [suppliers, setSuppliers] = useState<Supplier[]>(() => {
-    const saved = localStorage.getItem('textile_suppliers');
-    return saved ? JSON.parse(saved) : INITIAL_SUPPLIERS;
+    try {
+      const saved = localStorage.getItem('textile_suppliers');
+      return saved ? JSON.parse(saved) : INITIAL_SUPPLIERS;
+    } catch {
+      return INITIAL_SUPPLIERS;
+    }
   });
+  const suppliersRef = useRef<Supplier[]>(suppliers);
+  suppliersRef.current = suppliers;
 
   const [supplierTransactions, setSupplierTransactions] = useState<SupplierTransaction[]>(() => {
-    const saved = localStorage.getItem('textile_supplier_transactions');
-    return saved ? JSON.parse(saved) : INITIAL_SUPPLIER_TRANSACTIONS;
+    try {
+      const saved = localStorage.getItem('textile_supplier_transactions');
+      return saved ? JSON.parse(saved) : INITIAL_SUPPLIER_TRANSACTIONS;
+    } catch {
+      return INITIAL_SUPPLIER_TRANSACTIONS;
+    }
   });
+  const supplierTransactionsRef = useRef<SupplierTransaction[]>(supplierTransactions);
+  supplierTransactionsRef.current = supplierTransactions;
 
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>(() => {
     const saved = localStorage.getItem('textile_bank_accounts');
@@ -1260,6 +1296,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
+  const isIdbHydratedRef = useRef<boolean>(false);
+
   // Hydrate larger collections and settings from IndexedDB if available (prevents truncation on large volume / quota exceeded)
   useEffect(() => {
     if (isIndexedDBSupported()) {
@@ -1269,16 +1307,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         idbGet<Customer[]>(STORES.KEYVAL, 'textile_customers'),
         idbGet<StoreSettings>(STORES.KEYVAL, 'textile_settings'),
         idbGet<Location[]>(STORES.KEYVAL, 'textile_locations'),
+        idbGet<Supplier[]>(STORES.KEYVAL, 'textile_suppliers'),
+        idbGet<SupplierTransaction[]>(STORES.KEYVAL, 'textile_supplier_transactions'),
+        idbGet<VendorReturn[]>(STORES.KEYVAL, 'textile_vendor_returns'),
       ])
-        .then(([idbSales, idbFabrics, idbCustomers, idbSettings, idbLocations]) => {
-          if (idbSales && idbSales.length > sales.length) {
+        .then(([idbSales, idbFabrics, idbCustomers, idbSettings, idbLocations, idbSuppliers, idbSupplierTxs, idbVendorReturns]) => {
+          if (idbSales && Array.isArray(idbSales) && idbSales.length > sales.length) {
             setSales(idbSales);
           }
-          if (idbFabrics && idbFabrics.length > fabrics.length) {
-            setFabrics(idbFabrics);
+          if (idbFabrics && Array.isArray(idbFabrics) && idbFabrics.length > 0) {
+            setFabrics((prev) => {
+              const hasLsFabrics = Boolean(localStorage.getItem('textile_fabrics'));
+              if (!hasLsFabrics || idbFabrics.length >= prev.length) {
+                return mergeAndDedupeFabrics(idbFabrics, prev.length > INITIAL_FABRICS.length ? prev : []).merged;
+              }
+              return mergeAndDedupeFabrics(prev, idbFabrics).merged;
+            });
           }
-          if (idbCustomers && idbCustomers.length > customers.length) {
+          if (idbCustomers && Array.isArray(idbCustomers) && idbCustomers.length > customers.length) {
             setCustomers(idbCustomers);
+          }
+          if (idbSuppliers && Array.isArray(idbSuppliers) && idbSuppliers.length > 0) {
+            setSuppliers((prev) => {
+              const map = new Map<string, Supplier>();
+              prev.forEach((s) => map.set(s.id, s));
+              idbSuppliers.forEach((s) => {
+                if (!map.has(s.id)) map.set(s.id, s);
+              });
+              return Array.from(map.values());
+            });
+          }
+          if (idbSupplierTxs && Array.isArray(idbSupplierTxs) && idbSupplierTxs.length > 0) {
+            setSupplierTransactions((prev) => {
+              const hasLsTxs = Boolean(localStorage.getItem('textile_supplier_transactions'));
+              const map = new Map<string, SupplierTransaction>();
+              const base = !hasLsTxs || idbSupplierTxs.length >= prev.length ? idbSupplierTxs : prev;
+              const secondary = base === idbSupplierTxs ? prev : idbSupplierTxs;
+              base.forEach((t) => {
+                if (t && t.id) map.set(t.id, t);
+              });
+              secondary.forEach((t) => {
+                if (t && t.id && !map.has(t.id)) map.set(t.id, t);
+              });
+              return Array.from(map.values());
+            });
+          }
+          if (idbVendorReturns && Array.isArray(idbVendorReturns) && idbVendorReturns.length > vendorReturns.length) {
+            setVendorReturns(idbVendorReturns);
           }
           if (idbSettings && typeof idbSettings === 'object') {
             setStoreSettings((prev) => ({
@@ -1308,7 +1383,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setLocations(idbLocations);
           }
         })
-        .catch((e) => console.warn('[IndexedDB] Hydration notice:', e));
+        .catch((e) => console.warn('[IndexedDB] Hydration notice:', e))
+        .finally(() => {
+          isIdbHydratedRef.current = true;
+        });
+    } else {
+      isIdbHydratedRef.current = true;
     }
   }, []);
 
@@ -1372,7 +1452,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     safeLocalStorageSet('textile_vendor_returns', JSON.stringify(vendorReturns));
-    idbSet(STORES.KEYVAL, 'textile_vendor_returns', vendorReturns);
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_vendor_returns', vendorReturns);
+    }
   }, [vendorReturns]);
 
   useEffect(() => {
@@ -1399,27 +1481,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     safeLocalStorageSet('textile_fabrics', JSON.stringify(fabrics));
-    idbSet(STORES.KEYVAL, 'textile_fabrics', fabrics);
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_fabrics', fabrics);
+    }
   }, [fabrics]);
 
   useEffect(() => {
     safeLocalStorageSet('textile_sales', JSON.stringify(sales));
-    idbSet(STORES.KEYVAL, 'textile_sales', sales);
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_sales', sales);
+    }
   }, [sales]);
 
   useEffect(() => {
     safeLocalStorageSet('textile_customers', JSON.stringify(customers));
-    idbSet(STORES.KEYVAL, 'textile_customers', customers);
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_customers', customers);
+    }
   }, [customers]);
 
   useEffect(() => {
     safeLocalStorageSet('textile_suppliers', JSON.stringify(suppliers));
-    idbSet(STORES.KEYVAL, 'textile_suppliers', suppliers);
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_suppliers', suppliers);
+    }
   }, [suppliers]);
 
   useEffect(() => {
     safeLocalStorageSet('textile_supplier_transactions', JSON.stringify(supplierTransactions));
-    idbSet(STORES.KEYVAL, 'textile_supplier_transactions', supplierTransactions);
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_supplier_transactions', supplierTransactions);
+    }
   }, [supplierTransactions]);
 
   useEffect(() => {
@@ -1907,7 +1999,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         localStorage.setItem('textile_shifts', JSON.stringify(sorted));
 
         const openShift = sorted.find(
-          (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationId
+          (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationIdRef.current
         );
         if (openShift) {
           setCurrentShiftId(openShift.id);
@@ -1960,16 +2052,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore storeSettings initial fetch notice:', err);
       }
 
-      // 2. Sync Fabrics Catalog
+      // 2. Sync Fabrics Catalog (non-destructive merge preserving local items + auto-backfill missing cloud docs)
       try {
         const remoteFabrics = await fetchFabricsFromFirestore();
-        if (isMounted) {
-          if (remoteFabrics && remoteFabrics.length > 0) {
-            const sanitizedFabrics = remoteFabrics.map((f: any) => sanitizeFabricItem(f, locations));
-            setFabrics(sanitizedFabrics);
-          } else if (remoteFabrics && remoteFabrics.length === 0) {
-            setFabrics([]);
-            localStorage.setItem('textile_fabrics', JSON.stringify([]));
+        if (isMounted && remoteFabrics) {
+          const sanitizedRemote = remoteFabrics.map((f: any) => sanitizeFabricItem(f, locations));
+          const { missingInRemote } = mergeAndDedupeFabrics(sanitizedRemote, fabricsRef.current);
+          if (sanitizedRemote.length > 0) {
+            setFabrics((prev) => mergeAndDedupeFabrics(sanitizedRemote, prev).merged);
+          }
+          if (missingInRemote.length > 0) {
+            bulkSaveFabricsToFirestore(missingInRemote).catch((err) =>
+              console.warn('Firestore fabrics auto-backfill:', err)
+            );
           }
         }
       } catch (err) {
@@ -2015,7 +2110,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
             // Check if current user has an open shift across any device:
             const userOpenShift = sorted.find(
-              (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationId
+              (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationIdRef.current
             );
             if (userOpenShift) {
               setCurrentShiftId(userOpenShift.id);
@@ -2106,19 +2201,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore cashTransactions sync:', err);
       }
 
-      // 5f. Sync Customers from Firestore DB
+      // 5f. Sync Customers from Firestore DB (non-destructive merge)
       try {
         const remoteCustomers = await fetchCustomersFromFirestore();
         if (isMounted) {
           let activeCustList = customers;
           if (remoteCustomers && remoteCustomers.length > 0) {
-            setCustomers(remoteCustomers);
-            localStorage.setItem('textile_customers', JSON.stringify(remoteCustomers));
-            activeCustList = remoteCustomers;
-          } else if (remoteCustomers && remoteCustomers.length === 0) {
-            setCustomers([]);
-            localStorage.setItem('textile_customers', JSON.stringify([]));
-            activeCustList = [];
+            const mergedMap = new Map<string, Customer>();
+            remoteCustomers.forEach((rc) => mergedMap.set(rc.id, rc));
+            customers.forEach((lc) => {
+              if (!mergedMap.has(lc.id)) mergedMap.set(lc.id, lc);
+            });
+            activeCustList = Array.from(mergedMap.values());
+            setCustomers(activeCustList);
+            localStorage.setItem('textile_customers', JSON.stringify(activeCustList));
           }
 
           // Ensure customerCreditAccounts and customers are 100% synchronized in memory & storage
@@ -2160,17 +2256,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore customers sync:', err);
       }
 
-      // 5g. Sync Suppliers from Firestore DB
+      // 5g. Sync Suppliers from Firestore DB (non-destructive merge + backfill missing cloud suppliers)
       try {
         const remoteSuppliers = await fetchSuppliersFromFirestore();
-        if (isMounted) {
-          if (remoteSuppliers && remoteSuppliers.length > 0) {
-            setSuppliers(remoteSuppliers);
-            localStorage.setItem('textile_suppliers', JSON.stringify(remoteSuppliers));
-          } else if (remoteSuppliers && remoteSuppliers.length === 0) {
-            setSuppliers([]);
-            localStorage.setItem('textile_suppliers', JSON.stringify([]));
+        if (isMounted && remoteSuppliers) {
+          const remoteSupIds = new Set(remoteSuppliers.map((rs) => rs.id));
+          const missingLocalSups = suppliersRef.current.filter((ls) => ls && ls.id && !remoteSupIds.has(ls.id));
+          if (remoteSuppliers.length > 0) {
+            setSuppliers((prev) => {
+              const mergedMap = new Map<string, Supplier>();
+              remoteSuppliers.forEach((rs) => mergedMap.set(rs.id, rs));
+              prev.forEach((ls) => {
+                if (!mergedMap.has(ls.id)) mergedMap.set(ls.id, ls);
+              });
+              const next = Array.from(mergedMap.values());
+              safeLocalStorageSet('textile_suppliers', JSON.stringify(next));
+              return next;
+            });
           }
+          missingLocalSups.forEach((sup) => {
+            saveSupplierToFirestore(sup).catch((e) => console.warn('Firestore supplier backfill:', e));
+          });
         }
       } catch (err) {
         console.warn('Firestore suppliers sync:', err);
@@ -2357,13 +2463,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore interBranchSettlements sync:', err);
       }
 
-      // 5u. Sync Supplier Transactions from Firestore DB
+      // 5u. Sync Supplier Transactions from Firestore DB (non-destructive merge + backfill missing cloud vouchers)
       try {
         const remoteSupplierTxs = await fetchSupplierTransactionsFromFirestore();
-        if (isMounted) {
-          if (remoteSupplierTxs && remoteSupplierTxs.length > 0) {
-            setSupplierTransactions(remoteSupplierTxs);
-            localStorage.setItem('textile_supplier_transactions', JSON.stringify(remoteSupplierTxs));
+        if (isMounted && remoteSupplierTxs) {
+          const remoteIds = new Set(remoteSupplierTxs.map((t) => t.id));
+          const missingLocalTxs = supplierTransactionsRef.current.filter((t) => t && t.id && !remoteIds.has(t.id));
+          if (remoteSupplierTxs.length > 0) {
+            setSupplierTransactions((prev) => {
+              const mergedMap = new Map<string, SupplierTransaction>();
+              remoteSupplierTxs.forEach((rt) => {
+                if (rt && rt.id) mergedMap.set(rt.id, rt);
+              });
+              prev.forEach((lt) => {
+                if (lt && lt.id && !mergedMap.has(lt.id)) mergedMap.set(lt.id, lt);
+              });
+              const next = Array.from(mergedMap.values());
+              safeLocalStorageSet('textile_supplier_transactions', JSON.stringify(next));
+              return next;
+            });
+          }
+          if (missingLocalTxs.length > 0) {
+            bulkSaveSupplierTransactionsToFirestore(missingLocalTxs).catch((e) =>
+              console.warn('Firestore supplierTransactions auto-backfill:', e)
+            );
           }
         }
       } catch (err) {
@@ -2392,7 +2515,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (unsubscribeAlerts) unsubscribeAlerts();
       if (unsubscribeBranchChats) unsubscribeBranchChats();
     };
-  }, [currentUserId, currentLocationId, storeSettings.databaseConfig?.activeProvider]);
+  }, [currentUserId, storeSettings.databaseConfig?.activeProvider]);
+
+  // Lightweight branch-switch shift selector (never reloads or overwrites inventory/customers)
+  useEffect(() => {
+    const userOpenShift = shifts.find(
+      (s) => s.status === 'open' && s.operatorId === currentUserId && s.locationId === currentLocationId
+    );
+    if (userOpenShift) {
+      setCurrentShiftId(userOpenShift.id);
+      localStorage.setItem('textile_current_shift_id', userOpenShift.id);
+    } else {
+      setCurrentShiftId(null);
+      localStorage.removeItem('textile_current_shift_id');
+    }
+  }, [currentLocationId, currentUserId, shifts]);
 
   const login = (username: string, password?: string): { success: boolean; error?: string } => {
     const trimmed = (username || '').trim().toLowerCase();
@@ -3477,6 +3614,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const billRef = supplierBilling.billRef || newFabric.purchaseBillRef || `PB-${Date.now().toString().slice(-6)}`;
       const isPaid = supplierBilling.paymentStatus === 'paid';
       const now = new Date().toISOString().slice(0, 10);
+      const unitLabel = newFabric.unit === 'pieces' ? 'pcs' : 'm';
+      const lineItem: SupplierTransactionLineItem = {
+        fabricId: fabricItem.id,
+        fabricName: newFabric.name,
+        fabricCode: newFabric.code,
+        quantity: totalUnits,
+        unit: newFabric.unit,
+        unitCost: newFabric.costPrice,
+        totalCost: costAmount,
+      };
 
       // 1. Create Purchase Bill in supplier ledger
       const billTx: SupplierTransaction = {
@@ -3488,21 +3635,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         amount: costAmount,
         paymentMethod: isPaid ? (supplierBilling.paymentMethod || 'bank_transfer') : 'credit',
         referenceNumber: billRef,
-        notes: supplierBilling.notes || `Stock In: ${totalUnits}m of ${newFabric.name} (${newFabric.code})`,
-        itemsSummary: `${totalUnits}m ${newFabric.name} (${newFabric.code}) @ ${storeSettings.currencySymbol || 'Rs'}${newFabric.costPrice}/m`,
+        notes: supplierBilling.notes || `Stock In: 1 product (${totalUnits} ${unitLabel})`,
+        itemsSummary: `${totalUnits}${unitLabel} ${newFabric.name} (${newFabric.code}) @ ${storeSettings.currencySymbol || 'Rs'}${newFabric.costPrice}/${unitLabel}`,
+        lineItems: [lineItem],
         locationId: currentLocationId,
       };
+      saveSupplierTransactionToFirestore(billTx).catch((e) => console.warn('Firestore saveSupplierTransaction bill:', e));
 
       // 2. Update Supplier Financial Balance
       setSuppliers((prev) =>
         prev.map((s) => {
           if (s.id === newFabric.supplierId) {
-            return {
+            const updatedSup: Supplier = {
               ...s,
               totalPurchases: Number(((s.totalPurchases || 0) + costAmount).toFixed(2)),
               paidAmount: isPaid ? Number(((s.paidAmount || 0) + costAmount).toFixed(2)) : (s.paidAmount || 0),
               outstandingPayable: isPaid ? (s.outstandingPayable || 0) : Number(((s.outstandingPayable || 0) + costAmount).toFixed(2)),
             };
+            saveSupplierToFirestore(updatedSup).catch(() => {});
+            return updatedSup;
           }
           return s;
         })
@@ -3521,8 +3672,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           paymentMethod: payMethod,
           referenceNumber: `PAY-${billRef}`,
           notes: `Immediate settlement for bill ${billRef}`,
+          lineItems: [lineItem],
           locationId: currentLocationId,
         };
+        saveSupplierTransactionToFirestore(payTx).catch((e) => console.warn('Firestore saveSupplierTransaction pay:', e));
         setSupplierTransactions((prev) => [payTx, billTx, ...prev]);
 
         if (payMethod === 'cash') {
@@ -3558,23 +3711,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }>
   ) => {
     const timestamp = Date.now();
+    const batchDefaultBillRef = `PB-BULK-${timestamp.toString().slice(-5)}`;
+    const todayDate = new Date().toISOString().slice(0, 10);
+    const currSym = storeSettings.currencySymbol || 'Rs';
     const newFabricItems: FabricItem[] = [];
-    const newSupplierTxs: SupplierTransaction[] = [];
     const supplierDeltas: Record<string, { purchases: number; paid: number; payable: number }> = {};
-    const cashOutEntries: Array<{ amount: number; desc: string; ref: string }> = [];
+
+    interface BillGroupAccumulator {
+      supplierId: string;
+      supplierName: string;
+      billRef: string;
+      paymentStatus: 'credit' | 'paid';
+      paymentMethod: 'cash' | 'bank_transfer' | 'cheque';
+      totalAmount: number;
+      totalUnits: number;
+      lineItems: SupplierTransactionLineItem[];
+      notesList: string[];
+    }
+
+    const billGroups = new Map<string, BillGroupAccumulator>();
 
     let totalCostAccum = 0;
     let totalMetersAccum = 0;
 
     itemsWithBilling.forEach((entry, idx) => {
-      const fid = `fab_${timestamp}_${idx}`;
-      const itemMeters = Object.values(entry.fabric.stockByLocation || {}).reduce((s, q) => s + (q || 0), 0);
-      totalMetersAccum += itemMeters;
+      const fid = `fab_${timestamp}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+      const cleanStockByLoc: Record<string, number> = {};
+      Object.entries(entry.fabric.stockByLocation || {}).forEach(([locKey, qtyVal]) => {
+        const num = Number(qtyVal);
+        cleanStockByLoc[locKey] = Number.isFinite(num) && num >= 0 ? parseFloat(num.toFixed(2)) : 0;
+      });
+      const itemMeters = Object.values(cleanStockByLoc).reduce((s, q) => s + q, 0);
+      totalMetersAccum = Number((totalMetersAccum + itemMeters).toFixed(2));
+
+      const resolvedBillRef =
+        (entry.supplierBilling?.billRef || entry.fabric.purchaseBillRef || '').trim() || batchDefaultBillRef;
 
       const fabricItem: FabricItem = {
         ...entry.fabric,
         id: fid,
-        addedDate: entry.fabric.addedDate || new Date().toISOString().slice(0, 10),
+        stockByLocation: cleanStockByLoc,
+        purchaseBillRef: entry.fabric.purchaseBillRef || resolvedBillRef,
+        addedDate: entry.fabric.addedDate || todayDate,
       };
       newFabricItems.push(fabricItem);
 
@@ -3582,58 +3760,132 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const supId = entry.fabric.supplierId;
         const supplier = suppliers.find((s) => s.id === supId);
         const supplierName = supplier?.name || entry.fabric.supplierName || 'Supplier';
-        const costAmount = entry.supplierBilling.totalCost ?? Number((entry.fabric.costPrice * (itemMeters || 1)).toFixed(2));
+        const costAmount =
+          entry.supplierBilling.totalCost ?? Number((entry.fabric.costPrice * (itemMeters || 1)).toFixed(2));
         totalCostAccum += costAmount;
-        const billRef = entry.supplierBilling.billRef || entry.fabric.purchaseBillRef || `PB-BULK-${timestamp.toString().slice(-4)}-${idx + 1}`;
-        const isPaid = entry.supplierBilling.paymentStatus === 'paid';
-        const payMethod = entry.supplierBilling.paymentMethod || 'bank_transfer';
-        const now = new Date().toISOString().slice(0, 10);
 
-        const billTx: SupplierTransaction = {
-          id: `stx_${timestamp}_b_${idx}`,
-          supplierId: supId,
-          supplierName,
-          date: now,
-          type: 'purchase_bill',
-          amount: costAmount,
-          paymentMethod: isPaid ? payMethod : 'credit',
-          referenceNumber: billRef,
-          notes: entry.supplierBilling.notes || `Bulk CSV Stock In: ${itemMeters}m of ${entry.fabric.name} (${entry.fabric.code})`,
-          itemsSummary: `${itemMeters}m ${entry.fabric.name} (${entry.fabric.code}) @ ${storeSettings.currencySymbol || 'Rs'}${entry.fabric.costPrice}/m`,
-          locationId: currentLocationId,
-        };
-        newSupplierTxs.push(billTx);
+        const paymentStatus = entry.supplierBilling.paymentStatus || 'credit';
+        const paymentMethod = entry.supplierBilling.paymentMethod || 'bank_transfer';
+        const groupKey = `${supId}::${resolvedBillRef}::${paymentStatus}::${paymentMethod}`;
+
+        let group = billGroups.get(groupKey);
+        if (!group) {
+          group = {
+            supplierId: supId,
+            supplierName,
+            billRef: resolvedBillRef,
+            paymentStatus,
+            paymentMethod,
+            totalAmount: 0,
+            totalUnits: 0,
+            lineItems: [],
+            notesList: [],
+          };
+          billGroups.set(groupKey, group);
+        }
+
+        group.totalAmount = Number((group.totalAmount + costAmount).toFixed(2));
+        group.totalUnits = Number((group.totalUnits + itemMeters).toFixed(2));
+        group.lineItems.push({
+          fabricId: fid,
+          fabricName: entry.fabric.name,
+          fabricCode: entry.fabric.code,
+          quantity: itemMeters,
+          unit: entry.fabric.unit,
+          unitCost: entry.fabric.costPrice,
+          totalCost: costAmount,
+        });
+        if (entry.supplierBilling.notes && !group.notesList.includes(entry.supplierBilling.notes)) {
+          group.notesList.push(entry.supplierBilling.notes);
+        }
 
         if (!supplierDeltas[supId]) {
           supplierDeltas[supId] = { purchases: 0, paid: 0, payable: 0 };
         }
         supplierDeltas[supId].purchases += costAmount;
+        if (paymentStatus === 'paid') {
+          supplierDeltas[supId].paid += costAmount;
+        } else {
+          supplierDeltas[supId].payable += costAmount;
+        }
+      }
+    });
+
+    // Emit ONE bill-wise Purchase Bill (+ optional ONE Payment Made) per grouped supplier bill,
+    // automatically chunking only if lineItems exceed 1,000 items to stay safely below Firestore's 1MB document limit
+    const MAX_ITEMS_PER_BILL_DOC = 1000;
+    const newSupplierTxs: SupplierTransaction[] = [];
+    const cashOutEntries: Array<{ amount: number; desc: string; ref: string }> = [];
+    let groupIdx = 0;
+
+    billGroups.forEach((group) => {
+      groupIdx += 1;
+      const isPaid = group.paymentStatus === 'paid';
+      const totalParts = Math.max(1, Math.ceil(group.lineItems.length / MAX_ITEMS_PER_BILL_DOC));
+
+      for (let partIdx = 0; partIdx < totalParts; partIdx++) {
+        const partItems = group.lineItems.slice(
+          partIdx * MAX_ITEMS_PER_BILL_DOC,
+          (partIdx + 1) * MAX_ITEMS_PER_BILL_DOC
+        );
+        const partUnits = Number(partItems.reduce((s, li) => s + (li.quantity || 0), 0).toFixed(2));
+        const partAmount =
+          totalParts === 1
+            ? group.totalAmount
+            : Number(partItems.reduce((s, li) => s + (li.totalCost || 0), 0).toFixed(2));
+        const partBillRef =
+          totalParts === 1 ? group.billRef : `${group.billRef} (Part ${partIdx + 1}/${totalParts})`;
+
+        const itemCount = partItems.length;
+        const previewNames = partItems
+          .slice(0, 3)
+          .map((li) => `${li.fabricName} (${li.quantity}${li.unit === 'pieces' ? 'p' : 'm'})`)
+          .join(', ');
+        const extraSuffix = itemCount > 3 ? ` +${itemCount - 3} more` : '';
+        const summaryLabel = `${itemCount} ${itemCount === 1 ? 'product' : 'products'} (${partUnits} units) • ${previewNames}${extraSuffix}`;
+        const billNotes =
+          group.notesList.join(' | ') ||
+          `Bill-wise Stock In: ${itemCount} items totaling ${partUnits} units (${currSym}${partAmount.toFixed(2)})`;
+
+        const billTx: SupplierTransaction = {
+          id: `stx_${timestamp}_b_${groupIdx}${totalParts > 1 ? `_${partIdx + 1}` : ''}`,
+          supplierId: group.supplierId,
+          supplierName: group.supplierName,
+          date: todayDate,
+          type: 'purchase_bill',
+          amount: partAmount,
+          paymentMethod: isPaid ? group.paymentMethod : 'credit',
+          referenceNumber: partBillRef,
+          notes: billNotes,
+          itemsSummary: summaryLabel,
+          lineItems: partItems,
+          locationId: currentLocationId,
+        };
+        newSupplierTxs.push(billTx);
 
         if (isPaid) {
-          supplierDeltas[supId].paid += costAmount;
           const payTx: SupplierTransaction = {
-            id: `stx_${timestamp}_p_${idx}`,
-            supplierId: supId,
-            supplierName,
-            date: now,
+            id: `stx_${timestamp}_p_${groupIdx}${totalParts > 1 ? `_${partIdx + 1}` : ''}`,
+            supplierId: group.supplierId,
+            supplierName: group.supplierName,
+            date: todayDate,
             type: 'payment_made',
-            amount: costAmount,
-            paymentMethod: payMethod,
-            referenceNumber: `PAY-${billRef}`,
-            notes: `Immediate bulk settlement for bill ${billRef}`,
+            amount: partAmount,
+            paymentMethod: group.paymentMethod,
+            referenceNumber: `PAY-${partBillRef}`,
+            notes: `Settlement for bill ${partBillRef} (${itemCount} products)`,
+            itemsSummary: `Paid against Bill ${partBillRef} (${itemCount} items)`,
             locationId: currentLocationId,
           };
           newSupplierTxs.push(payTx);
 
-          if (payMethod === 'cash') {
+          if (group.paymentMethod === 'cash') {
             cashOutEntries.push({
-              amount: costAmount,
-              desc: `Payment to supplier ${supplierName} for bulk CSV import (${entry.fabric.name}) Ref: ${billRef}`,
-              ref: billRef,
+              amount: partAmount,
+              desc: `Payment to supplier ${group.supplierName} for bill ${partBillRef} (${itemCount} items)`,
+              ref: partBillRef,
             });
           }
-        } else {
-          supplierDeltas[supId].payable += costAmount;
         }
       }
     });
@@ -3642,16 +3894,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (newSupplierTxs.length > 0) {
       setSupplierTransactions((prev) => [...newSupplierTxs, ...prev]);
+      bulkSaveSupplierTransactionsToFirestore(newSupplierTxs).catch((e) =>
+        console.warn('Firestore bulkSaveSupplierTransactions:', e)
+      );
       setSuppliers((prev) =>
         prev.map((s) => {
           const delta = supplierDeltas[s.id];
           if (delta) {
-            return {
+            const updatedSup: Supplier = {
               ...s,
               totalPurchases: Number(((s.totalPurchases || 0) + (delta.purchases || 0)).toFixed(2)),
               paidAmount: Number(((s.paidAmount || 0) + (delta.paid || 0)).toFixed(2)),
               outstandingPayable: Number(((s.outstandingPayable || 0) + (delta.payable || 0)).toFixed(2)),
             };
+            saveSupplierToFirestore(updatedSup).catch(() => {});
+            return updatedSup;
           }
           return s;
         })
@@ -3665,12 +3922,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         category: 'supplier_payment',
         amount: co.amount,
         description: co.desc,
-        handledBy: 'Bulk CSV Import',
+        handledBy: 'Inventory Inward Batch',
         referenceId: co.ref,
       });
     });
 
-    seedFabricsToFirestore(newFabricItems).catch((e) => console.warn('Firestore bulk fabrics save:', e));
+    bulkSaveFabricsToFirestore(newFabricItems).catch((e) => console.warn('Firestore bulk fabrics save:', e));
 
     return {
       addedCount: newFabricItems.length,
@@ -3792,7 +4049,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Supplier Actions
   const addSupplier = (supplierData: Omit<Supplier, 'id' | 'totalPurchases' | 'paidAmount' | 'outstandingPayable'>): Supplier => {
-    const id = `sup_${Date.now()}`;
+    const id = `sup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const newSupplier: Supplier = {
       ...supplierData,
       id,
@@ -3811,6 +4068,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return newSupplier;
     }
     setSuppliers((prev) => [newSupplier, ...prev]);
+    saveSupplierToFirestore(newSupplier).catch((e) => console.warn('Firestore saveSupplier:', e));
 
     addActivityLog({
       actionType: 'supplier_created',
@@ -3824,21 +4082,78 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSupplier = (id: string, updates: Partial<Supplier>) => {
     const existing = effectiveSuppliers.find((s) => s.id === id);
+    if (!existing) return;
+
+    const sanitizedUpdates = sanitizeUpdatedSupplier(existing, updates);
+
     if (isSandboxSession) {
       enqueueDummyApproval({
         actionType: 'general_change',
-        title: `Update Vendor: ${existing?.name || id}`,
+        title: `Update Vendor: ${existing.name || id}`,
         description: `Modified: ${Object.keys(updates).join(', ')}`,
         targetId: id,
-        payload: { entity: 'supplier', op: 'update', id, data: updates },
+        payload: { entity: 'supplier', op: 'update', id, data: sanitizedUpdates },
       });
       return;
     }
-    setSuppliers((prev) => prev.map((s) => (s.id === id ? { ...s, ...updates } : s)));
+
+    let resolvedUpdated: Supplier = sanitizedUpdates;
+    setSuppliers((prev) =>
+      prev.map((s) => {
+        if (s.id === id) {
+          const updated = sanitizeUpdatedSupplier(s, updates);
+          resolvedUpdated = updated;
+          saveSupplierToFirestore(updated).catch((e) => console.warn('Firestore updateSupplier:', e));
+          return updated;
+        }
+        return s;
+      })
+    );
+
+    if (resolvedUpdated.name !== existing.name) {
+      const propagated = propagateSupplierRename({
+        supplierId: id,
+        oldName: existing.name,
+        newName: resolvedUpdated.name,
+        supplierTransactions,
+        fabrics,
+        vendorReturns,
+        inwardPurchaseOrders,
+        goodsReceivedNotes,
+        supplierPaymentReminders,
+      });
+
+      if (propagated.changedTransactions.length > 0) {
+        setSupplierTransactions(propagated.supplierTransactions);
+        bulkSaveSupplierTransactionsToFirestore(propagated.changedTransactions).catch((e) =>
+          console.warn('Firestore rename propagate supplierTransactions:', e)
+        );
+      }
+      if (propagated.changedFabrics.length > 0) {
+        setFabrics(propagated.fabrics);
+        bulkSaveFabricsToFirestore(propagated.changedFabrics).catch((e) =>
+          console.warn('Firestore rename propagate fabrics:', e)
+        );
+      }
+      setVendorReturns(propagated.vendorReturns);
+      if (propagated.changedInwardPOs.length > 0) {
+        setInwardPurchaseOrders(propagated.inwardPurchaseOrders);
+        propagated.changedInwardPOs.forEach((po) =>
+          saveInwardPurchaseOrderToFirestore(po).catch(() => {})
+        );
+      }
+      if (propagated.changedGrns.length > 0) {
+        setGoodsReceivedNotes(propagated.goodsReceivedNotes);
+        propagated.changedGrns.forEach((grn) =>
+          saveGoodsReceivedNoteToFirestore(grn).catch(() => {})
+        );
+      }
+      setSupplierPaymentReminders(propagated.supplierPaymentReminders);
+    }
 
     addActivityLog({
       actionType: 'supplier_updated',
-      summary: `Supplier "${existing?.name || id}" details updated`,
+      summary: `Supplier "${resolvedUpdated.name || existing.name || id}" details updated`,
       details: Object.keys(updates).join(', ') + ' updated',
       referenceId: id,
       isEditedAction: true,
@@ -3940,22 +4255,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSuppliers((prev) =>
         prev.map((s) => {
           if (s.id === target.supplierId) {
+            let updatedSup: Supplier = s;
             if (target.type === 'purchase_bill') {
               const newPurchases = Math.max(0, Number(((s.totalPurchases || 0) - (target.amount || 0)).toFixed(2)));
               const isPaid = target.paymentMethod !== 'credit' && target.paymentMethod !== undefined;
-              return {
+              updatedSup = {
                 ...s,
                 totalPurchases: newPurchases,
                 paidAmount: isPaid ? Math.max(0, Number(((s.paidAmount || 0) - (target.amount || 0)).toFixed(2))) : (s.paidAmount || 0),
                 outstandingPayable: isPaid ? (s.outstandingPayable || 0) : Math.max(0, Number(((s.outstandingPayable || 0) - (target.amount || 0)).toFixed(2))),
               };
             } else if (target.type === 'payment_made') {
-              return {
+              updatedSup = {
                 ...s,
                 paidAmount: Math.max(0, Number(((s.paidAmount || 0) - (target.amount || 0)).toFixed(2))),
                 outstandingPayable: Number(((s.outstandingPayable || 0) + (target.amount || 0)).toFixed(2)),
               };
+            } else if (target.type === 'debit_note') {
+              updatedSup = {
+                ...s,
+                outstandingPayable: Number(((s.outstandingPayable || 0) + (target.amount || 0)).toFixed(2)),
+              };
             }
+            saveSupplierToFirestore(updatedSup).catch(() => {});
+            return updatedSup;
           }
           return s;
         })
@@ -3976,14 +4299,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.removeItem('textile_supplier_transactions');
     clearAllSupplierTransactionsFromFirestore().catch((e) => console.warn('Firestore clear supplier txs:', e));
 
-    // Reset suppliers balances
+    // Reset suppliers balances in state and Firestore
     setSuppliers((prev) =>
-      prev.map((s) => ({
-        ...s,
-        totalPurchases: 0,
-        paidAmount: 0,
-        outstandingPayable: 0,
-      }))
+      prev.map((s) => {
+        const resetSup: Supplier = {
+          ...s,
+          totalPurchases: 0,
+          paidAmount: 0,
+          outstandingPayable: 0,
+        };
+        saveSupplierToFirestore(resetSup).catch(() => {});
+        return resetSup;
+      })
     );
 
     addActivityLog({
@@ -4028,11 +4355,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSuppliers((prev) =>
       prev.map((s) => {
         if (s.id === supplierId) {
-          return {
+          const updatedSup: Supplier = {
             ...s,
             paidAmount: Number(((s.paidAmount || 0) + amount).toFixed(2)),
             outstandingPayable: Number(Math.max(0, (s.outstandingPayable || 0) - amount).toFixed(2)),
           };
+          saveSupplierToFirestore(updatedSup).catch(() => {});
+          return updatedSup;
         }
         return s;
       })
@@ -6236,15 +6565,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     const fallbackFabricsById: Record<string, FabricItem> = {};
-    fabrics.forEach((fab) => {
+    fabricsRef.current.forEach((fab) => {
       const netDelta = deltasByFabricId[fab.id];
       if (netDelta !== undefined && netDelta !== 0) {
-        const currentStock = fab.stockByLocation[currentLocationId] || 0;
+        const currentStock = Number(fab.stockByLocation?.[currentLocationId] || 0) || 0;
         const updatedStock = Math.max(0, currentStock + netDelta);
         fallbackFabricsById[fab.id] = {
           ...fab,
           stockByLocation: {
-            ...fab.stockByLocation,
+            ...(fab.stockByLocation || {}),
             [currentLocationId]: parseFloat(updatedStock.toFixed(2)),
           },
         };
@@ -6256,12 +6585,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         prev.map((fab) => {
           const netDelta = deltasByFabricId[fab.id];
           if (netDelta === undefined || netDelta === 0) return fab;
-          const currentStock = fab.stockByLocation[currentLocationId] || 0;
+          const currentStock = Number(fab.stockByLocation?.[currentLocationId] || 0) || 0;
           const updatedStock = Math.max(0, currentStock + netDelta);
           return {
             ...fab,
             stockByLocation: {
-              ...fab.stockByLocation,
+              ...(fab.stockByLocation || {}),
               [currentLocationId]: parseFloat(updatedStock.toFixed(2)),
             },
           };
@@ -7145,47 +7474,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const item = newRtv.items.find((it) => it.fabricId === f.id);
         if (item) {
           const currentQty = f.stockByLocation[newRtv.locationId] || 0;
-          return {
+          const updatedFabric: FabricItem = {
             ...f,
             stockByLocation: {
               ...f.stockByLocation,
               [newRtv.locationId]: Math.max(0, currentQty - item.metersOrUnits),
             },
           };
+          saveFabricToFirestore(updatedFabric).catch(() => {});
+          return updatedFabric;
         }
         return f;
       })
     );
 
-    // 2. If debit_note_payable_deduction, record SupplierTransaction and reduce outstandingPayable
+    // 2. Always record unified return / debit note in supplier ledger so Purchases, Payments & Returns show together
     const totalMeters =
       newRtv.totalMeters ??
       newRtv.items.reduce((acc, it) => acc + (it.metersOrUnits || 0), 0);
 
-    if (newRtv.settlementType === 'debit_note_payable_deduction') {
-      const debitTx: SupplierTransaction = {
-        id: `stx_${Date.now()}`,
-        supplierId: newRtv.supplierId,
-        supplierName: newRtv.supplierName,
-        date: dateStr,
-        type: 'debit_note',
-        amount: newRtv.totalDebitAmount,
-        referenceNumber: debitNoteNumber,
-        itemsSummary: `RTV ${returnNumber}: Returned ${newRtv.items.length} items (${totalMeters}m). Reason: ${newRtv.items.map((i) => i.returnReason).join(', ')}`,
-        notes: newRtv.notes || `Goods return against PO #${newRtv.purchaseOrderId || 'Direct'}`,
-        locationId: newRtv.locationId,
+    const returnLineItems: SupplierTransactionLineItem[] = newRtv.items.map((it) => {
+      const unitCost = Number(
+        it.unitCostPrice ??
+          it.costPrice ??
+          (it.metersOrUnits ? Number(it.totalDebitAmount || 0) / it.metersOrUnits : 0)
+      );
+      return {
+        fabricId: it.fabricId,
+        fabricName: it.fabricName,
+        fabricCode: it.fabricCode || it.fabricSku || '',
+        quantity: it.metersOrUnits,
+        unit: it.unit || 'm',
+        unitCost,
+        totalCost: Number(it.totalDebitAmount || 0),
+        reason: it.returnReason,
       };
-      setSupplierTransactions((prev) => [debitTx, ...prev]);
+    });
 
+    const settlementLabel =
+      newRtv.settlementType === 'debit_note_payable_deduction'
+        ? 'Payable Deduction'
+        : newRtv.settlementType === 'bank_refund'
+        ? 'Bank / Cash Refund'
+        : 'Replacement Stock';
+
+    const debitTx: SupplierTransaction = {
+      id: `stx_${Date.now()}`,
+      supplierId: newRtv.supplierId,
+      supplierName: newRtv.supplierName,
+      date: dateStr,
+      type: 'debit_note',
+      amount: newRtv.totalDebitAmount,
+      paymentMethod: newRtv.settlementType === 'bank_refund' ? 'bank_transfer' : 'credit',
+      referenceNumber: debitNoteNumber,
+      itemsSummary: `RTV ${returnNumber} (${settlementLabel}): ${newRtv.items.length} items (${totalMeters} units)`,
+      notes:
+        newRtv.notes ||
+        `Goods return against PO/Bill #${newRtv.originalBillNumber || newRtv.purchaseOrderId || 'Direct'} • ${settlementLabel}`,
+      lineItems: returnLineItems,
+      vendorReturnId: newRtv.id,
+      locationId: newRtv.locationId,
+    };
+    setSupplierTransactions((prev) => [debitTx, ...prev]);
+    saveSupplierTransactionToFirestore(debitTx).catch((e) =>
+      console.warn('Firestore saveSupplierTransaction RTV:', e)
+    );
+
+    if (newRtv.settlementType === 'debit_note_payable_deduction') {
       setSuppliers((prev) =>
         prev.map((s) => {
           if (s.id === newRtv.supplierId) {
-            return {
+            const updatedSup: Supplier = {
               ...s,
               outstandingPayable: Number(
                 Math.max(0, (s.outstandingPayable || 0) - (newRtv.totalDebitAmount || 0)).toFixed(2)
               ),
             };
+            saveSupplierToFirestore(updatedSup).catch(() => {});
+            return updatedSup;
           }
           return s;
         })
@@ -7316,9 +7682,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           deleteFabricFromFirestore(id).catch(() => {});
         }
       } else if (entity === 'supplier') {
-        if (op === 'add' && data) setSuppliers((prev) => [data, ...prev]);
-        else if (op === 'update' && id) setSuppliers((prev) => prev.map((s) => (s.id === id ? { ...s, ...data } : s)));
-        else if (op === 'delete' && id) {
+        if (op === 'add' && data) {
+          setSuppliers((prev) => [data, ...prev]);
+          saveSupplierToFirestore(data).catch(() => {});
+        } else if (op === 'update' && id) {
+          setSuppliers((prev) =>
+            prev.map((s) => {
+              if (s.id === id) {
+                const updated = sanitizeUpdatedSupplier(s, data || {});
+                saveSupplierToFirestore(updated).catch(() => {});
+                return updated;
+              }
+              return s;
+            })
+          );
+        } else if (op === 'delete' && id) {
           executeSupplierCascadeRemoval(id, approval.payload?.supplierName);
         }
       }

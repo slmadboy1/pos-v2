@@ -50,7 +50,7 @@ export const CustomerCreditLedger: React.FC = () => {
   const currency = getCurrencySymbol(storeSettings);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterType, setFilterType] = useState<'all' | 'outstanding' | 'settled' | 'overdue'>('all');
+  const [filterType, setFilterType] = useState<'all' | 'outstanding' | 'settled' | 'overdue' | 'loyalty'>('all');
   const [selectedCustomerForHistory, setSelectedCustomerForHistory] = useState<CustomerCreditAccount | null>(null);
   const [paymentModalAccount, setPaymentModalAccount] = useState<CustomerCreditAccount | null>(null);
   const [editTermsAccount, setEditTermsAccount] = useState<CustomerCreditAccount | null>(null);
@@ -135,15 +135,15 @@ export const CustomerCreditLedger: React.FC = () => {
     return list;
   }, [customers, customerCreditAccounts, storeSettings.featureModules]);
 
-  // Determine aging / overdue status for accounts
+  // Determine aging / overdue status and join Loyalty profile for each customer
   const accountsWithAging = useMemo(() => {
     const today = new Date().getTime();
     return allAccounts.map((acc) => {
-      // Find oldest unsettled credit sale for this customer
       const custTxs = customerCreditTxs.filter(
         (t) => t.customerId === acc.customerId && t.type === 'sale_credit'
       );
-      
+      const customerRecord = customers.find((c) => c.id === acc.customerId);
+
       let isOverdue = false;
       let oldestSaleDays = 0;
       if (acc.outstandingBalance > 0 && custTxs.length > 0) {
@@ -159,19 +159,23 @@ export const CustomerCreditLedger: React.FC = () => {
         ...acc,
         isOverdue,
         oldestSaleDays,
+        loyaltyPoints: customerRecord?.loyaltyPoints ?? 0,
+        loyaltyTier: customerRecord?.loyaltyTier || 'Silver',
+        isLoyaltyMember: Boolean(customerRecord),
       };
     });
-  }, [allAccounts, customerCreditTxs, storeSettings.featureModules]);
+  }, [allAccounts, customerCreditTxs, customers, storeSettings.featureModules]);
 
   const filteredAccounts = accountsWithAging.filter((acc) => {
     const sQuery = searchQuery.toLowerCase();
     const matchesQuery =
       (acc.customerName && acc.customerName.toLowerCase().includes(sQuery)) ||
       (acc.customerPhone && acc.customerPhone.includes(searchQuery));
-    
+
     if (filterType === 'outstanding') return matchesQuery && acc.outstandingBalance > 0;
     if (filterType === 'settled') return matchesQuery && acc.outstandingBalance === 0;
     if (filterType === 'overdue') return matchesQuery && acc.isOverdue && acc.outstandingBalance > 0;
+    if (filterType === 'loyalty') return matchesQuery && acc.isLoyaltyMember;
     return matchesQuery;
   });
 
@@ -578,7 +582,7 @@ export const CustomerCreditLedger: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
           <span className="text-xs font-medium text-slate-500">Filter:</span>
-          {(['all', 'outstanding', 'overdue', 'settled'] as const).map((flt) => (
+          {(['all', 'outstanding', 'overdue', 'settled', 'loyalty'] as const).map((flt) => (
             <button
               key={flt}
               onClick={() => setFilterType(flt)}
@@ -588,7 +592,13 @@ export const CustomerCreditLedger: React.FC = () => {
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
               }`}
             >
-              {flt === 'outstanding' ? 'Has Dues' : flt === 'overdue' ? `Overdue (${overdueCount})` : flt}
+              {flt === 'outstanding'
+                ? 'Has Dues'
+                : flt === 'overdue'
+                ? `Overdue (${overdueCount})`
+                : flt === 'loyalty'
+                ? `Loyalty (${customers.length})`
+                : flt}
             </button>
           ))}
         </div>
@@ -621,7 +631,14 @@ export const CustomerCreditLedger: React.FC = () => {
                 filteredAccounts.map((acc) => (
                   <tr key={acc.customerId} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/50 transition-colors">
                     <td className="px-5 py-3.5">
-                      <div className="font-bold text-slate-900 dark:text-slate-100">{acc.customerName}</div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-bold text-slate-900 dark:text-slate-100">{acc.customerName}</span>
+                        {acc.isLoyaltyMember && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                            {acc.loyaltyTier} • {acc.loyaltyPoints} pts
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-400 flex items-center gap-1 font-mono mt-0.5">
                         <Phone className="w-3 h-3" />
                         <span>{acc.customerPhone}</span>

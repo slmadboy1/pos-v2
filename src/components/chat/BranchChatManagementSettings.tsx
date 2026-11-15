@@ -25,6 +25,7 @@ import {
   FileSpreadsheet,
 } from 'lucide-react';
 import { sanitizeCsvField } from '../../utils/securityUtils';
+import { safeImageSrc } from '../../utils/imageUtils';
 
 export const BranchChatManagementSettings: React.FC = () => {
   const {
@@ -599,9 +600,9 @@ export const BranchChatManagementSettings: React.FC = () => {
                     <td className="py-3 px-4">
                       {chat.fabricName ? (
                         <div className="flex items-center gap-2 max-w-[200px]">
-                          {chat.fabricImageUrl && (
+                          {safeImageSrc(chat.fabricImageUrl) && (
                             <img
-                              src={chat.fabricImageUrl}
+                              src={safeImageSrc(chat.fabricImageUrl)}
                               alt=""
                               className="w-7 h-7 rounded object-cover border border-slate-200 shrink-0"
                             />

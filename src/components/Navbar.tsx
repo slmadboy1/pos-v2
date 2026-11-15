@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { getOrgNameFontCssStyle } from '../utils/customFontManager';
+import { safeImageSrc } from '../utils/imageUtils';
 import {
   Store,
   ShoppingCart,
@@ -275,9 +276,9 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
       <div className="w-full px-2 sm:px-4 py-2 flex items-center justify-between gap-2 sm:gap-4">
         {/* Brand & Logo (Left) */}
         <div className="flex items-center gap-2 shrink-0">
-          {storeSettings.dashboardLogoUrl ? (
+          {safeImageSrc(storeSettings.dashboardLogoUrl) ? (
             <img
-              src={storeSettings.dashboardLogoUrl}
+              src={safeImageSrc(storeSettings.dashboardLogoUrl)}
               alt="Dashboard Logo"
               className="h-8 max-w-[120px] object-contain rounded bg-white/10 p-0.5"
             />

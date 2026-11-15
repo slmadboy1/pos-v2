@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { FabricItem, BranchChatInquiry, BranchChatMessage } from '../../types';
+import { safeImageSrc } from '../../utils/imageUtils';
 import {
   MessageSquare,
   X,
@@ -397,11 +398,13 @@ export const WebsiteCashierChatWidget: React.FC<WebsiteCashierChatWidgetProps> =
           {attachedFabric && (
             <div className="bg-indigo-50/80 border-b border-indigo-100 p-2.5 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
-                <img
-                  src={attachedFabric.featuredImage}
-                  alt={attachedFabric.name}
-                  className="w-10 h-10 rounded-lg object-cover border border-indigo-200 shrink-0"
-                />
+                {safeImageSrc(attachedFabric.featuredImage) && (
+                  <img
+                    src={safeImageSrc(attachedFabric.featuredImage)}
+                    alt={attachedFabric.name}
+                    className="w-10 h-10 rounded-lg object-cover border border-indigo-200 shrink-0"
+                  />
+                )}
                 <div className="min-w-0">
                   <div className="text-[11px] font-bold text-slate-900 truncate">
                     {attachedFabric.name}

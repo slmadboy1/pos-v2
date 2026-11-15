@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { findProductMatch, normalizeImageFilename } from '../../utils/imageMatchingEngine';
 import { BulkImageManagerModal } from '../inventory/BulkImageManagerModal';
+import { safeImageSrc } from '../../utils/imageUtils';
 
 export const BulkImageSettingsTab: React.FC = () => {
   const { storeSettings, updateStoreSettings, fabrics } = useApp();
@@ -411,9 +412,9 @@ export const BulkImageSettingsTab: React.FC = () => {
 
                   <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center gap-3">
                     <div className="w-10 h-10 rounded bg-slate-200 dark:bg-slate-700 shrink-0 overflow-hidden border border-slate-300 dark:border-slate-600 flex items-center justify-center">
-                      {liveMatchResult.matchedFabric.featuredImage ? (
+                      {safeImageSrc(liveMatchResult.matchedFabric.featuredImage) ? (
                         <img
-                          src={liveMatchResult.matchedFabric.featuredImage}
+                          src={safeImageSrc(liveMatchResult.matchedFabric.featuredImage)}
                           alt="Current"
                           className="w-full h-full object-cover"
                         />
