@@ -21,6 +21,7 @@ import {
   CheckCircle,
   Clock,
   AlertTriangle,
+  AlertCircle,
   X,
   Boxes,
   MapPin,
@@ -85,6 +86,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const {
     locations,
     currentLocation,
+    operationalLocation,
+    isGlobalLocation,
     fabrics,
     addFabric,
     bulkAddFabrics,
@@ -100,6 +103,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     currentUser,
     checkPermission,
     checkModuleFeature,
+    getRegisterBalance,
   } = useApp();
 
   const currencySymbol = getCurrencySymbol(storeSettings);
@@ -197,11 +201,17 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   };
 
   // Comprehensive Filter States
+  const visibleLocations = useMemo(() => {
+    if (isGlobalLocation) return locations;
+    const matched = locations.filter((l) => l.id === operationalLocation.id);
+    return matched.length > 0 ? matched : [operationalLocation];
+  }, [isGlobalLocation, locations, operationalLocation]);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSupplier, setSelectedSupplier] = useState<string>('All'); // 'All' | 'own_production' | 'all_suppliers' | supplierId
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [selectedWeave, setSelectedWeave] = useState<string>('All');
-  const [selectedLocation, setSelectedLocation] = useState<string>('All'); // 'All' | locationId
+  const [selectedLocation, setSelectedLocation] = useState<string>(() => (isGlobalLocation ? 'All' : operationalLocation.id)); // 'All' | locationId
   const [locationInStockOnly, setLocationInStockOnly] = useState<boolean>(false);
   const [stockStatusFilter, setStockStatusFilter] = useState<string>('All'); // 'All' | 'in_stock' | 'low_stock' | 'out_of_stock' | 'surplus'
   const [taxSlabFilter, setTaxSlabFilter] = useState<string>('All'); // 'All' | '5' | '12' | '18'
@@ -212,16 +222,21 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const [matrixPage, setMatrixPage] = useState<number>(1);
   const [matrixPageSize, setMatrixPageSize] = useState<number>(50);
 
+  useEffect(() => {
+    setSelectedLocation(isGlobalLocation ? 'All' : operationalLocation.id);
+  }, [isGlobalLocation, operationalLocation.id]);
+
   // Modals
   const [showAddFabricModal, setShowAddFabricModal] = useState(false);
   const [showTransferModal, setShowTransferModal] = useState(false);
 
   // Transfer Form State
   const [transferFromLoc, setTransferFromLoc] = useState<string>('loc_warehouse');
-  const [transferToLoc, setTransferToLoc] = useState<string>(() => currentLocation?.id || locations[0]?.id || 'loc_main');
+  const [transferToLoc, setTransferToLoc] = useState<string>(() => operationalLocation?.id || locations[0]?.id || 'loc_main');
   const [transferFabricId, setTransferFabricId] = useState<string>(fabrics[0]?.id || '');
   const [transferMeters, setTransferMeters] = useState<number>(20);
   const [transferNotes, setTransferNotes] = useState<string>('');
+  const [transferError, setTransferError] = useState<string | null>(null);
 
   // Add Fabric Form State with Vendor / In-House Sourcing
   const [productTypeFilter, setProductTypeFilter] = useState<'all' | 'yards' | 'ready_made'>('all');
@@ -229,6 +244,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const [lastSequenceBarcode, setLastSequenceBarcode] = useState<string>('');
   const [manualBatchBillRef, setManualBatchBillRef] = useState<string>(() => `PB-MAN-${Date.now().toString().slice(-5)}`);
   const [inventoryToast, setInventoryToast] = useState<string | null>(null);
+  const [addFabricError, setAddFabricError] = useState<string | null>(null);
 
   const showInventoryToast = (msg: string) => {
     setInventoryToast(msg);
@@ -600,7 +616,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     }
   }, [matrixPage, totalMatrixPages]);
 
-  // Overall grand total stock valuations (entire store inventory)
+  // Overall grand total stock valuations (scoped to active branch unless Global view)
   const grandTotalValuations = useMemo(() => {
     let totalMeters = 0;
     let totalCostValuation = 0;
@@ -608,7 +624,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     let totalWholesaleValuation = 0;
 
     fabrics.forEach((f) => {
-      const qty = getFabricTotalStock(f, locations);
+      const qty = isGlobalLocation
+        ? getFabricTotalStock(f, locations)
+        : getFabricBranchStock(f, operationalLocation.id);
       totalMeters += qty;
       totalCostValuation += qty * (Number(f.costPrice) || 0);
       totalRetailValuation += qty * (Number(f.retailPrice) || 0);
@@ -622,7 +640,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       totalWholesaleValuation: parseFloat(totalWholesaleValuation.toFixed(2)),
       productsCount: fabrics.length,
     };
-  }, [fabrics, locations]);
+  }, [fabrics, locations, isGlobalLocation, operationalLocation.id]);
 
   // Filtered stock valuations (strictly for filtered products and optional location)
   const filteredValuations = useMemo(() => {
@@ -705,7 +723,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     setSelectedSupplier('All');
     setSelectedCategory('All');
     setSelectedWeave('All');
-    setSelectedLocation('All');
+    setSelectedLocation(isGlobalLocation ? 'All' : operationalLocation.id);
     setLocationInStockOnly(false);
     setStockStatusFilter('All');
     setTaxSlabFilter('All');
@@ -754,8 +772,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   // Handle Transfer Dispatch
   const handleDispatchTransfer = (e: React.FormEvent) => {
     e.preventDefault();
+    setTransferError(null);
     if (transferFromLoc === transferToLoc) {
-      alert('Source and destination branches cannot be the same.');
+      setTransferError('Source and destination branches cannot be the same.');
       return;
     }
 
@@ -764,7 +783,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
 
     const sourceStock = fabric.stockByLocation[transferFromLoc] || 0;
     if (transferMeters > sourceStock) {
-      alert(`Cannot transfer ${transferMeters}m. Available stock at source is only ${sourceStock}m.`);
+      setTransferError(`Cannot transfer ${transferMeters}m. Available stock at source is only ${sourceStock}m.`);
       return;
     }
 
@@ -883,8 +902,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
 
   const handleQueueAnotherProduct = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    setAddFabricError(null);
     if (!newFabric.name.trim()) {
-      alert('Product Name is required to add product.');
+      setAddFabricError('Product Name is required to add a product.');
       return;
     }
 
@@ -964,13 +984,18 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     setStagedProducts([]);
   };
 
-  const commitBatchProducts = (items: StagedProductItem[]) => {
-    if (items.length === 0) return;
+  const commitBatchProducts = (items: StagedProductItem[]): boolean => {
+    if (items.length === 0) return false;
+    setAddFabricError(null);
     const payload = items.map((item) => ({
       fabric: item.fabricPayload,
       supplierBilling: item.supplierBilling,
     }));
     const result = bulkAddFabrics(payload);
+    if (result?.error) {
+      setAddFabricError(result.error);
+      return false;
+    }
     const uniqueBills = new Set(
       items
         .filter((i) => i.fabricPayload.sourceType === 'supplier' && i.supplierBilling?.recordInAccount !== false)
@@ -984,6 +1009,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     setStagedProducts([]);
     setManualBatchBillRef(`PB-MAN-${Date.now().toString().slice(-5)}`);
     setShowAddFabricModal(false);
+    return true;
   };
 
   const handleConfirmAllStaged = () => {
@@ -994,6 +1020,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   // Handle Add Fabric directly or with staged items atomically into bill-wise ledger entries
   const handleSaveNewFabric = (e: React.FormEvent) => {
     e.preventDefault();
+    setAddFabricError(null);
     const itemsToCommit: StagedProductItem[] = [...stagedProducts];
     if (newFabric.name.trim()) {
       const { payload, supplierBilling, totalUnits, totalCost } = buildCurrentFabricPayload();
@@ -1008,7 +1035,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     if (itemsToCommit.length === 0) {
       return;
     }
-    commitBatchProducts(itemsToCommit);
+    const ok = commitBatchProducts(itemsToCommit);
+    if (!ok) return;
     setNewFabric((prev) => ({
       ...prev,
       name: '',
@@ -1022,6 +1050,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   };
 
   const handleOpenAddModal = () => {
+    setAddFabricError(null);
     const freshRef = `PB-MAN-${Date.now().toString().slice(-5)}`;
     setManualBatchBillRef(freshRef);
     setNewFabric((prev) => ({
@@ -1048,7 +1077,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
               <span>INVENTORY CONTROL & STOCK MATRIX</span>
             </h1>
             <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300">
-              {locations.length} LOCATIONS
+              {isGlobalLocation ? `${visibleLocations.length} LOCATIONS` : `${operationalLocation.code} BRANCH ONLY`}
             </span>
           </div>
           <p className="text-xs text-slate-500">
@@ -1060,7 +1089,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
           <button
             type="button"
             onClick={() => {
-              const html = generateInventoryStockSheetHtml(filteredFabrics, locations, storeSettings);
+              const html = generateInventoryStockSheetHtml(filteredFabrics, visibleLocations, storeSettings);
               requestPrintPreview({
                 html,
                 title: 'Inventory_Stock_Valuation_Sheet',
@@ -1429,15 +1458,18 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                 <div className="relative">
                   <select
                     value={selectedLocation}
+                    disabled={!isGlobalLocation}
                     onChange={(e) => setSelectedLocation(e.target.value)}
-                    className={`pl-2.5 pr-7 py-1.5 text-xs font-medium rounded-md border appearance-none cursor-pointer focus:outline-none ${
-                      selectedLocation !== 'All'
-                        ? 'bg-blue-50 border-blue-300 text-blue-800 font-bold'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    className={`pl-2.5 pr-7 py-1.5 text-xs font-medium rounded-md border appearance-none focus:outline-none ${
+                      !isGlobalLocation
+                        ? 'bg-blue-50 border-blue-300 text-blue-900 font-bold cursor-not-allowed'
+                        : selectedLocation !== 'All'
+                        ? 'bg-blue-50 border-blue-300 text-blue-800 font-bold cursor-pointer'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer'
                     }`}
                   >
-                    <option value="All">All Locations (Global Stock)</option>
-                    {locations.map((loc) => (
+                    {isGlobalLocation && <option value="All">All Locations (Global Stock)</option>}
+                    {visibleLocations.map((loc) => (
                       <option key={loc.id} value={loc.id}>
                         📍 {loc.name} ({loc.code})
                       </option>
@@ -1844,32 +1876,34 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                   </div>
 
                   {/* Switch Branch Control and Reset */}
-                  <div className="flex items-center gap-2">
-                    <div className="flex items-center gap-1.5 bg-black/40 px-3 py-1.5 rounded-lg border border-indigo-400/30 text-xs">
-                      <span className="text-[10px] text-slate-300 uppercase font-bold">Branch View:</span>
-                      <select
-                        value={selectedLocation}
-                        onChange={(e) => setSelectedLocation(e.target.value)}
-                        className="bg-transparent text-white font-bold text-xs focus:outline-none cursor-pointer"
-                      >
-                        <option value="All" className="text-slate-900">All Locations (Consolidated)</option>
-                        {locations.map((loc) => (
-                          <option key={loc.id} value={loc.id} className="text-slate-900">
-                            {loc.code} - {loc.name} ({loc.type.replace('_', ' ')})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                  {isGlobalLocation && (
+                    <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 bg-black/40 px-3 py-1.5 rounded-lg border border-indigo-400/30 text-xs">
+                        <span className="text-[10px] text-slate-300 uppercase font-bold">Branch View:</span>
+                        <select
+                          value={selectedLocation}
+                          onChange={(e) => setSelectedLocation(e.target.value)}
+                          className="bg-transparent text-white font-bold text-xs focus:outline-none cursor-pointer"
+                        >
+                          <option value="All" className="text-slate-900">All Locations (Consolidated)</option>
+                          {locations.map((loc) => (
+                            <option key={loc.id} value={loc.id} className="text-slate-900">
+                              {loc.code} - {loc.name} ({loc.type.replace('_', ' ')})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setSelectedLocation('All')}
-                      className="p-1.5 bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white rounded-lg transition-colors cursor-pointer"
-                      title="Clear location filter and view all branches"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedLocation('All')}
+                        className="p-1.5 bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white rounded-lg transition-colors cursor-pointer"
+                        title="Clear location filter and view all branches"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {/* Metrics Bar */}
@@ -1964,18 +1998,24 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                     <th className="py-2.5 px-2.5">Origin / Supplier</th>
                     <th className="py-2.5 px-2.5">Tax Slab</th>
                     <th className="py-2.5 px-2.5">Rates (Cost/WS/Ret)</th>
-                    {locations.map((loc) => {
+                    {visibleLocations.map((loc) => {
                       const isSelected = selectedLocation === loc.id;
                       return (
                         <th
                           key={loc.id}
-                          onClick={() => setSelectedLocation(isSelected ? 'All' : loc.id)}
-                          className={`py-2.5 px-2 text-center whitespace-nowrap font-mono cursor-pointer transition-colors ${
+                          onClick={() => {
+                            if (isGlobalLocation) setSelectedLocation(isSelected ? 'All' : loc.id);
+                          }}
+                          className={`py-2.5 px-2 text-center whitespace-nowrap font-mono transition-colors ${
+                            isGlobalLocation ? 'cursor-pointer' : ''
+                          } ${
                             isSelected
                               ? 'bg-indigo-100 text-indigo-900 border-x-2 border-indigo-400 font-black'
-                              : 'hover:bg-slate-100'
+                              : isGlobalLocation
+                              ? 'hover:bg-slate-100'
+                              : ''
                           }`}
-                          title={`Click to focus operations on ${loc.name} (${loc.code})`}
+                          title={isGlobalLocation ? `Click to focus operations on ${loc.name} (${loc.code})` : `${loc.name} (${loc.code})`}
                         >
                           <div className="font-bold flex items-center justify-center gap-1">
                             <span>{loc.code}</span>
@@ -1987,13 +2027,15 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                         </th>
                       );
                     })}
-                    <th className="py-2.5 px-3 text-right">Total Stock</th>
+                    <th className="py-2.5 px-3 text-right">{isGlobalLocation ? 'Total Stock' : 'Branch Stock'}</th>
                     <th className="py-2.5 px-3 text-center whitespace-nowrap">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
                   {paginatedFabrics.map((fabric) => {
-                    const totalQty = getFabricTotalStock(fabric, locations);
+                    const totalQty = isGlobalLocation
+                      ? getFabricTotalStock(fabric, locations)
+                      : getFabricBranchStock(fabric, operationalLocation.id);
 
                     return (
                       <tr key={fabric.id} className="hover:bg-slate-50/70 transition-colors">
@@ -2178,7 +2220,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                         </td>
 
                         {/* Location Stocks */}
-                        {locations.map((loc) => {
+                        {visibleLocations.map((loc) => {
                           const stock = getFabricBranchStock(fabric, loc.id);
                           const isLow = stock < 25;
                           const isSelected = selectedLocation === loc.id;
@@ -2362,7 +2404,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                   {/* Empty state when filters return 0 results */}
                   {filteredFabrics.length === 0 && (
                     <tr>
-                      <td colSpan={7 + locations.length} className="py-12 text-center text-slate-500">
+                      <td colSpan={7 + visibleLocations.length} className="py-12 text-center text-slate-500">
                         <div className="max-w-sm mx-auto space-y-2">
                           <Filter className="w-8 h-8 text-slate-300 mx-auto" />
                           <div className="font-bold text-slate-700 text-sm">No fabrics match this filter combination</div>
@@ -2393,7 +2435,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                               {isFiltered ? 'Filtered Totals' : 'Inventory Totals'}: {filteredFabrics.length} of {fabrics.length} Line Items
                             </div>
                             <div className="text-[10px] text-slate-500 truncate max-w-sm">
-                              {isFiltered ? filterSummaryDescription : 'All registered fabric products across all locations'}
+                              {isFiltered ? filterSummaryDescription : isGlobalLocation ? 'All registered fabric products across all locations' : `Scoped to ${operationalLocation.name}`}
                             </div>
                           </div>
                           {isFiltered && (
@@ -2403,7 +2445,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                           )}
                         </div>
                       </td>
-                      {locations.map((loc) => (
+                      {visibleLocations.map((loc) => (
                         <td key={loc.id} className="py-2.5 px-2 text-center font-bold text-slate-900 bg-slate-200/40">
                           <div>{(locationMetersSum[loc.id] || 0).toFixed(1)}m</div>
                           <div className="text-[9px] text-slate-400 font-normal">{loc.code}</div>
@@ -2636,6 +2678,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             </div>
 
             <form onSubmit={handleDispatchTransfer} className="space-y-2.5 text-xs">
+              {transferError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-[11px] font-semibold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{transferError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">From (Origin)</label>
@@ -2772,6 +2820,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             </div>
 
             <form onSubmit={handleSaveNewFabric} className="space-y-2.5 text-xs">
+              {addFabricError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-xs font-bold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{addFabricError}</span>
+                </div>
+              )}
               {/* Product Sourcing Origin Selector */}
               <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -2913,6 +2967,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                 <option value="cash">Cash Register Outflow</option>
                                 <option value="cheque">Company Cheque</option>
                               </select>
+                              {newFabric.paymentMethod === 'cash' && (
+                                <p className="text-[10px] font-mono text-emerald-700 font-semibold mt-1">
+                                  Drawer Cash ({operationalLocation.name}): {currencySymbol}{Number(getRegisterBalance(operationalLocation.id) || 0).toFixed(2)}
+                                </p>
+                              )}
                             </div>
                           )}
                         </div>

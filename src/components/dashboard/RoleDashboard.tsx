@@ -52,6 +52,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     staffUsers,
     locations,
     currentLocation,
+    isGlobalLocation,
     sales,
     returns,
     fabrics,
@@ -106,13 +107,13 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
   const activeFloatAlerts = useMemo(() => {
     if (!floatDiscrepancyAlerts || floatDiscrepancyAlerts.length === 0) return [];
     const unresolved = floatDiscrepancyAlerts.filter((a) => !a.resolved);
-    if (userRole === 'super_admin') return unresolved;
-    if (userRole === 'branch_admin' || userRole === 'store_manager') {
-      const userBranch = activeUser.assignedLocationId || currentLocation?.id;
+    if (isGlobalLocation) return unresolved;
+    if (userRole === 'super_admin' || userRole === 'branch_admin' || userRole === 'store_manager') {
+      const userBranch = currentLocation?.id || activeUser.assignedLocationId;
       return unresolved.filter((a) => a.locationId === userBranch || userBranch === 'all');
     }
     return [];
-  }, [floatDiscrepancyAlerts, userRole, activeUser.assignedLocationId, currentLocation]);
+  }, [floatDiscrepancyAlerts, isGlobalLocation, userRole, activeUser.assignedLocationId, currentLocation]);
 
   const handleResolveAlert = (alertId: string) => {
     resolveFloatDiscrepancyAlert(alertId, resolutionNotes.trim() || `Verified & audited by ${activeUser.name}`);
@@ -145,38 +146,38 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
   // Compute Today's Date String
   const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), []);
 
-  // Filter Sales for Today & Current Location (if branch restricted)
+  // Filter Sales for Today & Active Location (only show all branches when Global 'all' is selected)
   const branchFilteredSales = useMemo(() => {
-    if (userRole === 'super_admin' || activeUser.assignedLocationId === 'all') {
+    if (isGlobalLocation) {
       return sales;
     }
-    const branchLoc = activeUser.assignedLocationId || currentLocation?.id;
-    return sales.filter((s) => s.locationId === branchLoc || !s.locationId);
-  }, [sales, userRole, activeUser.assignedLocationId, currentLocation]);
+    const branchLoc = currentLocation?.id || activeUser.assignedLocationId;
+    return sales.filter((s) => s.locationId === branchLoc);
+  }, [sales, isGlobalLocation, activeUser.assignedLocationId, currentLocation]);
 
   const todaySales = useMemo(() => {
     return branchFilteredSales.filter((s) => (s.date || '').slice(0, 10) === todayStr);
   }, [branchFilteredSales, todayStr]);
 
   const branchFilteredReturns = useMemo(() => {
-    if (userRole === 'super_admin' || activeUser.assignedLocationId === 'all') {
+    if (isGlobalLocation) {
       return returns || [];
     }
-    const branchLoc = activeUser.assignedLocationId || currentLocation?.id;
-    return (returns || []).filter((r) => r.locationId === branchLoc || !r.locationId);
-  }, [returns, userRole, activeUser.assignedLocationId, currentLocation]);
+    const branchLoc = currentLocation?.id || activeUser.assignedLocationId;
+    return (returns || []).filter((r) => r.locationId === branchLoc);
+  }, [returns, isGlobalLocation, activeUser.assignedLocationId, currentLocation]);
 
   const todayReturns = useMemo(() => {
     return branchFilteredReturns.filter((r) => (r.date || '').slice(0, 10) === todayStr);
   }, [branchFilteredReturns, todayStr]);
 
   const branchFilteredCashTx = useMemo(() => {
-    if (userRole === 'super_admin' || activeUser.assignedLocationId === 'all') {
+    if (isGlobalLocation) {
       return cashTransactions || [];
     }
-    const branchLoc = activeUser.assignedLocationId || currentLocation?.id;
-    return (cashTransactions || []).filter((t) => t.locationId === branchLoc || !t.locationId);
-  }, [cashTransactions, userRole, activeUser.assignedLocationId, currentLocation]);
+    const branchLoc = currentLocation?.id || activeUser.assignedLocationId;
+    return (cashTransactions || []).filter((t) => t.locationId === branchLoc);
+  }, [cashTransactions, isGlobalLocation, activeUser.assignedLocationId, currentLocation]);
 
   const todayCashTx = useMemo(() => {
     return branchFilteredCashTx.filter((t) => (t.date || '').slice(0, 10) === todayStr);
@@ -216,20 +217,24 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     return myPnl.netSalesExclTax;
   }, [mySalesToday, myReturnsToday, fabrics]);
 
-  // Inventory Metrics
+  // Inventory Metrics (scoped strictly to active branch unless Global)
   const lowStockFabrics = useMemo(() => {
     return fabrics.filter((f) => {
-      const stock = Object.values(f.stockByLocation || {}).reduce<number>((a, b) => a + (Number(b) || 0), 0);
+      const stock = isGlobalLocation
+        ? Object.values(f.stockByLocation || {}).reduce<number>((a, b) => a + (Number(b) || 0), 0)
+        : Number(f.stockByLocation?.[currentLocation.id] || 0);
       return stock > 0 && stock <= 10;
     });
-  }, [fabrics]);
+  }, [fabrics, isGlobalLocation, currentLocation.id]);
 
   const outOfStockFabrics = useMemo(() => {
     return fabrics.filter((f) => {
-      const stock = Object.values(f.stockByLocation || {}).reduce<number>((a, b) => a + (Number(b) || 0), 0);
+      const stock = isGlobalLocation
+        ? Object.values(f.stockByLocation || {}).reduce<number>((a, b) => a + (Number(b) || 0), 0)
+        : Number(f.stockByLocation?.[currentLocation.id] || 0);
       return stock <= 0;
     });
-  }, [fabrics]);
+  }, [fabrics, isGlobalLocation, currentLocation.id]);
 
   // Tailoring Stats
   const activeTailoringJobs = useMemo(() => {
@@ -248,11 +253,12 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
 
   // Staff on duty at this branch
   const staffOnDuty = useMemo(() => {
-    if (userRole === 'super_admin') return staffUsers.filter((u) => u.active);
+    if (isGlobalLocation) return staffUsers.filter((u) => u.active);
+    const branchId = currentLocation?.id || activeUser.assignedLocationId;
     return staffUsers.filter(
-      (u) => u.active && (u.assignedLocationId === activeUser.assignedLocationId || u.assignedLocationId === 'all')
+      (u) => u.active && (u.assignedLocationId === branchId || u.assignedLocationId === 'all')
     );
-  }, [staffUsers, userRole, activeUser.assignedLocationId]);
+  }, [staffUsers, isGlobalLocation, currentLocation?.id, activeUser.assignedLocationId]);
 
   // Role display label & styling
   const roleDisplay = useMemo(() => {

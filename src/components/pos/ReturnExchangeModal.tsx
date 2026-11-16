@@ -3,7 +3,6 @@ import { useApp } from '../../context/AppContext';
 import { SaleTransaction, FabricItem, CartItem, ReturnExchangeRecord } from '../../types';
 import {
   RotateCcw,
-  RefreshCw,
   Search,
   CheckCircle2,
   AlertCircle,
@@ -11,14 +10,18 @@ import {
   DollarSign,
   ArrowRightLeft,
   Package,
-  Layers,
-  Plus,
-  Minus,
   Trash2,
   Printer,
   Wallet,
+  Building2,
+  FileSearch,
+  UserCheck,
+  Tag,
 } from 'lucide-react';
 import { executePrintReceipt } from '../../utils/printReceipt';
+import { computeSaleItemNetReturnPricing, parseBranchInvoiceNumber } from '../../utils/returnPriceUtils';
+import { getFabricBranchStock } from '../../utils/productInventoryUtils';
+import { formatUnitQuantity } from '../../utils/unitUtils';
 
 interface ReturnExchangeModalProps {
   isOpen: boolean;
@@ -33,17 +36,26 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
 }) => {
   const {
     sales,
+    allSales,
     fabrics,
+    allFabrics,
     locations,
     customers,
+    suppliers,
     customerCreditAccounts,
-    currentLocation,
+    operationalLocation,
     currentUser,
     processReturnOrExchange,
+    getRegisterBalance,
+    checkCashAvailability,
     storeSettings,
   } = useApp();
 
+  const currentLocation = operationalLocation;
   const currency = storeSettings.currencySymbol || 'Rs';
+
+  // Lookup tab: current branch bill list vs multi-branch bill verification vs manual no-bill return
+  const [lookupMode, setLookupMode] = useState<'branch_bill' | 'multi_branch' | 'manual'>('branch_bill');
 
   // Step: 'search' | 'configure' | 'success'
   const [step, setStep] = useState<'search' | 'configure' | 'success'>('search');
@@ -51,6 +63,33 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   // Search state
   const [invoiceQuery, setInvoiceQuery] = useState(preselectedInvoiceNumber || '');
   const [selectedSale, setSelectedSale] = useState<SaleTransaction | null>(null);
+
+  // Multi-branch bill verification state (zero pre-listing of other branches' bills)
+  const [multiBranchBillInput, setMultiBranchBillInput] = useState('');
+  const [multiBranchError, setMultiBranchError] = useState<string | null>(null);
+
+  // Manual Return (No Bill) state
+  const [isManualReturnMode, setIsManualReturnMode] = useState(false);
+  const [manualProductQuery, setManualProductQuery] = useState('');
+  const [manualCustomerQuery, setManualCustomerQuery] = useState('');
+  const [manualSelectedCustomer, setManualSelectedCustomer] = useState<{
+    id?: string;
+    name: string;
+    phone?: string;
+  } | null>(null);
+  const [manualCustomCustomerName, setManualCustomCustomerName] = useState('Walk-in Customer');
+  const [manualCustomCustomerPhone, setManualCustomCustomerPhone] = useState('');
+  const [manualReturnLines, setManualReturnLines] = useState<
+    {
+      fabricId: string;
+      fabricName: string;
+      fabricCode: string;
+      unit: string;
+      quantity: number;
+      unitPrice: number;
+      catalogPrice: number;
+    }[]
+  >([]);
 
   // Return Configuration
   const [mode, setMode] = useState<'cash_refund' | 'exchange' | 'credit_adjustment'>('cash_refund');
@@ -69,28 +108,98 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   // Success summary
   const [completedRecord, setCompletedRecord] = useState<ReturnExchangeRecord | null>(null);
 
-  // Filter sales for search
+  const searchableFabrics = allFabrics && allFabrics.length > 0 ? allFabrics : fabrics;
+  const drawerCashAvailable = getRegisterBalance(currentLocation.id);
+
+  // Current branch bills ONLY
   const filteredSales = useMemo(() => {
-    if (!invoiceQuery.trim()) return sales.slice(0, 10);
-    const q = invoiceQuery.toLowerCase().trim();
-    return sales.filter(
+    const branchOnlySales = sales.filter((s) => s.locationId === currentLocation.id);
+    if (!invoiceQuery.trim()) return branchOnlySales.slice(0, 10);
+    const q = invoiceQuery.toLowerCase().trim().replace(/^#/, '');
+    return branchOnlySales.filter(
       (s) =>
         (s.invoiceNumber && s.invoiceNumber.toLowerCase().includes(q)) ||
         (s.customerName && s.customerName.toLowerCase().includes(q)) ||
         (s.customerPhone && s.customerPhone.includes(q))
     );
-  }, [sales, invoiceQuery]);
+  }, [sales, invoiceQuery, currentLocation.id]);
 
-  // Match customer & credit balance for selected sale
+  // Unified customer + Vendor(Customer-category) directory for Manual Return lookup
+  const manualCustomerDirectory = useMemo(() => {
+    const map = new Map<string, { id?: string; name: string; phone?: string; source: string; loyaltyPoints?: number }>();
+    customers.forEach((c) => {
+      const key = (c.phone || '').replace(/\D/g, '') || c.id;
+      map.set(key, {
+        id: c.id,
+        name: c.name,
+        phone: c.phone,
+        source: 'Customer Loyalty',
+        loyaltyPoints: c.loyaltyPoints,
+      });
+    });
+    suppliers
+      .filter((s) => s.category === 'Customer')
+      .forEach((v) => {
+        const key = (v.phone || '').replace(/\D/g, '') || v.id;
+        if (!map.has(key)) {
+          const linkedMatch = v.notes?.match(/Linked POS Customer ID:\s*([^\s]+)/);
+          map.set(key, {
+            id: linkedMatch?.[1],
+            name: v.name,
+            phone: v.phone,
+            source: 'Vendor (Customer)',
+          });
+        }
+      });
+    const list = Array.from(map.values());
+    const q = manualCustomerQuery.trim().toLowerCase();
+    if (!q) return list.slice(0, 8);
+    return list
+      .filter(
+        (c) =>
+          (c.name && c.name.toLowerCase().includes(q)) ||
+          (c.phone && c.phone.toLowerCase().includes(q))
+      )
+      .slice(0, 12);
+  }, [customers, suppliers, manualCustomerQuery]);
+
+  // Manual product search across barcode, code, name, color
+  const manualMatchedProducts = useMemo(() => {
+    const q = manualProductQuery.trim().toLowerCase();
+    if (!q) return searchableFabrics.slice(0, 8);
+    return searchableFabrics
+      .filter(
+        (f) =>
+          (f.barcode && f.barcode.toLowerCase().includes(q)) ||
+          (f.code && f.code.toLowerCase().includes(q)) ||
+          (f.name && f.name.toLowerCase().includes(q)) ||
+          (f.color && f.color.toLowerCase().includes(q))
+      )
+      .slice(0, 12);
+  }, [searchableFabrics, manualProductQuery]);
+
+  // Match customer & credit balance for selected sale OR manual customer
   const isCreditSale = useMemo(() => {
-    if (!selectedSale) return false;
+    if (isManualReturnMode || !selectedSale) return false;
     return (
       selectedSale.paymentStatus === 'credit' ||
       (selectedSale.payments?.creditHandExchange || 0) > 0
     );
-  }, [selectedSale]);
+  }, [selectedSale, isManualReturnMode]);
 
   const matchedCustomer = useMemo(() => {
+    if (isManualReturnMode) {
+      if (!manualSelectedCustomer) return null;
+      return (
+        customers.find((c) => manualSelectedCustomer.id && c.id === manualSelectedCustomer.id) ||
+        customers.find(
+          (c) =>
+            (manualSelectedCustomer.phone && c.phone === manualSelectedCustomer.phone) ||
+            c.name.toLowerCase() === manualSelectedCustomer.name.toLowerCase()
+        ) ||
+        null
+      );
+    }
     if (!selectedSale) return null;
     return (
       customers.find((c) => selectedSale.customerId && c.id === selectedSale.customerId) ||
@@ -101,7 +210,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       ) ||
       null
     );
-  }, [selectedSale, customers]);
+  }, [isManualReturnMode, manualSelectedCustomer, selectedSale, customers]);
 
   const matchedCreditBalance = useMemo(() => {
     if (!matchedCustomer) return 0;
@@ -113,10 +222,34 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
     );
   }, [matchedCustomer, customerCreditAccounts]);
 
+  // Handle Multi-Branch lookup ONLY upon explicit submit
+  const handleCheckMultiBranchBill = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = parseBranchInvoiceNumber(multiBranchBillInput, locations);
+    if (!parsed.valid) {
+      setMultiBranchError(parsed.error || 'Enter a valid bill number (branchcodeyymmddxxx).');
+      return;
+    }
+
+    const foundSale = allSales.find(
+      (s) => (s.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase() === parsed.normalized
+    );
+
+    if (!foundSale) {
+      setMultiBranchError(
+        `Bill #${parsed.normalized} was not found across branch records. Please double-check the exact invoice number.`
+      );
+      return;
+    }
+
+    setMultiBranchError(null);
+    handleSelectSale(foundSale);
+  };
+
   // Handle select sale
   const handleSelectSale = (sale: SaleTransaction) => {
+    setIsManualReturnMode(false);
     setSelectedSale(sale);
-    // Initialize return quantities
     const initQtys: Record<number, number> = {};
     sale.items.forEach((_, idx) => {
       initQtys[idx] = 0;
@@ -152,14 +285,77 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
     setStep('configure');
   };
 
-  // Calculate return value
+  const handleAddManualReturnProduct = (fabric: FabricItem) => {
+    setManualReturnLines((prev) => {
+      const existing = prev.find((l) => l.fabricId === fabric.id);
+      if (existing) {
+        return prev.map((l) =>
+          l.fabricId === fabric.id ? { ...l, quantity: parseFloat((l.quantity + 1).toFixed(2)) } : l
+        );
+      }
+      const basePrice = Number(fabric.retailPrice || 0);
+      return [
+        ...prev,
+        {
+          fabricId: fabric.id,
+          fabricName: fabric.name,
+          fabricCode: fabric.code || '',
+          unit: fabric.unit || 'meters',
+          quantity: 1,
+          unitPrice: basePrice,
+          catalogPrice: basePrice,
+        },
+      ];
+    });
+    setManualProductQuery('');
+  };
+
+  const handleProceedManualToConfigure = () => {
+    if (manualReturnLines.length === 0) {
+      setFormError('Please add at least one product to return.');
+      return;
+    }
+    setFormError(null);
+    setIsManualReturnMode(true);
+    setSelectedSale(null);
+    setExchangeCart([]);
+    if (matchedCustomer && matchedCreditBalance > 0) {
+      setMode('credit_adjustment');
+      setSettlementMethod('store_credit');
+    } else {
+      setMode('cash_refund');
+      setSettlementMethod('cash');
+    }
+    setStep('configure');
+  };
+
+  // Discount-aware breakdown for every sold item on selectedSale
+  const saleItemBreakdowns = useMemo(() => {
+    if (!selectedSale || !Array.isArray(selectedSale.items)) return [];
+    return selectedSale.items.map((item) => computeSaleItemNetReturnPricing(selectedSale, item));
+  }, [selectedSale]);
+
+  // Calculate return value (using post-discount netUnitPrice for bill returns, or editable custom rate for manual returns)
   const returnedItems = useMemo(() => {
+    if (isManualReturnMode) {
+      return manualReturnLines
+        .filter((l) => l.quantity > 0)
+        .map((l) => ({
+          fabricId: l.fabricId,
+          fabricName: l.fabricName,
+          fabricCode: l.fabricCode,
+          quantity: l.quantity,
+          unitPrice: Number(l.unitPrice || 0),
+          refundAmount: parseFloat((l.quantity * Number(l.unitPrice || 0)).toFixed(2)),
+        }));
+    }
     if (!selectedSale || !Array.isArray(selectedSale.items)) return [];
     return selectedSale.items
       .map((item, idx) => {
         const qty = returnQtys[idx] || 0;
         if (qty <= 0) return null;
-        const unitPrice = Number(item.unitPrice ?? (item as any).price ?? item.fabric?.retailPrice ?? 0);
+        const pricing = saleItemBreakdowns[idx] || computeSaleItemNetReturnPricing(selectedSale, item);
+        const unitPrice = pricing.netUnitPrice;
         const refundAmount = parseFloat((qty * unitPrice).toFixed(2));
         return {
           fabricId: item.fabric?.id || '',
@@ -178,7 +374,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       unitPrice: number;
       refundAmount: number;
     }[];
-  }, [selectedSale, returnQtys]);
+  }, [isManualReturnMode, manualReturnLines, selectedSale, returnQtys, saleItemBreakdowns]);
 
   const totalRefundValue = useMemo(() => {
     return returnedItems.reduce((sum, item) => sum + item.refundAmount, 0);
@@ -259,7 +455,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
 
   // Submit Process Return or Exchange
   const handleExecuteReturn = () => {
-    if (!selectedSale) return;
+    if (!isManualReturnMode && !selectedSale) return;
     if (returnedItems.length === 0) {
       setFormError('Please select at least one item and quantity to return.');
       return;
@@ -269,18 +465,52 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       return;
     }
     if (mode === 'credit_adjustment' && !matchedCustomer) {
-      setFormError('No registered customer account matches this bill. Use Cash Refund or Product Exchange instead.');
+      setFormError('No registered customer account matches this return. Use Cash Refund or Product Exchange instead.');
       return;
     }
+
+    // Physical Cash Drawer availability check before mutating inventory or financial state
+    let cashOutflowNeeded = 0;
+    if (mode === 'cash_refund') {
+      cashOutflowNeeded = totalRefundValue;
+    } else if (
+      mode === 'exchange' &&
+      differenceAmount < 0 &&
+      settlementMethod === 'cash'
+    ) {
+      cashOutflowNeeded = Math.abs(differenceAmount);
+    } else if (mode === 'credit_adjustment') {
+      cashOutflowNeeded = Math.max(0, Number((totalRefundValue - matchedCreditBalance).toFixed(2)));
+    }
+
+    if (cashOutflowNeeded > 0) {
+      const cashCheck = checkCashAvailability(cashOutflowNeeded, currentLocation.id, 'cash_drawer', 'cash');
+      if (!cashCheck.allowed) {
+        setFormError(
+          cashCheck.message ||
+            `Insufficient physical cash in ${currentLocation.name} drawer (Available: ${currency} ${drawerCashAvailable.toFixed(2)}).`
+        );
+        return;
+      }
+    }
+
     setFormError(null);
 
+    const custName = isManualReturnMode
+      ? (manualSelectedCustomer?.name || manualCustomCustomerName.trim() || 'Walk-in Customer')
+      : selectedSale!.customerName;
+    const custPhone = isManualReturnMode
+      ? (manualSelectedCustomer?.phone || manualCustomCustomerPhone.trim() || '')
+      : selectedSale!.customerPhone;
+
     const record = processReturnOrExchange({
-      originalInvoiceNumber: selectedSale.invoiceNumber,
-      originalSaleId: selectedSale.id,
+      isManualReturn: isManualReturnMode,
+      originalInvoiceNumber: isManualReturnMode ? 'MANUAL-NO-BILL' : selectedSale!.invoiceNumber,
+      originalSaleId: isManualReturnMode ? undefined : selectedSale!.id,
       locationId: currentLocation.id,
-      customerId: matchedCustomer?.id || selectedSale.customerId,
-      customerName: selectedSale.customerName,
-      customerPhone: selectedSale.customerPhone,
+      customerId: matchedCustomer?.id || (isManualReturnMode ? manualSelectedCustomer?.id : selectedSale?.customerId),
+      customerName: custName,
+      customerPhone: custPhone,
       type: mode,
       returnedItems,
       totalRefundValue,
@@ -293,9 +523,16 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
           : mode === 'cash_refund'
           ? 'cash'
           : settlementMethod,
-      notes: returnNotes,
+      notes: isManualReturnMode ? `[Manual Return — No Bill] ${returnNotes}`.trim() : returnNotes,
       processedBy: currentUser?.name || 'Cashier',
     });
+
+    if (!record) {
+      setFormError(
+        `Cannot complete return: Insufficient cash in ${currentLocation.name} drawer (${currency} ${drawerCashAvailable.toFixed(2)} available).`
+      );
+      return;
+    }
 
     setCompletedRecord(record);
     setStep('success');
@@ -305,7 +542,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   const [slipPrinted, setSlipPrinted] = useState(false);
 
   const handlePrintSlip = () => {
-    if (!completedRecord || !selectedSale) return;
+    if (!completedRecord) return;
     const isReturnOnly =
       completedRecord.type === 'cash_refund' || completedRecord.type === 'credit_adjustment';
     const voucherTitle =
@@ -347,7 +584,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
         grandTotal: Math.abs(completedRecord.differenceAmount),
         paymentMethod: completedRecord.settlementMethod,
         returnedInvoiceRef: completedRecord.originalInvoiceNumber,
-        notes: `Original Invoice: ${completedRecord.originalInvoiceNumber} • ${completedRecord.notes || 'Product Return/Exchange processed'}`,
+        notes: `${completedRecord.isManualReturn ? 'Manual Return (No Bill)' : `Original Invoice: ${completedRecord.originalInvoiceNumber}`} • ${completedRecord.notes || 'Product Return/Exchange processed'}`,
       },
       storeSettings,
       currentLocation
@@ -387,119 +624,461 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
         <div className="p-6 overflow-y-auto flex-1">
           {step === 'search' && (
             <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="relative flex-1">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
-                  <input
-                    type="text"
-                    value={invoiceQuery || ''}
-                    onChange={(e) => setInvoiceQuery(e.target.value)}
-                    placeholder="Search by Receipt Number (e.g. 2608001), Customer Name, or Phone..."
-                    className="w-full pl-9 pr-4 py-2.5 border-2 border-slate-300 rounded-xl text-sm focus:border-sky-500 focus:outline-none"
-                    autoFocus
-                  />
-                </div>
+              {/* 3-Mode Return Selector */}
+              <div className="grid grid-cols-3 gap-2 p-1 bg-slate-100 rounded-xl border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLookupMode('branch_bill');
+                    setMultiBranchError(null);
+                    setFormError(null);
+                  }}
+                  className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    lookupMode === 'branch_bill'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Building2 className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>{currentLocation.name} Bills</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLookupMode('multi_branch');
+                    setMultiBranchError(null);
+                    setFormError(null);
+                  }}
+                  className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    lookupMode === 'multi_branch'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FileSearch className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Multi-Branch Return</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLookupMode('manual');
+                    setMultiBranchError(null);
+                    setFormError(null);
+                  }}
+                  className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    lookupMode === 'manual'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Tag className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Manual Return (No Bill)</span>
+                </button>
               </div>
 
-              <div>
-                <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
-                  Select Original Bill to Return / Exchange ({filteredSales.length} found)
-                </h3>
-
-                {filteredSales.length === 0 ? (
-                  <div className="py-12 text-center text-slate-400">
-                    <Package className="w-12 h-12 mx-auto stroke-1 text-slate-300 mb-2" />
-                    <p className="text-sm">No sales found matching query "{invoiceQuery}"</p>
+              {lookupMode === 'branch_bill' && (
+                <>
+                  <div className="flex items-center gap-3">
+                    <div className="relative flex-1">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                      <input
+                        type="text"
+                        value={invoiceQuery || ''}
+                        onChange={(e) => setInvoiceQuery(e.target.value)}
+                        placeholder={`Search ${currentLocation.name} receipt #, customer name, or phone...`}
+                        className="w-full pl-9 pr-4 py-2.5 border-2 border-slate-300 rounded-xl text-sm focus:border-sky-500 focus:outline-none"
+                        autoFocus
+                      />
+                    </div>
                   </div>
-                ) : (
-                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-96 overflow-y-auto">
-                    {filteredSales.map((sale) => {
-                      const saleLoc = locations.find((l) => l.id === sale.locationId);
-                      const isCrossBranch = sale.locationId && sale.locationId !== currentLocation.id;
 
-                      return (
-                      <div
-                        key={sale.id}
-                        onClick={() => handleSelectSale(sale)}
-                        className="p-3.5 hover:bg-sky-50/70 cursor-pointer transition-colors flex items-center justify-between group"
-                      >
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono font-bold text-sm text-sky-900 bg-sky-100 px-2 py-0.5 rounded">
-                              #{sale.invoiceNumber}
-                            </span>
-                            <span className="text-xs font-semibold text-slate-800">
-                              {sale.customerName || 'Walk-in Retail'}
-                            </span>
-                            {(sale.paymentStatus === 'credit' || (sale.payments?.creditHandExchange || 0) > 0) && (
-                              <span className="text-[10px] bg-indigo-100 text-indigo-800 font-bold px-1.5 py-0.5 rounded border border-indigo-300 uppercase">
-                                Credit Bill
-                              </span>
-                            )}
-                            {isCrossBranch && (
-                              <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-1.5 py-0.5 rounded border border-amber-300">
-                                🔄 From: {saleLoc?.name || 'Other Branch'}
-                              </span>
-                            )}
-                            {sale.customerPhone && (
-                              <span className="text-xs text-slate-500">({sale.customerPhone})</span>
-                            )}
-                            {sale.returnStatus && sale.returnStatus !== 'none' && (
-                              <span className="text-[10px] uppercase font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800">
-                                {sale.returnStatus}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-xs text-slate-500">
-                            {sale.date} • 📍 {saleLoc?.name || 'Branch'} • {sale.items.length} items ({sale.items.map((i) => `${i.quantity}m ${i.fabric.name}`).join(', ')})
-                          </p>
-                          {sale.customNotes && (
-                            <p className="text-[11px] text-amber-700 italic">Note: {sale.customNotes}</p>
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
+                      {currentLocation.name} Bills ({filteredSales.length} found)
+                    </h3>
+
+                    {filteredSales.length === 0 ? (
+                      <div className="py-12 text-center text-slate-400">
+                        <Package className="w-12 h-12 mx-auto stroke-1 text-slate-300 mb-2" />
+                        <p className="text-sm">No {currentLocation.name} bills matched "{invoiceQuery}"</p>
+                        <p className="text-xs text-slate-400 mt-1">
+                          For another branch&apos;s bill, switch to <strong>Multi-Branch Return</strong> and enter the exact bill number.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-96 overflow-y-auto">
+                        {filteredSales.map((sale) => {
+                          const saleLoc = locations.find((l) => l.id === sale.locationId);
+                          return (
+                            <div
+                              key={sale.id}
+                              onClick={() => handleSelectSale(sale)}
+                              className="p-3.5 hover:bg-sky-50/70 cursor-pointer transition-colors flex items-center justify-between group"
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-mono font-bold text-sm text-sky-900 bg-sky-100 px-2 py-0.5 rounded">
+                                    #{sale.invoiceNumber}
+                                  </span>
+                                  <span className="text-xs font-semibold text-slate-800">
+                                    {sale.customerName || 'Walk-in Retail'}
+                                  </span>
+                                  {(sale.paymentStatus === 'credit' || (sale.payments?.creditHandExchange || 0) > 0) && (
+                                    <span className="text-[10px] bg-indigo-100 text-indigo-800 font-bold px-1.5 py-0.5 rounded border border-indigo-300 uppercase">
+                                      Credit Bill
+                                    </span>
+                                  )}
+                                  {sale.customerPhone && (
+                                    <span className="text-xs text-slate-500">({sale.customerPhone})</span>
+                                  )}
+                                  {sale.returnStatus && sale.returnStatus !== 'none' && (
+                                    <span className="text-[10px] uppercase font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800">
+                                      {sale.returnStatus}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs text-slate-500">
+                                  {sale.date} • 📍 {saleLoc?.name || currentLocation.name} • {sale.items.length} items (
+                                  {sale.items.map((i) => `${i.quantity}${i.fabric?.unit === 'pieces' ? 'pcs' : 'm'} ${i.fabric.name}`).join(', ')})
+                                </p>
+                                {sale.customNotes && (
+                                  <p className="text-[11px] text-amber-700 italic">Note: {sale.customNotes}</p>
+                                )}
+                              </div>
+
+                              <div className="text-right">
+                                <span className="text-sm font-bold text-slate-900 block font-mono">
+                                  {currency} {(sale.grandTotal ?? 0).toFixed(2)}
+                                </span>
+                                <span className="text-xs text-sky-600 font-semibold group-hover:underline">
+                                  Select Bill →
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {lookupMode === 'multi_branch' && (
+                <form onSubmit={handleCheckMultiBranchBill} className="space-y-4">
+                  <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 space-y-1.5">
+                    <div className="font-bold text-sm flex items-center gap-2">
+                      <FileSearch className="w-4 h-4 text-amber-700" />
+                      <span>Cross-Branch Return Verification (Bill Number Required)</span>
+                    </div>
+                    <p className="text-amber-900">
+                      Other branches&apos; invoices are hidden for branch isolation. Enter the customer&apos;s exact printed bill number in format{' '}
+                      <strong className="font-mono bg-amber-100 px-1.5 py-0.5 rounded">branchcodeyymmddxxx</strong> (e.g.{' '}
+                      <span className="font-mono">MFS261110001</span>) and click <strong>Check Bill</strong>.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={multiBranchBillInput}
+                      onChange={(e) => {
+                        setMultiBranchBillInput(e.target.value);
+                        if (multiBranchError) setMultiBranchError(null);
+                      }}
+                      placeholder="Enter exact Bill # (branchcodeyymmddxxx, e.g. MFS261110001)"
+                      className="flex-1 px-4 py-2.5 border-2 border-slate-300 rounded-xl text-sm font-mono uppercase focus:border-amber-500 focus:outline-none"
+                      autoFocus
+                    />
+                    <button
+                      type="submit"
+                      className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-bold shadow-xs cursor-pointer"
+                    >
+                      Check Bill
+                    </button>
+                  </div>
+
+                  {multiBranchError && (
+                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-xs font-semibold text-rose-800">
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>{multiBranchError}</span>
+                    </div>
+                  )}
+                </form>
+              )}
+
+              {lookupMode === 'manual' && (
+                <div className="space-y-4">
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-950">
+                    <strong>Manual Return (No Bill Required):</strong> Search product by barcode/name/SKU, attach the customer (including Quick Loyalty / Customer Vendors), and enter the exact{' '}
+                    <strong>&ldquo;Price We Gave&rdquo;</strong> rate. Stock will be restocked into <strong>{currentLocation.name}</strong>.
+                  </div>
+
+                  {/* Customer Picker */}
+                  <div className="p-3.5 border border-slate-200 rounded-xl bg-slate-50/70 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
+                        <UserCheck className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>1. Find Customer (or enter name / phone)</span>
+                      </label>
+                      {manualSelectedCustomer && (
+                        <button
+                          type="button"
+                          onClick={() => setManualSelectedCustomer(null)}
+                          className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                        >
+                          Clear Selected
+                        </button>
+                      )}
+                    </div>
+
+                    {manualSelectedCustomer ? (
+                      <div className="p-2.5 bg-indigo-50 border border-indigo-200 rounded-lg flex items-center justify-between text-xs">
+                        <div>
+                          <span className="font-bold text-indigo-950">{manualSelectedCustomer.name}</span>
+                          {manualSelectedCustomer.phone && (
+                            <span className="ml-2 font-mono text-indigo-700">{manualSelectedCustomer.phone}</span>
                           )}
                         </div>
-
-                        <div className="text-right">
-                          <span className="text-sm font-bold text-slate-900 block font-mono">
-                            {currency} {(sale.grandTotal ?? 0).toFixed(2)}
-                          </span>
-                          <span className="text-xs text-sky-600 font-semibold group-hover:underline">
-                            Select Bill →
-                          </span>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-600 text-white">
+                          Linked Customer
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                          <input
+                            type="text"
+                            value={manualCustomerQuery}
+                            onChange={(e) => setManualCustomerQuery(e.target.value)}
+                            placeholder="Search registered customers / Quick Loyalty phones..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        {manualCustomerDirectory.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                            {manualCustomerDirectory.map((c, cIdx) => (
+                              <button
+                                key={`${c.id || c.phone || cIdx}`}
+                                type="button"
+                                onClick={() =>
+                                  setManualSelectedCustomer({
+                                    id: c.id,
+                                    name: c.name,
+                                    phone: c.phone,
+                                  })
+                                }
+                                className="px-2.5 py-1 bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 rounded-lg text-[11px] text-left transition-colors cursor-pointer"
+                              >
+                                <span className="font-bold text-slate-900">{c.name}</span>
+                                {c.phone && <span className="ml-1 font-mono text-slate-500">({c.phone})</span>}
+                                <span className="ml-1 text-[9px] text-indigo-600 font-semibold">{c.source}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-2 gap-2 pt-1">
+                          <input
+                            type="text"
+                            value={manualCustomCustomerName}
+                            onChange={(e) => setManualCustomCustomerName(e.target.value)}
+                            placeholder="Customer Name (if unlisted)"
+                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                          />
+                          <input
+                            type="tel"
+                            value={manualCustomCustomerPhone}
+                            onChange={(e) => setManualCustomCustomerPhone(e.target.value)}
+                            placeholder="Customer Phone (optional)"
+                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-mono"
+                          />
                         </div>
                       </div>
-                    );})}
+                    )}
                   </div>
-                )}
-              </div>
+
+                  {/* Product Barcode / Name Search */}
+                  <div className="space-y-2">
+                    <label className="text-xs font-bold text-slate-800 uppercase tracking-wider block">
+                      2. Search Returned Product by Barcode, Name, or SKU
+                    </label>
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                      <input
+                        type="text"
+                        value={manualProductQuery}
+                        onChange={(e) => setManualProductQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && manualMatchedProducts.length > 0) {
+                            e.preventDefault();
+                            handleAddManualReturnProduct(manualMatchedProducts[0]);
+                          }
+                        }}
+                        placeholder="Scan barcode or type product name / SKU code..."
+                        className="w-full pl-9 pr-4 py-2 border-2 border-slate-300 rounded-xl text-xs focus:border-emerald-500 focus:outline-none"
+                      />
+                    </div>
+                    <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100 bg-white">
+                      {manualMatchedProducts.length === 0 ? (
+                        <div className="p-3 text-center text-xs text-slate-400">
+                          No catalog product matched "{manualProductQuery}"
+                        </div>
+                      ) : (
+                        manualMatchedProducts.map((f) => (
+                          <div
+                            key={f.id}
+                            onClick={() => handleAddManualReturnProduct(f)}
+                            className="p-2 hover:bg-emerald-50 flex items-center justify-between text-xs cursor-pointer"
+                          >
+                            <div>
+                              <span className="font-bold text-slate-900">{f.name}</span>
+                              <span className="ml-2 font-mono text-[10px] text-slate-500">
+                                SKU: {f.code} {f.barcode ? `• ${f.barcode}` : ''}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-slate-700 font-bold">
+                                Catalog: {currency} {Number(f.retailPrice || 0).toFixed(2)}/{f.unit}
+                              </span>
+                              <span className="px-2 py-0.5 bg-emerald-600 text-white rounded font-bold">+ Add</span>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Added Manual Return Lines with Editable Price We Gave */}
+                  {manualReturnLines.length > 0 && (
+                    <div className="space-y-2">
+                      <label className="text-xs font-bold text-slate-800 uppercase tracking-wider block">
+                        3. Returned Items &amp; Agreed Price (&ldquo;Price We Gave&rdquo;)
+                      </label>
+                      <div className="border border-slate-200 rounded-xl divide-y divide-slate-100">
+                        {manualReturnLines.map((line) => (
+                          <div key={line.fabricId} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-slate-900">{line.fabricName}</div>
+                              <div className="text-[10px] text-slate-500 font-mono">
+                                Catalog Rate: {currency} {line.catalogPrice.toFixed(2)}/{line.unit}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <div>
+                                <span className="text-[10px] text-slate-500 block">Return Qty</span>
+                                <input
+                                  type="number"
+                                  step={line.unit === 'pieces' ? 1 : 0.25}
+                                  min={line.unit === 'pieces' ? 1 : 0.25}
+                                  value={line.quantity}
+                                  onChange={(e) => {
+                                    const q = Math.max(0.1, parseFloat(e.target.value) || 1);
+                                    setManualReturnLines((prev) =>
+                                      prev.map((l) => (l.fabricId === line.fabricId ? { ...l, quantity: q } : l))
+                                    );
+                                  }}
+                                  className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono font-bold text-center"
+                                />
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-slate-500 block">Price We Gave ({currency})</span>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  value={line.unitPrice}
+                                  onChange={(e) => {
+                                    const up = Math.max(0, parseFloat(e.target.value) || 0);
+                                    setManualReturnLines((prev) =>
+                                      prev.map((l) => (l.fabricId === line.fabricId ? { ...l, unitPrice: up } : l))
+                                    );
+                                  }}
+                                  className="w-24 px-2 py-1 border border-indigo-300 bg-indigo-50/40 rounded-lg font-mono font-bold text-right"
+                                />
+                              </div>
+                              <div className="w-24 text-right font-mono font-bold text-slate-900">
+                                {currency} {(line.quantity * line.unitPrice).toFixed(2)}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setManualReturnLines((prev) => prev.filter((l) => l.fabricId !== line.fabricId))
+                                }
+                                className="p-1 text-rose-500 hover:text-rose-700 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {formError && (
+                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-xs font-semibold text-rose-800">
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>{formError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex justify-end pt-2">
+                    <button
+                      type="button"
+                      disabled={manualReturnLines.length === 0}
+                      onClick={handleProceedManualToConfigure}
+                      className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold cursor-pointer"
+                    >
+                      Continue to Refund / Exchange Settlement ({currency} {manualReturnLines.reduce((s, l) => s + l.quantity * l.unitPrice, 0).toFixed(2)}) →
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
-          {step === 'configure' && selectedSale && (
+          {step === 'configure' && (selectedSale || isManualReturnMode) && (
             <div className="space-y-6">
-              {/* Selected Bill Header Bar */}
+              {/* Selected Bill or Manual Return Header Bar */}
               <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-mono font-bold text-sm bg-sky-100 text-sky-900 px-2 py-0.5 rounded">
-                      Bill #{selectedSale.invoiceNumber}
+                      {isManualReturnMode ? 'MANUAL RETURN (NO BILL)' : `Bill #${selectedSale!.invoiceNumber}`}
                     </span>
                     <span className="text-sm font-semibold text-slate-800">
-                      {selectedSale.customerName || 'Walk-in'}
+                      {isManualReturnMode
+                        ? manualSelectedCustomer?.name || manualCustomCustomerName || 'Walk-in Customer'
+                        : selectedSale!.customerName || 'Walk-in'}
                     </span>
                     {isCreditSale && (
                       <span className="text-[10px] bg-indigo-100 text-indigo-800 border border-indigo-300 font-bold px-2 py-0.5 rounded uppercase">
                         Credit Bill
                       </span>
                     )}
-                    <span className="text-xs text-slate-500">{selectedSale.date}</span>
-                    {selectedSale.locationId && selectedSale.locationId !== currentLocation.id && (
+                    {!isManualReturnMode && selectedSale && (
+                      <span className="text-xs text-slate-500">{selectedSale.date}</span>
+                    )}
+                    {!isManualReturnMode && selectedSale?.locationId && selectedSale.locationId !== currentLocation.id && (
                       <span className="text-[10px] bg-amber-100 text-amber-800 border border-amber-300 font-bold px-2 py-0.5 rounded">
                         Sold at: {locations.find((l) => l.id === selectedSale.locationId)?.name || 'Other Branch'}
                       </span>
                     )}
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Original Total: <strong className="text-slate-800">{currency} {(selectedSale.grandTotal ?? 0).toFixed(2)}</strong>
+                    {isManualReturnMode ? (
+                      <>Restocking into: <strong className="text-slate-800">{currentLocation.name}</strong></>
+                    ) : (
+                      <>
+                        Original Net Total:{' '}
+                        <strong className="text-slate-800">
+                          {currency} {(selectedSale?.grandTotal ?? 0).toFixed(2)}
+                        </strong>
+                      </>
+                    )}
+                    <span className="ml-3 font-mono text-[11px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                      Drawer Cash ({currentLocation.name}): {currency} {drawerCashAvailable.toFixed(2)}
+                    </span>
                   </p>
                 </div>
 
@@ -508,7 +1087,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                   onClick={() => setStep('search')}
                   className="text-xs font-semibold text-sky-700 hover:text-sky-900 underline"
                 >
-                  Change Bill
+                  {isManualReturnMode ? 'Edit Items / Customer' : 'Change Bill'}
                 </button>
               </div>
 
@@ -531,7 +1110,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
               )}
 
               {/* Cross-Branch Alert Banner */}
-              {selectedSale.locationId && selectedSale.locationId !== currentLocation.id && (
+              {!isManualReturnMode && selectedSale?.locationId && selectedSale.locationId !== currentLocation.id && (
                 <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-3 text-xs text-amber-900">
                   <RotateCcw className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                   <div className="flex-1 space-y-1">
@@ -606,7 +1185,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                       <span>Cash Refund</span>
                     </div>
                     <p className="text-xs text-slate-500">
-                      Give customer cash back. Cash is deducted from daily accounts & items returned to inventory.
+                      Give customer cash back (checked against {currentLocation.name} drawer cash: {currency} {drawerCashAvailable.toFixed(2)}).
                     </p>
                   </button>
 
@@ -627,94 +1206,133 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                       <span>Product Exchange</span>
                     </div>
                     <p className="text-xs text-slate-500">
-                      Customer selects replacement items. System calculates if replacement costs higher or lower.
+                      Customer selects replacement items from {currentLocation.name} stock. System calculates price difference.
                     </p>
                   </button>
                 </div>
               </div>
 
-              {/* Step 1: Returned Items Selection */}
+              {/* Step 1: Returned Items Selection / Review */}
               <div>
                 <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
-                  1. Select Items & Quantities to Return
+                  {isManualReturnMode
+                    ? '1. Manual Return Items & Agreed Refund Rates'
+                    : '1. Select Items & Quantities to Return (Discount-Adjusted Pricing)'}
                 </h4>
-                <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100">
-                  {selectedSale.items.map((item, idx) => {
-                    const returnQty = returnQtys[idx] || 0;
-                    const isReturned = returnQty > 0;
-                    return (
-                      <div
-                        key={idx}
-                        className={`p-3 flex items-center justify-between gap-3 ${
-                          isReturned ? 'bg-amber-50/40' : 'bg-white'
-                        }`}
-                      >
+                {isManualReturnMode ? (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100">
+                    {manualReturnLines.map((line) => (
+                      <div key={line.fabricId} className="p-3 flex items-center justify-between gap-3 bg-amber-50/40 text-xs">
                         <div className="flex-1">
-                          <p className="text-sm font-bold text-slate-900">{item.fabric?.name || 'Fabric'}</p>
-                          <p className="text-xs text-slate-500">
-                            Code: {item.fabric?.code || '-'} • Purchased: {item.quantity}{item.fabric?.unit || 'm'} @ {currency} {(Number(item.unitPrice ?? (item as any).price ?? item.fabric?.retailPrice ?? 0)).toFixed(2)}/{item.fabric?.unit || 'm'}
+                          <p className="text-sm font-bold text-slate-900">{line.fabricName}</p>
+                          <p className="text-slate-500 font-mono">
+                            SKU: {line.fabricCode || '-'} • Qty: {line.quantity} {line.unit} × {currency} {line.unitPrice.toFixed(2)}
                           </p>
                         </div>
-
-                        <div className="flex items-center gap-3">
-                          <div className="flex items-center border border-slate-300 rounded-lg overflow-hidden bg-white">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setReturnQtys((prev) => ({
-                                  ...prev,
-                                  [idx]: Math.max(0, parseFloat(((prev[idx] || 0) - 0.5).toFixed(2))),
-                                }))
-                              }
-                              className="px-2.5 py-1 text-slate-600 hover:bg-slate-100 font-bold"
-                            >
-                              -
-                            </button>
-                            <input
-                              type="number"
-                              step="0.1"
-                              min="0"
-                              max={item.quantity}
-                              value={returnQty ?? 0}
-                              onChange={(e) => {
-                                const val = parseFloat(e.target.value) || 0;
-                                setReturnQtys((prev) => ({
-                                  ...prev,
-                                  [idx]: Math.min(item.quantity, Math.max(0, val)),
-                                }));
-                              }}
-                              className="w-16 text-center font-bold text-sm border-x border-slate-200 py-1 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setReturnQtys((prev) => ({
-                                  ...prev,
-                                  [idx]: Math.min(
-                                    item.quantity,
-                                    parseFloat(((prev[idx] || 0) + 0.5).toFixed(2))
-                                  ),
-                                }))
-                              }
-                              className="px-2.5 py-1 text-slate-600 hover:bg-slate-100 font-bold"
-                            >
-                              +
-                            </button>
-                          </div>
-
-                          <div className="w-24 text-right">
-                            <span className="text-xs text-slate-400 block">Refund Val:</span>
-                            <span className="text-sm font-bold text-slate-800 font-mono">
-                              {currency} {(returnQty * Number(item.unitPrice ?? (item as any).price ?? item.fabric?.retailPrice ?? 0)).toFixed(2)}
-                            </span>
-                          </div>
+                        <div className="text-right font-mono font-bold text-sm text-slate-900">
+                          {currency} {(line.quantity * line.unitPrice).toFixed(2)}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100">
+                    {(selectedSale?.items || []).map((item, idx) => {
+                      const returnQty = returnQtys[idx] || 0;
+                      const isReturned = returnQty > 0;
+                      const breakdown = saleItemBreakdowns[idx] || computeSaleItemNetReturnPricing(selectedSale!, item);
+                      const hasDiscount = breakdown.totalDiscountApplied > 0.005;
+
+                      return (
+                        <div
+                          key={idx}
+                          className={`p-3 flex items-center justify-between gap-3 ${
+                            isReturned ? 'bg-amber-50/40' : 'bg-white'
+                          }`}
+                        >
+                          <div className="flex-1">
+                            <p className="text-sm font-bold text-slate-900">{item.fabric?.name || 'Fabric'}</p>
+                            <div className="text-xs text-slate-500 flex items-center gap-2 flex-wrap">
+                              <span>
+                                Code: {item.fabric?.code || '-'} • Purchased: {item.quantity}{item.fabric?.unit || 'm'}
+                              </span>
+                              {hasDiscount ? (
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span className="line-through text-slate-400">
+                                    {currency} {breakdown.originalUnitPrice.toFixed(2)}
+                                  </span>
+                                  <span className="font-mono font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
+                                    After Disc: {currency} {breakdown.netUnitPrice.toFixed(2)}/{item.fabric?.unit || 'm'}
+                                  </span>
+                                </span>
+                              ) : (
+                                <span className="font-mono font-semibold text-slate-700">
+                                  @ {currency} {breakdown.netUnitPrice.toFixed(2)}/{item.fabric?.unit || 'm'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-3">
+                            <div className="flex items-center border border-slate-300 rounded-lg overflow-hidden bg-white">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReturnQtys((prev) => ({
+                                    ...prev,
+                                    [idx]: Math.max(0, parseFloat(((prev[idx] || 0) - 0.5).toFixed(2))),
+                                  }))
+                                }
+                                className="px-2.5 py-1 text-slate-600 hover:bg-slate-100 font-bold"
+                              >
+                                -
+                              </button>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                max={item.quantity}
+                                value={returnQty ?? 0}
+                                onChange={(e) => {
+                                  const val = parseFloat(e.target.value) || 0;
+                                  setReturnQtys((prev) => ({
+                                    ...prev,
+                                    [idx]: Math.min(item.quantity, Math.max(0, val)),
+                                  }));
+                                }}
+                                className="w-16 text-center font-bold text-sm border-x border-slate-200 py-1 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReturnQtys((prev) => ({
+                                    ...prev,
+                                    [idx]: Math.min(
+                                      item.quantity,
+                                      parseFloat(((prev[idx] || 0) + 0.5).toFixed(2))
+                                    ),
+                                  }))
+                                }
+                                className="px-2.5 py-1 text-slate-600 hover:bg-slate-100 font-bold"
+                              >
+                                +
+                              </button>
+                            </div>
+
+                            <div className="w-24 text-right">
+                              <span className="text-xs text-slate-400 block">Refund Val:</span>
+                              <span className="text-sm font-bold text-slate-800 font-mono">
+                                {currency} {(returnQty * breakdown.netUnitPrice).toFixed(2)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
                 <div className="mt-2 flex justify-between text-xs text-slate-600 font-medium px-1">
-                  <span>Total Value of Returned Goods:</span>
+                  <span>Total Net Value of Returned Goods:</span>
                   <span className="font-bold text-sm text-slate-900">{currency} {totalRefundValue.toFixed(2)}</span>
                 </div>
               </div>
@@ -723,7 +1341,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
               {mode === 'exchange' && (
                 <div className="space-y-3 pt-2 border-t border-slate-200">
                   <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                    2. Select Replacement Items for Exchange
+                    2. Select Replacement Items from {currentLocation.name} Stock
                   </h4>
 
                   {/* Add replacement fabric search */}
@@ -733,7 +1351,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                       type="text"
                       value={exchangeSearch}
                       onChange={(e) => setExchangeSearch(e.target.value)}
-                      placeholder="Search replacement fabrics in store..."
+                      placeholder={`Search replacement items in stock at ${currentLocation.name}...`}
                       className="w-full pl-9 pr-4 py-2 border border-slate-300 rounded-xl text-sm focus:border-sky-500 focus:outline-none"
                     />
                   </div>
@@ -742,34 +1360,40 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                     <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100 bg-white shadow-sm">
                       {fabrics
                         .filter((f) => {
+                          const bStock = getFabricBranchStock(f, currentLocation.id);
+                          if (bStock <= 0) return false;
                           const exQ = exchangeSearch.toLowerCase();
                           return (
                             (f.name && f.name.toLowerCase().includes(exQ)) ||
-                            (f.code && f.code.toLowerCase().includes(exQ))
+                            (f.code && f.code.toLowerCase().includes(exQ)) ||
+                            (f.barcode && f.barcode.toLowerCase().includes(exQ))
                           );
                         })
                         .slice(0, 6)
-                        .map((f) => (
-                          <div
-                            key={f.id}
-                            className="p-2.5 hover:bg-sky-50 flex items-center justify-between text-xs cursor-pointer"
-                            onClick={() => {
-                              handleAddExchangeItem(f);
-                              setExchangeSearch('');
-                            }}
-                          >
-                            <div>
-                              <span className="font-bold text-slate-900">{f.name}</span>
-                              <span className="text-slate-500 ml-2">
-                                ({f.code} • In Stock: {f.stockByLocation[currentLocation.id] || 0}{f.unit})
-                              </span>
+                        .map((f) => {
+                          const bStock = getFabricBranchStock(f, currentLocation.id);
+                          return (
+                            <div
+                              key={f.id}
+                              className="p-2.5 hover:bg-sky-50 flex items-center justify-between text-xs cursor-pointer"
+                              onClick={() => {
+                                handleAddExchangeItem(f);
+                                setExchangeSearch('');
+                              }}
+                            >
+                              <div>
+                                <span className="font-bold text-slate-900">{f.name}</span>
+                                <span className="text-slate-500 ml-2">
+                                  ({f.code} • In Stock: {formatUnitQuantity(bStock, f.unit, { short: true })})
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <span className="font-bold text-sky-800">{currency} {Number(f.retailPrice || 0).toFixed(2)}/{f.unit}</span>
+                                <span className="px-2 py-0.5 bg-sky-600 text-white rounded font-bold">+ Add</span>
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2">
-                              <span className="font-bold text-sky-800">{currency} {Number(f.retailPrice || 0).toFixed(2)}/{f.unit}</span>
-                              <span className="px-2 py-0.5 bg-sky-600 text-white rounded font-bold">+ Add</span>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                     </div>
                   )}
 

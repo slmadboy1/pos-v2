@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { printHtmlDocument } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
@@ -49,6 +49,8 @@ export const AnalyseDashboard: React.FC = () => {
     cashTransactions,
     staffUsers,
     locations,
+    currentLocation,
+    isGlobalLocation,
     storeSettings,
   } = useApp();
 
@@ -62,6 +64,9 @@ export const AnalyseDashboard: React.FC = () => {
 
   const computeTotalStock = (stockMap?: Record<string, number>): number => {
     if (!stockMap) return 0;
+    if (!isGlobalLocation) {
+      return Number(stockMap[currentLocation.id] || 0);
+    }
     return Object.keys(stockMap).reduce((sum, key) => sum + (Number(stockMap[key]) || 0), 0);
   };
 
@@ -102,11 +107,15 @@ export const AnalyseDashboard: React.FC = () => {
   const [customStartDate, setCustomStartDate] = useState('');
   const [customEndDate, setCustomEndDate] = useState('');
   const [timePeriod, setTimePeriod] = useState<'all' | 'morning' | 'afternoon' | 'evening'>('all');
-  const [selectedLocation, setSelectedLocation] = useState('all');
+  const [selectedLocation, setSelectedLocation] = useState(isGlobalLocation ? 'all' : currentLocation.id);
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [selectedVendor, setSelectedVendor] = useState('all');
   const [selectedStaff, setSelectedStaff] = useState('all');
   const [searchFilter, setSearchFilter] = useState('');
+
+  useEffect(() => {
+    setSelectedLocation(isGlobalLocation ? 'all' : currentLocation.id);
+  }, [isGlobalLocation, currentLocation.id]);
 
   // Calculate Date bounds
   const dateBounds = useMemo(() => {
@@ -366,7 +375,14 @@ export const AnalyseDashboard: React.FC = () => {
         const row = map[fabricId];
         const itemUnitPrice = Number(it.unitPrice ?? (it as any).price ?? it.fabric?.retailPrice ?? 0);
         const itemQty = Number(it.quantity) || 0;
-        const itRevenue = Number((it as any).total ?? (itemQty * itemUnitPrice));
+        const grossLine = itemQty * itemUnitPrice;
+        const lineDisc = it.isReturn
+          ? 0
+          : it.discountType === 'fixed'
+          ? Math.min(grossLine, Number(it.discountAmount || 0))
+          : grossLine * (Math.min(100, Math.max(0, Number(it.discountPercent || 0))) / 100);
+        const addlDisc = it.isReturn ? 0 : Number(it.allocatedAdditionalDiscount || 0);
+        const itRevenue = Number((it as any).total ?? Math.max(0, grossLine - lineDisc - addlDisc));
         const itemCost = resolveCartItemCostPrice(it, fabrics) * itemQty;
 
         if (it.isReturn) {

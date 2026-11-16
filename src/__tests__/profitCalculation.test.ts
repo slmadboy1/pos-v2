@@ -242,4 +242,69 @@ describe('computePnlMetrics', () => {
     expect(pnl.netCogs).toBe(560);
     expect(pnl.netProfit).toBe(540);
   });
+
+  it('never double-subtracts loyaltyDiscount whether stored inside legacy POS discountTotal or separately', () => {
+    // Case 1: Normalized POS sale (discountTotal = 150 item disc, loyaltyDiscount = 200) -> grandTotal = 1650
+    const normalizedPosSale = makeSale({
+      id: 'sale_pos_norm',
+      subtotal: 2000, // 10m silk @ 200 (COGS = 1000)
+      discountTotal: 150,
+      loyaltyDiscount: 200,
+      taxTotal: 0,
+      grandTotal: 1650,
+      items: [
+        {
+          fabric: sampleSilk,
+          quantity: 10,
+          unitPrice: 200,
+          discountPercent: 0,
+          discountType: 'fixed',
+          discountAmount: 150,
+          taxRatePercent: 0,
+        },
+      ],
+    });
+
+    const normPnl = computePnlMetrics({
+      sales: [normalizedPosSale],
+      returns: [],
+      fabrics: [sampleSilk],
+      cashTransactions: [],
+    });
+    expect(normPnl.totalDiscounts).toBe(350);
+    expect(normPnl.netSalesExclTax).toBe(1650);
+    expect(normPnl.grossProfit).toBe(650); // 1650 - 1000
+
+    // Case 2: Historical POS sale where discountTotal ALREADY baked in loyaltyDiscount (150 + 200 = 350)
+    const legacyPosSale = makeSale({
+      id: 'sale_pos_legacy',
+      subtotal: 2000,
+      discountTotal: 350,
+      loyaltyDiscount: 200,
+      taxTotal: 0,
+      grandTotal: 1650,
+      items: [
+        {
+          fabric: sampleSilk,
+          quantity: 10,
+          unitPrice: 200,
+          discountPercent: 0,
+          discountType: 'fixed',
+          discountAmount: 150,
+          taxRatePercent: 0,
+        },
+      ],
+    });
+
+    const legacyPnl = computePnlMetrics({
+      sales: [legacyPosSale],
+      returns: [],
+      fabrics: [sampleSilk],
+      cashTransactions: [],
+    });
+    expect(legacyPnl.totalDiscounts).toBe(350);
+    expect(legacyPnl.netSalesExclTax).toBe(1650);
+    expect(legacyPnl.grossProfit).toBe(650);
+  });
 });
+

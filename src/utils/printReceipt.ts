@@ -13,6 +13,7 @@ import { resolveFontFamilyCss, getOrgNameFontInlineCssString } from './customFon
 import { extractCleanBranchCode } from './invoiceNumberUtils';
 import { safeImageSrc } from './imageUtils';
 import { formatLiveReceiptDateTime, resolveReceiptFontSizes } from './liveDateTime';
+import { VendorLedgerStatement } from './vendorLedgerUtils';
 
 export const RECEIPT_WEIGHT_MAP: Record<ReceiptFontWeightLevel, string> = {
   normal: '400',
@@ -137,6 +138,7 @@ export interface ReceiptPrintData {
   isTaxEnabled?: boolean;
   grandTotal: number;
   discountTotal?: number;
+  loyaltyDiscount?: number;
   itemDiscountsTotal?: number;
   additionalDiscount?: AdditionalDiscountConfig;
   paymentMethod?: string;
@@ -1164,6 +1166,13 @@ export function generateDebitNoteHtml(
           font-size: 11px;
           font-weight: bold;
         }
+        @media print {
+          .no-print,
+          .no-print * {
+            display: none !important;
+            visibility: hidden !important;
+          }
+        }
       </style>
     </head>
     <body>
@@ -1293,15 +1302,33 @@ function escapeHtml(text?: string): string {
  * for independent popup print windows.
  */
 function injectPrintControlsIntoHtml(html: string, title: string): string {
+  const printHideStyle = `
+    <style data-injected-print-hide="true">
+      @media print {
+        .no-print,
+        .no-print * {
+          display: none !important;
+          visibility: hidden !important;
+          height: 0 !important;
+          margin: 0 !important;
+          padding: 0 !important;
+          overflow: hidden !important;
+        }
+      }
+    </style>
+  `;
+  const isStatement = /ledger|statement|dossier|voucher|debit/i.test(title);
+  const previewTitle = isStatement ? 'Document Print Preview & Spooler' : 'Receipt Print Preview & Spooler';
+  const printBtnText = isStatement ? '🖨️ Print Document (Ctrl+P)' : '🖨️ Print Receipt (Ctrl+P)';
   const controlToolbar = `
     <div class="no-print" style="position: sticky; top: 0; background: #0f172a; color: white; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.15); z-index: 999999; margin-bottom: 14px; border-bottom: 2px solid #3b82f6; border-radius: 6px;">
       <div style="font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 8px;">
-        <span style="font-size: 16px;">🧾</span>
-        <span>Receipt Print Preview & Spooler</span>
+        <span style="font-size: 16px;">${isStatement ? '📄' : '🧾'}</span>
+        <span>${previewTitle}</span>
       </div>
       <div style="display: flex; gap: 8px;">
         <button onclick="window.print()" style="background: #2563eb; color: white; border: none; padding: 7px 16px; border-radius: 6px; font-weight: 700; cursor: pointer; font-size: 13px; box-shadow: 0 2px 4px rgba(37,99,235,0.3);">
-          🖨️ Print Receipt (Ctrl+P)
+          ${printBtnText}
         </button>
         <button onclick="window.close()" style="background: rgba(255,255,255,0.15); color: white; border: 1px solid rgba(255,255,255,0.25); padding: 7px 12px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 13px;">
           ✕ Close
@@ -1322,10 +1349,17 @@ function injectPrintControlsIntoHtml(html: string, title: string): string {
     </script>
   `;
 
-  if (html.includes('<body>')) {
-    return html.replace('<body>', '<body>' + controlToolbar);
+  let out = html;
+  if (out.includes('</head>')) {
+    out = out.replace('</head>', `${printHideStyle}</head>`);
+  } else {
+    out = printHideStyle + out;
   }
-  return controlToolbar + html;
+
+  if (out.includes('<body>')) {
+    return out.replace('<body>', '<body>' + controlToolbar);
+  }
+  return controlToolbar + out;
 }
 
 export interface PrintPopupResult {
@@ -2427,4 +2461,268 @@ export function executePrintAuditDossier(
     return false;
   }
 }
+
+/**
+ * Generates an executive summary-only Statement of Account / Ledger for a Vendor (or Customer-category account)
+ * filtered by [fromDate, toDate]. Starts cleanly with Opening Balance B/F on `fromDate` and reconciles
+ * through to Closing Balance & Current Balance — omitting detailed product breakdowns.
+ */
+export function generateVendorLedgerHtml(
+  statement: VendorLedgerStatement,
+  settings: StoreSettings,
+  location: Location
+): string {
+  const currency = getCurrencySymbol(settings);
+  const { supplier, fromDate, toDate, openingBalance, closingBalance, currentBalance, periodPurchases, periodPayments, periodReturns, rows } = statement;
+  const businessName = settings.businessName?.trim() || location?.name || 'Textile Store';
+  const address = settings.address?.trim() || location?.address || '';
+  const phone = settings.phone?.trim() || location?.phone || '';
+  const printedOn = new Date().toLocaleString();
+
+  return `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Vendor Ledger Statement - ${escapeHtml(supplier.name)} (${escapeHtml(fromDate)} to ${escapeHtml(toDate)})</title>
+  <style>
+    @page { size: A4; margin: 14mm; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      color: #0f172a;
+      margin: 0;
+      padding: 0;
+      font-size: 11px;
+      line-height: 1.45;
+      background: #ffffff;
+    }
+    .sheet { max-width: 780px; margin: 0 auto; }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 12px;
+      margin-bottom: 14px;
+    }
+    .biz-title { font-size: 18px; font-weight: 900; letter-spacing: 0.4px; text-transform: uppercase; }
+    .biz-meta { font-size: 10px; color: #475569; margin-top: 2px; }
+    .doc-badge { text-align: right; }
+    .doc-badge h1 { margin: 0; font-size: 15px; font-weight: 900; letter-spacing: 0.5px; color: #1e1b4b; text-transform: uppercase; }
+    .doc-badge .period { font-size: 10.5px; font-family: monospace; font-weight: 700; color: #334155; margin-top: 3px; }
+    .party-grid {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+    }
+    .party-box h4 { margin: 0 0 3px 0; font-size: 9px; text-transform: uppercase; letter-spacing: 0.5px; color: #64748b; }
+    .party-box .name { font-size: 13px; font-weight: 800; color: #0f172a; }
+    .kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .kpi {
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      padding: 7px 9px;
+      background: #ffffff;
+    }
+    .kpi.highlight { background: #eef2ff; border-color: #c7d2fe; }
+    .kpi .lbl { font-size: 8.5px; font-weight: 700; text-transform: uppercase; color: #64748b; display: block; }
+    .kpi .val { font-size: 12px; font-weight: 900; font-family: monospace; color: #0f172a; margin-top: 2px; display: block; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
+    th {
+      background: #f1f5f9;
+      color: #334155;
+      font-size: 9.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      padding: 7px 8px;
+      border-top: 1px solid #94a3b8;
+      border-bottom: 1px solid #94a3b8;
+      text-align: left;
+    }
+    td {
+      padding: 6px 8px;
+      border-bottom: 1px solid #e2e8f0;
+      vertical-align: top;
+      font-size: 10.5px;
+    }
+    .mono { font-family: monospace; }
+    .text-right { text-align: right; }
+    .opening-row td {
+      background: #f8fafc;
+      font-weight: 700;
+      border-bottom: 1.5px solid #cbd5e1;
+    }
+    .closing-row td {
+      background: #f1f5f9;
+      font-weight: 900;
+      border-top: 1.5px solid #64748b;
+      border-bottom: 2px solid #0f172a;
+    }
+    .footer-note {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      margin-top: 20px;
+      padding-top: 10px;
+      border-top: 1px dashed #cbd5e1;
+      font-size: 9.5px;
+      color: #64748b;
+    }
+    .sig { border-top: 1px solid #475569; padding-top: 4px; width: 170px; text-align: center; font-weight: 700; color: #334155; }
+    @media print {
+      .no-print,
+      .no-print * {
+        display: none !important;
+        visibility: hidden !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="header">
+      <div>
+        <div class="biz-title">${escapeHtml(businessName)}</div>
+        <div class="biz-meta">${escapeHtml(address)}${phone ? ` • Ph: ${escapeHtml(phone)}` : ''}</div>
+        ${settings.gstinTaxId ? `<div class="biz-meta">Tax ID / GSTIN: ${escapeHtml(settings.gstinTaxId)}</div>` : ''}
+      </div>
+      <div class="doc-badge">
+        <h1>Statement of Account (Summary)</h1>
+        <div class="period">Period: ${escapeHtml(fromDate)} to ${escapeHtml(toDate)}</div>
+        <div class="biz-meta">Printed: ${escapeHtml(printedOn)}</div>
+      </div>
+    </div>
+
+    <div class="party-grid">
+      <div class="party-box">
+        <h4>Account / Party Details</h4>
+        <div class="name">${escapeHtml(supplier.name)}</div>
+        <div class="biz-meta">Category: <strong>${escapeHtml(supplier.category || 'Vendor')}</strong>${supplier.companyName ? ` • ${escapeHtml(supplier.companyName)}` : ''}</div>
+        <div class="biz-meta">${supplier.phone ? `Ph: ${escapeHtml(supplier.phone)}` : 'Ph: N/A'}${supplier.city ? ` • ${escapeHtml(supplier.city)}` : ''}</div>
+      </div>
+      <div class="party-box" style="text-align: right;">
+        <h4>Statement Branch & Currency</h4>
+        <div class="name" style="font-size: 11.5px;">${escapeHtml(location?.name || 'Head Office')}</div>
+        <div class="biz-meta">Currency: <strong>${escapeHtml(currency)}</strong></div>
+        <div class="biz-meta">Summary Format (Voucher Totals Only)</div>
+      </div>
+    </div>
+
+    <div class="kpi-strip">
+      <div class="kpi">
+        <span class="lbl">Opening (${escapeHtml(fromDate)})</span>
+        <span class="val">${currency} ${openingBalance.toFixed(2)}</span>
+      </div>
+      <div class="kpi">
+        <span class="lbl">Period Purchases (+)</span>
+        <span class="val">${currency} ${periodPurchases.toFixed(2)}</span>
+      </div>
+      <div class="kpi">
+        <span class="lbl">Paid / Returns (-)</span>
+        <span class="val" style="color: #047857;">${currency} ${(periodPayments + periodReturns).toFixed(2)}</span>
+      </div>
+      <div class="kpi">
+        <span class="lbl">Closing (${escapeHtml(toDate)})</span>
+        <span class="val">${currency} ${closingBalance.toFixed(2)}</span>
+      </div>
+      <div class="kpi highlight">
+        <span class="lbl">Current Balance</span>
+        <span class="val" style="color: ${currentBalance > 0 ? '#b91c1c' : '#047857'};">${currency} ${currentBalance.toFixed(2)}</span>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 82px;">Date</th>
+          <th style="width: 110px;">Voucher / Ref</th>
+          <th style="width: 105px;">Type</th>
+          <th>Mode / Particulars</th>
+          <th class="text-right" style="width: 92px;">Purchases (+)</th>
+          <th class="text-right" style="width: 92px;">Paid / Cr (-)</th>
+          <th class="text-right" style="width: 100px;">Balance</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="opening-row">
+          <td class="mono">${escapeHtml(fromDate)}</td>
+          <td class="mono">OPENING B/F</td>
+          <td>Balance B/F</td>
+          <td>Opening Balance as on ${escapeHtml(fromDate)}</td>
+          <td class="text-right mono">-</td>
+          <td class="text-right mono">-</td>
+          <td class="text-right mono">${currency} ${openingBalance.toFixed(2)}</td>
+        </tr>
+        ${
+          rows.length === 0
+            ? `<tr><td colspan="7" style="text-align: center; padding: 18px; color: #64748b; font-style: italic;">No ledger vouchers recorded within ${escapeHtml(fromDate)} to ${escapeHtml(toDate)}.</td></tr>`
+            : rows
+                .map(
+                  (r) => `
+          <tr>
+            <td class="mono">${escapeHtml(r.date)}</td>
+            <td class="mono"><strong>${escapeHtml(r.referenceNumber)}</strong></td>
+            <td>${escapeHtml(r.typeLabel)}</td>
+            <td>${escapeHtml(r.paymentMethodLabel)}${r.particulars ? ` — ${escapeHtml(r.particulars)}` : ''}</td>
+            <td class="text-right mono">${r.purchaseAmount > 0 ? `${currency} ${r.purchaseAmount.toFixed(2)}` : '-'}</td>
+            <td class="text-right mono" style="color: ${r.creditOrPaidAmount > 0 ? '#047857' : 'inherit'};">${r.creditOrPaidAmount > 0 ? `${currency} ${r.creditOrPaidAmount.toFixed(2)}` : '-'}</td>
+            <td class="text-right mono"><strong>${currency} ${r.runningBalance.toFixed(2)}</strong></td>
+          </tr>`
+                )
+                .join('')
+        }
+        <tr class="closing-row">
+          <td class="mono">${escapeHtml(toDate)}</td>
+          <td class="mono">CLOSING C/F</td>
+          <td>Period Total</td>
+          <td>Closing Balance as on ${escapeHtml(toDate)} (Current Bal: ${currency} ${currentBalance.toFixed(2)})</td>
+          <td class="text-right mono">${currency} ${periodPurchases.toFixed(2)}</td>
+          <td class="text-right mono">${currency} ${(periodPayments + periodReturns).toFixed(2)}</td>
+          <td class="text-right mono">${currency} ${closingBalance.toFixed(2)}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="footer-note">
+      <div>
+        <div>Summary ledger statement excludes item-level fabric breakdowns.</div>
+        <div>Discrepancies, if any, should be reported within 7 days of statement receipt.</div>
+      </div>
+      <div class="sig">Authorised Signatory</div>
+    </div>
+  </div>
+</body>
+</html>
+  `;
+}
+
+export function executePrintVendorLedger(
+  statement: VendorLedgerStatement,
+  settings: StoreSettings,
+  location: Location
+): boolean {
+  try {
+    const html = generateVendorLedgerHtml(statement, settings, location);
+    return printHtmlDocument(
+      html,
+      `Vendor_Ledger_${statement.supplier.name}_${statement.fromDate}_to_${statement.toDate}`
+    );
+  } catch (err) {
+    console.error('Print vendor ledger failed:', err);
+    return false;
+  }
+}
+
 

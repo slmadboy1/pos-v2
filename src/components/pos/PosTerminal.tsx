@@ -6,7 +6,7 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
 import { encodePriceToCipher } from '../../utils/printBarcodes';
 import { formatUnitQuantity, getUnitNoun } from '../../utils/unitUtils';
-import { getFabricBranchStock, getFabricTotalStock } from '../../utils/productInventoryUtils';
+import { getFabricBranchStock } from '../../utils/productInventoryUtils';
 import {
   executePrintReceipt,
   generateReceiptHtml,
@@ -58,7 +58,6 @@ import {
   List,
 } from 'lucide-react';
 import { ShiftModal } from './ShiftModal';
-import { ReturnExchangeModal } from './ReturnExchangeModal';
 import { ReturnProductFromBillModal } from './ReturnProductFromBillModal';
 import { BillTrackingModal } from './BillTrackingModal';
 import { ActivityLogsModal } from '../activity/ActivityLogsModal';
@@ -92,7 +91,8 @@ interface HeldBill {
 
 export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodePrinter }) => {
   const {
-    currentLocation,
+    operationalLocation,
+    isGlobalLocation,
     locations,
     setCurrentLocationId,
     fabrics,
@@ -100,16 +100,19 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     addToCart,
     updateCartItemQty,
     updateCartItemDiscount,
+    updateCartItemLineTotal,
     removeFromCart,
     clearCart,
     customers,
     selectedCustomer,
     setSelectedCustomer,
     addCustomer,
+    ensureCustomerInVendors,
     addFabric,
     completeSale,
     sendWhatsAppNotification,
     getRegisterBalance,
+    checkCashAvailability,
     storeSettings,
     updateStoreSettings,
     sales,
@@ -124,7 +127,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     branchChatSettings,
   } = useApp();
 
+  const currentLocation = operationalLocation;
+
   const currency = getCurrencySymbol(storeSettings);
+
+  // Inline line-total editing buffer ({ index, value })
+  const [editingLineTotal, setEditingLineTotal] = useState<{ index: number; value: string } | null>(null);
+  const [quickWalkInError, setQuickWalkInError] = useState<string | null>(null);
+  const [nonInvError, setNonInvError] = useState<string | null>(null);
+  const [customerFormError, setCustomerFormError] = useState<string | null>(null);
 
   // Website-to-Cashier Live Chat Modal
   const [showCashierChatModal, setShowCashierChatModal] = useState(false);
@@ -222,7 +233,6 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
 
   // Modals for Shifts, Returns, Bill Tracking & Activity Logs
   const [showShiftModal, setShowShiftModal] = useState(false);
-  const [showReturnModal, setShowReturnModal] = useState(false);
   const [showBillTrackingModal, setShowBillTrackingModal] = useState(false);
   const [showActivityLogsModal, setShowActivityLogsModal] = useState(false);
   const [returnPrefillInvoice, setReturnPrefillInvoice] = useState<string | undefined>(undefined);
@@ -319,6 +329,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       items: inv.items || [],
       subtotal: inv.subtotal || 0,
       discountTotal: inv.discountTotal || 0,
+      loyaltyDiscount: inv.loyaltyDiscount || 0,
       itemDiscountsTotal: inv.itemDiscountsTotal ?? inv.discountTotal ?? 0,
       additionalDiscount: inv.additionalDiscount,
       taxTotal: inv.taxTotal || 0,
@@ -423,11 +434,40 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       return;
     }
 
-    // Check stock level STRICTLY at current branch location (no stale fallback fields)
+    // Check stock level STRICTLY at active branch location
     const branchStock = getFabricBranchStock(fabric, currentLocation.id);
-    const totalStock = getFabricTotalStock(fabric, locations);
     const minStock = fabric.minStockAlert ?? 10;
     const cipherCode = getProductCipher(fabric);
+
+    if (branchStock <= 0) {
+      setScannedStockAlert({
+        fabricName: fabric.name,
+        fabricCode: fabric.code,
+        currentStock: 0,
+        minStock,
+        isOutOfStock: true,
+        isAvailableInOtherBranch: false,
+        unit: fabric.unit,
+        cipherCode,
+      });
+      triggerPrintToast(
+        `${fabric.name} is out of stock at ${currentLocation.name}. Cannot sell from other branches.`,
+        'warning'
+      );
+      return;
+    }
+
+    const existingCartQty = cart
+      .filter((c) => !c.isReturn && c.fabric.id === fabric.id)
+      .reduce((sum, c) => sum + Number(c.quantity || 0), 0);
+
+    if (existingCartQty + quantity > branchStock + 0.0001) {
+      triggerPrintToast(
+        `Only ${formatUnitQuantity(branchStock, fabric.unit, { short: true })} available at ${currentLocation.name}.`,
+        'warning'
+      );
+      return;
+    }
 
     // Provide instant staff feedback with price and confidential price code (cipher)
     setScannedFeedback({
@@ -438,45 +478,19 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       unit: fabric.unit,
     });
 
-    if (branchStock <= 0) {
-      if (totalStock > 0) {
-        // Stock exists in warehouse or other branch showroom
-        setScannedStockAlert({
-          fabricName: fabric.name,
-          fabricCode: fabric.code,
-          currentStock: branchStock,
-          totalStock,
-          minStock,
-          isOutOfStock: false,
-          isAvailableInOtherBranch: true,
-          unit: fabric.unit,
-          cipherCode,
-        });
-      } else {
-        setScannedStockAlert({
-          fabricName: fabric.name,
-          fabricCode: fabric.code,
-          currentStock: branchStock,
-          totalStock: 0,
-          minStock,
-          isOutOfStock: true,
-          isAvailableInOtherBranch: false,
-          unit: fabric.unit,
-          cipherCode,
-        });
-      }
-    } else if (branchStock <= minStock) {
+    if (branchStock <= minStock) {
       setScannedStockAlert({
         fabricName: fabric.name,
         fabricCode: fabric.code,
         currentStock: branchStock,
-        totalStock,
         minStock,
         isOutOfStock: false,
         isAvailableInOtherBranch: false,
         unit: fabric.unit,
         cipherCode,
       });
+    } else {
+      setScannedStockAlert(null);
     }
 
     if (fabric.allowSameBarcodeMultiPrice && fabric.barcodePriceVariants && fabric.barcodePriceVariants.length > 0) {
@@ -539,7 +553,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Handle barcode or text search submission
+  // Handle barcode or text search submission (strictly limited to active branch stock)
   const handleBarcodeSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const query = barcodeSearch.trim().toLowerCase();
@@ -558,12 +572,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       return;
     }
 
-    // Look for loose match by name
+    // Look for loose match by name among products in stock at this branch
     const matches = fabrics.filter(
       (f) =>
-        (f.name && f.name.toLowerCase().includes(query)) ||
-        (f.color && f.color.toLowerCase().includes(query)) ||
-        (f.category && f.category.toLowerCase().includes(query))
+        getFabricBranchStock(f, currentLocation.id) > 0 &&
+        ((f.name && f.name.toLowerCase().includes(query)) ||
+          (f.color && f.color.toLowerCase().includes(query)) ||
+          (f.category && f.category.toLowerCase().includes(query)))
     );
 
     if (matches.length === 1) {
@@ -758,27 +773,9 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   const balanceGiven = Math.max(0, paidAmount - totalAmount);
 
   // Top Bar Actions
-  const handleNewBill = () => {
-    if (cart.length > 0) {
-      if (window.confirm('Reset current bill and clear cart?')) {
-        clearCart();
-        setAdditionalDiscount(null);
-        setBarcodeSearch('');
-        setIsTaxEnabledForBill(storeSettings.isTaxEnabled !== false);
-        setSelectedTaxCategoryId(storeSettings.defaultTaxCategoryId || 'item_default');
-      }
-    } else {
-      clearCart();
-      setAdditionalDiscount(null);
-      setBarcodeSearch('');
-      setIsTaxEnabledForBill(storeSettings.isTaxEnabled !== false);
-      setSelectedTaxCategoryId(storeSettings.defaultTaxCategoryId || 'item_default');
-    }
-  };
-
   const handleOpenHoldModal = () => {
     if (cart.length === 0) {
-      alert('Cart is empty. Add items before putting bill on hold.');
+      triggerPrintToast('Cart is empty. Add items before putting bill on hold.', 'warning');
       return;
     }
     setHoldReferenceName(selectedCustomer ? selectedCustomer.name : '');
@@ -936,7 +933,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     }
 
     if (paymentMethod === 'credit' && !selectedCustomer) {
-      alert('Credit payment requires selecting a customer.');
+      triggerPrintToast('Credit payment requires selecting a customer.', 'warning');
       setIsCreditFlow(true);
       setShowCustomerModal(true);
       return;
@@ -959,6 +956,23 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       : isRefundTransaction
       ? 0
       : totalAmount;
+
+    // Enforce physical cash drawer availability when paying out cash refund from POS bill
+    if (remainingCashRefund > 0) {
+      const cashCheck = checkCashAvailability(
+        remainingCashRefund,
+        currentLocation.id,
+        'cash_drawer',
+        'cash'
+      );
+      if (!cashCheck.allowed) {
+        triggerPrintToast(
+          cashCheck.message || `Insufficient cash in ${currentLocation.name} drawer for refund.`,
+          'warning'
+        );
+        return;
+      }
+    }
 
     // Underpayment check for cash: prevent negative balance or cash drawer shortages
     if (paymentMethod === 'cash' && !isRefundTransaction && tenderedAmount.trim() !== '') {
@@ -1002,7 +1016,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       customerPhone: selectedCustomer ? selectedCustomer.phone : '+1 (555) 000-0000',
       items: [...cartWithAllocations],
       subtotal,
-      discountTotal: totalDiscounts + loyaltyDiscountAmount,
+      discountTotal: totalDiscounts,
       additionalDiscount: additionalDiscount || undefined,
       taxTotal: finalTaxTotal,
       isTaxEnabled: isTaxActive,
@@ -1075,7 +1089,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       customerPhone: selectedCustomer ? selectedCustomer.phone : '',
       items: [...cartWithAllocations],
       subtotal,
-      discountTotal: totalDiscounts + loyaltyDiscountAmount,
+      discountTotal: totalDiscounts,
+      loyaltyDiscount: loyaltyDiscountAmount,
       itemDiscountsTotal: itemDiscounts,
       additionalDiscount: additionalDiscount || undefined,
       taxTotal: isTaxActive ? totalTax : 0,
@@ -1096,13 +1111,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setShowReceiptPrintModal(true);
   };
 
-  // Save new customer (Walk-in name optional, phone mandatory)
+  // Save new customer (Walk-in name optional, phone mandatory; also syncs to Vendor Customer category)
   const handleSaveCustomer = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCustPhone.trim()) {
-      alert('Phone number is required for customer registration.');
+      setCustomerFormError('Phone number is required for customer registration.');
       return;
     }
+    setCustomerFormError(null);
 
     const fallbackName = newCustName.trim() || `Walk-in (${newCustPhone.trim().slice(-4)})`;
 
@@ -1110,9 +1126,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       name: fallbackName,
       phone: newCustPhone.trim(),
       email: newCustEmail.trim() || `${fallbackName.toLowerCase().replace(/\s+/g, '')}@retail.pos`,
-      city: newCustCity.trim() || 'Retail Branch',
+      city: newCustCity.trim() || currentLocation.name || 'Retail Branch',
       creditLimit: parseFloat(newCustCreditLimit) || 5000,
     });
+    ensureCustomerInVendors(created, currentLocation.name);
 
     setSelectedCustomer(created);
     setPaymentMethod(isCreditFlow ? 'credit' : paymentMethod);
@@ -1126,14 +1143,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setNewCustCreditLimit('5000');
   };
 
-  // Instant Quick Walk-in enrollment (Phone only, deduplicating by normalized phone digits)
+  // Instant Quick Walk-in enrollment (Phone only, deduplicating by normalized phone digits + syncing into Vendors Customer category)
   const handleQuickWalkInEnroll = (e: React.FormEvent) => {
     e.preventDefault();
     const phone = quickWalkInPhone.trim();
     if (!phone) {
-      alert('Phone number is required for customer loyalty tracking.');
+      setQuickWalkInError('Phone number is required for customer loyalty tracking.');
       return;
     }
+    setQuickWalkInError(null);
     const cleanDigits = phone.replace(/\D/g, '');
     const existingCustomer = customers.find((c) => {
       const existingDigits = (c.phone || '').replace(/\D/g, '');
@@ -1144,6 +1162,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     });
 
     if (existingCustomer) {
+      ensureCustomerInVendors(existingCustomer, currentLocation.name);
       setSelectedCustomer(existingCustomer);
       setShowQuickWalkInModal(false);
       setQuickWalkInPhone('');
@@ -1163,11 +1182,12 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       city: currentLocation.name,
       creditLimit: 5000,
     });
+    ensureCustomerInVendors(created, currentLocation.name);
     setSelectedCustomer(created);
     setShowQuickWalkInModal(false);
     setQuickWalkInPhone('');
     setQuickWalkInName('');
-    triggerPrintToast(`Added "${name}" to Customers & Loyalty Program!`, 'success');
+    triggerPrintToast(`Added "${name}" to Customers, Vendors & Loyalty Program!`, 'success');
   };
 
   // Add Non-Inventory / Custom Product to Bill
@@ -1178,17 +1198,18 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     const selling = parseFloat(nonInvSelling);
 
     if (!name) {
-      alert('Please enter a product name');
+      setNonInvError('Please enter a product name.');
       return;
     }
     if (isNaN(cost) || cost < 0) {
-      alert('Please enter a valid cost price (≥ 0)');
+      setNonInvError('Please enter a valid cost price (≥ 0).');
       return;
     }
     if (isNaN(selling) || selling <= 0) {
-      alert('Please enter a valid selling price (> 0)');
+      setNonInvError('Please enter a valid selling price (> 0).');
       return;
     }
+    setNonInvError(null);
 
     const newItem: FabricItem = {
       id: `noninv_${Date.now()}`,
@@ -1231,9 +1252,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setShowAddNonInventoryModal(false);
   };
 
-  // Filter products for Find Product Modal & POS Catalog
+  // Filter products for Find Product Modal & POS Catalog — STRICTLY active branch stock only
   const catalogFilteredFabrics = useMemo(() => {
     return fabrics.filter((fabric) => {
+      const branchStock = getFabricBranchStock(fabric, currentLocation.id);
+      if (branchStock <= 0) return false;
       const matchesCat = catalogCategory === 'All' || fabric.category === catalogCategory;
       const q = catalogSearch.toLowerCase().trim();
       const matchesSearch =
@@ -1244,7 +1267,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
         (fabric.color && fabric.color.toLowerCase().includes(q));
       return matchesCat && matchesSearch;
     });
-  }, [fabrics, catalogCategory, catalogSearch]);
+  }, [fabrics, catalogCategory, catalogSearch, currentLocation.id]);
 
   const totalCatalogPages = Math.max(1, Math.ceil(catalogFilteredFabrics.length / CATALOG_PAGE_SIZE));
   const safeCatalogPage = Math.min(catalogPage, totalCatalogPages);
@@ -1338,15 +1361,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               {fabrics
                 .filter(
                   (f) =>
-                    (f.name && f.name.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
-                    (f.barcode && f.barcode.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
-                    (f.code && f.code.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
-                    (f.color && f.color.toLowerCase().includes(barcodeSearch.toLowerCase()))
+                    getFabricBranchStock(f, currentLocation.id) > 0 &&
+                    ((f.name && f.name.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                      (f.barcode && f.barcode.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                      (f.code && f.code.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                      (f.color && f.color.toLowerCase().includes(barcodeSearch.toLowerCase())))
                 )
                 .slice(0, 8)
                 .map((f) => {
-                  const branchStock = Number(f.stockByLocation?.[currentLocation.id] ?? 0);
-                  const totalStock = Object.values(f.stockByLocation || {}).reduce<number>((acc, q) => acc + Number(q || 0), 0);
+                  const branchStock = getFabricBranchStock(f, currentLocation.id);
                   const cipherCode = getProductCipher(f);
 
                   return (
@@ -1374,12 +1397,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                           </div>
                           <div className="text-[11px] text-slate-500 flex items-center gap-2 flex-wrap">
                             <span>{f.color} • {f.category}</span>
-                            <span className={`font-mono font-bold ${branchStock > 0 ? 'text-emerald-700' : totalStock > 0 ? 'text-sky-700' : 'text-rose-600'}`}>
-                              Stock: {branchStock > 0
-                                ? formatUnitQuantity(branchStock, f.unit, { short: true })
-                                : totalStock > 0
-                                ? `${formatUnitQuantity(totalStock, f.unit, { short: true })} (Other Br.)`
-                                : `0 ${f.unit === 'pieces' ? 'pcs' : 'm'}`}
+                            <span className="font-mono font-bold text-emerald-700">
+                              Branch Stock: {formatUnitQuantity(branchStock, f.unit, { short: true })}
                             </span>
                           </div>
                         </div>
@@ -1432,12 +1451,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 })}
               {fabrics.filter(
                 (f) =>
-                  (f.name && f.name.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
-                  (f.barcode && f.barcode.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
-                  (f.code && f.code.toLowerCase().includes(barcodeSearch.toLowerCase()))
+                  getFabricBranchStock(f, currentLocation.id) > 0 &&
+                  ((f.name && f.name.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                    (f.barcode && f.barcode.toLowerCase().includes(barcodeSearch.toLowerCase())) ||
+                    (f.code && f.code.toLowerCase().includes(barcodeSearch.toLowerCase())))
               ).length === 0 && (
                 <div className="p-3 text-center text-xs text-slate-500">
-                  No products matched "{barcodeSearch}". Press Enter to search full catalog.
+                  No in-stock products at {currentLocation.name} matched "{barcodeSearch}".
                 </div>
               )}
             </div>
@@ -1599,12 +1619,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             </button>
           )}
 
-          <button
-            onClick={onExit ? onExit : () => alert('POS session active')}
-            className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold tracking-wide uppercase transition-colors"
-          >
-            EXIT
-          </button>
+          {onExit && (
+            <button
+              onClick={onExit}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold tracking-wide uppercase transition-colors"
+            >
+              EXIT
+            </button>
+          )}
         </div>
       </header>
 
@@ -1701,20 +1723,18 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 )}
               </div>
               <span className="text-xs font-medium">
-                <strong>{scannedStockAlert.fabricName}</strong> (SKU: {scannedStockAlert.fabricCode}) has only{' '}
+                <strong>{scannedStockAlert.fabricName}</strong> (SKU: {scannedStockAlert.fabricCode}) has{' '}
                 <strong className="underline font-mono">
                   {formatUnitQuantity(scannedStockAlert.currentStock, scannedStockAlert.unit)}
                 </strong>{' '}
-                available at <strong>{currentLocation.name}</strong>! (Alert threshold is{' '}
-                {scannedStockAlert.unit === 'pieces'
-                  ? `${scannedStockAlert.minStock} pieces`
-                  : `${scannedStockAlert.minStock}m`}
-                )
-                {scannedStockAlert.isAvailableInOtherBranch && (
-                  <span className="ml-1 text-sky-800 font-bold">
-                    (Stock is available in central warehouse / other showroom!)
-                  </span>
-                )}
+                available at <strong>{currentLocation.name}</strong>
+                {scannedStockAlert.isOutOfStock
+                  ? ' — out of stock at this branch.'
+                  : ` (Alert threshold: ${
+                      scannedStockAlert.unit === 'pieces'
+                        ? `${scannedStockAlert.minStock} pieces`
+                        : `${scannedStockAlert.minStock}m`
+                    })`}
               </span>
             </div>
           </div>
@@ -1755,7 +1775,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             {currentShift ? `${currentShift.counterName || 'Counter 1'} · Shift #${currentShift.shiftNumber}` : 'Terminal Standby · Shift Required'}
           </span>
           <span className="text-slate-300">·</span>
-          <span>{currentLocation.name}</span>
+          <span>
+            {currentLocation.name}
+            {isGlobalLocation && (
+              <span className="ml-1.5 text-[10px] font-bold px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                POS Branch Stock
+              </span>
+            )}
+          </span>
           <span className="text-slate-300">·</span>
           <span>Cashier: <strong className="text-slate-800">{currentUser.name}</strong></span>
         </div>
@@ -1846,11 +1873,20 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 ))}
               </div>
 
-              {/* Products Grid */}
+              {/* Products Grid (Branch-Only Stock) */}
               <div className="flex-1 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3 pr-1 max-h-[540px]">
-                {paginatedCatalogFabrics.map((fabric) => {
+                {paginatedCatalogFabrics.length === 0 ? (
+                  <div className="col-span-full py-16 text-center text-slate-400">
+                    <p className="text-sm font-semibold text-slate-600">
+                      No in-stock products available at {currentLocation.name}
+                    </p>
+                    <p className="text-xs text-slate-400 mt-1">
+                      POS catalog displays stock physically available at the active branch only.
+                    </p>
+                  </div>
+                ) : (
+                  paginatedCatalogFabrics.map((fabric) => {
                   const branchStock = getFabricBranchStock(fabric, currentLocation.id);
-                  const totalStock = getFabricTotalStock(fabric, locations);
                   const inStock = branchStock > 0;
                   const cipherCode = getProductCipher(fabric);
 
@@ -1889,11 +1925,9 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                         </div>
                         <div className="flex items-center justify-between text-[11px] text-slate-500">
                           <span className="font-mono text-[10px]">SKU: {fabric.code}</span>
-                          <span className={`font-mono font-bold text-[10px] ${inStock ? 'text-emerald-700' : totalStock > 0 ? 'text-sky-700' : 'text-rose-600'}`}>
+                          <span className={`font-mono font-bold text-[10px] ${inStock ? 'text-emerald-700' : 'text-rose-600'}`}>
                             {inStock
                               ? formatUnitQuantity(branchStock, fabric.unit, { short: true })
-                              : totalStock > 0
-                              ? `${formatUnitQuantity(totalStock, fabric.unit, { short: true })} (Other)`
                               : 'Out'}
                           </span>
                         </div>
@@ -1924,7 +1958,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                       </div>
                     </div>
                   );
-                })}
+                })
+                )}
               </div>
               {catalogFilteredFabrics.length > CATALOG_PAGE_SIZE && (
                 <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
@@ -2087,11 +2122,21 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                             const isPiece = item.fabric.unit === 'pieces';
                             const stepVal = isPiece ? 1 : 0.25;
                             const minVal = isPiece ? 1 : 0.25;
+                            const isNonInv = item.fabric.id.startsWith('noninv_');
+                            const branchStock = getFabricBranchStock(item.fabric, currentLocation.id);
+                            const maxStock = !isReturn && !isNonInv && branchStock > 0 ? branchStock : undefined;
+                            const applyQty = (nextQty: number) => {
+                              const clamped = maxStock !== undefined ? Math.min(maxStock, nextQty) : nextQty;
+                              if (maxStock !== undefined && nextQty > maxStock + 0.0001) {
+                                triggerPrintToast(`Max ${formatUnitQuantity(maxStock, item.fabric.unit, { short: true })} available at ${currentLocation.name}.`, 'warning');
+                              }
+                              updateCartItemQty(index, Math.max(minVal, clamped));
+                            };
                             return (
                               <div className="inline-flex items-center border border-slate-300 rounded-lg bg-white overflow-hidden shadow-2xs">
                                 <button
                                   type="button"
-                                  onClick={() => updateCartItemQty(index, Math.max(minVal, item.quantity - stepVal))}
+                                  onClick={() => applyQty(parseFloat((item.quantity - stepVal).toFixed(2)))}
                                   className="px-2 py-1 text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
                                   title="Decrease quantity"
                                 >
@@ -2101,14 +2146,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                   type="number"
                                   step={stepVal}
                                   min={minVal}
+                                  max={maxStock}
                                   aria-label="Quantity"
                                   value={item.quantity}
-                                  onChange={(e) => updateCartItemQty(index, parseFloat(e.target.value) || minVal)}
+                                  onChange={(e) => applyQty(parseFloat(e.target.value) || minVal)}
                                   className="w-12 text-center font-mono font-bold text-slate-900 focus:outline-none text-xs"
                                 />
                                 <button
                                   type="button"
-                                  onClick={() => updateCartItemQty(index, item.quantity + stepVal)}
+                                  onClick={() => applyQty(parseFloat((item.quantity + stepVal).toFixed(2)))}
                                   className="px-2 py-1 text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
                                   title="Increase quantity"
                                 >
@@ -2198,7 +2244,59 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                           {isReturn ? (
                             <span className="text-rose-700 font-black">-Rs {lineTotal.toFixed(2)}</span>
                           ) : (
-                            <span className="text-slate-900">Rs {lineTotal.toFixed(2)}</span>
+                            <div className="inline-flex flex-col items-end">
+                              <div className="inline-flex items-center border border-slate-300 rounded-lg bg-slate-50 focus-within:bg-white focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 px-1.5 py-0.5">
+                                <span className="text-[10px] text-slate-500 mr-1">{currency}</span>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  aria-label={`Edit line total for ${item.fabric.name}`}
+                                  title="Edit product line total (difference becomes fixed discount; per-unit price stays locked if qty changes)"
+                                  value={
+                                    editingLineTotal?.index === index
+                                      ? editingLineTotal.value
+                                      : Number(Math.max(0, lineGross - lineDiscount)).toFixed(2)
+                                  }
+                                  onFocus={() =>
+                                    setEditingLineTotal({
+                                      index,
+                                      value: Number(Math.max(0, lineGross - lineDiscount)).toFixed(2),
+                                    })
+                                  }
+                                  onChange={(e) => setEditingLineTotal({ index, value: e.target.value })}
+                                  onBlur={() => {
+                                    if (editingLineTotal?.index === index) {
+                                      const parsed = parseFloat(editingLineTotal.value);
+                                      if (!isNaN(parsed) && parsed >= 0) {
+                                        updateCartItemLineTotal(index, parsed);
+                                      }
+                                      setEditingLineTotal(null);
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      (e.currentTarget as HTMLInputElement).blur();
+                                    } else if (e.key === 'Escape') {
+                                      setEditingLineTotal(null);
+                                      (e.currentTarget as HTMLInputElement).blur();
+                                    }
+                                  }}
+                                  className="w-20 text-right font-mono font-bold text-slate-900 bg-transparent focus:outline-none text-xs"
+                                />
+                              </div>
+                              {item.lockedUnitPriceAfterDiscount !== undefined && (
+                                <span className="text-[9.5px] font-mono text-indigo-700 mt-0.5">
+                                  @ {currency} {item.lockedUnitPriceAfterDiscount.toFixed(2)}/{item.fabric.unit === 'pieces' ? 'pc' : 'm'}
+                                </span>
+                              )}
+                              {addlDisc > 0 && (
+                                <span className="text-[9.5px] font-mono text-emerald-700 mt-0.5">
+                                  Net: {currency} {lineTotal.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
                           )}
                         </td>
                         <td className="py-3 px-4 text-center">
@@ -2441,45 +2539,112 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                           )}
                           <span>{item.fabric.name}</span>
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1">
+                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1 flex-wrap">
                           <span>{currency} {item.unitPrice.toFixed(2)}/{item.fabric.unit === 'pieces' ? 'pc' : 'm'}</span>
                           {lineDiscount > 0 && (
                             <span className="text-emerald-700 font-semibold">(-{currency} {lineDiscount.toFixed(2)})</span>
                           )}
+                          {item.lockedUnitPriceAfterDiscount !== undefined && (
+                            <span className="text-indigo-700 font-semibold">
+                              [{currency} {item.lockedUnitPriceAfterDiscount.toFixed(2)}/u]
+                            </span>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0">
                         {/* Inline Quantity Stepper */}
-                        <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
-                          <button
-                            type="button"
-                            onClick={() => updateCartItemQty(index, Math.max(0.1, Number((item.quantity - 0.5).toFixed(2))))}
-                            className="px-1.5 py-0.5 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
-                          >
-                            -
-                          </button>
-                          <input
-                            type="number"
-                            step="0.1"
-                            min="0.1"
-                            value={item.quantity}
-                            onChange={(e) => updateCartItemQty(index, parseFloat(e.target.value) || 0.1)}
-                            className="w-12 text-center text-xs font-mono font-bold bg-white text-slate-900 border-x border-slate-200 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => updateCartItemQty(index, Number((item.quantity + 0.5).toFixed(2)))}
-                            className="px-1.5 py-0.5 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
-                          >
-                            +
-                          </button>
-                        </div>
+                        {(() => {
+                          const isPiece = item.fabric.unit === 'pieces';
+                          const stepVal = isPiece ? 1 : 0.25;
+                          const minVal = isPiece ? 1 : 0.25;
+                          const isNonInv = item.fabric.id.startsWith('noninv_');
+                          const branchStock = getFabricBranchStock(item.fabric, currentLocation.id);
+                          const maxStock = !isReturn && !isNonInv && branchStock > 0 ? branchStock : undefined;
+                          const applyQty = (nextQty: number) => {
+                            const clamped = maxStock !== undefined ? Math.min(maxStock, nextQty) : nextQty;
+                            if (maxStock !== undefined && nextQty > maxStock + 0.0001) {
+                              triggerPrintToast(`Max ${formatUnitQuantity(maxStock, item.fabric.unit, { short: true })} available at ${currentLocation.name}.`, 'warning');
+                            }
+                            updateCartItemQty(index, Math.max(minVal, clamped));
+                          };
+                          return (
+                            <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
+                              <button
+                                type="button"
+                                onClick={() => applyQty(Number((item.quantity - stepVal).toFixed(2)))}
+                                className="px-1.5 py-0.5 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                              >
+                                -
+                              </button>
+                              <input
+                                type="number"
+                                step={stepVal}
+                                min={minVal}
+                                max={maxStock}
+                                value={item.quantity}
+                                onChange={(e) => applyQty(parseFloat(e.target.value) || minVal)}
+                                className="w-11 text-center text-xs font-mono font-bold bg-white text-slate-900 border-x border-slate-200 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => applyQty(Number((item.quantity + stepVal).toFixed(2)))}
+                                className="px-1.5 py-0.5 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                              >
+                                +
+                              </button>
+                            </div>
+                          );
+                        })()}
 
-                        {/* Line Total */}
-                        <span className={`font-mono font-bold text-xs min-w-[70px] text-right ${isReturn ? 'text-rose-600' : 'text-slate-900'}`}>
-                          {isReturn ? '-' : ''}{currency} {lineTotal.toFixed(2)}
-                        </span>
+                        {/* Editable Line Total */}
+                        {isReturn ? (
+                          <span className="font-mono font-bold text-xs min-w-[70px] text-right text-rose-600">
+                            -{currency} {lineTotal.toFixed(2)}
+                          </span>
+                        ) : (
+                          <div className="inline-flex items-center border border-slate-200 hover:border-indigo-400 focus-within:border-indigo-600 rounded-lg bg-slate-50 focus-within:bg-white px-1 py-0.5">
+                            <span className="text-[10px] font-mono text-slate-400 mr-0.5">{currency}</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              aria-label={`Line total for ${item.fabric.name}`}
+                              title="Edit product total (remaining becomes fixed discount; unit rate locked if qty changes)"
+                              value={
+                                editingLineTotal?.index === index
+                                  ? editingLineTotal.value
+                                  : Number(Math.max(0, lineGross - lineDiscount)).toFixed(2)
+                              }
+                              onFocus={() =>
+                                setEditingLineTotal({
+                                  index,
+                                  value: Number(Math.max(0, lineGross - lineDiscount)).toFixed(2),
+                                })
+                              }
+                              onChange={(e) => setEditingLineTotal({ index, value: e.target.value })}
+                              onBlur={() => {
+                                if (editingLineTotal?.index === index) {
+                                  const parsed = parseFloat(editingLineTotal.value);
+                                  if (!isNaN(parsed) && parsed >= 0) {
+                                    updateCartItemLineTotal(index, parsed);
+                                  }
+                                  setEditingLineTotal(null);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                } else if (e.key === 'Escape') {
+                                  setEditingLineTotal(null);
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                }
+                              }}
+                              className="w-16 text-right font-mono font-bold text-xs text-slate-900 bg-transparent focus:outline-none"
+                            />
+                          </div>
+                        )}
 
                         {/* Remove */}
                         <button
@@ -3216,6 +3381,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             </div>
 
             <form onSubmit={handleAddNonInventoryProduct} className="space-y-3 text-xs">
+              {nonInvError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-semibold">
+                  {nonInvError}
+                </div>
+              )}
               {/* Product Name */}
               <div>
                 <label className="text-[11px] font-bold text-slate-700 block mb-1">
@@ -3429,7 +3599,6 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             <div className="flex-1 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 pr-1">
               {paginatedCatalogFabrics.map((fabric) => {
                 const branchStock = getFabricBranchStock(fabric, currentLocation.id);
-                const totalStock = getFabricTotalStock(fabric, locations);
                 const inStock = branchStock > 0;
                 const cipherCode = getProductCipher(fabric);
 
@@ -3467,17 +3636,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                       )}
                       <span
                         className={`absolute bottom-1.5 right-1.5 text-[10px] font-mono font-bold px-1.5 py-0.5 rounded shadow-xs ${
-                          inStock
-                            ? 'bg-emerald-600 text-white'
-                            : totalStock > 0
-                            ? 'bg-sky-600 text-white'
-                            : 'bg-rose-600 text-white'
+                          inStock ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
                         }`}
                       >
                         {inStock
                           ? `${formatUnitQuantity(branchStock, fabric.unit, { short: true })} in stock`
-                          : totalStock > 0
-                          ? `${formatUnitQuantity(totalStock, fabric.unit, { short: true })} (Other Br.)`
                           : `0 ${fabric.unit === 'pieces' ? 'pcs' : 'm'} (Out of stock)`}
                       </span>
                     </div>
@@ -3808,6 +3971,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               </div>
             ) : (
               <form onSubmit={handleSaveCustomer} className="space-y-3 text-xs">
+                {customerFormError && (
+                  <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-semibold">
+                    {customerFormError}
+                  </div>
+                )}
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-[11px] font-bold text-slate-700">
@@ -4132,6 +4300,12 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                     <span>-{currency} {completedInvoice.discountTotal.toFixed(2)}</span>
                   </div>
                 )}
+                {completedInvoice.loyaltyDiscount !== undefined && completedInvoice.loyaltyDiscount > 0 && (
+                  <div className="flex justify-between text-indigo-800 font-bold bg-indigo-50 px-2 py-1 rounded border border-indigo-200 text-xs my-0.5">
+                    <span>★ Loyalty Points Discount:</span>
+                    <span>-{currency} {completedInvoice.loyaltyDiscount.toFixed(2)}</span>
+                  </div>
+                )}
                 {completedInvoice.additionalDiscount && (
                   <div className="flex justify-between text-emerald-700 font-semibold">
                     <span>
@@ -4425,16 +4599,6 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
         }}
       />
 
-      {/* PRODUCT RETURN & EXCHANGE TERMINAL (STANDALONE REFUNDS) */}
-      <ReturnExchangeModal
-        isOpen={showReturnModal}
-        onClose={() => {
-          setShowReturnModal(false);
-          setReturnPrefillInvoice(undefined);
-        }}
-        preselectedInvoiceNumber={returnPrefillInvoice}
-      />
-
       {/* BILL TRACKING & AUDIT MODAL */}
       <BillTrackingModal
         isOpen={showBillTrackingModal}
@@ -4511,6 +4675,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             </div>
 
             <form onSubmit={handleQuickWalkInEnroll} className="space-y-3.5">
+              {quickWalkInError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-semibold">
+                  {quickWalkInError}
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
                   Customer Phone Number <span className="text-rose-600">*</span>
@@ -4521,11 +4690,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   autoFocus
                   placeholder="+94 77 123 4567 or 0771234567"
                   value={quickWalkInPhone}
-                  onChange={(e) => setQuickWalkInPhone(e.target.value)}
+                  onChange={(e) => {
+                    setQuickWalkInPhone(e.target.value);
+                    if (quickWalkInError) setQuickWalkInError(null);
+                  }}
                   className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 font-mono text-sm font-bold text-slate-900"
                 />
                 <p className="text-[10px] text-slate-500 mt-1">
-                  Mandatory for earning and redeeming loyalty points & WhatsApp receipts.
+                  Mandatory for loyalty points, WhatsApp receipts &amp; Customer directory lookup in Vendors.
                 </p>
               </div>
 
@@ -4545,10 +4717,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-[11px] text-amber-900 space-y-1">
                 <div className="font-bold flex items-center gap-1 text-amber-950">
                   <Sparkles className="w-3 h-3 text-amber-600" />
-                  <span>Instant Points Activation</span>
+                  <span>Instant Loyalty &amp; Vendor Customer Sync</span>
                 </div>
                 <div>
-                  This customer will instantly earn <strong>+{loyaltyPointsToEarn} loyalty points</strong> from this sale.
+                  Earns <strong>+{loyaltyPointsToEarn} loyalty points</strong> from this sale and registers under <strong>Customer</strong> category in Vendors (useful for manual lost-bill returns).
                 </div>
               </div>
 

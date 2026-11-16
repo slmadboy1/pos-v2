@@ -215,6 +215,8 @@ export interface CartItem {
   returnOriginLocationId?: string; // Branch where original sale occurred
   returnOriginLocationName?: string; // Branch name where original sale occurred
   isCrossBranchReturn?: boolean; // Whether returned to a different branch than where bought
+  lockedUnitPriceAfterDiscount?: number; // Derived per-unit net rate when staff edits a product's line total in POS
+  customLineTotal?: number; // Last explicitly entered line total
 }
 
 export interface AdditionalDiscountConfig {
@@ -328,6 +330,7 @@ export interface ReturnExchangeRecord {
   restockedLocationId?: string; // Branch where goods are physically restocked
   restockedLocationName?: string;
   interBranchSettlementStatus?: 'pending' | 'settled';
+  isManualReturn?: boolean;
 }
 
 export interface PosTerminal {
@@ -617,7 +620,7 @@ export interface Supplier {
   id: string;
   name: string;
   companyName: string;
-  category: 'Weaving Mill' | 'Yarn Supplier' | 'Dyeing & Printing' | 'Embroidery' | 'Wholesaler' | 'Imported Fabrics' | 'Accessories' | 'Handloom Cluster';
+  category: 'Weaving Mill' | 'Yarn Supplier' | 'Dyeing & Printing' | 'Embroidery' | 'Wholesaler' | 'Imported Fabrics' | 'Accessories' | 'Handloom Cluster' | 'Customer' | 'Artisan Studio';
   contactPerson: string;
   phone: string;
   email: string;

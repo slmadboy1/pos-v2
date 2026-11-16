@@ -39,7 +39,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { VendorReturnModal } from './VendorReturnModal';
-import { executePrintDebitNote } from '../../utils/printReceipt';
+import { executePrintDebitNote, executePrintVendorLedger } from '../../utils/printReceipt';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
   buildVendorDeletionImpact,
@@ -49,6 +49,7 @@ import {
 import {
   groupSupplierLedgerTransactions,
   GroupedLedgerEntry,
+  computeVendorLedgerStatement,
 } from '../../utils/vendorLedgerUtils';
 import {
   SupplierFormState,
@@ -75,6 +76,8 @@ export const VendorManager: React.FC = () => {
     updateVendorReturnStatus,
     deleteVendorReturn,
     currentLocation,
+    operationalLocation,
+    getRegisterBalance,
     sendWhatsAppNotification,
     supplierPaymentReminders = [],
     addSupplierPaymentReminder,
@@ -89,6 +92,7 @@ export const VendorManager: React.FC = () => {
     currentUser,
   } = useApp();
 
+  const activeBranch = operationalLocation || currentLocation;
   const currency = getCurrencySymbol(storeSettings);
 
   const [activeTab, setActiveTab] = useState<'suppliers' | 'ledger' | 'reminders' | 'returns' | 'banks'>('suppliers');
@@ -152,7 +156,17 @@ export const VendorManager: React.FC = () => {
   const [showAddSupplierModal, setShowAddSupplierModal] = useState(false);
   const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
   const [showLedgerModal, setShowLedgerModal] = useState(false);
+  const [showPrintLedgerModal, setShowPrintLedgerModal] = useState(false);
+  const [printLedgerSupplier, setPrintLedgerSupplier] = useState<Supplier | null>(null);
+  const [ledgerPrintFromDate, setLedgerPrintFromDate] = useState<string>(() =>
+    new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10)
+  );
+  const [ledgerPrintToDate, setLedgerPrintToDate] = useState<string>(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [ledgerPrintError, setLedgerPrintError] = useState<string | null>(null);
   const [showAddBankModal, setShowAddBankModal] = useState(false);
 
   // Selected for modals
@@ -283,6 +297,7 @@ export const VendorManager: React.FC = () => {
     setPayMethod('bank_transfer');
     setPayRefNumber(`TXN-BNK-${Math.floor(100000 + Math.random() * 900000)}`);
     setPayNotes(`Disbursement for supplier bill clearance`);
+    setPaymentError(null);
     setShowPaymentModal(true);
   };
 
@@ -292,16 +307,29 @@ export const VendorManager: React.FC = () => {
     setShowLedgerModal(true);
   };
 
-  // Submit payment
+  // Handle opening Print Statement (Summary Ledger) modal
+  const handleOpenPrintLedgerModal = (supplier: Supplier) => {
+    const endStr = new Date().toISOString().slice(0, 10);
+    const startStr = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+    setPrintLedgerSupplier(supplier);
+    setLedgerPrintFromDate(startStr);
+    setLedgerPrintToDate(endStr);
+    setLedgerPrintError(null);
+    setShowPrintLedgerModal(true);
+  };
+
+  // Submit payment (with cash drawer availability guard for physical cash)
   const handleExecutePayment = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedSupplier) return;
+    setPaymentError(null);
+
     if (payAmount <= 0) {
-      alert('Please enter a valid payment amount (> 0)');
+      setPaymentError('Please enter a valid payment amount (> 0).');
       return;
     }
 
-    recordSupplierPayment(
+    const res = recordSupplierPayment(
       selectedSupplier.id,
       payAmount,
       payMethod,
@@ -310,7 +338,13 @@ export const VendorManager: React.FC = () => {
       selectedBankId
     );
 
+    if (!res.success) {
+      setPaymentError(res.error || 'Unable to process payment. Please check drawer/bank availability.');
+      return;
+    }
+
     setShowPaymentModal(false);
+    showVendorToast(`Settled ${currency} ${payAmount.toFixed(2)} for "${selectedSupplier.name}"`);
   };
 
   // Submit new supplier
@@ -371,7 +405,7 @@ export const VendorManager: React.FC = () => {
   const handleCreateBank = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newBank.bankName.trim() || !newBank.accountNumber.trim()) {
-      alert('Please enter bank name and account number');
+      showVendorToast('Please enter bank name and account number.');
       return;
     }
 
@@ -429,8 +463,8 @@ export const VendorManager: React.FC = () => {
     return groupedLedgerEntries.filter((tx) => tx.supplierId === selectedSupplier.id);
   }, [groupedLedgerEntries, selectedSupplier]);
 
-  const categories = useMemo(() => {
-    const list = storeSettings?.vendorCategories || [
+  const vendorCategoryOptions = useMemo(() => {
+    const base = storeSettings?.vendorCategories || [
       'Weaving Mill',
       'Yarn Supplier',
       'Dyeing & Printing',
@@ -440,8 +474,34 @@ export const VendorManager: React.FC = () => {
       'Accessories',
       'Customer',
     ];
-    return ['All', ...list];
+    return base.includes('Customer') ? base : [...base, 'Customer'];
   }, [storeSettings?.vendorCategories]);
+
+  const categories = useMemo(() => {
+    return ['All', ...vendorCategoryOptions];
+  }, [vendorCategoryOptions]);
+
+  const drawerAvailableBalance = useMemo(() => {
+    return getRegisterBalance(activeBranch.id);
+  }, [getRegisterBalance, activeBranch.id]);
+
+  const liveLedgerStatement = useMemo(() => {
+    if (!showPrintLedgerModal || !printLedgerSupplier) return null;
+    const effectiveFrom = ledgerPrintFromDate || '1970-01-01';
+    const effectiveTo = ledgerPrintToDate || new Date().toISOString().slice(0, 10);
+    return computeVendorLedgerStatement(
+      printLedgerSupplier,
+      supplierTransactions,
+      effectiveFrom,
+      effectiveTo
+    );
+  }, [
+    showPrintLedgerModal,
+    printLedgerSupplier,
+    supplierTransactions,
+    ledgerPrintFromDate,
+    ledgerPrintToDate,
+  ]);
 
   return (
     <div className="w-full bg-[#f8fafc] min-h-screen text-slate-800 p-3 sm:p-5 font-sans space-y-4">
@@ -780,6 +840,16 @@ export const VendorManager: React.FC = () => {
                           >
                             <FileText className="w-3 h-3 text-slate-500" />
                             <span>Ledger</span>
+                          </button>
+                          <button
+                            id={`btn-print-ledger-${supplier.id}`}
+                            type="button"
+                            onClick={() => handleOpenPrintLedgerModal(supplier)}
+                            className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                            title="Print Date-Range Summary Statement"
+                          >
+                            <Printer className="w-3 h-3 text-emerald-600" />
+                            <span>Print</span>
                           </button>
                           <button
                             id={`btn-remind-${supplier.id}`}
@@ -1702,7 +1772,7 @@ export const VendorManager: React.FC = () => {
                               </button>
                               <button
                                 onClick={() =>
-                                  executePrintDebitNote(rtv, storeSettings, currentLocation)
+                                  executePrintDebitNote(rtv, storeSettings, activeBranch)
                                 }
                                 className="px-2 py-1 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
                                 title="Print Official Debit Note"
@@ -1875,12 +1945,22 @@ export const VendorManager: React.FC = () => {
                 />
               </div>
 
+              {paymentError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-lg text-xs text-rose-800 font-semibold flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{paymentError}</span>
+                </div>
+              )}
+
               <div>
                 <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Payment Method</label>
                 <div className="grid grid-cols-3 gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setPayMethod('bank_transfer')}
+                    onClick={() => {
+                      setPayMethod('bank_transfer');
+                      setPaymentError(null);
+                    }}
                     className={`py-1.5 px-2 rounded-lg font-bold text-xs border text-center transition-colors ${
                       payMethod === 'bank_transfer'
                         ? 'bg-indigo-600 text-white border-indigo-600'
@@ -1891,7 +1971,10 @@ export const VendorManager: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPayMethod('cash')}
+                    onClick={() => {
+                      setPayMethod('cash');
+                      setPaymentError(null);
+                    }}
                     className={`py-1.5 px-2 rounded-lg font-bold text-xs border text-center transition-colors ${
                       payMethod === 'cash'
                         ? 'bg-indigo-600 text-white border-indigo-600'
@@ -1902,7 +1985,10 @@ export const VendorManager: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPayMethod('cheque')}
+                    onClick={() => {
+                      setPayMethod('cheque');
+                      setPaymentError(null);
+                    }}
                     className={`py-1.5 px-2 rounded-lg font-bold text-xs border text-center transition-colors ${
                       payMethod === 'cheque'
                         ? 'bg-indigo-600 text-white border-indigo-600'
@@ -1913,6 +1999,23 @@ export const VendorManager: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {payMethod === 'cash' && (
+                <div
+                  className={`p-2 rounded-lg border text-[11px] flex items-center justify-between ${
+                    payAmount > drawerAvailableBalance
+                      ? 'bg-rose-50 border-rose-200 text-rose-800'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  }`}
+                >
+                  <span className="font-semibold">
+                    Drawer Cash ({activeBranch.name}):
+                  </span>
+                  <span className="font-mono font-black">
+                    {currency} {drawerAvailableBalance.toFixed(2)}
+                  </span>
+                </div>
+              )}
 
               {payMethod === 'bank_transfer' && (
                 <div>
@@ -2188,27 +2291,37 @@ export const VendorManager: React.FC = () => {
             </div>
 
             {/* Footer with actions */}
-            <div className="pt-2 flex items-center justify-between border-t border-slate-200">
-              <button
-                onClick={() => {
-                  if (selectedSupplier.phone) {
-                    sendWhatsAppNotification(
-                      selectedSupplier.contactPerson || selectedSupplier.name,
-                      selectedSupplier.phone,
-                      'invoice',
-                      `Statement Summary for ${selectedSupplier.name}: Total Purchases: ${currency} ${(selectedSupplier.totalPurchases || 0).toFixed(2)}, Amount Paid: ${currency} ${(selectedSupplier.paidAmount || 0).toFixed(2)}, Current Outstanding Balance: ${currency} ${(selectedSupplier.outstandingPayable || 0).toFixed(2)}.`,
-                      selectedSupplier.id,
-                      true
-                    );
-                  } else {
-                    alert('No phone number on record for this supplier.');
-                  }
-                }}
-                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1"
-              >
-                <Phone className="w-3.5 h-3.5" />
-                <span>Send WhatsApp Statement</span>
-              </button>
+            <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    if (selectedSupplier.phone) {
+                      sendWhatsAppNotification(
+                        selectedSupplier.contactPerson || selectedSupplier.name,
+                        selectedSupplier.phone,
+                        'invoice',
+                        `Statement Summary for ${selectedSupplier.name}: Total Purchases: ${currency} ${(selectedSupplier.totalPurchases || 0).toFixed(2)}, Amount Paid: ${currency} ${(selectedSupplier.paidAmount || 0).toFixed(2)}, Current Outstanding Balance: ${currency} ${(selectedSupplier.outstandingPayable || 0).toFixed(2)}.`,
+                        selectedSupplier.id,
+                        true
+                      );
+                    } else {
+                      showVendorToast('No phone number on record for this supplier.');
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1 cursor-pointer"
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>Send WhatsApp Statement</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenPrintLedgerModal(selectedSupplier)}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs rounded-lg flex items-center gap-1 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print Statement</span>
+                </button>
+              </div>
 
               <div className="flex items-center gap-2">
                 <button
@@ -2226,6 +2339,259 @@ export const VendorManager: React.FC = () => {
                 >
                   <DollarSign className="w-3.5 h-3.5" />
                   <span>Disburse Payment</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: PRINT VENDOR LEDGER SUMMARY (DATE-RANGE STATEMENT) */}
+      {showPrintLedgerModal && printLedgerSupplier && liveLedgerStatement && (
+        <div className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-xl max-w-3xl w-full p-4 shadow-2xl border border-slate-200 space-y-3 max-h-[92vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5 shrink-0">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
+                  <Printer className="w-4 h-4 text-emerald-600" />
+                  <span>PRINT VENDOR STATEMENT OF ACCOUNT (SUMMARY)</span>
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {printLedgerSupplier.name} ({printLedgerSupplier.category}) • Concise date-range statement from Opening Balance to Current Balance (no product details)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPrintLedgerModal(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-600 cursor-pointer print:hidden"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Date Range Filter Controls */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-slate-50 p-3 rounded-lg border border-slate-200 text-xs shrink-0">
+              <div>
+                <label className="text-[10.5px] font-bold uppercase text-slate-600 block mb-0.5">
+                  From Date (Opening Balance Date)
+                </label>
+                <input
+                  id="input-ledger-print-from"
+                  type="date"
+                  value={ledgerPrintFromDate}
+                  onChange={(e) => {
+                    setLedgerPrintFromDate(e.target.value);
+                    setLedgerPrintError(null);
+                  }}
+                  className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg font-mono text-xs text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="text-[10.5px] font-bold uppercase text-slate-600 block mb-0.5">
+                  To Date (Period End)
+                </label>
+                <input
+                  id="input-ledger-print-to"
+                  type="date"
+                  value={ledgerPrintToDate}
+                  onChange={(e) => {
+                    setLedgerPrintToDate(e.target.value);
+                    setLedgerPrintError(null);
+                  }}
+                  className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg font-mono text-xs text-slate-900"
+                />
+              </div>
+              <div className="flex items-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const end = new Date().toISOString().slice(0, 10);
+                    const start = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+                    setLedgerPrintFromDate(start);
+                    setLedgerPrintToDate(end);
+                    setLedgerPrintError(null);
+                  }}
+                  className="px-2.5 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer"
+                >
+                  Last 30 Days
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const now = new Date();
+                    const start = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+                    const end = now.toISOString().slice(0, 10);
+                    setLedgerPrintFromDate(start);
+                    setLedgerPrintToDate(end);
+                    setLedgerPrintError(null);
+                  }}
+                  className="px-2.5 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer"
+                >
+                  This Month
+                </button>
+              </div>
+            </div>
+
+            {ledgerPrintError && (
+              <div className="p-2 bg-rose-50 border border-rose-300 rounded-lg text-xs text-rose-800 font-semibold flex items-center gap-2 shrink-0">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{ledgerPrintError}</span>
+              </div>
+            )}
+
+            {/* Statement KPIs: Opening Balance -> Closing Balance -> Current Balance */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs shrink-0">
+              <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                <span className="text-[9.5px] uppercase font-bold text-slate-500 block">
+                  Opening ({liveLedgerStatement.fromDate})
+                </span>
+                <span className="font-mono font-black text-slate-900">
+                  {currency} {liveLedgerStatement.openingBalance.toFixed(2)}
+                </span>
+              </div>
+              <div className="p-2 rounded-lg bg-amber-50/70 border border-amber-200">
+                <span className="text-[9.5px] uppercase font-bold text-amber-700 block">
+                  Period Purchases (+)
+                </span>
+                <span className="font-mono font-black text-slate-900">
+                  {currency} {liveLedgerStatement.periodPurchases.toFixed(2)}
+                </span>
+              </div>
+              <div className="p-2 rounded-lg bg-emerald-50/70 border border-emerald-200">
+                <span className="text-[9.5px] uppercase font-bold text-emerald-700 block">
+                  Paid / Returns (-)
+                </span>
+                <span className="font-mono font-black text-emerald-700">
+                  {currency} {(liveLedgerStatement.periodPayments + liveLedgerStatement.periodReturns).toFixed(2)}
+                </span>
+              </div>
+              <div className="p-2 rounded-lg bg-slate-100 border border-slate-300">
+                <span className="text-[9.5px] uppercase font-bold text-slate-600 block">
+                  Closing ({liveLedgerStatement.toDate})
+                </span>
+                <span className="font-mono font-black text-slate-900">
+                  {currency} {liveLedgerStatement.closingBalance.toFixed(2)}
+                </span>
+              </div>
+              <div className="p-2 rounded-lg bg-indigo-50 border border-indigo-200">
+                <span className="text-[9.5px] uppercase font-bold text-indigo-700 block">
+                  Current Balance
+                </span>
+                <span className={`font-mono font-black ${liveLedgerStatement.currentBalance > 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                  {currency} {liveLedgerStatement.currentBalance.toFixed(2)}
+                </span>
+              </div>
+            </div>
+
+            {/* Summary Preview Table */}
+            <div className="overflow-y-auto flex-1 rounded-lg border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-100 text-slate-700 font-bold uppercase text-[10px] border-b border-slate-200 sticky top-0">
+                  <tr>
+                    <th className="py-2 px-2.5">Date</th>
+                    <th className="py-2 px-2.5">Voucher / Ref</th>
+                    <th className="py-2 px-2.5">Type</th>
+                    <th className="py-2 px-2.5">Mode / Particulars</th>
+                    <th className="py-2 px-2.5 text-right">Purchases (+)</th>
+                    <th className="py-2 px-2.5 text-right">Paid / Cr (-)</th>
+                    <th className="py-2 px-2.5 text-right">Balance</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  <tr className="bg-slate-50 font-bold">
+                    <td className="py-2 px-2.5 font-mono text-[11px]">{liveLedgerStatement.fromDate}</td>
+                    <td className="py-2 px-2.5 font-mono">OPENING B/F</td>
+                    <td className="py-2 px-2.5">Balance B/F</td>
+                    <td className="py-2 px-2.5 text-slate-600">Opening Balance as on {liveLedgerStatement.fromDate}</td>
+                    <td className="py-2 px-2.5 text-right font-mono">-</td>
+                    <td className="py-2 px-2.5 text-right font-mono">-</td>
+                    <td className="py-2 px-2.5 text-right font-mono text-slate-900">
+                      {currency} {liveLedgerStatement.openingBalance.toFixed(2)}
+                    </td>
+                  </tr>
+                  {liveLedgerStatement.rows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-slate-400 italic">
+                        No vouchers recorded between {liveLedgerStatement.fromDate} and {liveLedgerStatement.toDate}.
+                      </td>
+                    </tr>
+                  ) : (
+                    liveLedgerStatement.rows.map((r) => (
+                      <tr key={r.id} className="hover:bg-slate-50">
+                        <td className="py-1.5 px-2.5 font-mono text-[11px] text-slate-600">{r.date}</td>
+                        <td className="py-1.5 px-2.5 font-mono font-bold text-slate-900">{r.referenceNumber}</td>
+                        <td className="py-1.5 px-2.5 text-[11px]">{r.typeLabel}</td>
+                        <td className="py-1.5 px-2.5 text-[11px] text-slate-600 max-w-[200px] truncate">
+                          {r.paymentMethodLabel}{r.particulars ? ` — ${r.particulars}` : ''}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right font-mono">
+                          {r.purchaseAmount > 0 ? `${currency} ${r.purchaseAmount.toFixed(2)}` : '-'}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right font-mono text-emerald-700">
+                          {r.creditOrPaidAmount > 0 ? `${currency} ${r.creditOrPaidAmount.toFixed(2)}` : '-'}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900">
+                          {currency} {r.runningBalance.toFixed(2)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                  <tr className="bg-slate-100 font-black border-t-2 border-slate-300">
+                    <td className="py-2 px-2.5 font-mono text-[11px]">{liveLedgerStatement.toDate}</td>
+                    <td className="py-2 px-2.5 font-mono">CLOSING C/F</td>
+                    <td className="py-2 px-2.5">Period Total</td>
+                    <td className="py-2 px-2.5 text-[11px]">
+                      Current Balance: {currency} {liveLedgerStatement.currentBalance.toFixed(2)}
+                    </td>
+                    <td className="py-2 px-2.5 text-right font-mono">
+                      {currency} {liveLedgerStatement.periodPurchases.toFixed(2)}
+                    </td>
+                    <td className="py-2 px-2.5 text-right font-mono text-emerald-700">
+                      {currency} {(liveLedgerStatement.periodPayments + liveLedgerStatement.periodReturns).toFixed(2)}
+                    </td>
+                    <td className="py-2 px-2.5 text-right font-mono text-slate-900">
+                      {currency} {liveLedgerStatement.closingBalance.toFixed(2)}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div className="pt-2 flex items-center justify-between border-t border-slate-200 shrink-0 print:hidden">
+              <span className="text-[11px] text-slate-500">
+                Statement prints summary voucher totals only (no line-item fabric breakdowns).
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPrintLedgerModal(false)}
+                  className="px-3 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50 cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  id="btn-execute-print-vendor-ledger"
+                  type="button"
+                  onClick={() => {
+                    if (ledgerPrintFromDate && ledgerPrintToDate && ledgerPrintFromDate > ledgerPrintToDate) {
+                      setLedgerPrintError('From Date cannot be after To Date.');
+                      return;
+                    }
+                    const ok = executePrintVendorLedger(
+                      liveLedgerStatement,
+                      storeSettings,
+                      activeBranch
+                    );
+                    if (!ok) {
+                      setLedgerPrintError('Unable to initiate statement print. Please check browser print settings.');
+                      return;
+                    }
+                    showVendorToast(`Sent summary statement for "${printLedgerSupplier.name}" to printer`);
+                  }}
+                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print Statement</span>
                 </button>
               </div>
             </div>
@@ -2272,16 +2638,7 @@ export const VendorManager: React.FC = () => {
                     onChange={(e) => setNewSupplier({ ...newSupplier, category: e.target.value as any })}
                     className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
                   >
-                    {(storeSettings?.vendorCategories || [
-                      'Weaving Mill',
-                      'Yarn Supplier',
-                      'Dyeing & Printing',
-                      'Artisan Studio',
-                      'Imported Fabrics',
-                      'Wholesaler',
-                      'Accessories',
-                      'Customer',
-                    ]).map((cat) => (
+                    {vendorCategoryOptions.map((cat) => (
                       <option key={cat} value={cat}>
                         {cat}
                       </option>
@@ -2447,17 +2804,7 @@ export const VendorManager: React.FC = () => {
 
       {/* MODAL: EDIT VENDOR / SUPPLIER DETAILS */}
       {editingSupplier && (() => {
-        const baseCategories = storeSettings?.vendorCategories || [
-          'Weaving Mill',
-          'Yarn Supplier',
-          'Dyeing & Printing',
-          'Artisan Studio',
-          'Imported Fabrics',
-          'Wholesaler',
-          'Accessories',
-          'Handloom Cluster',
-          'Customer',
-        ];
+        const baseCategories = vendorCategoryOptions;
         const categoryOptions = baseCategories.includes(editSupplierForm.category)
           ? baseCategories
           : [editSupplierForm.category, ...baseCategories];
@@ -2992,7 +3339,7 @@ export const VendorManager: React.FC = () => {
               </button>
               <button
                 onClick={() =>
-                  executePrintDebitNote(selectedRtvForView, storeSettings, currentLocation)
+                  executePrintDebitNote(selectedRtvForView, storeSettings, activeBranch)
                 }
                 className="px-4 py-1.5 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-sm cursor-pointer"
               >

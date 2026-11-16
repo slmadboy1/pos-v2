@@ -195,6 +195,8 @@ export const CASH_REGISTER_CATEGORIES: CashRegisterCategoryDef[] = [
 export const AccountingDashboard: React.FC = () => {
   const {
     currentLocation,
+    operationalLocation,
+    isGlobalLocation,
     locations,
     storeSettings,
     customers,
@@ -288,7 +290,7 @@ export const AccountingDashboard: React.FC = () => {
 
   // Expense Management Filters & Sorting
   const [expenseCategoryFilter, setExpenseCategoryFilter] = useState('all');
-  const [expenseLocationFilter, setExpenseLocationFilter] = useState('all');
+  const [expenseLocationFilter, setExpenseLocationFilter] = useState(() => (isGlobalLocation ? 'all' : operationalLocation.id));
   const [expenseSortOrder, setExpenseSortOrder] = useState<'top' | 'low' | 'newest' | 'oldest'>('top');
   const [expenseSearch, setExpenseSearch] = useState('');
   const [expenseStartDate, setExpenseStartDate] = useState('');
@@ -312,8 +314,14 @@ export const AccountingDashboard: React.FC = () => {
   const [salesBarcodeFilter, setSalesBarcodeFilter] = useState('');
   const [salesCustomerFilter, setSalesCustomerFilter] = useState('all');
   const [salesVendorFilter, setSalesVendorFilter] = useState('all');
-  const [salesLocationFilter, setSalesLocationFilter] = useState('all');
+  const [salesLocationFilter, setSalesLocationFilter] = useState(() => (isGlobalLocation ? 'all' : operationalLocation.id));
   const [salesStatusFilter, setSalesStatusFilter] = useState('all');
+
+  React.useEffect(() => {
+    const nextLoc = isGlobalLocation ? 'all' : operationalLocation.id;
+    setExpenseLocationFilter(nextLoc);
+    setSalesLocationFilter(nextLoc);
+  }, [isGlobalLocation, operationalLocation.id]);
   const [salesReturnsFilter, setSalesReturnsFilter] = useState<'all' | 'sales_only' | 'returns_only'>('all');
   const [salesStartDate, setSalesStartDate] = useState('');
   const [salesEndDate, setSalesEndDate] = useState('');
@@ -401,6 +409,9 @@ export const AccountingDashboard: React.FC = () => {
   const [showSettleModal, setShowSettleModal] = useState(false);
   const [showReceivePaymentModal, setShowReceivePaymentModal] = useState(false);
   const [showEquityBreakdownModal, setShowEquityBreakdownModal] = useState(false);
+  const [cashTxError, setCashTxError] = useState<string | null>(null);
+  const [handExchangeError, setHandExchangeError] = useState<string | null>(null);
+  const [settleError, setSettleError] = useState<string | null>(null);
 
   // -------------------------------------------------------------
   // Filtered Sales Logic
@@ -741,6 +752,7 @@ export const AccountingDashboard: React.FC = () => {
     bankAccountId?: string;
     customerId?: string;
     supplierId?: string;
+    locationId?: string;
     applyLedgerCalculation: boolean;
   }>({
     type: 'cash_out',
@@ -756,6 +768,7 @@ export const AccountingDashboard: React.FC = () => {
     bankAccountId: '',
     customerId: '',
     supplierId: '',
+    locationId: operationalLocation.id,
     applyLedgerCalculation: true,
   });
 
@@ -779,7 +792,7 @@ export const AccountingDashboard: React.FC = () => {
         creditAccount = `Bank Asset: ${selectedBank.bankName} (${selectedBank.accountNumber.slice(-4)})`;
         creditImpact = `Deducts ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(selectedBank.currentBalance - amt).toFixed(2)})`;
       } else {
-        creditAccount = `Cash Asset: POS Cash Drawer (${currentLocation.name})`;
+        creditAccount = `Cash Asset: POS Cash Drawer (${operationalLocation.name})`;
         creditImpact = `Reduces physical drawer cash by ${currency} ${amt.toFixed(2)}`;
       }
 
@@ -810,7 +823,7 @@ export const AccountingDashboard: React.FC = () => {
         debitAccount = `Bank Asset: ${selectedBank.bankName} (${selectedBank.accountNumber.slice(-4)})`;
         debitImpact = `Increases bank balance by ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(selectedBank.currentBalance + amt).toFixed(2)})`;
       } else {
-        debitAccount = `Cash Asset: POS Cash Drawer (${currentLocation.name})`;
+        debitAccount = `Cash Asset: POS Cash Drawer (${operationalLocation.name})`;
         debitImpact = `Increases physical drawer cash by ${currency} ${amt.toFixed(2)}`;
       }
 
@@ -992,10 +1005,12 @@ export const AccountingDashboard: React.FC = () => {
       else handExchangeBorrowedOutstanding += remaining;
     });
 
-    // Total Inventory Asset Valuation
+    // Total Inventory Asset Valuation (branch-isolated unless Global mode)
     let inventoryAssetValue = 0;
     fabrics.forEach((f) => {
-      const totalQty = (Object.values(f.stockByLocation || {}) as number[]).reduce((a, b) => a + Number(b || 0), 0);
+      const totalQty = isGlobalLocation
+        ? (Object.values(f.stockByLocation || {}) as number[]).reduce((a, b) => a + Number(b || 0), 0)
+        : Number(f.stockByLocation?.[operationalLocation.id] || 0);
       inventoryAssetValue += totalQty * Number(f.costPrice || 0);
     });
 
@@ -1003,28 +1018,30 @@ export const AccountingDashboard: React.FC = () => {
     const totalSupplierPayables = suppliers.reduce((sum, s) => sum + Number(s.outstandingPayable || 0), 0);
     const totalBankLiquidity = bankAccounts.reduce((sum, b) => sum + Number(b.currentBalance || 0), 0);
 
-    // Sum physical cash register balances across ALL branches so Net Owner Equity stays enterprise-wide
-    const cashByLocation = locations.map((loc) => ({
+    // Physical cash register balances: enterprise-wide in Global mode, active branch otherwise
+    const scopedLocations = isGlobalLocation ? locations : [operationalLocation];
+    const cashByLocation = scopedLocations.map((loc) => ({
       locationId: loc.id,
       locationName: loc.name,
       balance: Number(getRegisterBalance(loc.id) || 0),
     }));
     const knownLocationIds = new Set(locations.map((l) => l.id));
     let unmappedLocationCash = 0;
-    cashTransactions
-      .filter((t) => !knownLocationIds.has(t.locationId))
-      .forEach((t) => {
-        if (t.type === 'cash_in') {
-          if (t.toType !== 'bank') unmappedLocationCash += Number(t.amount || 0);
-        } else {
-          if (t.fromType !== 'bank') unmappedLocationCash -= Number(t.amount || 0);
-        }
-      });
-    const totalCashInAllRegisters = Math.max(
-      0,
-      cashByLocation.reduce((sum, entry) => sum + entry.balance, 0) + Math.max(0, unmappedLocationCash)
-    );
-    const currentBranchCashBalance = Number(getRegisterBalance(currentLocation.id) || 0);
+    if (isGlobalLocation) {
+      cashTransactions
+        .filter((t) => !knownLocationIds.has(t.locationId))
+        .forEach((t) => {
+          if (t.type === 'cash_in') {
+            if (t.toType !== 'bank') unmappedLocationCash += Number(t.amount || 0);
+          } else {
+            if (t.fromType !== 'bank') unmappedLocationCash -= Number(t.amount || 0);
+          }
+        });
+    }
+    const currentBranchCashBalance = Number(getRegisterBalance(operationalLocation.id) || 0);
+    const totalCashInAllRegisters = isGlobalLocation
+      ? Math.max(0, cashByLocation.reduce((sum, entry) => sum + entry.balance, 0) + Math.max(0, unmappedLocationCash))
+      : currentBranchCashBalance;
     const cashInRegister = totalCashInAllRegisters;
 
     const totalAssets =
@@ -1071,7 +1088,7 @@ export const AccountingDashboard: React.FC = () => {
       netOwnerEquity,
       unifiedAccounts,
     };
-  }, [sales, cashTransactions, customers, customerCreditAccounts, cheques, handExchanges, fabrics, suppliers, bankAccounts, locations, currentLocation.id, getRegisterBalance, storeSettings.featureModules]);
+  }, [sales, returns, cashTransactions, customers, customerCreditAccounts, cheques, handExchanges, fabrics, suppliers, bankAccounts, locations, operationalLocation, isGlobalLocation, getRegisterBalance, storeSettings.featureModules]);
 
   // Cheque reminders due or imminent (within 3 days)
   const chequeReminderAlerts = useMemo(() => {
@@ -1151,7 +1168,7 @@ export const AccountingDashboard: React.FC = () => {
       issueDate: newCheque.issueDate,
       dueDate: newCheque.dueDate,
       status: 'pending',
-      locationId: currentLocation.id,
+      locationId: operationalLocation.id,
       notes: newCheque.notes,
       reminderDate: newCheque.enableReminder ? newCheque.reminderDate : undefined,
       reminderDaysBefore: newCheque.enableReminder ? newCheque.reminderDaysBefore : undefined,
@@ -1163,6 +1180,7 @@ export const AccountingDashboard: React.FC = () => {
 
   const handleSaveCashTx = (e: React.FormEvent) => {
     e.preventDefault();
+    setCashTxError(null);
     if (newCashTx.amount <= 0) return;
 
     const normalizedCategory: CashTransaction['category'] =
@@ -1174,8 +1192,38 @@ export const AccountingDashboard: React.FC = () => {
         ? 'petty_cash'
         : (newCashTx.category as any);
 
-    addCashTransaction({
-      locationId: currentLocation.id,
+    const isCustomerCollection = newCashTx.fromType === 'customer' || newCashTx.category === 'customer_collection';
+    const isSupplierPayment = newCashTx.toType === 'supplier' || newCashTx.category === 'supplier_payment';
+    const targetSupplier = suppliers.find(
+      (s) =>
+        s.id === newCashTx.supplierId ||
+        s.name.toLowerCase() === newCashTx.toDetails.toLowerCase() ||
+        s.name.toLowerCase() === newCashTx.fromDetails.toLowerCase()
+    );
+
+    // When settling a matched supplier ledger in cash/bank, recordSupplierPayment records the Cash Register outflow once
+    const delegateSupplierPayment = Boolean(newCashTx.applyLedgerCalculation && isSupplierPayment && targetSupplier);
+
+    if (delegateSupplierPayment && targetSupplier) {
+      const payResult = recordSupplierPayment(
+        targetSupplier.id,
+        newCashTx.amount,
+        newCashTx.fromType === 'bank' ? 'bank_transfer' : 'cash',
+        `CASH-REG-${Date.now().toString().slice(-5)}`,
+        newCashTx.description || `Cash Register disbursement: ${newCashTx.categoryOption}`,
+        newCashTx.bankAccountId
+      );
+      if (!payResult.success) {
+        setCashTxError(payResult.error || 'Insufficient cash in drawer for this supplier payment.');
+        return;
+      }
+      setShowAddCashTxModal(false);
+      return;
+    }
+
+    const resolvedBranchId = newCashTx.locationId || operationalLocation.id;
+    const txResult = addCashTransaction({
+      locationId: resolvedBranchId,
       type: newCashTx.type,
       category: normalizedCategory,
       amount: newCashTx.amount,
@@ -1188,10 +1236,12 @@ export const AccountingDashboard: React.FC = () => {
       bankAccountId: newCashTx.bankAccountId || undefined,
     });
 
-    if (newCashTx.applyLedgerCalculation) {
-      const isCustomerCollection = (newCashTx.fromType === 'customer' || newCashTx.category === 'customer_collection');
-      const isSupplierPayment = (newCashTx.toType === 'supplier' || newCashTx.category === 'supplier_payment');
+    if (!txResult.success) {
+      setCashTxError(txResult.error || 'Insufficient cash in drawer for this transaction.');
+      return;
+    }
 
+    if (newCashTx.applyLedgerCalculation) {
       // 1. Bank balance calculation (only for direct bank deposit/withdrawal, avoiding double-count with customer/supplier ledger routines)
       if (newCashTx.bankAccountId && !isCustomerCollection && !isSupplierPayment) {
         if (newCashTx.fromType === 'bank') {
@@ -1201,24 +1251,12 @@ export const AccountingDashboard: React.FC = () => {
         }
       }
 
-      // 2. Supplier accounts payable calculation
-      const targetSupplier = suppliers.find(
-        (s) => s.id === newCashTx.supplierId || s.name.toLowerCase() === newCashTx.toDetails.toLowerCase() || s.name.toLowerCase() === newCashTx.fromDetails.toLowerCase()
-      );
-      if (targetSupplier && isSupplierPayment) {
-        recordSupplierPayment(
-          targetSupplier.id,
-          newCashTx.amount,
-          newCashTx.fromType === 'bank' ? 'bank_transfer' : 'cash',
-          `CASH-REG-${Date.now().toString().slice(-5)}`,
-          newCashTx.description || `Cash Register disbursement: ${newCashTx.categoryOption}`,
-          newCashTx.bankAccountId
-        );
-      }
-
-      // 3. Customer accounts receivable & credit ledger calculation
+      // 2. Customer accounts receivable & credit ledger calculation
       const targetCustomer = customers.find(
-        (c) => c.id === newCashTx.customerId || c.name.toLowerCase() === newCashTx.fromDetails.toLowerCase() || c.name.toLowerCase() === newCashTx.toDetails.toLowerCase()
+        (c) =>
+          c.id === newCashTx.customerId ||
+          c.name.toLowerCase() === newCashTx.fromDetails.toLowerCase() ||
+          c.name.toLowerCase() === newCashTx.toDetails.toLowerCase()
       );
       if (targetCustomer && isCustomerCollection) {
         recordCustomerCreditPayment(
@@ -1241,10 +1279,11 @@ export const AccountingDashboard: React.FC = () => {
 
   const handleSaveHandExchange = (e: React.FormEvent) => {
     e.preventDefault();
+    setHandExchangeError(null);
     if (!newHandEx.partyName) return;
 
-    addHandExchange({
-      locationId: currentLocation.id,
+    const res = addHandExchange({
+      locationId: operationalLocation.id,
       partyName: newHandEx.partyName,
       partyPhone: newHandEx.partyPhone || '+1 (555) 000-0000',
       direction: newHandEx.direction,
@@ -1253,14 +1292,24 @@ export const AccountingDashboard: React.FC = () => {
       expectedReturnDate: newHandEx.expectedReturnDate,
     });
 
+    if (!res.success) {
+      setHandExchangeError(res.error || 'Insufficient cash in drawer for this hand advance.');
+      return;
+    }
+
     setShowAddHandExchangeModal(false);
   };
 
   const handleConfirmSettle = (e: React.FormEvent) => {
     e.preventDefault();
+    setSettleError(null);
     if (!selectedHandExchange || settleAmount <= 0) return;
 
-    settleHandExchange(selectedHandExchange.id, settleAmount, settleNotes);
+    const res = settleHandExchange(selectedHandExchange.id, settleAmount, settleNotes);
+    if (!res.success) {
+      setSettleError(res.error || 'Insufficient cash in drawer for this repayment.');
+      return;
+    }
     setShowSettleModal(false);
     setSelectedHandExchange(null);
     setSettleAmount(0);
@@ -1276,7 +1325,7 @@ export const AccountingDashboard: React.FC = () => {
     const toDetails =
       receivePaymentDestination === 'bank_account' && selectedBank
         ? `${selectedBank.bankName} - A/C ...${selectedBank.accountNumber.slice(-4)}`
-        : `POS Cash Drawer (${currentLocation?.name || 'Primary Store'})`;
+        : `POS Cash Drawer (${operationalLocation.name})`;
 
     recordCustomerCreditPayment(
       selectedCustomerForPayment.id,
@@ -1475,7 +1524,10 @@ export const AccountingDashboard: React.FC = () => {
           </button>
 
           <button
-            onClick={() => setShowAddHandExchangeModal(true)}
+            onClick={() => {
+              setHandExchangeError(null);
+              setShowAddHandExchangeModal(true);
+            }}
             className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-md text-xs flex items-center gap-1 shadow-xs transition-colors"
           >
             <ArrowRightLeft className="w-3.5 h-3.5" />
@@ -1883,11 +1935,14 @@ export const AccountingDashboard: React.FC = () => {
                 <select
                   aria-label="Filter sales by branch location"
                   value={salesLocationFilter}
+                  disabled={!isGlobalLocation}
                   onChange={(e) => setSalesLocationFilter(e.target.value)}
-                  className="px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700"
+                  className={`px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 ${
+                    !isGlobalLocation ? 'cursor-not-allowed opacity-85' : ''
+                  }`}
                 >
-                  <option value="all">All Branches</option>
-                  {locations.map((loc) => (
+                  {isGlobalLocation && <option value="all">All Branches</option>}
+                  {(isGlobalLocation ? locations : [operationalLocation]).map((loc) => (
                     <option key={loc.id} value={loc.id}>
                       {loc.name}
                     </option>
@@ -2737,15 +2792,17 @@ export const AccountingDashboard: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3 rounded-lg border border-slate-200 shadow-xs">
             <div>
               <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-bold">
-                Physical Cash Drawer Float ({currentLocation.name})
+                Physical Cash Drawer Float ({operationalLocation.name})
               </span>
               <span className="text-xl font-bold font-mono text-emerald-700">
-                {currency} {Number(getRegisterBalance(currentLocation.id) || 0).toFixed(2)}
+                {currency} {Number(getRegisterBalance(operationalLocation.id) || 0).toFixed(2)}
               </span>
               <div className="text-[10px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2">
-                <span>All Branches Combined Cash: <strong className="font-mono text-slate-700">{currency} {Number(financialSummary.totalCashInAllRegisters || 0).toFixed(2)}</strong></span>
+                {isGlobalLocation && (
+                  <span>All Branches Combined Cash: <strong className="font-mono text-slate-700">{currency} {Number(financialSummary.totalCashInAllRegisters || 0).toFixed(2)}</strong></span>
+                )}
                 {(() => {
-                  const openShift = shifts.find((s) => s.locationId === currentLocation.id && s.status === 'open');
+                  const openShift = shifts.find((s) => s.locationId === operationalLocation.id && s.status === 'open');
                   if (!openShift) return <span>• No active POS shift open (starts at {currency} 0.00)</span>;
                   return (
                     <span>
@@ -2758,6 +2815,7 @@ export const AccountingDashboard: React.FC = () => {
 
             <button
               onClick={() => {
+                setCashTxError(null);
                 setNewCashTx({
                   type: 'cash_out',
                   category: 'petty_cash',
@@ -2772,6 +2830,7 @@ export const AccountingDashboard: React.FC = () => {
                   bankAccountId: '',
                   customerId: '',
                   supplierId: '',
+                  locationId: operationalLocation.id,
                   applyLedgerCalculation: true,
                 });
                 setShowAddCashTxModal(true);
@@ -2933,6 +2992,7 @@ export const AccountingDashboard: React.FC = () => {
               {/* Action Button */}
               <button
                 onClick={() => {
+                  setCashTxError(null);
                   setNewCashTx({
                     type: 'cash_out',
                     category: 'expense',
@@ -2947,6 +3007,7 @@ export const AccountingDashboard: React.FC = () => {
                     bankAccountId: '',
                     customerId: '',
                     supplierId: '',
+                    locationId: operationalLocation.id,
                     applyLedgerCalculation: true,
                   });
                   setShowAddCashTxModal(true);
@@ -2988,11 +3049,14 @@ export const AccountingDashboard: React.FC = () => {
               <div>
                 <select
                   value={expenseLocationFilter}
+                  disabled={!isGlobalLocation}
                   onChange={(e) => setExpenseLocationFilter(e.target.value)}
-                  className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-slate-800 text-xs"
+                  className={`w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-slate-800 text-xs ${
+                    !isGlobalLocation ? 'cursor-not-allowed opacity-85' : ''
+                  }`}
                 >
-                  <option value="all">All Locations</option>
-                  {locations.map((loc) => (
+                  {isGlobalLocation && <option value="all">All Locations</option>}
+                  {(isGlobalLocation ? locations : [operationalLocation]).map((loc) => (
                     <option key={loc.id} value={loc.id}>
                       {loc.name}
                     </option>
@@ -3214,6 +3278,7 @@ export const AccountingDashboard: React.FC = () => {
                               {item.status !== 'settled' && (
                                 <button
                                   onClick={() => {
+                                    setSettleError(null);
                                     setSelectedHandExchange(item);
                                     setSettleAmount(remaining);
                                     setShowSettleModal(true);
@@ -3946,14 +4011,44 @@ export const AccountingDashboard: React.FC = () => {
 
               {/* Amount & Quick Chips */}
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-slate-700 font-bold block">
                     Disbursement / Receipt Amount ({currency}) *
                   </label>
-                  <span className="text-[11px] font-mono text-slate-500">
-                    Formatted: <strong className="text-slate-800">{currency} {Number(newCashTx.amount || 0).toLocaleString()}</strong>
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isGlobalLocation && locations.length > 0 && (
+                      <select
+                        value={newCashTx.locationId || operationalLocation.id}
+                        onChange={(e) => {
+                          setCashTxError(null);
+                          setNewCashTx({ ...newCashTx, locationId: e.target.value });
+                        }}
+                        className="px-2 py-0.5 bg-white border border-slate-300 rounded text-[11px] font-bold text-slate-800"
+                        title="Select branch cash drawer"
+                      >
+                        {locations.map((loc) => (
+                          <option key={loc.id} value={loc.id}>
+                            {loc.name} ({currency} {Number(getRegisterBalance(loc.id) || 0).toFixed(0)})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {newCashTx.type === 'cash_out' && newCashTx.fromType !== 'bank' && (
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">
+                        Drawer Available ({locations.find((l) => l.id === (newCashTx.locationId || operationalLocation.id))?.name || operationalLocation.name}): {currency} {Number(getRegisterBalance(newCashTx.locationId || operationalLocation.id) || 0).toFixed(2)}
+                      </span>
+                    )}
+                    <span className="text-[11px] font-mono text-slate-500">
+                      Formatted: <strong className="text-slate-800">{currency} {Number(newCashTx.amount || 0).toLocaleString()}</strong>
+                    </span>
+                  </div>
                 </div>
+                {cashTxError && (
+                  <div className="p-2 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-[11px] font-bold flex items-center gap-1.5">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>{cashTxError}</span>
+                  </div>
+                )}
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1">
                     <span className="absolute left-3 top-1/2 -translate-y-1/2 font-bold text-slate-400 font-mono text-sm">
@@ -4446,6 +4541,17 @@ export const AccountingDashboard: React.FC = () => {
             </div>
 
             <form onSubmit={handleSaveHandExchange} className="space-y-2.5 text-xs">
+              {handExchangeError && (
+                <div className="p-2 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-[11px] font-bold flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{handExchangeError}</span>
+                </div>
+              )}
+              {newHandEx.direction === 'given' && (
+                <div className="text-[10px] font-mono px-2 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold">
+                  Drawer Cash Available ({operationalLocation.name}): {currency} {Number(getRegisterBalance(operationalLocation.id) || 0).toFixed(2)}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -4550,6 +4656,17 @@ export const AccountingDashboard: React.FC = () => {
             </div>
 
             <form onSubmit={handleConfirmSettle} className="space-y-2.5 text-xs">
+              {settleError && (
+                <div className="p-2 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-[11px] font-bold flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{settleError}</span>
+                </div>
+              )}
+              {selectedHandExchange.direction === 'taken' && (
+                <div className="text-[10px] font-mono px-2 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold">
+                  Drawer Cash Available for Repayment ({operationalLocation.name}): {currency} {Number(getRegisterBalance(selectedHandExchange.locationId || operationalLocation.id) || 0).toFixed(2)}
+                </div>
+              )}
               <div className="bg-slate-50 p-2.5 rounded border border-slate-200 space-y-1 font-mono">
                 <div className="flex justify-between">
                   <span>Total Advance Amount:</span>
@@ -5515,7 +5632,9 @@ export const AccountingDashboard: React.FC = () => {
                   </div>
                   <div className="space-y-1.5 text-[11px]">
                     <div className="flex justify-between">
-                      <span className="text-slate-600">Physical Cash Drawers (All Branches)</span>
+                      <span className="text-slate-600">
+                        {isGlobalLocation ? 'Physical Cash Drawers (All Branches)' : `Physical Cash Drawer (${operationalLocation.name})`}
+                      </span>
                       <span className="font-mono font-semibold text-slate-900">{currency} {Number(financialSummary.totalCashInAllRegisters || 0).toFixed(2)}</span>
                     </div>
                     {financialSummary.cashByLocation.length > 1 && (

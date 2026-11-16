@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
@@ -17,11 +17,15 @@ import {
 } from 'lucide-react';
 
 export const SalesReports: React.FC = () => {
-  const { sales, locations, fabrics, sendWhatsAppNotification, storeSettings } = useApp();
+  const { sales, locations, fabrics, sendWhatsAppNotification, storeSettings, currentLocation, isGlobalLocation } = useApp();
   const currency = getCurrencySymbol(storeSettings);
 
   const [dateRange, setDateRange] = useState<'today' | 'week' | 'month' | '6months' | 'all'>('all');
-  const [selectedLocationId, setSelectedLocationId] = useState<string>('all');
+  const [selectedLocationId, setSelectedLocationId] = useState<string>(isGlobalLocation ? 'all' : currentLocation.id);
+
+  useEffect(() => {
+    setSelectedLocationId(isGlobalLocation ? 'all' : currentLocation.id);
+  }, [isGlobalLocation, currentLocation.id]);
 
   // Filter sales
   const filteredSales = useMemo(() => {
@@ -129,18 +133,22 @@ export const SalesReports: React.FC = () => {
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 shadow-xs text-xs font-semibold text-slate-600">
             <Building2 className="w-3.5 h-3.5 text-slate-400 ml-2" />
-            <select
-              value={selectedLocationId}
-              onChange={(e) => setSelectedLocationId(e.target.value)}
-              className="bg-transparent border-none py-1 pr-2 focus:outline-none text-slate-900 font-bold"
-            >
-              <option value="all">All Locations Consolidated</option>
-              {locations.map((loc) => (
-                <option key={loc.id} value={loc.id}>
-                  {loc.name}
-                </option>
-              ))}
-            </select>
+            {isGlobalLocation ? (
+              <select
+                value={selectedLocationId}
+                onChange={(e) => setSelectedLocationId(e.target.value)}
+                className="bg-transparent border-none py-1 pr-2 focus:outline-none text-slate-900 font-bold"
+              >
+                <option value="all">All Locations Consolidated</option>
+                {locations.map((loc) => (
+                  <option key={loc.id} value={loc.id}>
+                    {loc.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="py-1 px-2 text-slate-900 font-bold">{currentLocation.name} (Branch Only)</span>
+            )}
           </div>
         </div>
       </div>

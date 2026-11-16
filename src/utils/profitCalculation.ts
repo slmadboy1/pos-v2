@@ -78,8 +78,8 @@ export function computePnlMetrics(params: {
       return;
     }
 
-    const saleDiscount =
-      (Number(sale.discountTotal) || 0) + (Number(sale.loyaltyDiscount) || 0);
+    const rawDiscount = Number(sale.discountTotal) || 0;
+    const loyaltyDiscount = Number(sale.loyaltyDiscount) || 0;
     const saleTax = Number(sale.taxTotal) || 0;
     const grandTotal = Number(sale.grandTotal) || 0;
     const creditReturnAmt = Number(sale.creditReturnAmount) || 0;
@@ -108,6 +108,22 @@ export function computePnlMetrics(params: {
         soldCogs += lineCost;
       }
     });
+
+    const netGrossBase = hasReturnLines
+      ? soldLineValue - returnedLineValue
+      : Number(sale.subtotal ?? soldLineValue);
+
+    // Prevent double-subtraction on historical POS bills where discountTotal already included loyaltyDiscount
+    const loyaltyAlreadyInsideDiscountTotal =
+      loyaltyDiscount > 0 &&
+      rawDiscount >= loyaltyDiscount - 0.01 &&
+      grandTotal >= 0 &&
+      Math.abs(netGrossBase - rawDiscount + saleTax - grandTotal) < 0.5 &&
+      Math.abs(netGrossBase - rawDiscount - loyaltyDiscount + saleTax - grandTotal) >= 0.5;
+
+    const saleDiscount = loyaltyAlreadyInsideDiscountTotal
+      ? rawDiscount
+      : rawDiscount + loyaltyDiscount;
 
     totalDiscounts += saleDiscount;
     totalTaxCollected += saleTax;

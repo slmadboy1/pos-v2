@@ -958,6 +958,9 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
                   onChange={(e) => setCurrentLocationId(e.target.value)}
                   className="bg-slate-800 font-medium text-indigo-300 hover:text-indigo-200 focus:outline-none cursor-pointer text-xs px-2 py-0.5 rounded border border-indigo-400/40"
                 >
+                  <option value="all" className="bg-slate-900 text-emerald-300 font-bold py-1">
+                    Global (All Branches)
+                  </option>
                   {locations.map((loc) => (
                     <option key={loc.id} value={loc.id} className="bg-slate-900 text-white py-1">
                       {loc.name} ({loc.code})

@@ -577,6 +577,9 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
                   onChange={(e) => setCurrentLocationId(e.target.value)}
                   className="bg-slate-800 font-medium text-indigo-300 focus:outline-none text-[11px] px-2 py-0.5 rounded border border-indigo-400/40"
                 >
+                  <option value="all" className="bg-slate-900 text-emerald-300 font-bold">
+                    Global (All Branches)
+                  </option>
                   {locations.map((loc) => (
                     <option key={loc.id} value={loc.id} className="bg-slate-900 text-white">
                       {loc.name}

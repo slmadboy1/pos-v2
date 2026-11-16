@@ -196,6 +196,16 @@ import {
 import { injectCustomReceiptFonts } from '../utils/customFontManager';
 import { generateStandardInvoiceNumber } from '../utils/invoiceNumberUtils';
 import {
+  GLOBAL_LOCATION_ID,
+  computeCashRegisterBalance,
+  validateCashDrawerOutflow,
+} from '../utils/cashDrawerUtils';
+import {
+  applyCartLineTotalOverride,
+  recalculateCartItemForQuantityChange,
+} from '../utils/posCartLineUtils';
+import { buildCustomerVendorPayloadIfMissing } from '../utils/vendorLedgerUtils';
+import {
   INITIAL_LOCATIONS,
   INITIAL_FABRICS,
   INITIAL_CUSTOMERS,
@@ -240,6 +250,8 @@ import { getCurrencySymbol } from '../utils/currencyUtils';
 interface AppContextType {
   locations: Location[];
   currentLocation: Location;
+  operationalLocation: Location;
+  isGlobalLocation: boolean;
   setCurrentLocationId: (id: string) => void;
   addLocation: (loc: Omit<Location, 'id'>) => Location;
   updateLocation: (id: string, updates: Partial<Location>) => void;
@@ -306,7 +318,7 @@ interface AppContextType {
         notes?: string;
       };
     }>
-  ) => { addedCount: number; totalCost: number; totalMeters: number };
+  ) => { addedCount: number; totalCost: number; totalMeters: number; error?: string };
   updateFabric: (id: string, updates: Partial<FabricItem>) => void;
   deleteFabric: (id: string) => void;
   bulkUpdateFabricImages: (updates: Array<{ fabricId: string; imageUrl: string }>) => Promise<number>;
@@ -330,7 +342,7 @@ interface AppContextType {
     referenceNumber?: string,
     notes?: string,
     bankAccountId?: string
-  ) => void;
+  ) => { success: boolean; error?: string };
 
   // Bank Accounts
   bankAccounts: BankAccount[];
@@ -343,6 +355,8 @@ interface AppContextType {
   allSales: SaleTransaction[];
   allFabrics?: FabricItem[];
   allCashTransactions?: CashTransaction[];
+  allReturns?: ReturnExchangeRecord[];
+  allShifts?: PosShift[];
   isDummyAdminActive: boolean;
   dummyPendingApprovals: DummyPendingApproval[];
   approveDummyChange: (approvalId: string) => Promise<void>;
@@ -384,7 +398,7 @@ interface AppContextType {
 
   // Returns & Product Exchanges
   returns: ReturnExchangeRecord[];
-  processReturnOrExchange: (data: Omit<ReturnExchangeRecord, 'id' | 'returnNumber' | 'date'>) => ReturnExchangeRecord;
+  processReturnOrExchange: (data: Omit<ReturnExchangeRecord, 'id' | 'returnNumber' | 'date'>) => ReturnExchangeRecord | null;
 
   // Inter-Branch Clearing & Cross-Branch Settlements
   interBranchSettlements: InterBranchSettlementEntry[];
@@ -510,6 +524,10 @@ interface AppContextType {
   customers: Customer[];
   addCustomer: (customer: Omit<Customer, 'id' | 'loyaltyPoints' | 'loyaltyTier' | 'totalPurchases' | 'outstandingBalance'>) => Customer;
   updateCustomer: (id: string, updates: Partial<Customer>) => void;
+  ensureCustomerInVendors: (
+    customer: Pick<Customer, 'id' | 'name' | 'phone' | 'email' | 'city'>,
+    branchName?: string
+  ) => Supplier | null;
 
   cheques: ChequeRecord[];
   addCheque: (cheque: Omit<ChequeRecord, 'id'>) => void;
@@ -524,13 +542,13 @@ interface AppContextType {
   deleteSupplierReminder: (id: string) => void;
 
   cashTransactions: CashTransaction[];
-  addCashTransaction: (tx: Omit<CashTransaction, 'id' | 'date'>) => void;
+  addCashTransaction: (tx: Omit<CashTransaction, 'id' | 'date'>) => { success: boolean; error?: string };
   deleteCashTransaction: (txId: string) => void;
   updateCashTransaction: (txId: string, updates: Partial<CashTransaction>) => void;
 
   handExchanges: HandExchange[];
-  addHandExchange: (item: Omit<HandExchange, 'id' | 'date' | 'settledAmount' | 'status'>) => void;
-  settleHandExchange: (id: string, settleAmount: number, notes?: string) => void;
+  addHandExchange: (item: Omit<HandExchange, 'id' | 'date' | 'settledAmount' | 'status'>) => { success: boolean; error?: string };
+  settleHandExchange: (id: string, settleAmount: number, notes?: string) => { success: boolean; error?: string };
   deleteHandExchange: (id: string) => void;
 
   wholesaleOrders: WholesaleOrder[];
@@ -581,6 +599,7 @@ interface AppContextType {
   ) => void;
   updateCartItemQty: (index: number, quantity: number) => void;
   updateCartItemDiscount: (index: number, discountValue: number, discountType: 'percent' | 'fixed') => void;
+  updateCartItemLineTotal: (index: number, newLineTotal: number) => void;
   removeFromCart: (index: number) => void;
   clearCart: () => void;
   selectedCustomer: Customer | null;
@@ -588,6 +607,12 @@ interface AppContextType {
 
   // Financial summary helpers
   getRegisterBalance: (locationId: string) => number;
+  checkCashAvailability: (
+    amount: number,
+    locationId?: string,
+    fromType?: CashTransaction['fromType'],
+    paymentMethod?: string
+  ) => { allowed: boolean; available: number; requested: number; shortfall: number; message?: string };
   resetAllToDefault: () => Promise<void> | void;
   wipeAllDataExceptSettings: () => Promise<{ success: boolean; deletedCount: number; errors: string[] }>;
 
@@ -1702,11 +1727,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return result;
   }, [isSandboxSession, suppliers, dummyPendingApprovals]);
 
-  const currentLocation = effectiveLocations.find((l) => l.id === currentLocationId) || effectiveLocations[0] || INITIAL_LOCATIONS[0];
-
   // RBAC & Active User State
   const currentUser: StaffUser =
     effectiveStaffUsers.find((u) => u.id === currentUserId) || rawCurrentUser;
+
+  const isSuperAdminOrSandbox = currentUser?.role === 'super_admin' || isDummyAdminActive;
+  const isGlobalLocation = isSuperAdminOrSandbox && currentLocationId === GLOBAL_LOCATION_ID;
+
+  const operationalLocation: Location = useMemo(() => {
+    const matched = effectiveLocations.find((l) => l.id === currentLocationId);
+    return matched || effectiveLocations[0] || INITIAL_LOCATIONS[0];
+  }, [effectiveLocations, currentLocationId]);
+
+  const operationalLocationId = operationalLocation.id;
+
+  const currentLocation: Location = useMemo(() => {
+    if (isGlobalLocation) {
+      return {
+        id: GLOBAL_LOCATION_ID,
+        name: 'Global (All Branches)',
+        code: 'ALL',
+        type: 'showroom',
+        address: 'Consolidated All-Branches Overview',
+        phone: '',
+        taxNumber: '',
+      };
+    }
+    return operationalLocation;
+  }, [isGlobalLocation, operationalLocation]);
 
   useEffect(() => {
     if (currentUser) {
@@ -1782,15 +1830,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newApproval;
   };
 
-  // Visible sales: if sandbox session is active, deterministically masks to show configured percentage (4-5 out of 10 sales)
-  // All underlying sales records remain completely intact and usual in storage & Firestore
+  // Visible sales: scoped strictly to active branch unless super_admin selected Global ('all'), then masked if sandbox active
   const visibleSales = useMemo(() => {
+    const branchScoped = isGlobalLocation
+      ? sales
+      : sales.filter((s) => s.locationId === operationalLocationId);
     if (!isSandboxSession) {
-      return sales;
+      return branchScoped;
     }
     const pct = effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage ?? 45;
-    return sales.filter((s) => isSaleVisibleToDummyAdmin(s.invoiceNumber || s.id, pct));
-  }, [sales, isSandboxSession, effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage]);
+    return branchScoped.filter((s) => isSaleVisibleToDummyAdmin(s.invoiceNumber || s.id, pct));
+  }, [sales, isGlobalLocation, operationalLocationId, isSandboxSession, effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage]);
 
   // Visible fabrics: if sandbox session is active, deterministically masks to show configured percentage + applies dummy staged fabric ops
   const visibleFabrics = useMemo(() => {
@@ -1815,20 +1865,87 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return base;
   }, [fabrics, isSandboxSession, effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage, dummyPendingApprovals]);
 
-  // Visible cash transactions: if sandbox session is active, deterministically masks to match sales ratio
+  // Visible cash transactions: scoped strictly to active branch unless Global ('all') selected
   const visibleCashTransactions = useMemo(() => {
+    const branchScoped = isGlobalLocation
+      ? cashTransactions
+      : cashTransactions.filter((tx) => tx.locationId === operationalLocationId);
     if (!isSandboxSession) {
-      return cashTransactions;
+      return branchScoped;
     }
     const pct = effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage ?? 50;
-    return cashTransactions.filter((tx) => isItemVisibleToDummyAdmin(tx.id || tx.description, pct));
-  }, [cashTransactions, isSandboxSession, effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage]);
+    return branchScoped.filter((tx) => isItemVisibleToDummyAdmin(tx.id || tx.description, pct));
+  }, [cashTransactions, isGlobalLocation, operationalLocationId, isSandboxSession, effectiveStoreSettings.dummyAdminSettings?.salesVisibilityPercentage]);
 
-  // Restrict branch switching: super_admin or dummy_admin can switch branches
+  // Strict Branch Data Isolation for operational collections (Global returns all for super_admin)
+  const visibleReturns = useMemo(() => {
+    if (isGlobalLocation) return returns;
+    return returns.filter((r) => r.locationId === operationalLocationId || r.restockedLocationId === operationalLocationId);
+  }, [returns, isGlobalLocation, operationalLocationId]);
+
+  const visibleShifts = useMemo(() => {
+    if (isGlobalLocation) return shifts;
+    return shifts.filter((s) => s.locationId === operationalLocationId);
+  }, [shifts, isGlobalLocation, operationalLocationId]);
+
+  const visibleHandExchanges = useMemo(() => {
+    if (isGlobalLocation) return handExchanges;
+    return handExchanges.filter((h) => h.locationId === operationalLocationId);
+  }, [handExchanges, isGlobalLocation, operationalLocationId]);
+
+  const visibleCheques = useMemo(() => {
+    if (isGlobalLocation) return cheques;
+    return cheques.filter((c) => !c.locationId || c.locationId === operationalLocationId);
+  }, [cheques, isGlobalLocation, operationalLocationId]);
+
+  const visibleDayClosingReports = useMemo(() => {
+    if (isGlobalLocation) return dayClosingReports;
+    return dayClosingReports.filter((r) => r.locationId === operationalLocationId);
+  }, [dayClosingReports, isGlobalLocation, operationalLocationId]);
+
+  const visibleFabricRemnants = useMemo(() => {
+    if (isGlobalLocation) return fabricRemnants;
+    return fabricRemnants.filter((r) => r.locationId === operationalLocationId);
+  }, [fabricRemnants, isGlobalLocation, operationalLocationId]);
+
+  const visibleStockTransfers = useMemo(() => {
+    if (isGlobalLocation) return stockTransfers;
+    return stockTransfers.filter(
+      (t) => t.fromLocationId === operationalLocationId || t.toLocationId === operationalLocationId
+    );
+  }, [stockTransfers, isGlobalLocation, operationalLocationId]);
+
+  const visibleStockTransferNotes = useMemo(() => {
+    if (isGlobalLocation) return stockTransferNotes;
+    return stockTransferNotes.filter(
+      (n) => n.fromLocationId === operationalLocationId || n.toLocationId === operationalLocationId
+    );
+  }, [stockTransferNotes, isGlobalLocation, operationalLocationId]);
+
+  const visibleInterBranchSettlements = useMemo(() => {
+    if (isGlobalLocation) return interBranchSettlements;
+    return interBranchSettlements.filter(
+      (s) => s.originLocationId === operationalLocationId || s.returningLocationId === operationalLocationId
+    );
+  }, [interBranchSettlements, isGlobalLocation, operationalLocationId]);
+
+  const visibleTailoringOrders = useMemo(() => {
+    if (isGlobalLocation) return tailoringOrders;
+    return tailoringOrders.filter((o) => !o.locationId || o.locationId === operationalLocationId);
+  }, [tailoringOrders, isGlobalLocation, operationalLocationId]);
+
+  // Restrict branch switching: super_admin or dummy_admin can switch branches (including Global 'all')
   const setCurrentLocationIdSafe = (locId: string) => {
+    const isSuper = currentUser.role === 'super_admin' || isDummyAdminActive;
+    if (locId === GLOBAL_LOCATION_ID) {
+      if (!isSuper) return;
+      setCurrentLocationId(GLOBAL_LOCATION_ID);
+      safeLocalStorageSet('textile_loc_id', GLOBAL_LOCATION_ID);
+      return;
+    }
     const locExists = effectiveLocations.some((l) => l.id === locId);
     if (!locExists) return;
-    if (currentUser.role !== 'super_admin' && !isDummyAdminActive) {
+    if (!isSuper) {
       if (currentUser.assignedLocationId && currentUser.assignedLocationId !== 'all' && currentUser.assignedLocationId !== locId) {
         return; // Operator is restricted to their assigned branch location
       }
@@ -1837,15 +1954,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     safeLocalStorageSet('textile_loc_id', locId);
   };
 
-  // Enforce operator assigned location to prevent branch ID desynchronization across sessions
+  // Enforce operator assigned location & prevent non-superadmins from staying on 'all'
   useEffect(() => {
+    const isSuper = currentUser.role === 'super_admin' || isDummyAdminActive;
     if (currentUser && currentUser.assignedLocationId && currentUser.assignedLocationId !== 'all') {
       if (currentLocationId !== currentUser.assignedLocationId) {
         setCurrentLocationId(currentUser.assignedLocationId);
         safeLocalStorageSet('textile_loc_id', currentUser.assignedLocationId);
       }
+    } else if (!isSuper && currentLocationId === GLOBAL_LOCATION_ID) {
+      const fallbackLoc = effectiveLocations[0]?.id || 'loc_main';
+      setCurrentLocationId(fallbackLoc);
+      safeLocalStorageSet('textile_loc_id', fallbackLoc);
     }
-  }, [currentUser.id, currentUser.assignedLocationId]);
+  }, [currentUser.id, currentUser.role, currentUser.assignedLocationId, isDummyAdminActive]);
 
   // Crash-Proof Database Schema Adaptation on startup
   useEffect(() => {
@@ -2195,7 +2317,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const remoteCashTxs = await fetchCashTransactionsFromFirestore();
         if (isMounted && remoteCashTxs !== null && remoteCashTxs.length > 0) {
           setCashTransactions(remoteCashTxs);
-          localStorage.setItem('textile_cash_transactions', JSON.stringify(remoteCashTxs));
+          localStorage.setItem('textile_cash_tx', JSON.stringify(remoteCashTxs));
         }
       } catch (err) {
         console.warn('Firestore cashTransactions sync:', err);
@@ -3469,7 +3591,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     setCart((prev) => {
-      const isCrossBranch = Boolean(originLocationId && originLocationId !== currentLocationId);
+      const isCrossBranch = Boolean(originLocationId && originLocationId !== operationalLocationId);
       return [
         ...prev,
         {
@@ -3504,13 +3626,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const next = [...prev];
       const item = next[index];
       if (!item) return prev;
-      let discountAmount = item.discountAmount;
-      if (item.discountType === 'fixed' && item.fabric.discountType === 'fixed' && item.fabric.discountValue) {
-        discountAmount = Number((item.fabric.discountValue * validQty).toFixed(2));
-      } else if (item.discountType === 'fixed' && discountAmount) {
-        discountAmount = Math.min(validQty * item.unitPrice, discountAmount);
-      }
-      next[index] = { ...item, quantity: validQty, discountAmount };
+      next[index] = recalculateCartItemForQuantityChange(item, validQty);
       return next;
     });
   };
@@ -3528,6 +3644,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           discountType: 'percent',
           discountPercent: Math.min(100, safeVal),
           discountAmount: 0,
+          lockedUnitPriceAfterDiscount: undefined,
+          customLineTotal: undefined,
         };
       } else {
         next[index] = {
@@ -3535,8 +3653,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           discountType: 'fixed',
           discountAmount: Math.min(lineGross, safeVal),
           discountPercent: 0,
+          lockedUnitPriceAfterDiscount: undefined,
+          customLineTotal: undefined,
         };
       }
+      return next;
+    });
+  };
+
+  const updateCartItemLineTotal = (index: number, newLineTotal: number) => {
+    setCart((prev) => {
+      const next = [...prev];
+      const item = next[index];
+      if (!item || item.isReturn) return prev;
+      next[index] = applyCartLineTotalOverride(item, newLineTotal);
       return next;
     });
   };
@@ -3638,7 +3768,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notes: supplierBilling.notes || `Stock In: 1 product (${totalUnits} ${unitLabel})`,
         itemsSummary: `${totalUnits}${unitLabel} ${newFabric.name} (${newFabric.code}) @ ${storeSettings.currencySymbol || 'Rs'}${newFabric.costPrice}/${unitLabel}`,
         lineItems: [lineItem],
-        locationId: currentLocationId,
+        locationId: operationalLocationId,
       };
       saveSupplierTransactionToFirestore(billTx).catch((e) => console.warn('Firestore saveSupplierTransaction bill:', e));
 
@@ -3659,35 +3789,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         })
       );
 
-      // If paid immediately, also record payment voucher & adjust funds
+      // If paid immediately, check drawer cash if cash method before recording payment voucher
       if (isPaid) {
         const payMethod = supplierBilling.paymentMethod || 'cash';
-        const payTx: SupplierTransaction = {
-          id: `stx_${Date.now() + 1}`,
-          supplierId: newFabric.supplierId,
-          supplierName,
-          date: now,
-          type: 'payment_made',
-          amount: costAmount,
-          paymentMethod: payMethod,
-          referenceNumber: `PAY-${billRef}`,
-          notes: `Immediate settlement for bill ${billRef}`,
-          lineItems: [lineItem],
-          locationId: currentLocationId,
-        };
-        saveSupplierTransactionToFirestore(payTx).catch((e) => console.warn('Firestore saveSupplierTransaction pay:', e));
-        setSupplierTransactions((prev) => [payTx, billTx, ...prev]);
+        const cashCheck =
+          payMethod === 'cash'
+            ? checkCashAvailability(costAmount, operationalLocationId, 'cash_drawer', 'cash')
+            : { allowed: true };
 
-        if (payMethod === 'cash') {
-          addCashTransaction({
-            locationId: currentLocationId,
-            type: 'cash_out',
-            category: 'supplier_payment',
+        if (cashCheck.allowed) {
+          const payTx: SupplierTransaction = {
+            id: `stx_${Date.now() + 1}`,
+            supplierId: newFabric.supplierId,
+            supplierName,
+            date: now,
+            type: 'payment_made',
             amount: costAmount,
-            description: `Payment to supplier ${supplierName} for stock purchase (${newFabric.name}) Ref: ${billRef}`,
-            handledBy: 'Inventory Dispatch',
-            referenceId: billRef,
-          });
+            paymentMethod: payMethod,
+            referenceNumber: `PAY-${billRef}`,
+            notes: `Immediate settlement for bill ${billRef}`,
+            lineItems: [lineItem],
+            locationId: operationalLocationId,
+          };
+          saveSupplierTransactionToFirestore(payTx).catch((e) => console.warn('Firestore saveSupplierTransaction pay:', e));
+          setSupplierTransactions((prev) => [payTx, billTx, ...prev]);
+
+          if (payMethod === 'cash') {
+            addCashTransaction({
+              locationId: operationalLocationId,
+              type: 'cash_out',
+              category: 'supplier_payment',
+              amount: costAmount,
+              description: `Payment to supplier ${supplierName} for stock purchase (${newFabric.name}) Ref: ${billRef}`,
+              handledBy: 'Inventory Dispatch',
+              referenceId: billRef,
+            });
+          }
+        } else {
+          // Keep as credit payable when drawer lacks cash instead of overdrawing
+          setSupplierTransactions((prev) => [billTx, ...prev]);
         }
       } else {
         setSupplierTransactions((prev) => [billTx, ...prev]);
@@ -3859,7 +3999,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           notes: billNotes,
           itemsSummary: summaryLabel,
           lineItems: partItems,
-          locationId: currentLocationId,
+          locationId: operationalLocationId,
         };
         newSupplierTxs.push(billTx);
 
@@ -3875,7 +4015,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             referenceNumber: `PAY-${partBillRef}`,
             notes: `Settlement for bill ${partBillRef} (${itemCount} products)`,
             itemsSummary: `Paid against Bill ${partBillRef} (${itemCount} items)`,
-            locationId: currentLocationId,
+            locationId: operationalLocationId,
           };
           newSupplierTxs.push(payTx);
 
@@ -3889,6 +4029,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     });
+
+    // Enforce drawer cash availability BEFORE committing inventory or supplier ledger changes
+    const totalCashOutNeeded = cashOutEntries.reduce((sum, e) => sum + Number(e.amount || 0), 0);
+    if (totalCashOutNeeded > 0) {
+      const cashCheck = checkCashAvailability(totalCashOutNeeded, operationalLocationId, 'cash_drawer', 'cash');
+      if (!cashCheck.allowed) {
+        return {
+          addedCount: 0,
+          totalCost: 0,
+          totalMeters: 0,
+          error: cashCheck.message,
+        };
+      }
+    }
 
     setFabrics((prev) => [...newFabricItems, ...prev]);
 
@@ -3917,7 +4071,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     cashOutEntries.forEach((co) => {
       addCashTransaction({
-        locationId: currentLocationId,
+        locationId: operationalLocationId,
         type: 'cash_out',
         category: 'supplier_payment',
         amount: co.amount,
@@ -4328,9 +4482,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     referenceNumber?: string,
     notes?: string,
     bankAccountId?: string
-  ) => {
+  ): { success: boolean; error?: string } => {
     const targetSupplier = suppliers.find((s) => s.id === supplierId);
-    if (!targetSupplier) return;
+    if (!targetSupplier) {
+      return { success: false, error: 'Selected vendor not found.' };
+    }
+
+    if (paymentMethod === 'cash') {
+      const cashCheck = checkCashAvailability(amount, operationalLocationId, 'cash_drawer', 'cash');
+      if (!cashCheck.allowed) {
+        return { success: false, error: cashCheck.message };
+      }
+    }
 
     const refNum = referenceNumber || `PAY-REC-${Date.now().toString().slice(-6)}`;
     const now = new Date().toISOString().slice(0, 10);
@@ -4346,7 +4509,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       paymentMethod,
       referenceNumber: refNum,
       notes: notes || `Payment disbursed to ${targetSupplier.name} via ${paymentMethod}`,
-      locationId: currentLocationId,
+      locationId: operationalLocationId,
     };
     setSupplierTransactions((prev) => [payTx, ...prev]);
     saveSupplierTransactionToFirestore(payTx).catch((e) => console.warn('Firestore supplierPayment save:', e));
@@ -4370,7 +4533,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // 3. Reflect in liquid funds
     if (paymentMethod === 'cash') {
       addCashTransaction({
-        locationId: currentLocationId,
+        locationId: operationalLocationId,
         type: 'cash_out',
         category: 'supplier_payment',
         amount,
@@ -4395,7 +4558,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         issueDate: now,
         dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
         status: 'pending',
-        locationId: currentLocationId,
+        locationId: operationalLocationId,
         notes: `Issued to ${targetSupplier.name}. Notes: ${notes || 'Supplier bill clearance'}`,
       });
     }
@@ -4411,6 +4574,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         false
       );
     }
+
+    return { success: true };
   };
 
   // Bank Account Actions
@@ -4533,11 +4698,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Shifts Management
   const currentShift =
     shifts.find((s) => s.id === currentShiftId && s.status === 'open') ||
-    shifts.find((s) => s.operatorId === currentUserId && s.locationId === currentLocationId && s.status === 'open') ||
+    shifts.find((s) => s.operatorId === currentUserId && s.locationId === operationalLocationId && s.status === 'open') ||
     null;
 
   const getSuggestedOpeningFloat = (locationId?: string): number => {
-    const targetLoc = locationId || currentLocationId;
+    const targetLoc = locationId && locationId !== GLOBAL_LOCATION_ID ? locationId : operationalLocationId;
     const closedShifts = shifts.filter((s) => s.locationId === targetLoc && s.status === 'closed');
     if (closedShifts.length > 0) {
       const lastShift = closedShifts[0];
@@ -4548,7 +4713,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const getPreviousShiftForCounter = (counterName: string, locationId?: string): PosShift | null => {
-    const locId = locationId || currentLocationId;
+    const locId = locationId && locationId !== GLOBAL_LOCATION_ID ? locationId : operationalLocationId;
     const matchingShifts = shifts.filter(
       (s) => s.locationId === locId && s.counterName === counterName && s.status === 'closed'
     );
@@ -4577,10 +4742,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const counterId = `ctr_${selectedCounter.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
 
     // Determine previous shift leftover cash
-    const prevClosed = getPreviousShiftForCounter(selectedCounter, currentLocationId);
+    const prevClosed = getPreviousShiftForCounter(selectedCounter, operationalLocationId);
     const prevClosingFloat = typeof previousShiftClosingFloat === 'number'
       ? previousShiftClosingFloat
-      : (prevClosed ? (prevClosed.actualCashAtClose !== undefined ? prevClosed.actualCashAtClose : prevClosed.expectedCashAtClose) : getSuggestedOpeningFloat(currentLocationId));
+      : (prevClosed ? (prevClosed.actualCashAtClose !== undefined ? prevClosed.actualCashAtClose : prevClosed.expectedCashAtClose) : getSuggestedOpeningFloat(operationalLocationId));
 
     const isNewFloatChoice = floatSource === 'new_float';
     // User starts with new float despite previous shift having leftover cash > 0
@@ -4594,7 +4759,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       operatorName: user?.name || 'Active Cashier',
       counterId,
       counterName: selectedCounter,
-      locationId: currentLocationId,
+      locationId: operationalLocationId,
       startTime: timeStr,
       status: 'open',
       openingFloat: Number(openingFloat.toFixed(2)),
@@ -4618,6 +4783,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCurrentShiftId(newShift.id);
     localStorage.setItem('textile_current_shift_id', newShift.id);
 
+    // Record net newly placed shift opening float into physical Cash Flow ledger so drawer checks see it immediately
+    const existingRegBal = computeCashRegisterBalance(cashTransactions, operationalLocationId, shifts);
+    const floatDelta =
+      newShift.floatSource === 'new_float'
+        ? existingRegBal === 0
+          ? Number(openingFloat.toFixed(2))
+          : Math.max(0, Number((openingFloat - existingRegBal).toFixed(2)))
+        : Math.max(0, Number((openingFloat - existingRegBal).toFixed(2)));
+
+    if (floatDelta > 0) {
+      const floatCashTx: CashTransaction = {
+        id: `csh_flt_${Date.now()}`,
+        locationId: operationalLocationId,
+        date: now.toISOString().slice(0, 10),
+        type: 'cash_in',
+        category: 'hand_exchange',
+        amount: floatDelta,
+        description: `Shift ${shiftNum} Opening Float (${selectedCounter})`,
+        handledBy: newShift.operatorName,
+        cashierId: currentUserId,
+        cashierName: newShift.operatorName,
+        counterId,
+        counterName: selectedCounter,
+        shiftId: newShift.id,
+        referenceId: newShift.id,
+        fromType: 'owner_capital',
+        fromName: 'Opening Shift Drawer Float',
+        toType: 'cash_drawer',
+        toName: `${operationalLocation.name} (${selectedCounter})`,
+      };
+      setCashTransactions((prev) => [floatCashTx, ...prev]);
+      saveCashTransactionToFirestore(floatCashTx).catch(() => {});
+    }
+
     // Save immediately to Firestore DB for multi-device sync
     saveShiftToFirestore(newShift).catch((err) => {
       console.warn('[Cloud DB] Failed to save shift to DB:', err);
@@ -4627,7 +4826,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addActivityLog({
       actionType: 'shift_start',
       summary: `Shift ${shiftNum} started by ${newShift.operatorName} (${newShift.counterName})`,
-      details: `Opening Float: ${curr} ${openingFloat.toFixed(2)} (${newShift.floatSource === 'carried_from_previous' ? 'Carried from previous shift' : 'New float'}) at ${currentLocation.name}`,
+      details: `Opening Float: ${curr} ${openingFloat.toFixed(2)} (${newShift.floatSource === 'carried_from_previous' ? 'Carried from previous shift' : 'New float'}) at ${operationalLocation.name}`,
       referenceId: newShift.id,
     });
 
@@ -4638,8 +4837,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         id: alertId,
         shiftId: newShift.id,
         shiftNumber: shiftNum,
-        locationId: currentLocationId,
-        locationName: currentLocation.name,
+        locationId: operationalLocationId,
+        locationName: operationalLocation.name,
         counterName: selectedCounter,
         operatorId: currentUserId,
         operatorName: user?.name || 'Active Cashier',
@@ -4764,7 +4963,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Returns & Product Exchanges
   const processReturnOrExchange = (
     data: Omit<ReturnExchangeRecord, 'id' | 'returnNumber' | 'date'>
-  ): ReturnExchangeRecord => {
+  ): ReturnExchangeRecord | null => {
+    const returningLocId =
+      data.locationId && data.locationId !== GLOBAL_LOCATION_ID
+        ? data.locationId
+        : operationalLocationId;
+
+    const origSale = !data.isManualReturn
+      ? sales.find(
+          (s) =>
+            (data.originalSaleId && s.id === data.originalSaleId) ||
+            (data.originalInvoiceNumber && s.invoiceNumber === data.originalInvoiceNumber)
+        )
+      : undefined;
+
+    const isCreditAdjustmentMode =
+      data.type === 'credit_adjustment' ||
+      (data.type === 'cash_refund' && data.settlementMethod === 'store_credit') ||
+      (data.type === 'exchange' && data.differenceAmount < 0 && data.settlementMethod === 'store_credit');
+
+    // Enforce physical cash drawer check BEFORE mutating inventory, credit, sales, or return logs
+    if (isCreditAdjustmentMode) {
+      const targetRefundAmount =
+        data.type === 'exchange' ? Math.abs(data.differenceAmount) : data.totalRefundValue;
+      const matchedCustId =
+        data.customerId ||
+        origSale?.customerId ||
+        customers.find(
+          (c) =>
+            (data.customerName && c.name.toLowerCase() === data.customerName.toLowerCase()) ||
+            (data.customerPhone && c.phone === data.customerPhone)
+        )?.id;
+      if (matchedCustId && targetRefundAmount > 0) {
+        const creditAcc = customerCreditAccounts.find((a) => a.customerId === matchedCustId);
+        const custObj = customers.find((c) => c.id === matchedCustId);
+        const currentOutstanding = Math.max(0, Number(creditAcc?.outstandingBalance ?? custObj?.outstandingBalance ?? 0));
+        const potentialExcessRefund = Number(Math.max(0, targetRefundAmount - currentOutstanding).toFixed(2));
+        if (potentialExcessRefund > 0) {
+          const check = checkCashAvailability(potentialExcessRefund, returningLocId, 'cash_drawer', 'cash');
+          if (!check.allowed) return null;
+        }
+      }
+    } else if (
+      (data.type === 'cash_refund' || (data.type === 'exchange' && data.differenceAmount < 0)) &&
+      (!data.settlementMethod || data.settlementMethod === 'cash')
+    ) {
+      const refundCash = data.type === 'cash_refund' ? data.totalRefundValue : Math.abs(data.differenceAmount);
+      if (refundCash > 0) {
+        const check = checkCashAvailability(
+          refundCash,
+          returningLocId,
+          'cash_drawer',
+          data.settlementMethod || 'cash'
+        );
+        if (!check.allowed) return null;
+      }
+    }
+
     const now = new Date();
     const dateStr = `${now.toISOString().slice(0, 10)} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     const yy = String(now.getFullYear()).slice(-2);
@@ -4772,28 +5027,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const returnSerial = String(returns.length + 1).padStart(3, '0');
     const returnNumber = `RET-${yy}${dd}${returnSerial}`;
 
-    // Detect if this return originated from a different branch
-    const origSale = sales.find(
-      (s) => (data.originalSaleId && s.id === data.originalSaleId) || (data.originalInvoiceNumber && s.invoiceNumber === data.originalInvoiceNumber)
-    );
-    const isCrossBranch = Boolean(origSale && origSale.locationId && origSale.locationId !== data.locationId);
+    const isCrossBranch = Boolean(origSale && origSale.locationId && origSale.locationId !== returningLocId);
     const originLoc = isCrossBranch ? locations.find((l) => l.id === origSale?.locationId) : null;
-    const returningLoc = locations.find((l) => l.id === data.locationId);
+    const returningLoc = locations.find((l) => l.id === returningLocId);
 
     const newRecord: ReturnExchangeRecord = {
       ...data,
+      locationId: returningLocId,
       id: `ret_${Date.now()}`,
       returnNumber,
       date: dateStr,
-      originLocationId: origSale?.locationId || data.locationId,
+      originLocationId: origSale?.locationId || returningLocId,
       originLocationName: originLoc?.name || returningLoc?.name || 'Branch',
       isCrossBranchReturn: isCrossBranch,
-      restockedLocationId: data.locationId,
+      restockedLocationId: returningLocId,
       restockedLocationName: returningLoc?.name || 'Returning Branch',
       interBranchSettlementStatus: isCrossBranch ? 'pending' : undefined,
     };
 
-    // If cross-branch, create inter-branch settlement clearance record
+    // If cross-branch, create and persist inter-branch settlement clearance record
     if (isCrossBranch && origSale) {
       const entry: InterBranchSettlementEntry = {
         id: `ibs_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -4805,7 +5057,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customerPhone: data.customerPhone,
         originLocationId: origSale.locationId,
         originLocationName: originLoc?.name || 'Origin Branch',
-        returningLocationId: data.locationId,
+        returningLocationId: returningLocId,
         returningLocationName: returningLoc?.name || 'Returning Branch',
         itemSummary: data.returnedItems.map((ri) => `${ri.fabricName} (${ri.quantity}m)`).join(', '),
         amount: parseFloat(data.totalRefundValue.toFixed(2)),
@@ -4813,20 +5065,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notes: `Customer purchased at ${originLoc?.name || 'Origin Branch'} and returned at ${returningLoc?.name || 'Returning Branch'}. Goods restocked into ${returningLoc?.name}. Inter-branch settlement clearing of ${getCurrencySymbol(storeSettings)} ${data.totalRefundValue.toFixed(2)} recorded.`,
       };
       setInterBranchSettlements((prev) => [entry, ...prev]);
+      saveInterBranchSettlementToFirestore(entry).catch((e) =>
+        console.warn('Firestore saveInterBranchSettlement on processReturnOrExchange:', e)
+      );
     }
 
-    // 1. Replenish returned fabric items in inventory (add stock back to where it belongs)
+    // 1. Replenish returned fabric items into the returning branch inventory
     setFabrics((prev) =>
       prev.map((fab) => {
-        const returnedMatch = data.returnedItems.find((ri) => ri.fabricId === fab.id);
-        if (returnedMatch) {
-          const currentStock = fab.stockByLocation[data.locationId] || 0;
-          const updatedStock = parseFloat((currentStock + returnedMatch.quantity).toFixed(2));
+        const returnedMatches = data.returnedItems.filter((ri) => ri.fabricId === fab.id);
+        if (returnedMatches.length > 0) {
+          const totalReturnedQty = returnedMatches.reduce((s, r) => s + Number(r.quantity || 0), 0);
+          const currentStock = fab.stockByLocation[returningLocId] || 0;
+          const updatedStock = parseFloat((currentStock + totalReturnedQty).toFixed(2));
           const updatedFab = {
             ...fab,
             stockByLocation: {
               ...fab.stockByLocation,
-              [data.locationId]: updatedStock,
+              [returningLocId]: updatedStock,
             },
           };
           saveFabricToFirestore(updatedFab).catch(() => {});
@@ -4836,19 +5092,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     );
 
-    // 2. If exchange items selected, deduct replacement goods from inventory
+    // 2. If exchange items selected, deduct replacement goods from the returning branch inventory
     if (data.type === 'exchange' && data.exchangeItems && data.exchangeItems.length > 0) {
       setFabrics((prev) =>
         prev.map((fab) => {
-          const exchangeMatch = data.exchangeItems!.find((ei) => ei.fabric.id === fab.id);
-          if (exchangeMatch) {
-            const currentStock = fab.stockByLocation[data.locationId] || 0;
-            const updatedStock = Math.max(0, parseFloat((currentStock - exchangeMatch.quantity).toFixed(2)));
+          const exchangeMatches = data.exchangeItems!.filter((ei) => ei.fabric.id === fab.id);
+          if (exchangeMatches.length > 0) {
+            const totalExQty = exchangeMatches.reduce((s, e) => s + Number(e.quantity || 0), 0);
+            const currentStock = fab.stockByLocation[returningLocId] || 0;
+            const updatedStock = Math.max(0, parseFloat((currentStock - totalExQty).toFixed(2)));
             const updatedFab = {
               ...fab,
               stockByLocation: {
                 ...fab.stockByLocation,
-                [data.locationId]: updatedStock,
+                [returningLocId]: updatedStock,
               },
             };
             saveFabricToFirestore(updatedFab).catch(() => {});
@@ -4861,10 +5118,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // 3. Financial accounting settlement in cash register OR customer credit ledger
     let creditAdjustedAmount = 0;
-    const isCreditAdjustmentMode =
-      data.type === 'credit_adjustment' ||
-      (data.type === 'cash_refund' && data.settlementMethod === 'store_credit') ||
-      (data.type === 'exchange' && data.differenceAmount < 0 && data.settlementMethod === 'store_credit');
 
     if (isCreditAdjustmentMode) {
       const targetRefundAmount =
@@ -4885,18 +5138,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           targetRefundAmount,
           returnNumber,
           data.originalInvoiceNumber,
-          data.notes || `Credit note for returned goods (${returnNumber}) on Bill #${data.originalInvoiceNumber}`
+          data.notes || `Credit note for returned goods (${returnNumber}) on ${data.isManualReturn ? 'Manual Return' : `Bill #${data.originalInvoiceNumber}`}`
         );
         creditAdjustedAmount = res.appliedCredit;
         newRecord.creditAdjustedAmount = res.appliedCredit;
 
         if (res.excessRefund > 0) {
           addCashTransaction({
-            locationId: data.locationId,
+            locationId: returningLocId,
             type: 'cash_out',
             category: 'sale',
             amount: res.excessRefund,
-            description: `Excess cash refund after clearing credit balance (Bill #${data.originalInvoiceNumber}, Ref: ${returnNumber})`,
+            description: `Excess cash refund after clearing credit balance (${data.originalInvoiceNumber}, Ref: ${returnNumber})`,
             handledBy: data.processedBy,
             referenceId: returnNumber,
           });
@@ -4916,14 +5169,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     } else if (data.type === 'cash_refund' || (data.type === 'exchange' && data.differenceAmount < 0)) {
-      // Customer receives cash refund -> deducted from daily accounts / cash register
       const refundCash = data.type === 'cash_refund' ? data.totalRefundValue : Math.abs(data.differenceAmount);
       addCashTransaction({
-        locationId: data.locationId,
+        locationId: returningLocId,
         type: 'cash_out',
         category: 'sale',
         amount: refundCash,
-        description: `Cash refund for ${data.type === 'cash_refund' ? 'Returned Goods' : 'Exchange Difference'} (Bill #${data.originalInvoiceNumber}, Ref: ${returnNumber})`,
+        description: `Cash refund for ${data.type === 'cash_refund' ? 'Returned Goods' : 'Exchange Difference'} (${data.isManualReturn ? 'Manual Return' : `Bill #${data.originalInvoiceNumber}`}, Ref: ${returnNumber})`,
         handledBy: data.processedBy,
         referenceId: returnNumber,
       });
@@ -4942,14 +5194,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       }
     } else if (data.type === 'exchange' && data.differenceAmount > 0 && data.settlementMethod === 'cash') {
-      // Customer paid extra cash difference for higher value items
       const cashReceived = data.differenceAmount;
       addCashTransaction({
-        locationId: data.locationId,
+        locationId: returningLocId,
         type: 'cash_in',
         category: 'sale',
         amount: cashReceived,
-        description: `Customer payment for Exchange Difference (Bill #${data.originalInvoiceNumber}, Ref: ${returnNumber})`,
+        description: `Customer payment for Exchange Difference (${data.isManualReturn ? 'Manual Return' : `Bill #${data.originalInvoiceNumber}`}, Ref: ${returnNumber})`,
         handledBy: data.processedBy,
         referenceId: returnNumber,
       });
@@ -4969,37 +5220,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // 4. Update the original sale transaction returnStatus and tracking logs
+    // 4. Update the original sale transaction returnStatus and tracking logs (for bill-based returns)
     const currSym = storeSettings.currencySymbol || 'Rs';
-    setSales((prev) =>
-      prev.map((sale) => {
-        if (sale.invoiceNumber === data.originalInvoiceNumber) {
-          const logNote = isCreditAdjustmentMode
-            ? `Credit Note Adjustment (${returnNumber}): ${currSym}${(creditAdjustedAmount || data.totalRefundValue).toFixed(2)} reduced from Customer Credit Balance for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
-            : data.type === 'cash_refund'
-            ? `Cash refund issued (${returnNumber}): ${currSym}${data.totalRefundValue.toFixed(2)} for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
-            : `Product exchanged (${returnNumber}): Returned ${data.returnedItems.map((r) => `${r.quantity}m`).join(', ')}, Replacement: ${data.exchangeItems?.map((e) => `${e.quantity}m ${e.fabric.name}`).join(', ')}. Net diff: ${data.differenceAmount >= 0 ? '+' : ''}${currSym}${data.differenceAmount.toFixed(2)}`;
+    if (!data.isManualReturn && origSale) {
+      setSales((prev) =>
+        prev.map((sale) => {
+          if (sale.id === origSale.id || sale.invoiceNumber === data.originalInvoiceNumber) {
+            const logNote = isCreditAdjustmentMode
+              ? `Credit Note Adjustment (${returnNumber}): ${currSym}${(creditAdjustedAmount || data.totalRefundValue).toFixed(2)} reduced from Customer Credit Balance for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
+              : data.type === 'cash_refund'
+              ? `Cash refund issued (${returnNumber}): ${currSym}${data.totalRefundValue.toFixed(2)} for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
+              : `Product exchanged (${returnNumber}): Returned ${data.returnedItems.map((r) => `${r.quantity}m`).join(', ')}, Replacement: ${data.exchangeItems?.map((e) => `${e.quantity}m ${e.fabric.name}`).join(', ')}. Net diff: ${data.differenceAmount >= 0 ? '+' : ''}${currSym}${data.differenceAmount.toFixed(2)}`;
 
-          const existingLogs = sale.trackingLogs || [];
-          return {
-            ...sale,
-            returnStatus: data.type === 'exchange' ? 'exchanged' : 'fully_returned',
-            trackingLogs: [
-              ...existingLogs,
-              {
-                timestamp: dateStr,
-                note: logNote,
-                operator: data.processedBy,
-              },
-            ],
-          };
-        }
-        return sale;
-      })
-    );
+            const existingLogs = sale.trackingLogs || [];
+            const updatedSale: SaleTransaction = {
+              ...sale,
+              returnStatus: data.type === 'exchange' ? 'exchanged' : 'fully_returned',
+              trackingLogs: [
+                ...existingLogs,
+                {
+                  timestamp: dateStr,
+                  note: logNote,
+                  operator: data.processedBy,
+                },
+              ],
+            };
+            saveSaleToFirestore(updatedSale).catch((e) =>
+              console.warn('Firestore saveSaleToFirestore on return:', e)
+            );
+            return updatedSale;
+          }
+          return sale;
+        })
+      );
+    }
 
-    // 5. Append to returns state
+    // 5. Append to returns state & persist to Firestore
     setReturns((prev) => [newRecord, ...prev]);
+    saveReturnToFirestore(newRecord).catch((e) =>
+      console.warn('Firestore saveReturnToFirestore:', e)
+    );
 
     // 6. Add Activity Log
     addActivityLog({
@@ -5011,7 +5271,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? 'Refund Processed'
           : 'Exchange Completed'
       } (${returnNumber})`,
-      details: `Original Bill: ${data.originalInvoiceNumber} • Handled by: ${data.processedBy} • Amount: ${currSym}${Math.abs(creditAdjustedAmount || data.differenceAmount || data.totalRefundValue).toFixed(2)}`,
+      details: `${data.isManualReturn ? 'Manual Return (No Bill)' : `Original Bill: ${data.originalInvoiceNumber}`} • Handled by: ${data.processedBy} • Amount: ${currSym}${Math.abs(creditAdjustedAmount || data.differenceAmount || data.totalRefundValue).toFixed(2)}`,
       referenceId: returnNumber,
     });
 
@@ -6468,7 +6728,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }): SaleTransaction => {
     // Generate standard receipt number formatted as "branchcodeyymmddxxx" (e.g. MFS261110001)
     const now = new Date();
-    const invoiceNumber = generateStandardInvoiceNumber(currentLocation, sales, storeSettings, now);
+    const invoiceNumber = generateStandardInvoiceNumber(operationalLocation, sales, storeSettings, now);
     const dateStr = now.toISOString().replace('T', ' ').slice(0, 19);
 
     const user = staffUsers.find((u) => u.id === currentUserId);
@@ -6502,7 +6762,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const activeShift =
       shifts.find((s) => s.id === currentShiftId && s.status === 'open') ||
-      shifts.find((s) => s.operatorId === currentUserId && s.locationId === currentLocationId && s.status === 'open') ||
+      shifts.find((s) => s.operatorId === currentUserId && s.locationId === operationalLocationId && s.status === 'open') ||
       null;
 
     // Loyalty points can only be earned on positive cash payments (never credit, card/bank, or refunds)
@@ -6519,7 +6779,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const newSale: SaleTransaction = {
       id: `sale_${Date.now()}`,
       invoiceNumber,
-      locationId: currentLocationId,
+      locationId: operationalLocationId,
       customerId: saleData.customerId,
       customerName: saleData.customerName,
       customerPhone: saleData.customerPhone,
@@ -6527,6 +6787,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       items: saleData.items,
       subtotal: saleData.subtotal,
       discountTotal: saleData.discountTotal,
+      additionalDiscount: saleData.additionalDiscount,
       taxTotal: saleData.taxTotal,
       isTaxEnabled: saleData.isTaxEnabled !== undefined ? saleData.isTaxEnabled : saleData.taxTotal > 0,
       appliedTaxCategoryId: saleData.appliedTaxCategoryId,
@@ -6568,13 +6829,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     fabricsRef.current.forEach((fab) => {
       const netDelta = deltasByFabricId[fab.id];
       if (netDelta !== undefined && netDelta !== 0) {
-        const currentStock = Number(fab.stockByLocation?.[currentLocationId] || 0) || 0;
+        const currentStock = Number(fab.stockByLocation?.[operationalLocationId] || 0) || 0;
         const updatedStock = Math.max(0, currentStock + netDelta);
         fallbackFabricsById[fab.id] = {
           ...fab,
           stockByLocation: {
             ...(fab.stockByLocation || {}),
-            [currentLocationId]: parseFloat(updatedStock.toFixed(2)),
+            [operationalLocationId]: parseFloat(updatedStock.toFixed(2)),
           },
         };
       }
@@ -6585,13 +6846,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         prev.map((fab) => {
           const netDelta = deltasByFabricId[fab.id];
           if (netDelta === undefined || netDelta === 0) return fab;
-          const currentStock = Number(fab.stockByLocation?.[currentLocationId] || 0) || 0;
+          const currentStock = Number(fab.stockByLocation?.[operationalLocationId] || 0) || 0;
           const updatedStock = Math.max(0, currentStock + netDelta);
           return {
             ...fab,
             stockByLocation: {
               ...(fab.stockByLocation || {}),
-              [currentLocationId]: parseFloat(updatedStock.toFixed(2)),
+              [operationalLocationId]: parseFloat(updatedStock.toFixed(2)),
             },
           };
         })
@@ -6600,14 +6861,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Sync live fabric inventory atomically to Cloud Firestore via runTransaction
       applyAtomicFabricStockDeltasToFirestore(
         deltasByFabricId,
-        currentLocationId,
+        operationalLocationId,
         fallbackFabricsById
       ).catch((e) => console.warn('Firestore atomic fabric stock sync on completeSale:', e));
     }
 
     // 1b. If any returned item is a cross-branch return, automatically create Inter-Branch Settlement entries
     const crossBranchItems = saleData.items.filter(
-      (item) => item.isReturn && (item.isCrossBranchReturn || (item.returnOriginLocationId && item.returnOriginLocationId !== currentLocationId))
+      (item) => item.isReturn && (item.isCrossBranchReturn || (item.returnOriginLocationId && item.returnOriginLocationId !== operationalLocationId))
     );
     if (crossBranchItems.length > 0) {
       const groupedByOrigin = crossBranchItems.reduce((acc, item) => {
@@ -6634,20 +6895,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           customerPhone: saleData.customerPhone,
           originLocationId: originId,
           originLocationName: originName,
-          returningLocationId: currentLocationId,
-          returningLocationName: currentLocation.name,
+          returningLocationId: operationalLocationId,
+          returningLocationName: operationalLocation.name,
           itemSummary,
           amount: parseFloat(totalCrossReturnVal.toFixed(2)),
           status: 'pending',
-          notes: `Customer bought at ${originName} and returned/exchanged at ${currentLocation.name}. Goods restocked into ${currentLocation.name}. Origin branch ${originName} owes ${currentLocation.name} ${getCurrencySymbol(storeSettings)} ${totalCrossReturnVal.toFixed(2)}.`,
+          notes: `Customer bought at ${originName} and returned/exchanged at ${operationalLocation.name}. Goods restocked into ${operationalLocation.name}. Origin branch ${originName} owes ${operationalLocation.name} ${getCurrencySymbol(storeSettings)} ${totalCrossReturnVal.toFixed(2)}.`,
         };
 
         setInterBranchSettlements((prev) => [newIbsEntry, ...prev]);
+        saveInterBranchSettlementToFirestore(newIbsEntry).catch(() => {});
 
         addActivityLog({
           actionType: 'cross_branch_settlement',
-          summary: `Cross-Branch ${isExchange ? 'Exchange' : 'Return'} Recorded (${originName} ➔ ${currentLocation.name})`,
-          details: `Bill #${invoiceNumber} • ${itemSummary} • Total Value: ${getCurrencySymbol(storeSettings)} ${totalCrossReturnVal.toFixed(2)} restocked at ${currentLocation.name}`,
+          summary: `Cross-Branch ${isExchange ? 'Exchange' : 'Return'} Recorded (${originName} ➔ ${operationalLocation.name})`,
+          details: `Bill #${invoiceNumber} • ${itemSummary} • Total Value: ${getCurrencySymbol(storeSettings)} ${totalCrossReturnVal.toFixed(2)} restocked at ${operationalLocation.name}`,
           referenceId: invoiceNumber,
         });
       });
@@ -6719,7 +6981,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const cashNet = saleData.payments.cash || 0;
     if (cashNet > 0) {
       addCashTransaction({
-        locationId: currentLocationId,
+        locationId: operationalLocationId,
         type: 'cash_in',
         category: 'sale',
         amount: cashNet,
@@ -6734,12 +6996,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         fromType: 'customer',
         fromName: saleData.customerName || 'Walk-in Customer',
         toType: 'cash_drawer',
-        toName: `${currentLocation.name} Drawer (${activeShift?.counterName || 'Counter 1'})`,
+        toName: `${operationalLocation.name} Drawer (${activeShift?.counterName || 'Counter 1'})`,
       });
     } else if (cashNet < 0) {
       const refundAmt = Math.abs(cashNet);
       addCashTransaction({
-        locationId: currentLocationId,
+        locationId: operationalLocationId,
         type: 'cash_out',
         category: 'sale',
         amount: refundAmt,
@@ -6752,7 +7014,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         shiftId: activeShift?.id,
         referenceId: invoiceNumber,
         fromType: 'cash_drawer',
-        fromName: `${currentLocation.name} Drawer (${activeShift?.counterName || 'Counter 1'})`,
+        fromName: `${operationalLocation.name} Drawer (${activeShift?.counterName || 'Counter 1'})`,
         toType: 'customer',
         toName: saleData.customerName || 'Walk-in Customer',
       });
@@ -6769,7 +7031,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         issueDate: now.toISOString().slice(0, 10),
         dueDate: saleData.payments.chequeDueDate || now.toISOString().slice(0, 10),
         status: 'pending',
-        locationId: currentLocationId,
+        locationId: operationalLocationId,
         notes: `Cheque payment received for POS invoice ${invoiceNumber}`,
         relatedInvoiceOrPo: invoiceNumber,
       });
@@ -6855,7 +7117,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const newCashRefunds = parseFloat(((s.cashRefunds || 0) + cashRef).toFixed(2));
           const newCashExpenses = parseFloat((s.cashExpenses || 0).toFixed(2));
           const newExpectedCash = parseFloat(
-            ((s.openingFloat || 0) + newCashSales - newCashRefunds - newCashExpenses).toFixed(2)
+            ((s.openingFloat || 0) + newCashSales + ((s as any).nonSaleCashIn || 0) - newCashRefunds - newCashExpenses).toFixed(2)
           );
 
           const updated: PosShift = {
@@ -6889,6 +7151,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     clearCart();
     return newSale;
+  };
+
+  // Sync/Link POS Loyalty Customer into Vendor Directory under 'Customer' category
+  const ensureCustomerInVendors = (
+    customer: Pick<Customer, 'id' | 'name' | 'phone' | 'email' | 'city'>,
+    branchName?: string
+  ): Supplier | null => {
+    const cleanDigits = (customer.phone || '').replace(/\D/g, '');
+    const existingMatch = effectiveSuppliers.find((s) => {
+      if (s.category !== 'Customer') return false;
+      if (s.notes && s.notes.includes(`Linked POS Customer ID: ${customer.id}`)) return true;
+      const supDigits = (s.phone || '').replace(/\D/g, '');
+      if (cleanDigits.length >= 7 && supDigits.length >= 7) {
+        return supDigits === cleanDigits || supDigits.endsWith(cleanDigits) || cleanDigits.endsWith(supDigits);
+      }
+      return false;
+    });
+    if (existingMatch) return existingMatch;
+
+    const payload = buildCustomerVendorPayloadIfMissing(
+      customer,
+      suppliers,
+      branchName || operationalLocation.name
+    );
+    if (!payload) return null;
+    return addSupplier(payload);
   };
 
   // Customers
@@ -6934,6 +7222,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setCustomerCreditAccounts((prev) => [...prev, newCreditAcc]);
     saveCustomerCreditAccountToFirestore(newCreditAcc).catch(() => {});
+
+    // Automatically register this customer in Vendors under category 'Customer'
+    ensureCustomerInVendors(newCust, operationalLocation.name);
 
     return newCust;
   };
@@ -7115,12 +7406,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSupplierPaymentReminders((prev) => prev.filter((r) => r.id !== id));
   };
 
+  const checkCashAvailability = (
+    amount: number,
+    locationId?: string,
+    fromType?: CashTransaction['fromType'],
+    paymentMethod?: string
+  ) => {
+    const targetLocId =
+      locationId && locationId !== GLOBAL_LOCATION_ID ? locationId : operationalLocationId;
+    const targetLoc = effectiveLocations.find((l) => l.id === targetLocId);
+    return validateCashDrawerOutflow({
+      amount,
+      locationId: targetLocId,
+      cashTransactions,
+      shifts,
+      fromType,
+      paymentMethod,
+      locationName: targetLoc?.name,
+      currencySymbol: getCurrencySymbol(storeSettings),
+    });
+  };
+
   // Cash Transactions
-  const addCashTransaction = (tx: Omit<CashTransaction, 'id' | 'date'>) => {
+  const addCashTransaction = (tx: Omit<CashTransaction, 'id' | 'date'>): { success: boolean; error?: string } => {
+    const resolvedLocId =
+      tx.locationId && tx.locationId !== GLOBAL_LOCATION_ID ? tx.locationId : operationalLocationId;
+
+    if (tx.type === 'cash_out') {
+      const cashCheck = checkCashAvailability(tx.amount, resolvedLocId, tx.fromType);
+      if (!cashCheck.allowed) {
+        return { success: false, error: cashCheck.message };
+      }
+    }
+
     const now = new Date();
     const dateStr = now.toISOString().slice(0, 10);
     const newTx: CashTransaction = {
       ...tx,
+      locationId: resolvedLocId,
       id: `csh_${Date.now()}`,
       date: dateStr,
     };
@@ -7156,7 +7479,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (tx.type === 'cash_out') {
             const nextExpenses = parseFloat(((s.cashExpenses || 0) + tx.amount).toFixed(2));
             const nextExpected = parseFloat(
-              ((s.openingFloat || 0) + (s.cashSales || 0) - (s.cashRefunds || 0) - nextExpenses).toFixed(2)
+              ((s.openingFloat || 0) + (s.cashSales || 0) + ((s as any).nonSaleCashIn || 0) - (s.cashRefunds || 0) - nextExpenses).toFixed(2)
             );
             return {
               ...s,
@@ -7178,6 +7501,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         })
       );
     }
+
+    return { success: true };
   };
 
   // Hand Exchanges
@@ -7240,11 +7565,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const addHandExchange = (item: Omit<HandExchange, 'id' | 'date' | 'settledAmount' | 'status'>) => {
+  const addHandExchange = (
+    item: Omit<HandExchange, 'id' | 'date' | 'settledAmount' | 'status'>
+  ): { success: boolean; error?: string } => {
+    const resolvedLocId =
+      item.locationId && item.locationId !== GLOBAL_LOCATION_ID ? item.locationId : operationalLocationId;
+
+    if (item.direction === 'given') {
+      const cashCheck = checkCashAvailability(item.amount, resolvedLocId, 'cash_drawer', 'cash');
+      if (!cashCheck.allowed) {
+        return { success: false, error: cashCheck.message };
+      }
+    }
+
     const now = new Date();
     const dateStr = now.toISOString().slice(0, 10);
     const newHex: HandExchange = {
       ...item,
+      locationId: resolvedLocId,
       id: `hex_${Date.now()}`,
       date: dateStr,
       settledAmount: 0,
@@ -7261,7 +7599,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Also track in cash book
     addCashTransaction({
-      locationId: item.locationId,
+      locationId: resolvedLocId,
       type: item.direction === 'given' ? 'cash_out' : 'cash_in',
       category: 'hand_exchange',
       amount: item.amount,
@@ -7269,9 +7607,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       handledBy: 'Manager',
       referenceId: newHex.id,
     });
+
+    return { success: true };
   };
 
-  const settleHandExchange = (id: string, settleAmount: number, notes?: string) => {
+  const settleHandExchange = (
+    id: string,
+    settleAmount: number,
+    notes?: string
+  ): { success: boolean; error?: string } => {
+    const targeted = handExchanges.find((h) => h.id === id);
+    if (!targeted) {
+      return { success: false, error: 'Hand exchange record not found.' };
+    }
+
+    if (targeted.direction === 'taken') {
+      const cashCheck = checkCashAvailability(settleAmount, targeted.locationId, 'cash_drawer', 'cash');
+      if (!cashCheck.allowed) {
+        return { success: false, error: cashCheck.message };
+      }
+    }
+
     setHandExchanges((prev) => {
       const updated = prev.map((item) => {
         if (item.id === id) {
@@ -7294,19 +7650,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updated;
     });
 
-    const targeted = handExchanges.find((h) => h.id === id);
-    if (targeted) {
-      // Add cash transaction for settlement repayment
-      addCashTransaction({
-        locationId: targeted.locationId,
-        type: targeted.direction === 'given' ? 'cash_in' : 'cash_out',
-        category: 'hand_exchange',
-        amount: settleAmount,
-        description: `Hand exchange settlement repayment from ${targeted.partyName} (Total settled: $${(targeted.settledAmount + settleAmount).toFixed(2)})`,
-        handledBy: 'Manager Cashier',
-        referenceId: id,
-      });
-    }
+    // Add cash transaction for settlement repayment
+    addCashTransaction({
+      locationId: targeted.locationId,
+      type: targeted.direction === 'given' ? 'cash_in' : 'cash_out',
+      category: 'hand_exchange',
+      amount: settleAmount,
+      description: `Hand exchange settlement repayment ${targeted.direction === 'given' ? 'from' : 'to'} ${targeted.partyName} (Total settled: $${(targeted.settledAmount + settleAmount).toFixed(2)})`,
+      handledBy: 'Manager Cashier',
+      referenceId: id,
+    });
+
+    return { success: true };
   };
 
   const deleteHandExchange = (id: string) => {
@@ -7967,19 +8322,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.removeItem('textile_whatsapp_logs');
   };
 
-  // Register Balance calculation (starts at 0.00 — counts physical cash-drawer movements only)
+  // Register Balance calculation (physical cash-drawer movements + active unlogged shift opening float; supports 'all' Global total)
   const getRegisterBalance = (locationId: string): number => {
-    let balance = 0;
-    cashTransactions
-      .filter((t) => t.locationId === locationId)
-      .forEach((t) => {
-        if (t.type === 'cash_in') {
-          if (t.toType !== 'bank') balance += Number(t.amount || 0);
-        } else {
-          if (t.fromType !== 'bank') balance -= Number(t.amount || 0);
-        }
-      });
-    return Math.max(0, balance);
+    return computeCashRegisterBalance(cashTransactions, locationId, shifts);
   };
 
   // -------------------------------------------------------------
@@ -8032,12 +8377,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const fabric = fabrics.find((f) => f.id === fabricId);
     if (!fabric) throw new Error('Fabric not found');
 
-    const currentStock = fabric.stockByLocation[currentLocationId] || 0;
+    const currentStock = fabric.stockByLocation[operationalLocationId] || 0;
     const newStock = Math.max(0, currentStock - meters);
     updateFabric(fabricId, {
       stockByLocation: {
         ...fabric.stockByLocation,
-        [currentLocationId]: newStock,
+        [operationalLocationId]: newStock,
       },
     });
 
@@ -8058,7 +8403,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       totalDiscountedPrice: discountedTotal,
       barcode,
       status: 'available',
-      locationId: currentLocationId,
+      locationId: operationalLocationId,
       createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
       notes: notes || `Cut piece remnant (< ${storeSettings.featureModules?.remnantThresholdMeters || 2.0}m)`,
     };
@@ -8076,7 +8421,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       actionType: 'stock_edit',
       operatorId: currentUser.id,
       operatorName: currentUser.name,
-      locationId: currentLocationId,
+      locationId: operationalLocationId,
       summary: `Converted ${meters}m of ${fabric.name} into Remnant Clearance (${discountPercent}% OFF)`,
       details: `Generated barcode ${barcode} @ ${storeSettings.currencySymbol}${discountedTotal}`,
     });
@@ -8439,7 +8784,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Record synchronized accounting cash movement (unless already called from cash register)
     if (!skipCashTransaction) {
       addCashTransaction({
-        locationId: currentLocationId,
+        locationId: operationalLocationId,
         type: 'cash_in',
         category: 'customer_payment',
         amount,
@@ -8456,7 +8801,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Execute atomic multi-document transaction in Firestore to ensure customer account, ledger, shift, and bank are perfectly consistent
     const activeShiftForTx =
       shifts.find((s) => s.id === currentShiftId && s.status === 'open') ||
-      shifts.find((s) => s.operatorId === currentUserId && s.locationId === currentLocationId && s.status === 'open');
+      shifts.find((s) => s.operatorId === currentUserId && s.locationId === operationalLocationId && s.status === 'open');
 
     executeAtomicCreditSettlement({
       customerId,
@@ -8468,7 +8813,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       destinationType: resolvedDest,
       bankAccountId,
       shiftId: activeShiftForTx?.id,
-      locationId: currentLocationId,
+      locationId: operationalLocationId,
       fromDetails: resolvedFromDetails,
       toDetails: resolvedToDetails,
       creditTxId: txId,
@@ -9142,6 +9487,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       value={{
         locations: effectiveLocations,
         currentLocation,
+        operationalLocation,
+        isGlobalLocation,
         setCurrentLocationId: setCurrentLocationIdSafe,
         addLocation,
         updateLocation,
@@ -9206,6 +9553,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateBankAccountBalance,
         sales: visibleSales,
         allSales: sales,
+        allReturns: returns,
+        allShifts: shifts,
         isDummyAdminActive,
         dummyPendingApprovals,
         approveDummyChange,
@@ -9217,13 +9566,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteSale,
         updateSale,
         addManualSale,
-        returns,
+        returns: visibleReturns,
         processReturnOrExchange,
-        interBranchSettlements,
+        interBranchSettlements: visibleInterBranchSettlements,
         addInterBranchSettlement,
         settleInterBranchEntry,
         updateLocationBranchSettings,
-        shifts,
+        shifts: visibleShifts,
         currentShift,
         startShift,
         endShift,
@@ -9295,7 +9644,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customers,
         addCustomer,
         updateCustomer,
-        cheques,
+        ensureCustomerInVendors,
+        cheques: visibleCheques,
         addCheque,
         updateChequeStatus,
         updateCheque,
@@ -9310,7 +9660,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addCashTransaction,
         deleteCashTransaction,
         updateCashTransaction,
-        handExchanges,
+        handExchanges: visibleHandExchanges,
         addHandExchange,
         settleHandExchange,
         deleteHandExchange,
@@ -9324,7 +9674,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         createVendorReturn,
         updateVendorReturnStatus,
         deleteVendorReturn,
-        stockTransfers,
+        stockTransfers: visibleStockTransfers,
         createStockTransfer,
         receiveStockTransfer,
         bulkStockTransfers,
@@ -9337,16 +9687,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addReturnItemToCart,
         updateCartItemQty,
         updateCartItemDiscount,
+        updateCartItemLineTotal,
         removeFromCart,
         clearCart,
         selectedCustomer,
         setSelectedCustomer,
         getRegisterBalance,
+        checkCashAvailability,
         resetAllToDefault,
         wipeAllDataExceptSettings,
 
         // Operational Feature Modules
-        fabricRemnants,
+        fabricRemnants: visibleFabricRemnants,
         addFabricRemnant,
         markRemnantSold,
         deleteFabricRemnant,
@@ -9365,18 +9717,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         goodsReceivedNotes,
         createGoodsReceivedNote,
 
-        tailoringOrders,
+        tailoringOrders: visibleTailoringOrders,
         addTailoringOrder,
         updateTailoringOrderStatus,
         updateTailoringOrder,
         cancelTailoringOrder,
 
-        dayClosingReports,
-        dayClosingZReports: dayClosingReports,
-        orders: sales,
+        dayClosingReports: visibleDayClosingReports,
+        dayClosingZReports: visibleDayClosingReports,
+        orders: visibleSales,
         createDayClosingZReport,
 
-        stockTransferNotes,
+        stockTransferNotes: visibleStockTransferNotes,
         addStockTransferNote,
         receiveStockTransferNote,
         updateStockTransferStage,

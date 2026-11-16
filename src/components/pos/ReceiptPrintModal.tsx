@@ -437,6 +437,13 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
                 </div>
               )}
 
+              {data.loyaltyDiscount !== undefined && data.loyaltyDiscount > 0 && (
+                <div className="flex justify-between text-black font-bold">
+                  <span>Loyalty Points Discount:</span>
+                  <span>-{currency}{data.loyaltyDiscount.toFixed(2)}</span>
+                </div>
+              )}
+
               {data.additionalDiscount && (
                 <div className="flex justify-between text-black">
                   <span>Additional Discount:</span>

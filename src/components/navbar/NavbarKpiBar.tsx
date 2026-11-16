@@ -26,9 +26,11 @@ export const NavbarKpiBar: React.FC = () => {
     currentShift,
     shifts,
     currentLocation,
+    isGlobalLocation,
     currentUser,
     storeSettings,
     isDummyAdminActive,
+    getRegisterBalance,
   } = useApp();
 
   const [showVisibilityModal, setShowVisibilityModal] = useState(false);
@@ -67,12 +69,24 @@ export const NavbarKpiBar: React.FC = () => {
     profitVal,
     drawerCashVal,
     scopeLabel,
-    activeCounterCount,
   } = useMemo(() => {
+    const branchCashBalance = Number(
+      getRegisterBalance(isGlobalLocation ? 'all' : currentLocation.id) || 0
+    );
+
     // 1. Cashier view (scoped to active register if configured)
     if (isCashier && kpiConfig.cashierSeesOnlyOwnRegister) {
       const shift = currentShift;
-      const shiftSales = shift ? sales.filter((s) => s.shiftId === shift.id) : [];
+      const shiftSales = shift
+        ? sales.filter(
+            (s) =>
+              s.shiftId === shift.id ||
+              (!s.shiftId &&
+                s.locationId === currentLocation.id &&
+                s.date.startsWith(todayStr) &&
+                s.cashierId === currentUser.id)
+          )
+        : [];
       const shiftReturns = shift
         ? returns.filter(
             (r) =>
@@ -90,9 +104,9 @@ export const NavbarKpiBar: React.FC = () => {
           )
         : [];
 
-      const cashVal = shift ? shift.expectedCashAtClose : 0;
+      const cashVal = shift ? branchCashBalance : 0;
 
-      if (shift && (shiftSales.length > 0 || shiftReturns.length > 0)) {
+      if (shift) {
         const shiftPnl = computePnlMetrics({
           sales: shiftSales,
           returns: shiftReturns,
@@ -106,35 +120,28 @@ export const NavbarKpiBar: React.FC = () => {
           profitVal: shiftPnl.netProfit,
           drawerCashVal: cashVal,
           scopeLabel: `${shift.counterName || 'Counter 1'} (${shift.operatorName})`,
-          activeCounterCount: 1,
         };
       }
 
-      const rawShiftSales = shift
-        ? shift.cashSales + (shift.cardSales || 0) + (shift.creditSales || 0) + (shift.chequeSales || 0)
-        : 0;
-      const rVal = shift ? shift.cashRefunds : 0;
-      const sVal = rawShiftSales - rVal;
-      const eVal = shift ? shift.cashExpenses : 0;
-      // Fallback margin estimate when shift has legacy aggregate numbers without sale rows
-      const pVal = sVal * 0.28 - eVal;
-
       return {
-        salesVal: sVal,
-        returnsVal: rVal,
-        expensesVal: eVal,
-        profitVal: pVal,
-        drawerCashVal: cashVal,
-        scopeLabel: shift ? `${shift.counterName || 'Counter 1'} (${shift.operatorName})` : 'Register Closed',
-        activeCounterCount: shift ? 1 : 0,
+        salesVal: 0,
+        returnsVal: 0,
+        expensesVal: 0,
+        profitVal: 0,
+        drawerCashVal: branchCashBalance,
+        scopeLabel: 'Register Closed',
       };
     }
 
-    // 2. Branch-wide aggregate for managers, admins, accountants
-    const locSales = sales.filter((s) => s.locationId === currentLocation.id && s.date.startsWith(todayStr));
-    const locReturns = returns.filter((r) => r.locationId === currentLocation.id && r.date.startsWith(todayStr));
+    // 2. Branch-wide (or Global all-branches) aggregate for managers, admins, accountants
+    const locSales = sales.filter(
+      (s) => (isGlobalLocation || s.locationId === currentLocation.id) && s.date.startsWith(todayStr)
+    );
+    const locReturns = returns.filter(
+      (r) => (isGlobalLocation || r.locationId === currentLocation.id) && r.date.startsWith(todayStr)
+    );
     const locCashTx = cashTransactions.filter(
-      (tx) => tx.locationId === currentLocation.id && tx.date.startsWith(todayStr)
+      (tx) => (isGlobalLocation || tx.locationId === currentLocation.id) && tx.date.startsWith(todayStr)
     );
 
     const todayPnl = computePnlMetrics({
@@ -144,20 +151,20 @@ export const NavbarKpiBar: React.FC = () => {
       cashTransactions: locCashTx,
     });
 
-    // Open shifts in branch
-    const openShifts = shifts.filter((s) => s.locationId === currentLocation.id && s.status === 'open');
-    const cashVal = openShifts.reduce((sum, s) => sum + s.expectedCashAtClose, 0);
+    // Open shifts in active branch (or across all branches when Global)
+    const openShifts = shifts.filter(
+      (s) => (isGlobalLocation || s.locationId === currentLocation.id) && s.status === 'open'
+    );
 
     return {
       salesVal: todayPnl.netSalesExclTax,
       returnsVal: todayPnl.totalReturns,
       expensesVal: todayPnl.operatingExpenses,
       profitVal: todayPnl.netProfit,
-      drawerCashVal: cashVal,
+      drawerCashVal: branchCashBalance,
       scopeLabel: `${currentLocation.name} (${openShifts.length} Active Counter${openShifts.length === 1 ? '' : 's'})`,
-      activeCounterCount: openShifts.length,
     };
-  }, [isCashier, kpiConfig, currentShift, sales, returns, fabrics, cashTransactions, shifts, currentLocation.id, currentLocation.name, currentUser?.name, todayStr]);
+  }, [isCashier, isGlobalLocation, kpiConfig, currentShift, sales, returns, fabrics, cashTransactions, shifts, currentLocation.id, currentLocation.name, currentUser.id, currentUser?.name, todayStr, getRegisterBalance]);
 
   if (!kpiConfig.enabled || !hasAnyVisible) {
     return null;
