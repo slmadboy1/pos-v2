@@ -59,7 +59,21 @@ export function computeSaleItemNetReturnPricing(
   const saleItems = Array.isArray(sale.items) ? sale.items : [];
   if (allocatedBillDiscount <= 0 && (sale.additionalDiscount?.amount || 0) > 0 && saleItems.length > 0) {
     const allocatedItems = distributeAdditionalDiscount(saleItems, sale.additionalDiscount || null);
-    const matchedIdx = saleItems.indexOf(item);
+    let matchedIdx = saleItems.indexOf(item);
+    if (matchedIdx < 0) {
+      matchedIdx = saleItems.findIndex(
+        (si) =>
+          si.fabric?.id === item.fabric?.id &&
+          Number(si.unitPrice ?? (si as any).price ?? 0) === originalUnitPrice &&
+          Number(si.quantity || 1) === qty &&
+          Boolean(si.isReturn) === Boolean(item.isReturn)
+      );
+    }
+    if (matchedIdx < 0) {
+      matchedIdx = saleItems.findIndex(
+        (si) => si.fabric?.id === item.fabric?.id && Boolean(si.isReturn) === Boolean(item.isReturn)
+      );
+    }
     if (matchedIdx >= 0 && allocatedItems[matchedIdx]) {
       allocatedBillDiscount = Number(allocatedItems[matchedIdx].allocatedAdditionalDiscount || 0);
     }

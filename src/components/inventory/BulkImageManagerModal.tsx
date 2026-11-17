@@ -96,6 +96,33 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
     };
   }, [items]);
 
+  // Filtering calculations (declared before early return to respect Rules of Hooks)
+  const filteredItems = useMemo(() => {
+    return items.filter((item) => {
+      // Tab filter
+      if (filterMode === 'matched' && !item.matchedFabric) return false;
+      if (filterMode === 'unmatched' && item.matchedFabric) return false;
+
+      // Text search
+      if (searchFilter.trim()) {
+        const q = searchFilter.toLowerCase().trim();
+        const matchesFile = item.originalFilename.toLowerCase().includes(q);
+        const matchesFab = item.matchedFabric && (
+          item.matchedFabric.name.toLowerCase().includes(q) ||
+          item.matchedFabric.code.toLowerCase().includes(q) ||
+          item.matchedFabric.barcode.toLowerCase().includes(q)
+        );
+        if (!matchesFile && !matchesFab) return false;
+      }
+
+      return true;
+    });
+  }, [items, filterMode, searchFilter]);
+
+  const matchedCount = items.filter((i) => i.matchedFabric).length;
+  const unmatchedCount = items.length - matchedCount;
+  const existingImageOverlapCount = items.filter((i) => i.matchedFabric && i.hasExistingImage).length;
+
   if (!isOpen) return null;
 
   const catalog = initialFabrics || fabrics;
@@ -399,33 +426,6 @@ export const BulkImageManagerModal: React.FC<BulkImageManagerModalProps> = ({
       onSuccess(updatedCount);
     }
   };
-
-  // Filtering calculations
-  const filteredItems = useMemo(() => {
-    return items.filter((item) => {
-      // Tab filter
-      if (filterMode === 'matched' && !item.matchedFabric) return false;
-      if (filterMode === 'unmatched' && item.matchedFabric) return false;
-
-      // Text search
-      if (searchFilter.trim()) {
-        const q = searchFilter.toLowerCase().trim();
-        const matchesFile = item.originalFilename.toLowerCase().includes(q);
-        const matchesFab = item.matchedFabric && (
-          item.matchedFabric.name.toLowerCase().includes(q) ||
-          item.matchedFabric.code.toLowerCase().includes(q) ||
-          item.matchedFabric.barcode.toLowerCase().includes(q)
-        );
-        if (!matchesFile && !matchesFab) return false;
-      }
-
-      return true;
-    });
-  }, [items, filterMode, searchFilter]);
-
-  const matchedCount = items.filter((i) => i.matchedFabric).length;
-  const unmatchedCount = items.length - matchedCount;
-  const existingImageOverlapCount = items.filter((i) => i.matchedFabric && i.hasExistingImage).length;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/80 backdrop-blur-xs animate-in fade-in duration-150">

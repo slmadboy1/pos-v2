@@ -4260,7 +4260,7 @@ export const SettingsManager: React.FC = () => {
                         <div className="text-right">
                           <div className="text-[10px] text-slate-400 uppercase font-semibold">Ledger Balance</div>
                           <div className="text-sm font-mono font-bold text-slate-900">
-                            ${b.currentBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            {getCurrencySymbol(formSettings)}{b.currentBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </div>
                         </div>
                       </div>
@@ -4598,7 +4598,7 @@ export const SettingsManager: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="font-semibold text-slate-700 block mb-0.5">Opening Balance ($)</label>
+                  <label className="font-semibold text-slate-700 block mb-0.5">Opening Balance ({getCurrencySymbol(formSettings)})</label>
                   <input
                     type="number"
                     step="0.01"

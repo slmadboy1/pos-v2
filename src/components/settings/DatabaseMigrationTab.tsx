@@ -230,10 +230,11 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     setDbConfig((prev) => {
       const next = { ...prev, [field]: value };
       // regenerate uri
+      const passPart = next.password ? ':***' : '';
       if (next.activeProvider === 'mysql') {
-        next.connectionUri = `mysql://${next.username || 'root'}:${next.password || '***'}@${next.host || 'localhost'}:${next.port || 3306}/${next.databaseName || 'textile_pos_erp'}`;
+        next.connectionUri = `mysql://${next.username || 'root'}${passPart}@${next.host || 'localhost'}:${next.port || 3306}/${next.databaseName || 'textile_pos_erp'}`;
       } else if (next.activeProvider === 'postgresql') {
-        next.connectionUri = `postgresql://${next.username || 'postgres'}:${next.password || '***'}@${next.host || 'localhost'}:${next.port || 5432}/${next.databaseName || 'textile_pos_erp'}${next.sslMode ? '?sslmode=require' : ''}`;
+        next.connectionUri = `postgresql://${next.username || 'postgres'}${passPart}@${next.host || 'localhost'}:${next.port || 5432}/${next.databaseName || 'textile_pos_erp'}${next.sslMode ? '?sslmode=require' : ''}`;
       }
       return next;
     });

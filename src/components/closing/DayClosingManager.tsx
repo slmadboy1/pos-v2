@@ -58,15 +58,22 @@ export const DayClosingManager: React.FC = () => {
     coins: 0,
   });
 
-  // Compute today's orders for current location
+  // Compute today's orders for current location (using both UTC YYYY-MM-DD and local calendar date)
   const todayStr = new Date().toISOString().slice(0, 10);
+  const localTodayStr = new Date().toLocaleDateString();
+  const isTodayRecord = (dateVal?: string) => {
+    if (!dateVal) return false;
+    if (dateVal.startsWith(todayStr)) return true;
+    const parsed = new Date(dateVal);
+    return !Number.isNaN(parsed.getTime()) && parsed.toLocaleDateString() === localTodayStr;
+  };
 
   // Today's open or completed shifts to determine morning opening float
   const todaysShifts = useMemo(() => {
     return (shifts || []).filter(
-      (s) => s.locationId === currentLocation.id && (s.startTime || '').startsWith(todayStr)
+      (s) => s.locationId === currentLocation.id && isTodayRecord(s.startTime)
     );
-  }, [shifts, currentLocation.id, todayStr]);
+  }, [shifts, currentLocation.id, todayStr, localTodayStr]);
 
   const defaultOpeningFloat = useMemo(() => {
     if (todaysShifts.length > 0) {
@@ -95,13 +102,9 @@ export const DayClosingManager: React.FC = () => {
     const list = (sales && sales.length > 0) ? sales : (orders || []);
     return list.filter((o: any) => {
       if (o.locationId !== currentLocation.id) return false;
-      const orderDate = o.createdAt || o.date || '';
-      return (
-        orderDate.startsWith(todayStr) ||
-        (o.date && new Date(o.date).toLocaleDateString() === new Date().toLocaleDateString())
-      );
+      return isTodayRecord(o.createdAt || o.date);
     });
-  }, [sales, orders, currentLocation.id, todayStr]);
+  }, [sales, orders, currentLocation.id, todayStr, localTodayStr]);
 
   const salesBreakdown = useMemo(() => {
     let totalCash = 0;
@@ -150,12 +153,15 @@ export const DayClosingManager: React.FC = () => {
   // Today's returns/refunds for this location
   const todaysRefunds = useMemo(() => {
     const retList = (returns || []).filter(
-      (r: any) => r.locationId === currentLocation.id && (r.date || '').startsWith(todayStr)
+      (r: any) => r.locationId === currentLocation.id && isTodayRecord(r.date)
     );
     let sum = 0;
     retList.forEach((r: any) => {
+      if (r.settlementMethod === 'store_credit' || r.settlementMethod === 'credit_adjustment') {
+        return;
+      }
       if (r.type === 'cash_refund') {
-        sum += r.totalRefundValue || 0;
+        sum += Math.max(0, (r.totalRefundValue || 0) - (r.creditAdjustedAmount || 0));
       } else if (r.type === 'exchange' && (r.differenceAmount || 0) < 0) {
         sum += Math.abs(r.differenceAmount);
       }
@@ -169,7 +175,7 @@ export const DayClosingManager: React.FC = () => {
     });
 
     return parseFloat(sum.toFixed(2));
-  }, [returns, currentLocation.id, todayStr, todaysOrders]);
+  }, [returns, currentLocation.id, todayStr, localTodayStr, todaysOrders]);
 
   // Today's petty cash & operating expenses (type cash_out, not category sale)
   const todaysCashExpenses = useMemo(() => {
@@ -178,11 +184,11 @@ export const DayClosingManager: React.FC = () => {
         t.locationId === currentLocation.id &&
         t.type === 'cash_out' &&
         t.category !== 'sale' &&
-        (t.date || '').startsWith(todayStr)
+        isTodayRecord(t.date)
     );
     const sum = list.reduce((acc: number, t: any) => acc + (t.amount || 0), 0);
     return parseFloat(sum.toFixed(2));
-  }, [cashTransactions, currentLocation.id, todayStr]);
+  }, [cashTransactions, currentLocation.id, todayStr, localTodayStr]);
 
   // Today's non-sale cash in receipts
   const todaysOtherCashIn = useMemo(() => {
@@ -191,11 +197,11 @@ export const DayClosingManager: React.FC = () => {
         t.locationId === currentLocation.id &&
         t.type === 'cash_in' &&
         t.category !== 'sale' &&
-        (t.date || '').startsWith(todayStr)
+        isTodayRecord(t.date)
     );
     const sum = list.reduce((acc: number, t: any) => acc + (t.amount || 0), 0);
     return parseFloat(sum.toFixed(2));
-  }, [cashTransactions, currentLocation.id, todayStr]);
+  }, [cashTransactions, currentLocation.id, todayStr, localTodayStr]);
 
   // Counted cash from denominations
   const totalCountedCash = useMemo(() => {
@@ -224,17 +230,47 @@ export const DayClosingManager: React.FC = () => {
   const handleGenerateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
+    const taxCollected = parseFloat(
+      todaysOrders.reduce((acc: number, o: any) => acc + (Number(o.taxTotal) || 0), 0).toFixed(2)
+    );
+    const itemsSoldCount = todaysOrders.reduce(
+      (acc: number, o: any) => acc + (Array.isArray(o.items) ? o.items.length : 0),
+      0
+    );
+    const netSales = parseFloat(Math.max(0, salesBreakdown.totalGross - salesBreakdown.totalDiscounts - todaysRefunds).toFixed(2));
+    const reportStatus: 'balanced' | 'surplus' | 'shortage' =
+      Math.abs(cashVariance) < 0.01 ? 'balanced' : cashVariance > 0 ? 'surplus' : 'shortage';
+
     const report = createDayClosingZReport({
       locationId: currentLocation.id,
       locationName: currentLocation.name,
       cashierUserId: currentUser.id,
       cashierName: currentUser.name,
       shift: 'evening',
+      managerName: managerSignoff || currentUser.name || 'Store Manager',
+      grossSales: salesBreakdown.totalGross,
+      netSales,
+      taxCollected,
+      discountGiven: salesBreakdown.totalDiscounts,
+      billsCount: todaysOrders.length,
+      itemsSoldCount,
+      cashSalesExpected: salesBreakdown.totalCash,
+      cardSalesTotal: salesBreakdown.totalCard,
+      upiSalesTotal: salesBreakdown.totalUpi,
+      chequeSalesTotal: salesBreakdown.totalCheque,
+      creditUdharSalesTotal: salesBreakdown.totalCredit,
+      openingFloat: openingCash,
+      cashInExpenses: todaysCashExpenses,
+      actualCountedCash: totalCountedCash,
+      varianceAmount: cashVariance,
+      status: reportStatus,
+      isSignedOff: Boolean(managerSignoff?.trim()),
       openingCashFloat: openingCash,
       totalCashSales: salesBreakdown.totalCash,
       totalCardSales: salesBreakdown.totalCard,
       totalUpiSales: salesBreakdown.totalUpi,
       totalCreditSales: salesBreakdown.totalCredit,
+      totalChequeSales: salesBreakdown.totalCheque,
       totalGrossSales: salesBreakdown.totalGross,
       totalDiscountsGiven: salesBreakdown.totalDiscounts,
       totalRefundsAmount: todaysRefunds,
@@ -244,7 +280,6 @@ export const DayClosingManager: React.FC = () => {
       cashVariance,
       varianceReason: cashVariance !== 0 ? varianceReason : undefined,
       denominationBreakdown: denominations,
-      managerSignoffName: managerSignoff,
       notes: `End of day closure for ${currentLocation.name}. Expenses: ${storeSettings.currencySymbol}${todaysCashExpenses}, Refunds: ${storeSettings.currencySymbol}${todaysRefunds}`,
     });
 
@@ -675,7 +710,7 @@ export const DayClosingManager: React.FC = () => {
             </div>
 
             <div className="p-4 border-2 border-dashed border-slate-400 rounded-xl bg-slate-50 space-y-2 text-xs font-mono">
-              <div className="text-center font-bold text-base text-slate-900">{storeSettings.storeName}</div>
+              <div className="text-center font-bold text-base text-slate-900">{storeSettings.businessName || storeSettings.posHeading || 'Store'}</div>
               <div className="text-center font-bold text-indigo-700">*** END-OF-DAY Z-REPORT ***</div>
               <div className="text-center text-[10px] text-slate-500">
                 {selectedZReportForPrint.reportNumber} | {selectedZReportForPrint.date || selectedZReportForPrint.closedDate || 'Today'}

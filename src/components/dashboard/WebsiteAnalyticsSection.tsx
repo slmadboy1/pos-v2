@@ -48,6 +48,8 @@ export const WebsiteAnalyticsSection: React.FC<WebsiteAnalyticsSectionProps> = (
   const [productSearch, setProductSearch] = useState<string>('');
   const [confirmClear, setConfirmClear] = useState<boolean>(false);
   const [showAllSessions, setShowAllSessions] = useState<boolean>(false);
+  const [searchFilterMode, setSearchFilterMode] = useState<'all' | 'unmatched'>('all');
+  const [searchQueryFilter, setSearchQueryFilter] = useState<string>('');
 
   const report = useMemo(
     () =>
@@ -60,16 +62,24 @@ export const WebsiteAnalyticsSection: React.FC<WebsiteAnalyticsSectionProps> = (
     [sessions, fabrics, range, includeStaffPreviews]
   );
 
+  const mostViewedProducts = useMemo(() => {
+    return report.productRankings.filter((p) => p.views > 0);
+  }, [report.productRankings]);
+
+  const leastViewedProducts = useMemo(() => {
+    return [...mostViewedProducts].sort((a, b) => {
+      if (a.views !== b.views) return a.views - b.views;
+      if (a.durationSeconds !== b.durationSeconds) return a.durationSeconds - b.durationSeconds;
+      return a.fabricName.localeCompare(b.fabricName);
+    });
+  }, [mostViewedProducts]);
+
   const filteredProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
-    let baseList = report.productRankings;
+    let baseList = mostViewedProducts;
 
     if (productMode === 'least_viewed') {
-      baseList = [...report.productRankings].sort((a, b) => {
-        if (a.views !== b.views) return a.views - b.views;
-        if (a.durationSeconds !== b.durationSeconds) return a.durationSeconds - b.durationSeconds;
-        return a.fabricName.localeCompare(b.fabricName);
-      });
+      baseList = leastViewedProducts;
     } else if (productMode === 'unviewed') {
       baseList = report.zeroViewProducts;
     }
@@ -81,7 +91,20 @@ export const WebsiteAnalyticsSection: React.FC<WebsiteAnalyticsSectionProps> = (
         p.fabricCode.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q)
     );
-  }, [report.productRankings, report.zeroViewProducts, productMode, productSearch]);
+  }, [mostViewedProducts, leastViewedProducts, report.zeroViewProducts, productMode, productSearch]);
+
+  const filteredSearchInsights = useMemo(() => {
+    const q = searchQueryFilter.trim().toLowerCase();
+    return report.customerSearchInsights.filter((item) => {
+      if (searchFilterMode === 'unmatched' && item.hasCatalogMatch) return false;
+      if (q && !item.query.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [report.customerSearchInsights, searchFilterMode, searchQueryFilter]);
+
+  const maxSearchCount = useMemo(() => {
+    return report.customerSearchInsights[0]?.count || 1;
+  }, [report.customerSearchInsights]);
 
   const maxProductViews = useMemo(() => {
     return report.mostViewedProduct?.views || 0;
@@ -371,7 +394,7 @@ export const WebsiteAnalyticsSection: React.FC<WebsiteAnalyticsSectionProps> = (
           {/* Left 2 Columns: Product Engagement Leaderboard */}
           <div className="lg:col-span-2 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
             <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-slate-50/60 dark:bg-slate-800/40">
-              <div className="flex items-center gap-1 text-xs">
+              <div className="flex items-center gap-1 text-xs flex-wrap">
                 <button
                   type="button"
                   onClick={() => setProductMode('most_viewed')}
@@ -381,7 +404,7 @@ export const WebsiteAnalyticsSection: React.FC<WebsiteAnalyticsSectionProps> = (
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700'
                   }`}
                 >
-                  Most Viewed
+                  Most Viewed ({mostViewedProducts.length})
                 </button>
                 <button
                   type="button"
@@ -392,7 +415,7 @@ export const WebsiteAnalyticsSection: React.FC<WebsiteAnalyticsSectionProps> = (
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700'
                   }`}
                 >
-                  Least Viewed
+                  Least Viewed ({leastViewedProducts.length})
                 </button>
                 <button
                   type="button"
@@ -435,7 +458,11 @@ export const WebsiteAnalyticsSection: React.FC<WebsiteAnalyticsSectionProps> = (
                   {filteredProducts.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-slate-400 text-xs">
-                        No products match the current filter.
+                        {productSearch.trim()
+                          ? 'No products match the current filter.'
+                          : productMode === 'unviewed'
+                          ? 'Every product in your catalog has been viewed in this range.'
+                          : 'No viewed products recorded yet in this range.'}
                       </td>
                     </tr>
                   ) : (
@@ -579,46 +606,166 @@ export const WebsiteAnalyticsSection: React.FC<WebsiteAnalyticsSectionProps> = (
               </div>
             </div>
 
-            {/* Categories & Top Searches */}
-            <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
-              <div>
-                <h3 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider mb-2">
-                  Top Browsed Categories
+            {/* Top Browsed Categories */}
+            <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-2.5">
+              <h3 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider">
+                Top Browsed Categories
+              </h3>
+              {report.topCategories.length === 0 ? (
+                <p className="text-xs text-slate-400">No category filters recorded yet.</p>
+              ) : (
+                <div className="space-y-1.5 text-xs">
+                  {report.topCategories.slice(0, 6).map((c) => (
+                    <div key={c.category} className="flex items-center justify-between">
+                      <span className="text-slate-700 dark:text-slate-300 font-medium">{c.category}</span>
+                      <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {c.productViewsCount} views &middot; {c.sessionsCount} filter clicks
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Customer Web Searches Analysis Panel */}
+      {report.totalSessions > 0 && (
+        <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="p-3.5 sm:px-4 bg-slate-50/60 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <Search className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <h3 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider">
+                  Customer Web Searches &amp; Unmet Demand
                 </h3>
-                {report.topCategories.length === 0 ? (
-                  <p className="text-xs text-slate-400">No category filters recorded yet.</p>
-                ) : (
-                  <div className="space-y-1.5 text-xs">
-                    {report.topCategories.slice(0, 5).map((c) => (
-                      <div key={c.category} className="flex items-center justify-between">
-                        <span className="text-slate-700 dark:text-slate-300 font-medium">{c.category}</span>
-                        <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          {c.productViewsCount} views &middot; {c.sessionsCount} filter clicks
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                What website visitors are searching for, with live catalog match counts to spot missing inventory demand
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums mr-1">
+                <span className="px-2 py-1 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-semibold">
+                  {report.totalSearchEvents} searches
+                </span>
+                <span className="px-2 py-1 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-semibold">
+                  {report.uniqueSearchTermsCount} terms
+                </span>
+                {report.unmatchedSearchTermsCount > 0 && (
+                  <span className="px-2 py-1 rounded-md bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 font-bold">
+                    {report.unmatchedSearchTermsCount} zero-match
+                  </span>
                 )}
               </div>
 
-              <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800">
-                <h3 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider mb-2">
-                  Top Search Terms
-                </h3>
-                {report.topSearches.length === 0 ? (
-                  <p className="text-xs text-slate-400">No storefront searches logged yet.</p>
-                ) : (
-                  <div className="space-y-1 text-xs">
-                    {report.topSearches.slice(0, 5).map((q) => (
-                      <div key={q.query} className="flex items-center justify-between">
-                        <span className="text-slate-700 dark:text-slate-300 truncate">"{q.query}"</span>
-                        <span className="font-mono tabular-nums text-slate-500">{q.count}x</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+              <div className="inline-flex items-center bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSearchFilterMode('all')}
+                  className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                    searchFilterMode === 'all'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  All ({report.customerSearchInsights.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSearchFilterMode('unmatched')}
+                  className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                    searchFilterMode === 'unmatched'
+                      ? 'bg-white dark:bg-slate-900 text-amber-700 dark:text-amber-300'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  No Match ({report.unmatchedSearchTermsCount})
+                </button>
+              </div>
+
+              <div className="relative w-full sm:w-48">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQueryFilter}
+                  onChange={(e) => setSearchQueryFilter(e.target.value)}
+                  placeholder="Filter searches..."
+                  className="w-full pl-8 pr-3 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
+                />
               </div>
             </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            {filteredSearchInsights.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                {report.customerSearchInsights.length === 0
+                  ? 'No customer storefront searches logged in this period yet.'
+                  : 'No logged search queries match your filter.'}
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                    <th className="py-2.5 px-4">Customer Search Query</th>
+                    <th className="py-2.5 px-3">Catalog Matches</th>
+                    <th className="py-2.5 px-3 w-48">Search Volume</th>
+                    <th className="py-2.5 px-4 text-right">Last Searched</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredSearchInsights.slice(0, 15).map((item) => {
+                    const volPct = Math.max(6, Math.round((item.count / maxSearchCount) * 100));
+                    return (
+                      <tr key={item.query} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors">
+                        <td className="py-2.5 px-4 font-semibold text-slate-900 dark:text-white">
+                          "{item.query}"
+                        </td>
+                        <td className="py-2.5 px-3">
+                          {item.hasCatalogMatch ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold font-mono">
+                              {item.matchingProductsCount} {item.matchingProductsCount === 1 ? 'fabric' : 'fabrics'} matched
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[11px] font-bold">
+                              0 matches &middot; Missing Stock
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono tabular-nums font-bold text-slate-900 dark:text-white w-9">
+                              {item.count}x
+                            </span>
+                            <div className="flex-1 h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${
+                                  item.hasCatalogMatch ? 'bg-indigo-600 dark:bg-indigo-400' : 'bg-amber-500'
+                                }`}
+                                style={{ width: `${volPct}%` }}
+                              />
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          {item.lastSearchedAt
+                            ? new Date(item.lastSearchedAt).toLocaleString([], {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })
+                            : '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
           </div>
         </div>
       )}

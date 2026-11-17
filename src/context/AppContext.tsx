@@ -112,6 +112,8 @@ import {
   testMySqlConnection,
   dispatchMySqlMutation,
   fetchTableFromMySql,
+  syncMySqlTerminalSession,
+  clearMySqlTerminalSession,
 } from '../lib/mysqlAdapter';
 import {
   Location,
@@ -1759,8 +1761,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (currentUser) {
       syncActiveTerminalSession(currentUser);
+      if (isAuthenticated) {
+        syncMySqlTerminalSession(currentUser).catch(() => {});
+      } else {
+        clearMySqlTerminalSession();
+      }
     }
-  }, [currentUserId, currentUser?.role]);
+  }, [currentUserId, currentUser?.role, isAuthenticated]);
 
   // Sync Storefront Visitor Sessions from Firestore for authenticated staff dashboards
   useEffect(() => {
@@ -2014,27 +2021,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCloudDbSyncState('synced');
       setLastCloudDbSyncTime(`${activeProvider.toUpperCase()} Mode (Isolated)`);
 
-      // If MySQL is the active database, load data from MySQL
+      // If MySQL is the active database, load data from MySQL with verified session
       if (activeProvider === 'mysql') {
         const dbCfg = storeSettings.databaseConfig;
-        fetchTableFromMySql<StaffUser>('staff_users', dbCfg).then((users) => {
-          if (isMounted && users && users.length > 0) {
-            setStaffUsers(users);
-            safeLocalStorageSet('textile_staff_users', JSON.stringify(users));
-          }
-        });
         fetchTableFromMySql<FabricItem>('fabrics', dbCfg).then((items) => {
           if (isMounted && items && items.length > 0) {
             setFabrics(items);
             safeLocalStorageSet('textile_fabrics', JSON.stringify(items));
           }
         });
-        fetchTableFromMySql<SaleTransaction>('sales', dbCfg).then((saleList) => {
-          if (isMounted && saleList && saleList.length > 0) {
-            setSales(saleList);
-            safeLocalStorageSet('textile_sales', JSON.stringify(saleList));
+        (async () => {
+          if (isAuthenticated && currentUser) {
+            await syncMySqlTerminalSession(currentUser);
           }
-        });
+          if (!isMounted) return;
+          fetchTableFromMySql<StaffUser>('staff_users', dbCfg).then((users) => {
+            if (isMounted && users && users.length > 0) {
+              setStaffUsers(users);
+              safeLocalStorageSet('textile_staff_users', JSON.stringify(users));
+            }
+          });
+          fetchTableFromMySql<SaleTransaction>('sales', dbCfg).then((saleList) => {
+            if (isMounted && saleList && saleList.length > 0) {
+              setSales(saleList);
+              safeLocalStorageSet('textile_sales', JSON.stringify(saleList));
+            }
+          });
+        })();
       }
 
       return () => {
@@ -2726,8 +2739,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('textile_session_timestamp', Date.now().toString());
     } catch {}
 
-    // Register active terminal session with Firestore for database-level RBAC rules
+    // Register active terminal session with Firestore & MySQL backend for database-level RBAC rules
     syncActiveTerminalSession(user);
+    syncMySqlTerminalSession(user).catch(() => {});
 
     // Auto-direct to the appropriate initial workspace based on user role
     const roleDefaultTab: ActiveTab =
@@ -2766,6 +2780,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const logout = () => {
     setIsAuthenticated(false);
+    clearMySqlTerminalSession();
     try {
       localStorage.setItem('textile_auth_status', 'false');
       localStorage.setItem('textile_current_view', 'website');
@@ -2801,8 +2816,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       localStorage.setItem('textile_current_user_id', userId);
     } catch {}
-    // Register active terminal session with Firestore for database-level RBAC rules
+    // Register active terminal session with Firestore & MySQL backend for database-level RBAC rules
     syncActiveTerminalSession(target);
+    syncMySqlTerminalSession(target).catch(() => {});
 
     // If target user is a branch manager / staff assigned to a specific branch, lock to their branch
     if (target.role !== 'super_admin' && target.assignedLocationId && target.assignedLocationId !== 'all') {
@@ -4251,18 +4267,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    let resolvedUpdated: Supplier = sanitizedUpdates;
-    setSuppliers((prev) =>
-      prev.map((s) => {
-        if (s.id === id) {
-          const updated = sanitizeUpdatedSupplier(s, updates);
-          resolvedUpdated = updated;
-          saveSupplierToFirestore(updated).catch((e) => console.warn('Firestore updateSupplier:', e));
-          return updated;
-        }
-        return s;
-      })
-    );
+    const resolvedUpdated: Supplier = sanitizedUpdates;
+    saveSupplierToFirestore(resolvedUpdated).catch((e) => console.warn('Firestore updateSupplier:', e));
+    setSuppliers((prev) => prev.map((s) => (s.id === id ? resolvedUpdated : s)));
 
     if (resolvedUpdated.name !== existing.name) {
       const propagated = propagateSupplierRename({
@@ -7548,7 +7555,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addActivityLog({
       actionType: 'petty_cash_expense',
       summary: `Cash entry removed (${tx?.type === 'cash_out' ? 'Expense' : 'Receipt'})`,
-      details: `Amount: $${tx?.amount.toFixed(2) || '0.00'} • Ref: ${tx?.referenceId || txId}`,
+      details: `Amount: ${getCurrencySymbol(storeSettings)}${tx?.amount.toFixed(2) || '0.00'} • Ref: ${tx?.referenceId || txId}`,
       referenceId: txId,
     });
   };
@@ -7656,7 +7663,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       type: targeted.direction === 'given' ? 'cash_in' : 'cash_out',
       category: 'hand_exchange',
       amount: settleAmount,
-      description: `Hand exchange settlement repayment ${targeted.direction === 'given' ? 'from' : 'to'} ${targeted.partyName} (Total settled: $${(targeted.settledAmount + settleAmount).toFixed(2)})`,
+      description: `Hand exchange settlement repayment ${targeted.direction === 'given' ? 'from' : 'to'} ${targeted.partyName} (Total settled: ${getCurrencySymbol(storeSettings)}${(targeted.settledAmount + settleAmount).toFixed(2)})`,
       handledBy: 'Manager Cashier',
       referenceId: id,
     });
@@ -7773,22 +7780,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!po) return;
 
     // Add stock to target location
+    const changedFabrics: FabricItem[] = [];
     setFabrics((prev) =>
       prev.map((f) => {
         const item = po.items.find((i) => i.fabricId === f.id);
         if (item) {
           const currentQty = f.stockByLocation[po.locationId] || 0;
-          return {
+          const updatedFab: FabricItem = {
             ...f,
             stockByLocation: {
               ...f.stockByLocation,
               [po.locationId]: currentQty + item.quantity,
             },
           };
+          changedFabrics.push(updatedFab);
+          return updatedFab;
         }
         return f;
       })
     );
+    if (changedFabrics.length > 0) {
+      bulkSaveFabricsToFirestore(changedFabrics).catch((err) =>
+        console.warn('Firestore receivePurchaseOrder fabrics error:', err)
+      );
+    }
 
     setPurchaseOrders((prev) => {
       const updated = prev.map((p) => {
@@ -8114,22 +8129,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     // Deduct stock from origin immediately
+    const changedTransferFabrics: FabricItem[] = [];
     setFabrics((prev) =>
       prev.map((fab) => {
         const matched = items.find((i) => i.fabricId === fab.id);
         if (matched) {
           const originStock = fab.stockByLocation[fromLocId] || 0;
-          return {
+          const updatedFab: FabricItem = {
             ...fab,
             stockByLocation: {
               ...fab.stockByLocation,
               [fromLocId]: Math.max(0, originStock - matched.quantity),
             },
           };
+          changedTransferFabrics.push(updatedFab);
+          return updatedFab;
         }
         return fab;
       })
     );
+    if (changedTransferFabrics.length > 0) {
+      bulkSaveFabricsToFirestore(changedTransferFabrics).catch((err) =>
+        console.warn('Firestore createStockTransfer fabrics error:', err)
+      );
+    }
 
     setStockTransfers((prev) => {
       const updated = [newTrf, ...prev];
@@ -8146,22 +8169,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!trf || trf.status === 'received') return;
 
     // Add to destination
+    const changedReceiveFabrics: FabricItem[] = [];
     setFabrics((prev) =>
       prev.map((fab) => {
         const matched = trf.items.find((i) => i.fabricId === fab.id);
         if (matched) {
           const destStock = fab.stockByLocation[trf.toLocationId] || 0;
-          return {
+          const updatedFab: FabricItem = {
             ...fab,
             stockByLocation: {
               ...fab.stockByLocation,
               [trf.toLocationId]: destStock + matched.quantity,
             },
           };
+          changedReceiveFabrics.push(updatedFab);
+          return updatedFab;
         }
         return fab;
       })
     );
+    if (changedReceiveFabrics.length > 0) {
+      bulkSaveFabricsToFirestore(changedReceiveFabrics).catch((err) =>
+        console.warn('Firestore receiveStockTransfer fabrics error:', err)
+      );
+    }
 
     setStockTransfers((prev) => {
       const updated = prev.map((t) => {
@@ -8231,6 +8262,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     });
 
+    const changedBulkFabrics: FabricItem[] = [];
     setFabrics((prev) =>
       prev.map((fab) => {
         const deltaMap = stockDeltas[fab.id];
@@ -8242,14 +8274,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           nextStock[locId] = Math.max(0, cur + change);
         });
 
-        return {
+        const updatedFab: FabricItem = {
           ...fab,
           stockByLocation: nextStock,
         };
+        changedBulkFabrics.push(updatedFab);
+        return updatedFab;
       })
     );
+    if (changedBulkFabrics.length > 0) {
+      bulkSaveFabricsToFirestore(changedBulkFabrics).catch((err) =>
+        console.warn('Firestore bulkStockTransfers fabrics error:', err)
+      );
+    }
 
-    setStockTransfers((prev) => [...newTransfers, ...prev]);
+    setStockTransfers((prev) => {
+      const updated = [...newTransfers, ...prev];
+      try {
+        localStorage.setItem('textile_stock_transfers', JSON.stringify(updated));
+      } catch {}
+      return updated;
+    });
+    newTransfers.forEach((trf) => {
+      saveStockTransferToFirestore(trf).catch((err) =>
+        console.warn('Firestore bulkStockTransfers error:', err)
+      );
+    });
 
     return {
       transferCount: newTransfers.length,
@@ -8287,17 +8337,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const encodedMsg = encodeURIComponent(message);
       const url = `https://wa.me/${cleanPhone}?text=${encodedMsg}`;
       try {
-        const win = window.open(url, '_blank', 'noopener,noreferrer');
-        if (!win || win.closed || typeof win.closed === 'undefined') {
-          const a = document.createElement('a');
-          a.href = url;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-        }
-      } catch {
         const a = document.createElement('a');
         a.href = url;
         a.target = '_blank';
@@ -8305,6 +8344,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+      } catch (err) {
+        console.warn('Unable to open WhatsApp link:', err);
       }
     }
   };
@@ -8389,7 +8430,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const prefix = storeSettings.featureModules?.remnantBarcodePrefix || 'REM-';
     const cleanCode = fabric.code.replace(/[^A-Za-z0-9]/g, '');
     const barcode = `${prefix}${cleanCode}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const linePrice = meters * fabric.retailPricePerMeter;
+    const retailRate = Number(fabric.retailPrice || 0);
+    const linePrice = meters * retailRate;
     const discountedTotal = Number((linePrice * (1 - discountPercent / 100)).toFixed(2));
 
     const newRemnant: FabricRemnant = {
@@ -8398,7 +8440,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       fabricName: fabric.name,
       fabricCode: fabric.code,
       lengthMeters: meters,
-      originalRetailPricePerMeter: fabric.retailPricePerMeter,
+      originalRetailPricePerMeter: retailRate,
       discountPercent,
       totalDiscountedPrice: discountedTotal,
       barcode,
@@ -8777,7 +8819,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCustomerCreditTxs((prev) => [newTx, ...prev]);
 
     // If destination is a Bank Account, update local bank balance
-    if (destinationType === 'bank_account' && bankAccountId) {
+    if (resolvedDest === 'bank_account' && bankAccountId) {
       updateBankAccountBalance(bankAccountId, amount);
     }
 
@@ -8792,7 +8834,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         handledBy: currentUser.name,
         fromType: 'customer',
         fromName: resolvedFromDetails,
-        toType: destinationType === 'bank_account' ? 'bank' : 'cash_drawer',
+        toType: resolvedDest === 'bank_account' ? 'bank' : 'cash_drawer',
         toName: resolvedToDetails,
         toBankId: bankAccountId,
       });

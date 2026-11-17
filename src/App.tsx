@@ -310,7 +310,15 @@ function RootAppRouter() {
 
   // Global Theme Synchronization across entire application (Light / Dark / System OS)
   useEffect(() => {
-    const themeMode = storeSettings?.themeMode || (typeof window !== 'undefined' ? localStorage.getItem('app_theme_mode') : null) || 'light';
+    let storedTheme: string | null = null;
+    if (typeof window !== 'undefined') {
+      try {
+        storedTheme = localStorage.getItem('app_theme_mode');
+      } catch {
+        storedTheme = null;
+      }
+    }
+    const themeMode = storeSettings?.themeMode || storedTheme || 'light';
     const root = document.documentElement;
     const body = document.body;
 

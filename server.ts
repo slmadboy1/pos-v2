@@ -4,9 +4,165 @@ import path from 'path';
 import fs from 'fs';
 import mysql from 'mysql2/promise';
 
+import crypto from 'crypto';
+import os from 'os';
+import {
+  authorizeMySqlOperation,
+  isDangerousMigrationSql,
+  isValidSqlIdentifier,
+  normalizeMysqlTableName,
+  VALID_STAFF_ROLES,
+  MySqlAuthContext,
+} from './src/utils/mysqlSecurityPolicy';
+
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+
+// -------------------------------------------------------------
+// Cryptographic Terminal Session Engine (Mirrors Firestore /terminalSessions)
+// -------------------------------------------------------------
+function loadOrCreateSessionSecret(): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    return process.env.SESSION_SECRET;
+  }
+  const secretFile = path.join(os.tmpdir(), '.textile_pos_session_secret');
+  try {
+    if (fs.existsSync(secretFile)) {
+      const existing = fs.readFileSync(secretFile, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const SESSION_SIGNING_SECRET = loadOrCreateSessionSecret();
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+interface SignedTerminalTokenPayload {
+  staffId: string;
+  username: string;
+  role: string;
+  assignedLocationId?: string;
+  iat: number;
+  exp: number;
+}
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+function base64UrlDecode(input: string): string {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf8');
+}
+
+function signTerminalSessionToken(payload: Omit<SignedTerminalTokenPayload, 'iat' | 'exp'>): string {
+  const now = Date.now();
+  const fullPayload: SignedTerminalTokenPayload = {
+    ...payload,
+    iat: now,
+    exp: now + SESSION_TTL_MS,
+  };
+  const encodedBody = base64UrlEncode(JSON.stringify(fullPayload));
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_SECRET).update(encodedBody).digest('hex');
+  return `${encodedBody}.${sig}`;
+}
+
+function extractRequestAuth(req: express.Request): MySqlAuthContext {
+  const authHeader = String(req.headers['authorization'] || '');
+  const altHeader = String(req.headers['x-terminal-session'] || '');
+  const rawToken = authHeader.startsWith('Bearer ')
+    ? authHeader.slice(7).trim()
+    : altHeader.trim();
+
+  if (!rawToken || !rawToken.includes('.')) {
+    return { authenticated: false, role: 'guest' };
+  }
+
+  const [encodedBody, providedSig] = rawToken.split('.');
+  if (!encodedBody || !providedSig) {
+    return { authenticated: false, role: 'guest' };
+  }
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', SESSION_SIGNING_SECRET)
+      .update(encodedBody)
+      .digest('hex');
+    const a = Buffer.from(providedSig, 'hex');
+    const b = Buffer.from(expectedSig, 'hex');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { authenticated: false, role: 'guest' };
+    }
+    const parsed = JSON.parse(base64UrlDecode(encodedBody)) as SignedTerminalTokenPayload;
+    if (!parsed || !parsed.staffId || !parsed.role || Date.now() > Number(parsed.exp || 0)) {
+      return { authenticated: false, role: 'guest' };
+    }
+    return {
+      authenticated: true,
+      staffId: String(parsed.staffId),
+      role: String(parsed.role),
+    };
+  } catch {
+    return { authenticated: false, role: 'guest' };
+  }
+}
+
+async function resolveMySqlAuthContext(
+  conn: mysql.Connection | null,
+  reqAuth: MySqlAuthContext
+): Promise<MySqlAuthContext> {
+  if (!conn) {
+    return reqAuth;
+  }
+
+  try {
+    const [countRows]: any = await conn.query('SELECT COUNT(*) AS cnt FROM `staff_users`');
+    const totalStaff = Number(countRows?.[0]?.cnt || 0);
+    if (totalStaff === 0) {
+      return { ...reqAuth, isBootstrapMode: true };
+    }
+
+    if (!reqAuth.authenticated || !reqAuth.staffId) {
+      return { authenticated: false, role: 'guest', isBootstrapMode: false };
+    }
+
+    const [staffRows]: any = await conn.query(
+      'SELECT id, role, active FROM `staff_users` WHERE id = ? LIMIT 1',
+      [reqAuth.staffId]
+    );
+    const dbUser = staffRows?.[0];
+    if (!dbUser) {
+      // Allow freshly bootstrapped session until staff row sync completes only if role isn't tampered; otherwise deny
+      return { authenticated: false, role: 'guest', isBootstrapMode: false };
+    }
+    if (dbUser.active === 0 || dbUser.active === false) {
+      return { authenticated: false, role: 'guest', isBootstrapMode: false };
+    }
+    return {
+      authenticated: true,
+      staffId: String(dbUser.id),
+      role: String(dbUser.role),
+      isBootstrapMode: false,
+    };
+  } catch (err: any) {
+    // If staff_users table hasn't been created yet, database is in initial bootstrap state (mirrors firestore.rules)
+    if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_DB_ERROR') {
+      return { ...reqAuth, isBootstrapMode: true };
+    }
+    return reqAuth;
+  }
+}
 
 // Security: Disable x-powered-by header (OWASP A05: Security Misconfiguration)
 app.disable('x-powered-by');
@@ -38,7 +194,7 @@ interface RateLimitRecord {
   resetTime: number;
 }
 const rateLimitMap = new Map<string, RateLimitRecord>();
-const RATE_LIMIT_MAX = 45; // Max 45 DB operations per minute per IP
+const RATE_LIMIT_MAX = 60; // Max 60 DB/auth operations per minute per IP
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 
 function apiRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
@@ -131,23 +287,17 @@ function isPrivateOrRestrictedHost(host: string, port: number): string | null {
   return null;
 }
 
-// Safe SQL Identifier Validator (Prevents SQL injection on table and column names)
-const SQL_IDENTIFIER_REGEX = /^[a-zA-Z0-9_]{1,64}$/;
-
-function isValidSqlIdentifier(name: string): boolean {
-  return typeof name === 'string' && SQL_IDENTIFIER_REGEX.test(name);
-}
-
-// Helper to create MySQL connection from request config or default
+// Helper to create MySQL connection from request config or server env defaults
 function getMysqlConfig(bodyConfig: any) {
   const host = bodyConfig?.host || process.env.MYSQL_HOST || 'textile-pos-db';
   const port = Number(bodyConfig?.port || process.env.MYSQL_PORT || 3306);
+  const database = bodyConfig?.databaseName || process.env.MYSQL_DATABASE || 'textile_pos_erp';
   return {
     host,
     port,
     user: bodyConfig?.username || process.env.MYSQL_USER || 'root',
     password: bodyConfig?.password || process.env.MYSQL_PASSWORD || '',
-    database: bodyConfig?.databaseName || process.env.MYSQL_DATABASE || 'textile_pos_erp',
+    database,
     ssl: bodyConfig?.sslMode ? { rejectUnauthorized: false } : undefined,
     connectTimeout: 5000,
   };
@@ -173,12 +323,75 @@ function formatMySqlError(err: any, config: any): string {
 }
 
 // -------------------------------------------------------------
-// Database Endpoints with Strict Security Checks
+// Auth Session Endpoint (Cryptographic Terminal Role Verification)
+// -------------------------------------------------------------
+app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
+  try {
+    const { staffId, username, role, assignedLocationId, config: userConfig } = req.body || {};
+    if (!staffId || typeof staffId !== 'string' || !role || !VALID_STAFF_ROLES.includes(role)) {
+      return res.status(400).json({ success: false, error: 'Valid staffId and recognized RBAC role required.' });
+    }
+
+    let authoritativeRole = String(role);
+    let authoritativeLocation = assignedLocationId ? String(assignedLocationId) : 'all';
+
+    // Anti-Spoofing: If live MySQL is configured and reachable with staff_users, verify role against DB truth
+    if (userConfig?.activeProvider === 'mysql' && userConfig?.host && !isPrivateOrRestrictedHost(userConfig.host, Number(userConfig.port || 3306))) {
+      const cfg = getMysqlConfig(userConfig);
+      let conn: mysql.Connection | null = null;
+      try {
+        conn = await mysql.createConnection({ ...cfg, connectTimeout: 3000 });
+        const [rows]: any = await conn.query(
+          'SELECT id, role, active, assignedLocationId FROM `staff_users` WHERE id = ? LIMIT 1',
+          [staffId]
+        );
+        const dbUser = rows?.[0];
+        if (dbUser) {
+          if (dbUser.active === 0 || dbUser.active === false) {
+            await conn.end();
+            return res.status(403).json({ success: false, code: 'ACCOUNT_DEACTIVATED', error: 'Staff account is deactivated.' });
+          }
+          authoritativeRole = String(dbUser.role);
+          authoritativeLocation = dbUser.assignedLocationId ? String(dbUser.assignedLocationId) : authoritativeLocation;
+        }
+        await conn.end();
+      } catch {
+        if (conn) {
+          try { await conn.end(); } catch {}
+        }
+      }
+    }
+
+    const token = signTerminalSessionToken({
+      staffId: String(staffId),
+      username: String(username || staffId),
+      role: authoritativeRole,
+      assignedLocationId: authoritativeLocation,
+    });
+
+    return res.json({
+      success: true,
+      token,
+      role: authoritativeRole,
+      assignedLocationId: authoritativeLocation,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Session minting failed' });
+  }
+});
+
+// -------------------------------------------------------------
+// Database Endpoints with Strict RBAC + Security Checks
 // -------------------------------------------------------------
 
-// 1. Test live MySQL connection
+// 1. Test live MySQL connection (Requires Staff or Bootstrap Mode)
 app.post('/api/db/mysql/test', apiRateLimiter, async (req, res) => {
+  const reqAuth = extractRequestAuth(req);
   const config = getMysqlConfig(req.body);
+
+  if (!isValidSqlIdentifier(config.database)) {
+    return res.status(400).json({ success: false, error: 'Invalid database name identifier.' });
+  }
 
   const firewallViolation = isPrivateOrRestrictedHost(config.host, config.port);
   if (firewallViolation) {
@@ -189,8 +402,9 @@ app.post('/api/db/mysql/test', apiRateLimiter, async (req, res) => {
     });
   }
 
+  let conn: mysql.Connection | null = null;
   try {
-    const conn = await mysql.createConnection({
+    conn = await mysql.createConnection({
       host: config.host,
       port: config.port,
       user: config.user,
@@ -209,7 +423,18 @@ app.post('/api/db/mysql/test', apiRateLimiter, async (req, res) => {
     } catch {
       dbExists = false;
     }
+
+    if (dbExists) {
+      const resolvedAuth = await resolveMySqlAuthContext(conn, reqAuth);
+      const authCheck = authorizeMySqlOperation({ table: 'store_settings', operation: 'READ', auth: resolvedAuth });
+      if (!authCheck.allowed && !resolvedAuth.isBootstrapMode && !resolvedAuth.authenticated) {
+        await conn.end();
+        return res.status(401).json({ success: false, code: 'RBAC_FORBIDDEN', error: 'Verified staff session required to probe database.' });
+      }
+    }
+
     await conn.end();
+    conn = null;
 
     res.json({
       success: true,
@@ -219,6 +444,9 @@ app.post('/api/db/mysql/test', apiRateLimiter, async (req, res) => {
       dbExists,
     });
   } catch (err: any) {
+    if (conn) {
+      try { await conn.end(); } catch {}
+    }
     res.status(400).json({
       success: false,
       error: formatMySqlError(err, config),
@@ -227,10 +455,15 @@ app.post('/api/db/mysql/test', apiRateLimiter, async (req, res) => {
   }
 });
 
-// 2. Direct migration: create tables & sync records with strict script inspection
+// 2. Direct migration: create tables & sync records (Super Admin OR Bootstrap Mode ONLY)
 app.post('/api/db/mysql/migrate-now', apiRateLimiter, async (req, res) => {
-  const { sql, config: userConfig } = req.body;
+  const reqAuth = extractRequestAuth(req);
+  const { sql, config: userConfig } = req.body || {};
   const config = getMysqlConfig(userConfig);
+
+  if (!isValidSqlIdentifier(config.database)) {
+    return res.status(400).json({ success: false, error: 'Invalid database name identifier.' });
+  }
 
   const firewallViolation = isPrivateOrRestrictedHost(config.host, config.port);
   if (firewallViolation) {
@@ -245,27 +478,15 @@ app.post('/api/db/mysql/migrate-now', apiRateLimiter, async (req, res) => {
     return res.status(400).json({ success: false, error: 'No SQL script provided for migration' });
   }
 
-  // Security Inspection: Block dangerous OS command execution or file exfiltration keywords
-  const dangerousKeywords = [
-    'INTO OUTFILE',
-    'INTO DUMPFILE',
-    'LOAD DATA LOCAL INFILE',
-    'LOAD_FILE',
-    'SHUTDOWN',
-    'GRANT ALL',
-    'REVOKE ALL',
-  ];
-  const upperSql = sql.toUpperCase();
-  for (const kw of dangerousKeywords) {
-    if (upperSql.includes(kw)) {
-      return res.status(403).json({
-        success: false,
-        error: `Security Alert: SQL contains restricted statement "${kw}". Operation denied.`,
-      });
-    }
+  const dangerousKeyword = isDangerousMigrationSql(sql);
+  if (dangerousKeyword) {
+    return res.status(403).json({
+      success: false,
+      error: `Security Alert: SQL contains restricted statement "${dangerousKeyword}". Operation denied.`,
+    });
   }
 
-  let conn: any = null;
+  let conn: mysql.Connection | null = null;
   try {
     try {
       conn = await mysql.createConnection({
@@ -294,6 +515,18 @@ app.post('/api/db/mysql/migrate-now', apiRateLimiter, async (req, res) => {
       } else {
         throw directErr;
       }
+    }
+
+    const resolvedAuth = await resolveMySqlAuthContext(conn, reqAuth);
+    const migDecision = authorizeMySqlOperation({ table: 'store_settings', operation: 'MIGRATE', auth: resolvedAuth });
+    if (!migDecision.allowed) {
+      await conn.end();
+      conn = null;
+      return res.status(migDecision.statusCode).json({
+        success: false,
+        code: migDecision.code,
+        error: migDecision.reason,
+      });
     }
 
     // Execute the migration SQL script
@@ -325,9 +558,10 @@ app.post('/api/db/mysql/migrate-now', apiRateLimiter, async (req, res) => {
   }
 });
 
-// 3. Live mutation endpoint: executes sanitized INSERT/UPDATE/DELETE
+// 3. Live mutation endpoint: enforces Firestore-level RBAC + field integrity BEFORE executing SQL
 app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
-  const { table, operation, data, config: userConfig } = req.body;
+  const reqAuth = extractRequestAuth(req);
+  const { table, operation, data, config: userConfig } = req.body || {};
   const config = getMysqlConfig(userConfig);
 
   const firewallViolation = isPrivateOrRestrictedHost(config.host, config.port);
@@ -352,28 +586,66 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
     }
   }
 
-  let conn: any = null;
+  const normalizedOp: 'INSERT' | 'UPDATE' | 'DELETE' =
+    operation === 'DELETE' ? 'DELETE' : operation === 'UPDATE' ? 'UPDATE' : 'INSERT';
+
+  // Fast pre-connection RBAC & schema guard (blocks unauthenticated/invalid payloads before touching DB)
+  const preCheck = authorizeMySqlOperation({
+    table,
+    operation: normalizedOp,
+    data,
+    auth: reqAuth,
+  });
+  if (!preCheck.allowed && reqAuth.authenticated) {
+    return res.status(preCheck.statusCode).json({
+      success: false,
+      code: preCheck.code,
+      error: preCheck.reason,
+    });
+  }
+
+  let conn: mysql.Connection | null = null;
   try {
     conn = await mysql.createConnection({
       ...config,
       connectTimeout: 5000,
     });
 
-    if (operation === 'DELETE' && data.id) {
-      await conn.query(`DELETE FROM \`${table}\` WHERE id = ?`, [data.id]);
+    // Authoritative DB-backed RBAC resolution (checks active staff_users row or Bootstrap Mode)
+    const resolvedAuth = await resolveMySqlAuthContext(conn, reqAuth);
+    const dbCheck = authorizeMySqlOperation({
+      table,
+      operation: normalizedOp,
+      data,
+      auth: resolvedAuth,
+    });
+    if (!dbCheck.allowed) {
+      await conn.end();
+      conn = null;
+      return res.status(dbCheck.statusCode).json({
+        success: false,
+        code: dbCheck.code,
+        error: dbCheck.reason,
+      });
+    }
+
+    const safeTable = normalizeMysqlTableName(table);
+
+    if (normalizedOp === 'DELETE' && data.id) {
+      await conn.query(`DELETE FROM \`${safeTable}\` WHERE id = ?`, [data.id]);
     } else {
       const values = keys.map((k) => {
         const v = data[k];
         return typeof v === 'object' && v !== null ? JSON.stringify(v) : v;
       });
       const placeholders = keys.map(() => '?').join(', ');
-      const query = `REPLACE INTO \`${table}\` (\`${keys.join('`, `')}\`) VALUES (${placeholders})`;
+      const query = `REPLACE INTO \`${safeTable}\` (\`${keys.join('`, `')}\`) VALUES (${placeholders})`;
       await conn.query(query, values);
     }
 
     await conn.end();
     conn = null;
-    res.json({ success: true, message: `Successfully synced mutation to MySQL table "${table}"` });
+    res.json({ success: true, message: `Successfully synced mutation to MySQL table "${safeTable}"` });
   } catch (err: any) {
     if (conn) {
       try { await conn.end(); } catch {}
@@ -386,9 +658,10 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
   }
 });
 
-// 4. Fetch table records from MySQL via POST with strict identifier check
+// 4. Fetch table records from MySQL via POST with strict RBAC & identifier check
 app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
-  const { table, config: userConfig } = req.body;
+  const reqAuth = extractRequestAuth(req);
+  const { table, config: userConfig } = req.body || {};
   const config = getMysqlConfig(userConfig);
 
   const firewallViolation = isPrivateOrRestrictedHost(config.host, config.port);
@@ -400,13 +673,32 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
     return res.status(400).json({ success: false, error: 'Invalid or disallowed table identifier' });
   }
 
-  let conn: any = null;
+  let conn: mysql.Connection | null = null;
   try {
     conn = await mysql.createConnection({
       ...config,
       connectTimeout: 5000,
     });
-    const [rows]: any = await conn.query(`SELECT * FROM \`${table}\` LIMIT 1000`);
+
+    const resolvedAuth = await resolveMySqlAuthContext(conn, reqAuth);
+    const readCheck = authorizeMySqlOperation({
+      table,
+      operation: 'READ',
+      auth: resolvedAuth,
+    });
+    if (!readCheck.allowed) {
+      await conn.end();
+      conn = null;
+      return res.status(readCheck.statusCode).json({
+        success: false,
+        data: [],
+        code: readCheck.code,
+        error: readCheck.reason,
+      });
+    }
+
+    const safeTable = normalizeMysqlTableName(table);
+    const [rows]: any = await conn.query(`SELECT * FROM \`${safeTable}\` LIMIT 1000`);
     await conn.end();
     conn = null;
 

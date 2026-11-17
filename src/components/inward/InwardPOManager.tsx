@@ -86,7 +86,7 @@ export const InwardPOManager: React.FC = () => {
         fabricName: defaultFab?.name || 'Fabric',
         fabricCode: defaultFab?.code || '',
         orderedMeters: 25,
-        unitCostRate: defaultFab?.costPricePerMeter || 300,
+        unitCostRate: defaultFab?.costPrice || 300,
       },
     ]);
   };
@@ -476,7 +476,7 @@ export const InwardPOManager: React.FC = () => {
                                       fabricId: fab.id,
                                       fabricName: fab.name,
                                       fabricCode: fab.code,
-                                      unitCostRate: fab.costPricePerMeter,
+                                      unitCostRate: fab.costPrice,
                                     }
                                   : it
                               )
@@ -651,7 +651,7 @@ export const InwardPOManager: React.FC = () => {
                                         ...it,
                                         fabricIdTarget: fab.id,
                                         fabricName: fab.name,
-                                        unitCostRate: fab.costPricePerMeter,
+                                        unitCostRate: fab.costPrice,
                                       }
                                     : it
                                 )
@@ -782,7 +782,7 @@ export const InwardPOManager: React.FC = () => {
             </div>
 
             <div className="p-4 border rounded-xl bg-slate-50 space-y-2 text-xs">
-              <div className="text-center font-bold text-base text-slate-900">{storeSettings.storeName}</div>
+              <div className="text-center font-bold text-base text-slate-900">{storeSettings.businessName || storeSettings.posHeading || 'Store'}</div>
               <div className="text-center font-semibold text-emerald-700 uppercase tracking-wider">
                 GOODS RECEIVED NOTE ({selectedGrnForPrint.grnNumber})
               </div>

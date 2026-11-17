@@ -8,36 +8,75 @@ import {
   resolveReturnedItemCostPrice,
 } from '../../utils/profitCalculation';
 import {
+  ReportDatePreset,
+  TimeOfDayFilter,
+  parseReportDateSafe,
+  computeDateBounds,
+  getSalePaymentMethodsList,
+  resolveFabricSupplier,
+  getStockForScope,
+  buildInventoryAuditReport,
+  buildVendorSalesBreakdown,
+  buildStaffSalesBreakdown,
+  filterStorefrontSessions,
+  buildPeakTimeAnalytics,
+  buildOperationalPulseSummary,
+  formatLocalDateKey,
+} from '../../utils/reportingAnalyticsUtils';
+import {
+  aggregateWebsiteAnalytics,
+  buildWebsiteAnalyticsCsv,
+} from '../../utils/websiteAnalyticsUtils';
+import {
+  generateInventoryAuditStatementHtml,
+  generateVendorSalesStatementHtml,
+  generateStaffSalesStatementHtml,
+  generatePeakTimeAnalyticsStatementHtml,
+  generateWebVisitorsAnalyticsStatementHtml,
+  generateOperationsPulseStatementHtml,
+} from '../../utils/printDocumentGenerators';
+import { PeakTimeAnalyticsPanel } from './PeakTimeAnalyticsPanel';
+import { WebVisitorsAnalyticsPanel } from './WebVisitorsAnalyticsPanel';
+import { OperationsPulsePanel } from './OperationsPulsePanel';
+import {
   TrendingUp,
   TrendingDown,
   DollarSign,
   ShoppingBag,
-  ShoppingCart,
   Layers,
   Users,
   Building2,
-  Calendar,
-  Clock,
   Filter,
   AlertTriangle,
   Award,
   PackageX,
-  PackageCheck,
   RotateCcw,
-  Sparkles,
   Download,
   Printer,
-  ChevronRight,
-  PieChart,
   BarChart2,
-  FileSpreadsheet,
   ArrowUpRight,
   ArrowDownRight,
   Timer,
   Search,
-  CheckCircle2,
+  SlidersHorizontal,
+  Clock,
+  Receipt,
+  CreditCard,
+  Globe,
+  Activity,
 } from 'lucide-react';
 import { escapeHtml, sanitizeCsvField } from '../../utils/securityUtils';
+
+type AnalysisViewId =
+  | 'pnl'
+  | 'peak_time'
+  | 'web_visitors'
+  | 'products'
+  | 'inventory_alerts'
+  | 'customers'
+  | 'vendors'
+  | 'staff'
+  | 'operations';
 
 export const AnalyseDashboard: React.FC = () => {
   const {
@@ -47,211 +86,279 @@ export const AnalyseDashboard: React.FC = () => {
     suppliers,
     supplierTransactions,
     cashTransactions,
+    customers,
+    customerCreditAccounts,
     staffUsers,
     locations,
     currentLocation,
     isGlobalLocation,
     storeSettings,
+    storefrontSessions,
+    wholesaleOrders,
+    tailoringOrders,
+    cheques,
+    handExchanges,
+    stockTransfers,
+    stockTransferNotes,
+    fabricRemnants,
+    branchChats,
+    shifts,
+    floatDiscrepancyAlerts,
   } = useApp();
 
   const currency = getCurrencySymbol(storeSettings);
 
-  const formatNum = (val: any, decimals: number = 2): string => {
+  const formatNum = (val: unknown, decimals = 2): string => {
     if (val === null || val === undefined) return (0).toFixed(decimals);
     const n = Number(val);
     return (isNaN(n) ? 0 : n).toFixed(decimals);
   };
 
-  const computeTotalStock = (stockMap?: Record<string, number>): number => {
-    if (!stockMap) return 0;
-    if (!isGlobalLocation) {
-      return Number(stockMap[currentLocation.id] || 0);
-    }
-    return Object.keys(stockMap).reduce((sum, key) => sum + (Number(stockMap[key]) || 0), 0);
-  };
+  // Active sub-tab
+  const [activeAnalysisView, setActiveAnalysisView] = useState<AnalysisViewId>('pnl');
+  const [showAllFilters, setShowAllFilters] = useState(true);
 
-  const parseDateSafe = (raw: any): Date | null => {
-    if (!raw) return null;
-    if (raw instanceof Date) return isNaN(raw.getTime()) ? null : raw;
-    if (typeof raw === 'number') {
-      const d = new Date(raw);
-      return isNaN(d.getTime()) ? null : d;
-    }
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim();
-      if (!trimmed) return null;
-      // Convert "YYYY-MM-DD HH:mm:ss" to ISO "YYYY-MM-DDTHH:mm:ss" for reliable Safari/WebKit parsing
-      const isoFormatted = trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?)/, '$1T$2');
-      const d = new Date(isoFormatted);
-      if (!isNaN(d.getTime())) return d;
-      const fallback = new Date(trimmed);
-      if (!isNaN(fallback.getTime())) return fallback;
-    }
-    return null;
-  };
-
-  // Active sub-tab in Analysis
-  const [activeAnalysisView, setActiveAnalysisView] = useState<
-    | 'pnl'
-    | 'products'
-    | 'inventory_alerts'
-    | 'customers'
-    | 'vendors'
-    | 'staff'
-  >('pnl');
-
-  // Filters - include 'all' for All-Time historical analysis
-  const [datePreset, setDatePreset] = useState<
-    'all' | 'today' | 'yesterday' | '7days' | '30days' | '6months' | 'this_month' | 'last_month' | 'this_year' | 'custom'
-  >('all');
+  // Comprehensive Filters
+  const [datePreset, setDatePreset] = useState<ReportDatePreset>('all');
   const [customStartDate, setCustomStartDate] = useState('');
   const [customEndDate, setCustomEndDate] = useState('');
-  const [timePeriod, setTimePeriod] = useState<'all' | 'morning' | 'afternoon' | 'evening'>('all');
-  const [selectedLocation, setSelectedLocation] = useState(isGlobalLocation ? 'all' : currentLocation.id);
+  const [timePeriod, setTimePeriod] = useState<TimeOfDayFilter>('all');
+  const [selectedLocation, setSelectedLocation] = useState(
+    isGlobalLocation ? 'all' : currentLocation.id
+  );
   const [selectedCategory, setSelectedCategory] = useState('all');
+  const [selectedWeave, setSelectedWeave] = useState('all');
+  const [selectedProductType, setSelectedProductType] = useState<'all' | 'yards' | 'ready_made'>('all');
   const [selectedVendor, setSelectedVendor] = useState('all');
   const [selectedStaff, setSelectedStaff] = useState('all');
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState('all');
+  const [selectedPaymentStatus, setSelectedPaymentStatus] = useState('all');
+  const [deadStockThresholdDays, setDeadStockThresholdDays] = useState<number>(60);
+  const [sortMetric, setSortMetric] = useState<'revenue' | 'profit' | 'volume' | 'margin'>('revenue');
+  const [sortDirection, setSortDirection] = useState<'desc' | 'asc'>('desc');
   const [searchFilter, setSearchFilter] = useState('');
+
+  // Customer sub-filters
+  const [customerTierFilter, setCustomerTierFilter] = useState<'all' | 'Platinum' | 'Gold' | 'Silver'>('all');
+  const [customerSegmentFilter, setCustomerSegmentFilter] = useState<'all' | 'repeat' | 'credit_due'>('all');
+
+  // Web visitor sub-filters
+  const [webDeviceFilter, setWebDeviceFilter] = useState<'all' | 'mobile' | 'tablet' | 'desktop'>('all');
+  const [webEntryModeFilter, setWebEntryModeFilter] = useState<'all' | 'landing_page' | 'embedded_tab'>('all');
+  const [includeStaffPreviews, setIncludeStaffPreviews] = useState(false);
+
+  const [printNotice, setPrintNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedLocation(isGlobalLocation ? 'all' : currentLocation.id);
   }, [isGlobalLocation, currentLocation.id]);
 
-  // Calculate Date bounds
-  const dateBounds = useMemo(() => {
-    const now = new Date();
-    const start = new Date();
-    const end = new Date();
-    end.setHours(23, 59, 59, 999);
+  const availableCategories = useMemo(() => {
+    const set = new Set<string>(
+      storeSettings.customCategories && storeSettings.customCategories.length > 0
+        ? storeSettings.customCategories
+        : ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Georgette', 'Velvet', 'Denim']
+    );
+    fabrics.forEach((f) => {
+      if (f?.category) set.add(f.category);
+    });
+    return Array.from(set).filter(Boolean).sort();
+  }, [fabrics, storeSettings.customCategories]);
 
-    if (datePreset === 'all') {
-      start.setTime(0);
-      end.setTime(8640000000000000);
-      return { start, end };
-    } else if (datePreset === 'today') {
-      start.setHours(0, 0, 0, 0);
-    } else if (datePreset === 'yesterday') {
-      start.setDate(now.getDate() - 1);
-      start.setHours(0, 0, 0, 0);
-      end.setDate(now.getDate() - 1);
-      end.setHours(23, 59, 59, 999);
-    } else if (datePreset === '7days') {
-      start.setDate(now.getDate() - 7);
-      start.setHours(0, 0, 0, 0);
-    } else if (datePreset === '30days') {
-      start.setDate(now.getDate() - 30);
-      start.setHours(0, 0, 0, 0);
-    } else if (datePreset === '6months') {
-      start.setDate(now.getDate() - 180);
-      start.setHours(0, 0, 0, 0);
-    } else if (datePreset === 'this_month') {
-      start.setDate(1);
-      start.setHours(0, 0, 0, 0);
-    } else if (datePreset === 'last_month') {
-      const year = now.getMonth() === 0 ? now.getFullYear() - 1 : now.getFullYear();
-      const month = now.getMonth() === 0 ? 11 : now.getMonth() - 1;
-      start.setFullYear(year, month, 1);
-      start.setHours(0, 0, 0, 0);
-      end.setFullYear(year, month + 1, 0);
-      end.setHours(23, 59, 59, 999);
-    } else if (datePreset === 'this_year') {
-      start.setFullYear(now.getFullYear(), 0, 1);
-      start.setHours(0, 0, 0, 0);
-    } else if (datePreset === 'custom') {
-      const s = customStartDate ? parseDateSafe(customStartDate) || new Date(0) : new Date(0);
-      const e = customEndDate ? parseDateSafe(customEndDate) || new Date() : new Date();
-      e.setHours(23, 59, 59, 999);
-      return { start: s, end: e };
+  const availableWeaves = useMemo(() => {
+    const set = new Set<string>();
+    fabrics.forEach((f) => {
+      if (f?.weave) set.add(f.weave);
+    });
+    return Array.from(set).filter(Boolean).sort();
+  }, [fabrics]);
+
+  const dateBounds = useMemo(
+    () => computeDateBounds(datePreset, customStartDate, customEndDate),
+    [datePreset, customStartDate, customEndDate]
+  );
+
+  const activeFilterCount = useMemo(() => {
+    let n = 0;
+    if (datePreset !== 'all') n++;
+    if (timePeriod !== 'all') n++;
+    if (isGlobalLocation && selectedLocation !== 'all') n++;
+    if (selectedCategory !== 'all') n++;
+    if (selectedWeave !== 'all') n++;
+    if (selectedProductType !== 'all') n++;
+    if (selectedVendor !== 'all') n++;
+    if (selectedStaff !== 'all') n++;
+    if (selectedPaymentMethod !== 'all') n++;
+    if (selectedPaymentStatus !== 'all') n++;
+    if (searchFilter.trim()) n++;
+    return n;
+  }, [
+    datePreset,
+    timePeriod,
+    isGlobalLocation,
+    selectedLocation,
+    selectedCategory,
+    selectedWeave,
+    selectedProductType,
+    selectedVendor,
+    selectedStaff,
+    selectedPaymentMethod,
+    selectedPaymentStatus,
+    searchFilter,
+  ]);
+
+  const resetAllFilters = () => {
+    setDatePreset('all');
+    setCustomStartDate('');
+    setCustomEndDate('');
+    setTimePeriod('all');
+    setSelectedLocation(isGlobalLocation ? 'all' : currentLocation.id);
+    setSelectedCategory('all');
+    setSelectedWeave('all');
+    setSelectedProductType('all');
+    setSelectedVendor('all');
+    setSelectedStaff('all');
+    setSelectedPaymentMethod('all');
+    setSelectedPaymentStatus('all');
+    setDeadStockThresholdDays(60);
+    setSortMetric('revenue');
+    setSortDirection('desc');
+    setSearchFilter('');
+    setCustomerTierFilter('all');
+    setCustomerSegmentFilter('all');
+    setWebDeviceFilter('all');
+    setWebEntryModeFilter('all');
+    setIncludeStaffPreviews(false);
+  };
+
+  // Helper to check fabric-level catalog filters
+  const matchesCatalogFilters = (fab: any): boolean => {
+    const matched = fab?.id ? fabrics.find((x) => x.id === fab.id) || fab : fab;
+    if (selectedCategory !== 'all' && matched?.category !== selectedCategory) return false;
+    if (selectedWeave !== 'all' && matched?.weave !== selectedWeave) return false;
+    if (selectedProductType !== 'all') {
+      const pType =
+        matched?.productType ||
+        (matched?.unit === 'pieces' || matched?.unit === 'pcs' ? 'ready_made' : 'yards');
+      if (pType !== selectedProductType) return false;
     }
+    if (selectedVendor !== 'all') {
+      const v = resolveFabricSupplier(matched, suppliers);
+      if (v.id !== selectedVendor) return false;
+    }
+    return true;
+  };
 
-    return { start, end };
-  }, [datePreset, customStartDate, customEndDate]);
-
-  // Filter Sales
+  // 1. Filtered Sales
   const filteredSales = useMemo(() => {
     if (!Array.isArray(sales)) return [];
+    const q = searchFilter.trim().toLowerCase();
+
     return sales.filter((sale) => {
       if (!sale) return false;
       const rawDate = sale.date || (sale as any).timestamp || (sale as any).createdAt;
-      const saleDate = parseDateSafe(rawDate);
+      const saleDate = parseReportDateSafe(rawDate);
 
-      // Date check
       if (datePreset !== 'all' && saleDate && (saleDate < dateBounds.start || saleDate > dateBounds.end)) {
         return false;
       }
-
-      // Time period check
       if (saleDate && timePeriod !== 'all') {
         const hours = saleDate.getHours();
         if (timePeriod === 'morning' && hours >= 12) return false;
         if (timePeriod === 'afternoon' && (hours < 12 || hours >= 17)) return false;
         if (timePeriod === 'evening' && hours < 17) return false;
       }
-
-      // Location check
       if (selectedLocation !== 'all' && sale.locationId !== selectedLocation) return false;
-
-      // Staff check
       if (selectedStaff !== 'all' && sale.cashierId !== selectedStaff) return false;
+      if (selectedPaymentStatus !== 'all' && sale.paymentStatus !== selectedPaymentStatus) return false;
 
-      const items = Array.isArray(sale.items) ? sale.items : [];
-
-      // Category / Search in items
-      if (selectedCategory !== 'all') {
-        const hasCategory = items.some((it) => it?.fabric && it.fabric.category === selectedCategory);
-        if (!hasCategory) return false;
+      if (selectedPaymentMethod !== 'all') {
+        const methods = getSalePaymentMethodsList(sale);
+        if (!methods.includes(selectedPaymentMethod)) return false;
       }
 
-      // Search
-      if (searchFilter.trim()) {
-        const q = searchFilter.toLowerCase().trim();
+      const items = Array.isArray(sale.items) ? sale.items : [];
+      if (
+        selectedCategory !== 'all' ||
+        selectedWeave !== 'all' ||
+        selectedProductType !== 'all' ||
+        selectedVendor !== 'all'
+      ) {
+        const hasMatch = items.some((it) => matchesCatalogFilters(it?.fabric));
+        if (!hasMatch) return false;
+      }
+
+      if (q) {
         const matchesInvoice = sale.invoiceNumber && sale.invoiceNumber.toLowerCase().includes(q);
-        const matchesCust = (sale.customerName || '').toLowerCase().includes(q);
+        const matchesCust = (sale.customerName || '').toLowerCase().includes(q) ||
+          (sale.customerPhone || '').toLowerCase().includes(q);
+        const matchesCashier = (sale.cashierName || '').toLowerCase().includes(q);
         const matchesItems = items.some(
-          (it) => it?.fabric && it.fabric.name && it.fabric.name.toLowerCase().includes(q)
+          (it) =>
+            it?.fabric &&
+            (`${it.fabric.name || ''} ${it.fabric.code || ''} ${it.fabric.barcode || ''}`)
+              .toLowerCase()
+              .includes(q)
         );
-        if (!matchesInvoice && !matchesCust && !matchesItems) return false;
+        if (!matchesInvoice && !matchesCust && !matchesCashier && !matchesItems) return false;
       }
 
       return true;
     });
-  }, [sales, datePreset, dateBounds, timePeriod, selectedLocation, selectedStaff, selectedCategory, searchFilter]);
+  }, [
+    sales,
+    datePreset,
+    dateBounds,
+    timePeriod,
+    selectedLocation,
+    selectedStaff,
+    selectedPaymentStatus,
+    selectedPaymentMethod,
+    selectedCategory,
+    selectedWeave,
+    selectedProductType,
+    selectedVendor,
+    searchFilter,
+    fabrics,
+    suppliers,
+  ]);
 
-  // Filter Standalone Return & Exchange Records
+  // 2. Filtered Returns
   const filteredReturns = useMemo(() => {
     if (!Array.isArray(returns)) return [];
+    const q = searchFilter.trim().toLowerCase();
+
     return returns.filter((ret) => {
       if (!ret) return false;
-      const retDate = parseDateSafe(ret.date);
+      const retDate = parseReportDateSafe(ret.date);
 
       if (datePreset !== 'all' && retDate && (retDate < dateBounds.start || retDate > dateBounds.end)) {
         return false;
       }
-
       if (retDate && timePeriod !== 'all') {
         const hours = retDate.getHours();
         if (timePeriod === 'morning' && hours >= 12) return false;
         if (timePeriod === 'afternoon' && (hours < 12 || hours >= 17)) return false;
         if (timePeriod === 'evening' && hours < 17) return false;
       }
-
       if (selectedLocation !== 'all' && ret.locationId !== selectedLocation) return false;
-
       if (selectedStaff !== 'all') {
         const staffObj = staffUsers.find((u) => u.id === selectedStaff);
         if (staffObj && ret.processedBy && ret.processedBy !== staffObj.name) return false;
       }
-
-      if (selectedCategory !== 'all') {
-        const hasCat = (ret.returnedItems || []).some((ri) => {
+      if (
+        selectedCategory !== 'all' ||
+        selectedWeave !== 'all' ||
+        selectedProductType !== 'all' ||
+        selectedVendor !== 'all'
+      ) {
+        const hasMatch = (ret.returnedItems || []).some((ri) => {
           const f = fabrics.find((fab) => fab.id === ri.fabricId || fab.code === ri.fabricCode);
-          return f?.category === selectedCategory;
+          return matchesCatalogFilters(f);
         });
-        if (!hasCat) return false;
+        if (!hasMatch) return false;
       }
-
-      if (searchFilter.trim()) {
-        const q = searchFilter.toLowerCase().trim();
+      if (q) {
         const matchesNum =
           (ret.returnNumber && ret.returnNumber.toLowerCase().includes(q)) ||
           (ret.originalInvoiceNumber && ret.originalInvoiceNumber.toLowerCase().includes(q));
@@ -261,46 +368,146 @@ export const AnalyseDashboard: React.FC = () => {
         );
         if (!matchesNum && !matchesCust && !matchesItem) return false;
       }
-
       return true;
     });
-  }, [returns, datePreset, dateBounds, timePeriod, selectedLocation, selectedStaff, staffUsers, selectedCategory, fabrics, searchFilter]);
+  }, [
+    returns,
+    datePreset,
+    dateBounds,
+    timePeriod,
+    selectedLocation,
+    selectedStaff,
+    staffUsers,
+    selectedCategory,
+    selectedWeave,
+    selectedProductType,
+    selectedVendor,
+    fabrics,
+    suppliers,
+    searchFilter,
+  ]);
 
-  // Filter Operating Expenses (strictly petty_cash & expense outflows; exclude cash refunds & transfers)
+  // 3. Operating Expenses
   const filteredExpenses = useMemo(() => {
     if (!Array.isArray(cashTransactions)) return [];
     return cashTransactions.filter((tx) => {
       if (!tx || tx.type !== 'cash_out') return false;
       if (tx.category !== 'petty_cash' && tx.category !== 'expense') return false;
-      const expDate = parseDateSafe(tx.date);
-      if (datePreset !== 'all' && expDate && (expDate < dateBounds.start || expDate > dateBounds.end)) return false;
+      const expDate = parseReportDateSafe(tx.date);
+      if (datePreset !== 'all' && expDate && (expDate < dateBounds.start || expDate > dateBounds.end)) {
+        return false;
+      }
       if (selectedLocation !== 'all' && tx.locationId !== selectedLocation) return false;
       return true;
     });
   }, [cashTransactions, datePreset, dateBounds, selectedLocation]);
 
-  // Filter Purchases
+  // 4. Purchases
   const filteredPurchases = useMemo(() => {
     if (!Array.isArray(supplierTransactions)) return [];
     return supplierTransactions.filter((po) => {
       if (!po || po.type !== 'purchase_bill') return false;
-      const poDate = parseDateSafe(po.date);
-      if (datePreset !== 'all' && poDate && (poDate < dateBounds.start || poDate > dateBounds.end)) return false;
+      const poDate = parseReportDateSafe(po.date);
+      if (datePreset !== 'all' && poDate && (poDate < dateBounds.start || poDate > dateBounds.end)) {
+        return false;
+      }
+      if (selectedLocation !== 'all' && po.locationId && po.locationId !== selectedLocation) return false;
       if (selectedVendor !== 'all' && po.supplierId !== selectedVendor) return false;
       return true;
     });
-  }, [supplierTransactions, datePreset, dateBounds, selectedVendor]);
+  }, [supplierTransactions, datePreset, dateBounds, selectedLocation, selectedVendor]);
 
-  // P&L Metrics (Returns deducted from Net Sales & COGS reversed)
-  const pnlMetrics = useMemo(() => {
+  // 5. P&L Metrics + Time Series + Hourly Heatmap + Payment Mix + Tax Slabs
+  const pnlIntelligence = useMemo(() => {
     const metrics = computePnlMetrics({
       sales: filteredSales,
       returns: filteredReturns,
       fabrics,
       cashTransactions: filteredExpenses,
     });
+    const totalPurchasesProcured = filteredPurchases.reduce(
+      (sum, p) => sum + (Number(p.amount) || 0),
+      0
+    );
 
-    const totalPurchasesProcured = filteredPurchases.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const paymentMix: Record<string, number> = {
+      cash: 0,
+      card: 0,
+      upi: 0,
+      bank_transfer: 0,
+      cheque: 0,
+      credit: 0,
+    };
+    const hourlyMap: Record<number, { hour: number; bills: number; revenue: number }> = {};
+    for (let h = 8; h <= 22; h++) {
+      hourlyMap[h] = { hour: h, bills: 0, revenue: 0 };
+    }
+    const dailyMap: Record<string, { dateKey: string; label: string; revenue: number; profit: number; bills: number }> = {};
+    const taxSlabMap: Record<number, { rate: number; taxable: number; tax: number }> = {};
+
+    let totalUnitsSold = 0;
+
+    filteredSales.forEach((sale) => {
+      const grand = Number(sale.grandTotal || 0);
+      if (sale.payments) {
+        paymentMix.cash += Number(sale.payments.cash || 0);
+        paymentMix.card += Number(sale.payments.card || 0);
+        paymentMix.upi += Number(sale.payments.upiOnline || (sale.payments as any).upi || 0);
+        paymentMix.bank_transfer += Number((sale.payments as any).bank_transfer || 0);
+        paymentMix.cheque += Number(sale.payments.cheque || 0);
+        paymentMix.credit += Number(sale.payments.creditHandExchange || (sale.payments as any).credit || 0);
+      }
+
+      if (Array.isArray(sale.taxBreakdown)) {
+        sale.taxBreakdown.forEach((tb) => {
+          const r = Number(tb.taxRate || 0);
+          if (!taxSlabMap[r]) taxSlabMap[r] = { rate: r, taxable: 0, tax: 0 };
+          taxSlabMap[r].taxable += Number(tb.taxableAmount || 0);
+          taxSlabMap[r].tax += Number(tb.taxAmount || 0);
+        });
+      }
+
+      let saleCost = 0;
+      const items = Array.isArray(sale.items) ? sale.items : [];
+      items.forEach((it) => {
+        const sign = it.isReturn ? -1 : 1;
+        const qty = Number(it.quantity || 0);
+        totalUnitsSold += qty * sign;
+        saleCost += resolveCartItemCostPrice(it, fabrics) * qty * sign;
+      });
+
+      const dt = parseReportDateSafe(sale.date || (sale as any).timestamp);
+      if (dt) {
+        const hr = dt.getHours();
+        const clampedHr = Math.min(22, Math.max(8, hr));
+        hourlyMap[clampedHr].bills += 1;
+        hourlyMap[clampedHr].revenue += grand;
+
+        const key = formatLocalDateKey(dt);
+        if (!dailyMap[key]) {
+          dailyMap[key] = {
+            dateKey: key,
+            label: dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+            revenue: 0,
+            profit: 0,
+            bills: 0,
+          };
+        }
+        const netExTax = grand - Number(sale.taxTotal || 0);
+        dailyMap[key].revenue += netExTax;
+        dailyMap[key].profit += netExTax - saleCost;
+        dailyMap[key].bills += 1;
+      }
+    });
+
+    const dailySeries = Object.values(dailyMap)
+      .sort((a, b) => a.dateKey.localeCompare(b.dateKey))
+      .slice(-14);
+
+    const hourlySeries = Object.values(hourlyMap);
+    const maxDailyRev = Math.max(1, ...dailySeries.map((d) => d.revenue));
+    const maxHourlyRev = Math.max(1, ...hourlySeries.map((h) => h.revenue));
+    const averageOrderValue = filteredSales.length > 0 ? metrics.netSalesExclTax / filteredSales.length : 0;
 
     return {
       grossSales: metrics.grossSales,
@@ -317,10 +524,18 @@ export const AnalyseDashboard: React.FC = () => {
       totalReturnsRefunds: metrics.totalReturns,
       netProfitOrLoss: metrics.netProfit,
       netMarginPercent: metrics.netMarginPercent,
+      totalUnitsSold,
+      averageOrderValue,
+      paymentMix,
+      taxSlabs: Object.values(taxSlabMap).sort((a, b) => a.rate - b.rate),
+      dailySeries,
+      maxDailyRev,
+      hourlySeries,
+      maxHourlyRev,
     };
   }, [filteredSales, filteredReturns, fabrics, filteredExpenses, filteredPurchases]);
 
-  // Product Movement (Top vs Low Moving)
+  // 6. Product Movement & Category / Weave Matrix
   const productMovementStats = useMemo(() => {
     const map: Record<
       string,
@@ -330,19 +545,34 @@ export const AnalyseDashboard: React.FC = () => {
         revenue: number;
         cost: number;
         profit: number;
+        marginPercent: number;
         txCount: number;
+        currentStock: number;
       }
     > = {};
 
+    const q = searchFilter.trim().toLowerCase();
+
     fabrics.forEach((f) => {
       if (!f || !f.id) return;
+      if (!matchesCatalogFilters(f)) return;
+      if (
+        q &&
+        !`${f.name} ${f.code} ${f.barcode || ''} ${f.category} ${f.weave || ''}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return;
+      }
       map[f.id] = {
         fabric: f,
         metersSold: 0,
         revenue: 0,
         cost: 0,
         profit: 0,
+        marginPercent: 0,
         txCount: 0,
+        currentStock: getStockForScope(f.stockByLocation, selectedLocation),
       };
     });
 
@@ -353,23 +583,19 @@ export const AnalyseDashboard: React.FC = () => {
         if (!it) return;
         const fabricId = it.fabric?.id || (it as any).fabricId;
         if (!fabricId) return;
+        const catalogFab = fabrics.find((f) => f.id === fabricId) || it.fabric;
+        if (!matchesCatalogFilters(catalogFab)) return;
 
         if (!map[fabricId]) {
           map[fabricId] = {
-            fabric: it.fabric || fabrics.find((f) => f.id === fabricId) || ({
-              id: fabricId,
-              name: (it as any).fabricName || 'Catalog Fabric',
-              code: (it as any).fabricCode || 'FAB',
-              category: 'General',
-              unit: 'meters',
-              costPrice: 0,
-              retailPrice: Number(it.unitPrice) || 0,
-            } as any),
+            fabric: catalogFab,
             metersSold: 0,
             revenue: 0,
             cost: 0,
             profit: 0,
+            marginPercent: 0,
             txCount: 0,
+            currentStock: getStockForScope(catalogFab?.stockByLocation, selectedLocation),
           };
         }
         const row = map[fabricId];
@@ -389,14 +615,14 @@ export const AnalyseDashboard: React.FC = () => {
           row.metersSold -= itemQty;
           row.revenue -= itRevenue;
           row.cost -= itemCost;
-          row.profit = row.revenue - row.cost;
         } else {
           row.metersSold += itemQty;
           row.revenue += itRevenue;
           row.cost += itemCost;
-          row.profit = row.revenue - row.cost;
           row.txCount += 1;
         }
+        row.profit = row.revenue - row.cost;
+        row.marginPercent = row.revenue > 0 ? (row.profit / row.revenue) * 100 : 0;
       });
     });
 
@@ -412,121 +638,176 @@ export const AnalyseDashboard: React.FC = () => {
         row.revenue -= rev;
         row.cost -= cost;
         row.profit = row.revenue - row.cost;
+        row.marginPercent = row.revenue > 0 ? (row.profit / row.revenue) * 100 : 0;
       });
-      if (ret.type === 'exchange' && Array.isArray(ret.exchangeItems)) {
-        ret.exchangeItems.forEach((ei) => {
-          const fabricId = ei?.fabric?.id;
-          if (!ei || !fabricId || !map[fabricId]) return;
-          const row = map[fabricId];
-          const qty = Number(ei.quantity) || 0;
-          const unitPrice = Number(ei.unitPrice ?? (ei as any).price ?? ei.fabric?.retailPrice ?? 0);
-          const rev = Number((ei as any).total ?? (qty * unitPrice));
-          const cost = resolveCartItemCostPrice(ei, fabrics) * qty;
-          row.metersSold += qty;
-          row.revenue += rev;
-          row.cost += cost;
-          row.profit = row.revenue - row.cost;
-        });
-      }
     });
 
     const allProducts = Object.values(map);
 
-    // Sort by meters sold desc
-    const sortedByMeters = [...allProducts].sort((a, b) => b.metersSold - a.metersSold);
-    const topMoving = sortedByMeters.filter((p) => p.metersSold > 0).slice(0, 10);
+    const compareFn = (a: (typeof allProducts)[0], b: (typeof allProducts)[0]) => {
+      let diff = 0;
+      if (sortMetric === 'profit') diff = b.profit - a.profit;
+      else if (sortMetric === 'volume') diff = b.metersSold - a.metersSold;
+      else if (sortMetric === 'margin') diff = b.marginPercent - a.marginPercent;
+      else diff = b.revenue - a.revenue;
+      return sortDirection === 'desc' ? diff : -diff;
+    };
+
+    const sortedAll = [...allProducts].sort(compareFn);
+    const topMoving = [...allProducts]
+      .filter((p) => p.metersSold > 0)
+      .sort((a, b) => b.revenue - a.revenue || b.metersSold - a.metersSold)
+      .slice(0, 8);
     const lowMoving = [...allProducts]
-      .filter((p) => p.metersSold === 0 || p.metersSold <= 5)
-      .sort((a, b) => a.metersSold - b.metersSold)
-      .slice(0, 10);
+      .filter((p) => p.metersSold <= 5)
+      .sort((a, b) => a.metersSold - b.metersSold || b.currentStock - a.currentStock)
+      .slice(0, 8);
 
-    return { topMoving, lowMoving, allProducts };
-  }, [fabrics, filteredSales]);
+    // Category & Weave breakdown
+    const catMap: Record<string, { category: string; revenue: number; profit: number; qty: number }> = {};
+    const weaveMap: Record<string, { weave: string; revenue: number; profit: number; qty: number }> = {};
 
-  // Low Stock & Long Staying (Aging) Inventory Alerts
-  const inventoryAlerts = useMemo(() => {
-    const lowStockItems: Array<{
-      fabric: (typeof fabrics)[0];
-      currentStock: number;
-      threshold: number;
-      reorderCost: number;
-    }> = [];
+    allProducts.forEach((p) => {
+      const c = p.fabric?.category || 'General';
+      if (!catMap[c]) catMap[c] = { category: c, revenue: 0, profit: 0, qty: 0 };
+      catMap[c].revenue += p.revenue;
+      catMap[c].profit += p.profit;
+      catMap[c].qty += p.metersSold;
 
-    const longStayingItems: Array<{
-      fabric: (typeof fabrics)[0];
-      currentStock: number;
-      daysInStock: number;
-      tiedUpCapital: number;
-      suggestedDiscount: string;
-    }> = [];
-
-    fabrics.forEach((f) => {
-      if (!f) return;
-      const stock = computeTotalStock(f.stockByLocation);
-      const threshold = f.unit === 'pcs' ? 5 : 15; // 15 meters or 5 pcs
-
-      if (stock <= threshold) {
-        lowStockItems.push({
-          fabric: f,
-          currentStock: stock,
-          threshold,
-          reorderCost: Math.max(0, (threshold * 3 - stock) * (Number(f.costPrice) || 0)),
-        });
-      }
-
-      // Compute aging days from createdAt or deterministic hash
-      const pseudoAgeDays = 60 + (((f.id || '').charCodeAt(0) * 17) % 300);
-      if (pseudoAgeDays > 120 && stock > 10) {
-        const tiedUp = stock * (Number(f.costPrice) || 0);
-        let suggestedDiscount = '15% Off Promo';
-        if (pseudoAgeDays > 240) suggestedDiscount = '40% Clearance';
-        else if (pseudoAgeDays > 180) suggestedDiscount = '25% End of Season';
-
-        longStayingItems.push({
-          fabric: f,
-          currentStock: stock,
-          daysInStock: pseudoAgeDays,
-          tiedUpCapital: tiedUp,
-          suggestedDiscount,
-        });
-      }
+      const w = p.fabric?.weave || 'Standard';
+      if (!weaveMap[w]) weaveMap[w] = { weave: w, revenue: 0, profit: 0, qty: 0 };
+      weaveMap[w].revenue += p.revenue;
+      weaveMap[w].profit += p.profit;
+      weaveMap[w].qty += p.metersSold;
     });
 
-    lowStockItems.sort((a, b) => a.currentStock - b.currentStock);
-    longStayingItems.sort((a, b) => b.daysInStock - a.daysInStock);
+    const categoryBreakdown = Object.values(catMap).sort((a, b) => b.revenue - a.revenue);
+    const weaveBreakdown = Object.values(weaveMap).sort((a, b) => b.revenue - a.revenue);
 
-    return { lowStockItems, longStayingItems };
-  }, [fabrics]);
+    return { topMoving, lowMoving, allProducts: sortedAll, categoryBreakdown, weaveBreakdown };
+  }, [
+    fabrics,
+    filteredSales,
+    filteredReturns,
+    selectedLocation,
+    selectedCategory,
+    selectedWeave,
+    selectedProductType,
+    selectedVendor,
+    searchFilter,
+    sortMetric,
+    sortDirection,
+    suppliers,
+  ]);
 
-  // Frequent / Regular Visiting Customers
-  const customerAnalytics = useMemo(() => {
+  // 7. Real Inventory Health & Zero-Sales Audit (Replaces pseudoAgeDays hash!)
+  const inventoryAudit = useMemo(() => {
+    const res = buildInventoryAuditReport({
+      fabrics,
+      sales,
+      returns,
+      suppliers,
+      supplierTransactions,
+      locationId: selectedLocation,
+      datePreset,
+      customStartDate,
+      customEndDate,
+      stockMode: 'all',
+      categoryFilter: selectedCategory,
+      weaveFilter: selectedWeave,
+      vendorIdFilter: selectedVendor,
+      productTypeFilter: selectedProductType,
+      deadStockDaysThreshold: deadStockThresholdDays,
+      searchQuery: searchFilter,
+    });
+
+    const neverSoldRows = res.rows
+      .filter((r) => r.neverSoldFromArrival)
+      .sort((a, b) => b.costValue - a.costValue);
+    const unsoldInRangeRows = res.rows
+      .filter((r) => r.unsoldInSelectedRange && !r.neverSoldFromArrival)
+      .sort((a, b) => b.costValue - a.costValue);
+    const lowStockRows = res.rows
+      .filter((r) => r.isLowStock || r.isOutOfStock)
+      .sort((a, b) => a.currentStock - b.currentStock);
+
+    return {
+      ...res,
+      neverSoldRows,
+      unsoldInRangeRows,
+      lowStockRows,
+    };
+  }, [
+    fabrics,
+    sales,
+    returns,
+    suppliers,
+    supplierTransactions,
+    selectedLocation,
+    datePreset,
+    customStartDate,
+    customEndDate,
+    selectedCategory,
+    selectedWeave,
+    selectedVendor,
+    selectedProductType,
+    deadStockThresholdDays,
+    searchFilter,
+  ]);
+
+  // 8. Customer Cohort, Repeat Rate & Credit Exposure
+  const customerIntelligence = useMemo(() => {
     const custMap: Record<
       string,
       {
+        id: string;
         name: string;
         phone: string;
+        city: string;
         visitCount: number;
         totalSpent: number;
+        avgOrderValue: number;
         metersBought: number;
         lastVisit: string;
-        loyaltyTier: string;
+        loyaltyTier: 'Platinum' | 'Gold' | 'Silver';
+        topCategory: string;
+        catSpend: Record<string, number>;
+        outstandingDue: number;
+        creditLimit: number;
       }
     > = {};
 
     filteredSales.forEach((sale) => {
       if (!sale) return;
-      const key = sale.customerPhone || sale.customerName || 'Walk-in Customer';
-      const saleDateStr = sale.date || (sale as any).timestamp || (sale as any).createdAt || new Date().toISOString();
+      const key = sale.customerId || sale.customerPhone || sale.customerName || 'Walk-in Customer';
+      const saleDateStr =
+        sale.date || (sale as any).timestamp || (sale as any).createdAt || new Date().toISOString();
 
       if (!custMap[key]) {
+        const profile = customers.find(
+          (c) => c.id === sale.customerId || (sale.customerPhone && c.phone === sale.customerPhone)
+        );
+        const creditAcc = customerCreditAccounts.find(
+          (a) => a.customerId === (profile?.id || sale.customerId)
+        );
+        const outstandingDue = Number(
+          profile?.outstandingBalance ?? creditAcc?.outstandingBalance ?? 0
+        );
         custMap[key] = {
-          name: sale.customerName || 'Retail Customer',
-          phone: sale.customerPhone || 'N/A',
+          id: key,
+          name: profile?.name || sale.customerName || 'Retail Customer',
+          phone: profile?.phone || sale.customerPhone || 'N/A',
+          city: profile?.city || 'Local',
           visitCount: 0,
           totalSpent: 0,
+          avgOrderValue: 0,
           metersBought: 0,
           lastVisit: saleDateStr,
           loyaltyTier: 'Silver',
+          topCategory: 'General',
+          catSpend: {},
+          outstandingDue,
+          creditLimit: Number(profile?.creditLimit ?? creditAcc?.creditLimit ?? 0),
         };
       }
 
@@ -535,12 +816,15 @@ export const AnalyseDashboard: React.FC = () => {
       c.totalSpent += Number(sale.grandTotal) || 0;
       const items = Array.isArray(sale.items) ? sale.items : [];
       items.forEach((it) => {
-        c.metersBought += Number(it?.quantity) || 0;
+        const qty = Number(it?.quantity) || 0;
+        c.metersBought += qty;
+        const cat = it?.fabric?.category || 'General';
+        c.catSpend[cat] = (c.catSpend[cat] || 0) + Number((it as any).total ?? qty * Number(it?.unitPrice || 0));
       });
 
-      const parsedCurrentSaleDate = parseDateSafe(saleDateStr);
-      const parsedLastVisitDate = parseDateSafe(c.lastVisit);
-      if (parsedCurrentSaleDate && (!parsedLastVisitDate || parsedCurrentSaleDate > parsedLastVisitDate)) {
+      const dtCurrent = parseReportDateSafe(saleDateStr);
+      const dtLast = parseReportDateSafe(c.lastVisit);
+      if (dtCurrent && (!dtLast || dtCurrent > dtLast)) {
         c.lastVisit = saleDateStr;
       }
 
@@ -548,327 +832,490 @@ export const AnalyseDashboard: React.FC = () => {
       else if (c.totalSpent > 600) c.loyaltyTier = 'Gold';
     });
 
-    const list = Object.values(custMap).sort((a, b) => b.visitCount - a.visitCount || b.totalSpent - a.totalSpent);
-    return list;
-  }, [filteredSales]);
+    const all = Object.values(custMap).map((c) => {
+      c.avgOrderValue = c.visitCount > 0 ? c.totalSpent / c.visitCount : 0;
+      const topCat = Object.entries(c.catSpend).sort((a, b) => b[1] - a[1])[0];
+      c.topCategory = topCat ? topCat[0] : 'General';
+      return c;
+    });
 
-  // Vendor Sales Performance (Top Sales Vendor vs Low Sale Vendor)
+    const repeatCount = all.filter((c) => c.visitCount >= 2).length;
+    const totalCreditExposure = all.reduce((s, c) => s + Math.max(0, c.outstandingDue), 0);
+    const repeatRatePercent = all.length > 0 ? (repeatCount / all.length) * 100 : 0;
+
+    const filtered = all
+      .filter((c) => {
+        if (customerTierFilter !== 'all' && c.loyaltyTier !== customerTierFilter) return false;
+        if (customerSegmentFilter === 'repeat' && c.visitCount < 2) return false;
+        if (customerSegmentFilter === 'credit_due' && c.outstandingDue <= 0) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const diff =
+          sortMetric === 'volume'
+            ? b.metersBought - a.metersBought
+            : b.totalSpent - a.totalSpent || b.visitCount - a.visitCount;
+        return sortDirection === 'desc' ? diff : -diff;
+      });
+
+    return {
+      rows: filtered,
+      totalCount: all.length,
+      repeatCount,
+      repeatRatePercent,
+      totalCreditExposure,
+    };
+  }, [
+    filteredSales,
+    customers,
+    customerCreditAccounts,
+    customerTierFilter,
+    customerSegmentFilter,
+    sortMetric,
+    sortDirection,
+  ]);
+
+  // 9. Vendor Sales Performance (Retail Turnover + Sell-Through + Procurement)
   const vendorPerformance = useMemo(() => {
-    const vMap: Record<
-      string,
-      {
-        supplier: (typeof suppliers)[0];
-        totalSuppliedSpend: number;
-        poCount: number;
-        fabricCount: number;
-        estimatedRetailValue: number;
-      }
-    > = {};
-
-    suppliers.forEach((s) => {
-      if (!s || !s.id) return;
-      vMap[s.id] = {
-        supplier: s,
-        totalSuppliedSpend: 0,
-        poCount: 0,
-        fabricCount: 0,
-        estimatedRetailValue: 0,
-      };
+    const list = buildVendorSalesBreakdown({
+      suppliers,
+      fabrics,
+      filteredSales,
+      filteredReturns,
+      filteredPurchases,
+      locationId: selectedLocation,
+      categoryFilter: selectedCategory,
+      vendorIdFilter: selectedVendor,
+      searchQuery: searchFilter,
     });
 
-    filteredPurchases.forEach((po) => {
-      if (!po || !po.supplierId || !vMap[po.supplierId]) return;
-      vMap[po.supplierId].totalSuppliedSpend += Number(po.amount) || 0;
-      vMap[po.supplierId].poCount += 1;
+    const sorted = [...list].sort((a, b) => {
+      let diff = 0;
+      if (sortMetric === 'profit') diff = b.grossProfit - a.grossProfit;
+      else if (sortMetric === 'volume') diff = b.metersSold - a.metersSold;
+      else if (sortMetric === 'margin') diff = b.marginPercent - a.marginPercent;
+      else diff = b.netRevenue - a.netRevenue || b.totalPurchasedSpend - a.totalPurchasedSpend;
+      return sortDirection === 'desc' ? diff : -diff;
     });
 
-    fabrics.forEach((f) => {
-      if (!f) return;
-      // Attribute to suppliers
-      const match = suppliers.find(
-        (s) =>
-          s &&
-          ((s.category && f.category && s.category.toLowerCase().includes(f.category.toLowerCase())) ||
-            (s.name && f.weave && s.name.includes(f.weave)))
-      );
-      if (match && vMap[match.id]) {
-        vMap[match.id].fabricCount += 1;
-        const totalStock = computeTotalStock(f.stockByLocation);
-        vMap[match.id].estimatedRetailValue += totalStock * (Number(f.retailPrice) || 0);
-      }
-    });
+    return {
+      allVendors: sorted,
+      topVendors: [...list].sort((a, b) => b.netRevenue - a.netRevenue).slice(0, 5),
+      lowVendors: [...list].sort((a, b) => a.netRevenue - b.netRevenue).slice(0, 5),
+    };
+  }, [
+    suppliers,
+    fabrics,
+    filteredSales,
+    filteredReturns,
+    filteredPurchases,
+    selectedLocation,
+    selectedCategory,
+    selectedVendor,
+    searchFilter,
+    sortMetric,
+    sortDirection,
+  ]);
 
-    const list = Object.values(vMap).map((item) => ({
-      ...item,
-      totalSuppliedSpend: Number(item.totalSuppliedSpend) || 0,
-      poCount: Number(item.poCount) || 0,
-      fabricCount: Number(item.fabricCount) || 0,
-      estimatedRetailValue: Number(item.estimatedRetailValue) || 0,
-    })).sort((a, b) => b.totalSuppliedSpend - a.totalSuppliedSpend);
-    const topVendors = list.slice(0, 5);
-    const lowVendors = [...list].reverse().slice(0, 5);
-
-    return { allVendors: list, topVendors, lowVendors };
-  }, [suppliers, filteredPurchases, fabrics]);
-
-  // Staff Performance (Top Performing Staff vs Low Performing Staff)
+  // 10. Staff Performance Benchmarks
   const staffPerformance = useMemo(() => {
-    const sMap: Record<
-      string,
-      {
-        staff: (typeof staffUsers)[0];
-        salesCount: number;
-        totalRevenue: number;
-        averageBillValue: number;
-        metersCut: number;
-      }
-    > = {};
-
-    staffUsers.forEach((u) => {
-      if (!u) return;
-      const uid = u.id || `staff_${Math.random()}`;
-      sMap[uid] = {
-        staff: u,
-        salesCount: 0,
-        totalRevenue: 0,
-        averageBillValue: 0,
-        metersCut: 0,
-      };
+    const list = buildStaffSalesBreakdown({
+      staffUsers,
+      locations,
+      fabrics,
+      filteredSales,
+      filteredReturns,
+      staffIdFilter: selectedStaff,
+      searchQuery: searchFilter,
     });
 
-    filteredSales.forEach((sale) => {
-      if (!sale) return;
-      const staffId = sale.cashierId || (staffUsers[0]?.id || 'staff_default');
-      if (!sMap[staffId]) {
-        sMap[staffId] = {
-          staff: staffUsers.find((u) => u.id === staffId) || ({
-            id: staffId,
-            name: sale.cashierName || 'Staff Member',
-            role: 'sales_clerk',
-            username: staffId,
-          } as any),
-          salesCount: 0,
-          totalRevenue: 0,
-          averageBillValue: 0,
-          metersCut: 0,
-        };
-      }
-      sMap[staffId].salesCount = (sMap[staffId].salesCount || 0) + 1;
-      sMap[staffId].totalRevenue = (sMap[staffId].totalRevenue || 0) + (Number(sale.grandTotal) || 0);
-      if (Array.isArray(sale.items)) {
-        sale.items.forEach((it) => {
-          sMap[staffId].metersCut = (sMap[staffId].metersCut || 0) + (Number(it?.quantity) || 0);
-        });
-      }
+    const sorted = [...list].sort((a, b) => {
+      let diff = 0;
+      if (sortMetric === 'profit') diff = b.grossProfit - a.grossProfit;
+      else if (sortMetric === 'volume') diff = b.metersCut - a.metersCut;
+      else if (sortMetric === 'margin') diff = b.marginPercent - a.marginPercent;
+      else diff = b.netRevenue - a.netRevenue;
+      return sortDirection === 'desc' ? diff : -diff;
     });
 
-    Object.values(sMap).forEach((st) => {
-      st.salesCount = Number(st.salesCount) || 0;
-      st.totalRevenue = Number(st.totalRevenue) || 0;
-      st.metersCut = Number(st.metersCut) || 0;
-      st.averageBillValue = st.salesCount > 0 ? st.totalRevenue / st.salesCount : 0;
-    });
+    return { allStaff: sorted };
+  }, [
+    staffUsers,
+    locations,
+    fabrics,
+    filteredSales,
+    filteredReturns,
+    selectedStaff,
+    searchFilter,
+    sortMetric,
+    sortDirection,
+  ]);
 
-    const list = Object.values(sMap).sort((a, b) => b.totalRevenue - a.totalRevenue);
-    const topStaff = list.slice(0, 3);
-    const lowStaff = [...list].reverse().slice(0, 3);
+  // 11. Web Storefront Visitor Scope & Analytics
+  const webVisitorScope = useMemo(
+    () =>
+      filterStorefrontSessions({
+        sessions: storefrontSessions || [],
+        datePreset,
+        customStartDate,
+        customEndDate,
+        timeOfDay: timePeriod,
+        deviceType: webDeviceFilter,
+        entryMode: webEntryModeFilter,
+        includeStaffPreviews,
+        searchQuery: searchFilter,
+      }),
+    [
+      storefrontSessions,
+      datePreset,
+      customStartDate,
+      customEndDate,
+      timePeriod,
+      webDeviceFilter,
+      webEntryModeFilter,
+      includeStaffPreviews,
+      searchFilter,
+    ]
+  );
 
-    return { allStaff: list, topStaff, lowStaff };
-  }, [staffUsers, filteredSales]);
+  const webAnalyticsReport = useMemo(
+    () =>
+      aggregateWebsiteAnalytics({
+        sessions: webVisitorScope.filteredSessions,
+        fabrics,
+        range: 'all',
+        includeStaffPreviews: true,
+      }),
+    [webVisitorScope.filteredSessions, fabrics]
+  );
 
-  // Export CSV
+  // 12. Peak Hours, Peak Days & Daypart Traffic Intelligence
+  const peakTimeReport = useMemo(
+    () =>
+      buildPeakTimeAnalytics({
+        filteredSales,
+        filteredReturns,
+        filteredWebSessions: webVisitorScope.filteredSessions,
+        fabrics,
+      }),
+    [filteredSales, filteredReturns, webVisitorScope.filteredSessions, fabrics]
+  );
+
+  // 13. All-Operations Enterprise Pulse (Wholesale, Tailoring, Cheques, Shifts, Transfers, Remnants, Chats)
+  const operationalPulse = useMemo(
+    () =>
+      buildOperationalPulseSummary({
+        wholesaleOrders: wholesaleOrders || [],
+        tailoringOrders: tailoringOrders || [],
+        cheques: cheques || [],
+        handExchanges: handExchanges || [],
+        shifts: shifts || [],
+        floatDiscrepancyAlerts: floatDiscrepancyAlerts || [],
+        stockTransfers: stockTransfers || [],
+        stockTransferNotes: stockTransferNotes || [],
+        fabricRemnants: fabricRemnants || [],
+        branchChats: branchChats || [],
+        filteredReturns,
+        datePreset,
+        customStartDate,
+        customEndDate,
+        locationId: selectedLocation,
+      }),
+    [
+      wholesaleOrders,
+      tailoringOrders,
+      cheques,
+      handExchanges,
+      shifts,
+      floatDiscrepancyAlerts,
+      stockTransfers,
+      stockTransferNotes,
+      fabricRemnants,
+      branchChats,
+      filteredReturns,
+      datePreset,
+      customStartDate,
+      customEndDate,
+      selectedLocation,
+    ]
+  );
+
+  // CSV Export
   const handleExportCSV = () => {
-    const lines: string[] = [
-      'ANALYTICS SUMMARY EXPORT',
-      `Generated,${sanitizeCsvField(new Date().toLocaleString())}`,
-      `Preset,${sanitizeCsvField(datePreset)}`,
-      `Gross Sales,${formatNum(pnlMetrics.grossSales, 2)}`,
-      `Discounts,${formatNum(pnlMetrics.totalDiscount, 2)}`,
-      `Returns & Credit Adjustments,${formatNum(pnlMetrics.totalReturnsRefunds, 2)}`,
-      `Net Sales,${formatNum(pnlMetrics.netSales, 2)}`,
-      `Net COGS,${formatNum(pnlMetrics.costOfGoodsSold, 2)}`,
-      `Gross Profit,${formatNum(pnlMetrics.grossProfit, 2)}`,
-      `Operating Expenses,${formatNum(pnlMetrics.totalOperatingExpenses, 2)}`,
-      `Net Profit/Loss,${formatNum(pnlMetrics.netProfitOrLoss, 2)}`,
-      '',
-      'TOP MOVING PRODUCTS',
-      ['Name', 'Meters Sold', 'Revenue', 'Profit'].map(sanitizeCsvField).join(','),
-    ];
+    let csvContent = '';
 
-    productMovementStats.topMoving.forEach((p) => {
+    if (activeAnalysisView === 'web_visitors') {
+      csvContent = buildWebsiteAnalyticsCsv(webAnalyticsReport);
+    } else if (activeAnalysisView === 'peak_time') {
+      const lines: string[] = [
+        'PEAK HOURS & PEAK DAYS ANALYTICS EXPORT',
+        `Generated,${sanitizeCsvField(new Date().toLocaleString())}`,
+        `Date Period,${sanitizeCsvField(dateBounds.label)}`,
+        '',
+        'DAY OF WEEK RANKINGS',
+        ['Day', 'POS Bills', 'Net Revenue', 'Gross Profit', 'Rev Share %', 'Avg Ticket', 'Web Visits', 'Web Views']
+          .map(sanitizeCsvField)
+          .join(','),
+      ];
+      peakTimeReport.dayOfWeekStats.forEach((d) => {
+        lines.push(
+          [
+            d.dayName,
+            d.bills,
+            formatNum(d.netRevenue, 2),
+            formatNum(d.grossProfit, 2),
+            formatNum(d.revenueSharePercent, 1),
+            formatNum(d.avgTicket, 2),
+            d.webSessions,
+            d.webProductViews,
+          ]
+            .map(sanitizeCsvField)
+            .join(',')
+        );
+      });
+      lines.push('');
+      lines.push('24-HOUR BREAKDOWN');
       lines.push(
-        [
-          sanitizeCsvField(p.fabric?.name || 'Item'),
-          formatNum(p.metersSold, 1),
-          formatNum(p.revenue, 2),
-          formatNum(p.profit, 2),
-        ].join(',')
+        ['Hour', 'POS Bills', 'Net Revenue', 'Avg Ticket', 'Units Sold', 'Web Visits', 'Web Views', 'Web Inquiries']
+          .map(sanitizeCsvField)
+          .join(',')
       );
-    });
+      peakTimeReport.hourly24.forEach((h) => {
+        lines.push(
+          [
+            h.label,
+            h.bills,
+            formatNum(h.netRevenue, 2),
+            formatNum(h.avgTicket, 2),
+            formatNum(h.unitsSold, 1),
+            h.webSessions,
+            h.webProductViews,
+            h.webInquiries,
+          ]
+            .map(sanitizeCsvField)
+            .join(',')
+        );
+      });
+      csvContent = lines.join('\n');
+    } else {
+      const lines: string[] = [
+        'ANALYTICS INTELLIGENCE EXPORT',
+        `Generated,${sanitizeCsvField(new Date().toLocaleString())}`,
+        `Date Period,${sanitizeCsvField(dateBounds.label)}`,
+        `Net Sales,${formatNum(pnlIntelligence.netSales, 2)}`,
+        `Net COGS,${formatNum(pnlIntelligence.costOfGoodsSold, 2)}`,
+        `Gross Profit,${formatNum(pnlIntelligence.grossProfit, 2)}`,
+        `Operating Expenses,${formatNum(pnlIntelligence.totalOperatingExpenses, 2)}`,
+        `Net Profit/Loss,${formatNum(pnlIntelligence.netProfitOrLoss, 2)}`,
+        '',
+        'PRODUCT PERFORMANCE MATRIX',
+        ['Code', 'Name', 'Category', 'Weave', 'Qty Sold', 'Revenue', 'COGS', 'Profit', 'Margin %', 'On Hand']
+          .map(sanitizeCsvField)
+          .join(','),
+      ];
 
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      productMovementStats.allProducts.forEach((p) => {
+        lines.push(
+          [
+            p.fabric?.code || '',
+            p.fabric?.name || 'Item',
+            p.fabric?.category || '',
+            p.fabric?.weave || '',
+            formatNum(p.metersSold, 1),
+            formatNum(p.revenue, 2),
+            formatNum(p.cost, 2),
+            formatNum(p.profit, 2),
+            formatNum(p.marginPercent, 1),
+            formatNum(p.currentStock, 1),
+          ]
+            .map(sanitizeCsvField)
+            .join(',')
+        );
+      });
+      csvContent = lines.join('\n');
+    }
+
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', `Textile_Business_Analysis_${Date.now()}.csv`);
+    link.setAttribute('download', `Business_Analytics_${activeAnalysisView}_${Date.now()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    setPrintNotice('Analytics CSV downloaded.');
+    setTimeout(() => setPrintNotice(null), 2800);
   };
 
-  const [printNotice, setPrintNotice] = useState<string | null>(null);
-
+  // Contextual Print Report
   const handlePrintReport = () => {
-    const reportHtml = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>Business Performance Report - ${escapeHtml(storeSettings.businessName || 'Textile OS')}</title>
-        <style>
-          @page { size: A4; margin: 15mm; }
-          body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b; line-height: 1.5; font-size: 12px; margin: 0; padding: 0; }
-          .header { border-bottom: 2px solid #4f46e5; padding-bottom: 12px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: flex-start; }
-          .title { font-size: 18px; font-weight: 800; color: #0f172a; margin: 0; }
-          .subtitle { font-size: 11px; color: #64748b; margin-top: 2px; }
-          .badge { display: inline-block; padding: 3px 8px; background: #e0e7ff; color: #3730a3; border-radius: 4px; font-weight: 700; font-size: 10px; text-transform: uppercase; }
-          .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 20px; }
-          .card { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; background: #f8fafc; }
-          .card-label { font-size: 10px; color: #64748b; font-weight: 600; text-transform: uppercase; }
-          .card-value { font-size: 16px; font-weight: 800; color: #0f172a; margin-top: 4px; }
-          .card-sub { font-size: 9px; color: #64748b; margin-top: 2px; }
-          .section-title { font-size: 13px; font-weight: 700; color: #1e293b; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; margin-bottom: 8px; margin-top: 16px; }
-          table { width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 11px; }
-          th { text-align: left; padding: 6px 8px; background: #f1f5f9; border-bottom: 1px solid #cbd5e1; font-weight: 700; color: #475569; }
-          td { padding: 6px 8px; border-bottom: 1px solid #f1f5f9; color: #1e293b; }
-          .text-right { text-align: right; }
-          .footer { margin-top: 30px; border-top: 1px solid #e2e8f0; padding-top: 10px; font-size: 10px; color: #94a3b8; display: flex; justify-content: space-between; }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <div>
-            <h1 class="title">${escapeHtml(storeSettings.businessName || 'Textile Management System')}</h1>
-            <div class="subtitle">${escapeHtml(storeSettings.tagline || 'Fabric Inventory, Accounting & POS')} • ${escapeHtml(storeSettings.address || '')} ${storeSettings.phone ? '• Tel: ' + escapeHtml(storeSettings.phone) : ''}</div>
-          </div>
-          <div style="text-align: right;">
-            <span class="badge">${escapeHtml(datePreset.toUpperCase())} REPORT</span>
-            <div class="subtitle" style="margin-top: 4px;">Generated: ${escapeHtml(new Date().toLocaleString())}</div>
-          </div>
-        </div>
+    const filterSummary = `Period: ${dateBounds.label} | Branch: ${
+      selectedLocation === 'all'
+        ? 'All'
+        : locations.find((l) => l.id === selectedLocation)?.name || selectedLocation
+    }`;
 
-        <div class="grid">
-          <div class="card">
-            <div class="card-label">Gross Sales</div>
-            <div class="card-value">${escapeHtml(currency)}${formatNum(pnlMetrics.grossSales, 2)}</div>
-            <div class="card-sub">${filteredSales.length} Total Invoices</div>
+    if (activeAnalysisView === 'peak_time') {
+      const html = generatePeakTimeAnalyticsStatementHtml({
+        peakReport: peakTimeReport,
+        settings: storeSettings,
+        filterSummary,
+      });
+      printHtmlDocument(html, 'Peak_Hours_Days_Analytics');
+    } else if (activeAnalysisView === 'web_visitors') {
+      const html = generateWebVisitorsAnalyticsStatementHtml({
+        report: webAnalyticsReport,
+        peakWebHourLabel: peakTimeReport.peakWebHour ? peakTimeReport.peakWebHour.label : 'N/A',
+        peakWebDayLabel: peakTimeReport.peakWebDay ? peakTimeReport.peakWebDay.dayName : 'N/A',
+        settings: storeSettings,
+        filterSummary: `${filterSummary} | Device: ${webDeviceFilter} | Entry: ${webEntryModeFilter}`,
+      });
+      printHtmlDocument(html, 'Web_Visitors_Search_Analytics');
+    } else if (activeAnalysisView === 'operations') {
+      const html = generateOperationsPulseStatementHtml({
+        pulse: operationalPulse,
+        settings: storeSettings,
+        filterSummary,
+      });
+      printHtmlDocument(html, 'Operations_Pulse_Analytics');
+    } else if (activeAnalysisView === 'inventory_alerts') {
+      const html = generateInventoryAuditStatementHtml({
+        rows: [...inventoryAudit.neverSoldRows, ...inventoryAudit.unsoldInRangeRows, ...inventoryAudit.lowStockRows],
+        totalUnitsInStock: inventoryAudit.totalUnitsInStock,
+        totalCostValue: inventoryAudit.totalCostValue,
+        totalRetailValue: inventoryAudit.totalRetailValue,
+        neverSoldCount: inventoryAudit.neverSoldCount,
+        deadStockCostValue: inventoryAudit.deadStockCostValue,
+        settings: storeSettings,
+        filterSummary,
+        statementTitle: 'Inventory Health, Dead Stock & Zero-Sales Audit',
+        statementSubtitle: 'Never Sold From Arrival, Unsold in Range & Low-Stock Reorder Queue',
+      });
+      printHtmlDocument(html, 'Inventory_Health_Audit');
+    } else if (activeAnalysisView === 'vendors') {
+      const html = generateVendorSalesStatementHtml({
+        rows: vendorPerformance.allVendors,
+        settings: storeSettings,
+        filterSummary,
+      });
+      printHtmlDocument(html, 'Vendor_Sales_Analytics');
+    } else if (activeAnalysisView === 'staff') {
+      const html = generateStaffSalesStatementHtml({
+        rows: staffPerformance.allStaff,
+        settings: storeSettings,
+        filterSummary,
+      });
+      printHtmlDocument(html, 'Staff_Performance_Analytics');
+    } else {
+      const reportHtml = `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <title>Executive P&amp;L &amp; Velocity Report</title>
+          <style>
+            @page { size: A4; margin: 14mm; }
+            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; font-size: 11px; margin: 0; }
+            .header { border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 14px; display: flex; justify-content: space-between; }
+            .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
+            .card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; background: #f8fafc; }
+            .label { font-size: 9px; color: #64748b; text-transform: uppercase; font-weight: 700; }
+            .val { font-size: 15px; font-weight: 800; font-family: monospace; margin-top: 3px; }
+            table { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
+            th { text-align: left; padding: 6px; background: #0f172a; color: #fff; font-size: 9px; text-transform: uppercase; }
+            td { padding: 6px; border-bottom: 1px solid #e2e8f0; }
+            .num { text-align: right; font-family: monospace; }
+          </style>
+        </head>
+        <body>
+          <div class="header">
+            <div>
+              <strong style="font-size: 17px;">${escapeHtml(storeSettings.businessName || 'Textile Store')}</strong>
+              <div style="color:#64748b;font-size:10px;">${escapeHtml(filterSummary)}</div>
+            </div>
+            <div style="text-align:right;font-size:10px;color:#475569;">Printed ${escapeHtml(new Date().toLocaleString())}</div>
           </div>
-          <div class="card">
-            <div class="card-label">Net Revenue</div>
-            <div class="card-value">${escapeHtml(currency)}${formatNum(pnlMetrics.netSales, 2)}</div>
-            <div class="card-sub">Disc: ${escapeHtml(currency)}${formatNum(pnlMetrics.totalDiscount, 2)}</div>
+          <div class="grid">
+            <div class="card"><div class="label">Net Sales</div><div class="val">${escapeHtml(currency)}${formatNum(pnlIntelligence.netSales)}</div></div>
+            <div class="card"><div class="label">Net COGS</div><div class="val">${escapeHtml(currency)}${formatNum(pnlIntelligence.costOfGoodsSold)}</div></div>
+            <div class="card"><div class="label">Gross Profit</div><div class="val">${escapeHtml(currency)}${formatNum(pnlIntelligence.grossProfit)}</div></div>
+            <div class="card"><div class="label">Net Operating Profit</div><div class="val">${escapeHtml(currency)}${formatNum(pnlIntelligence.netProfitOrLoss)}</div></div>
           </div>
-          <div class="card">
-            <div class="card-label">Gross Profit</div>
-            <div class="card-value">${escapeHtml(currency)}${formatNum(pnlMetrics.grossProfit, 2)}</div>
-            <div class="card-sub">${formatNum(pnlMetrics.grossMarginPercent, 1)}% Gross Margin</div>
-          </div>
-          <div class="card" style="background: ${pnlMetrics.netProfitOrLoss >= 0 ? '#ecfdf5' : '#fff1f2'}; border-color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#a7f3d0' : '#fecdd3'};">
-            <div class="card-label" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#065f46' : '#9f1239'};">Net Operating Profit</div>
-            <div class="card-value" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#047857' : '#be123c'};">${escapeHtml(currency)}${formatNum(pnlMetrics.netProfitOrLoss, 2)}</div>
-            <div class="card-sub" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#065f46' : '#9f1239'};">${formatNum(pnlMetrics.netMarginPercent, 1)}% Net Margin</div>
-          </div>
-        </div>
+          <table>
+            <thead><tr><th>P&amp;L Line Item</th><th class="num">Amount</th></tr></thead>
+            <tbody>
+              <tr><td>Gross Retail Sales</td><td class="num">${escapeHtml(currency)}${formatNum(pnlIntelligence.grossSales)}</td></tr>
+              <tr><td>Less: Discounts &amp; Loyalty</td><td class="num">-${escapeHtml(currency)}${formatNum(pnlIntelligence.totalDiscount)}</td></tr>
+              <tr><td>Less: Product Returns</td><td class="num">-${escapeHtml(currency)}${formatNum(pnlIntelligence.totalReturnsRefunds)}</td></tr>
+              <tr><td><strong>Net Sales Realization</strong></td><td class="num"><strong>${escapeHtml(currency)}${formatNum(pnlIntelligence.netSales)}</strong></td></tr>
+              <tr><td>Less: Cost of Goods Sold</td><td class="num">-${escapeHtml(currency)}${formatNum(pnlIntelligence.costOfGoodsSold)}</td></tr>
+              <tr><td><strong>Gross Trading Profit (${formatNum(pnlIntelligence.grossMarginPercent, 1)}%)</strong></td><td class="num"><strong>${escapeHtml(currency)}${formatNum(pnlIntelligence.grossProfit)}</strong></td></tr>
+              <tr><td>Less: Operating Expenses</td><td class="num">-${escapeHtml(currency)}${formatNum(pnlIntelligence.totalOperatingExpenses)}</td></tr>
+              <tr><td><strong>Net Profit / (Loss) (${formatNum(pnlIntelligence.netMarginPercent, 1)}%)</strong></td><td class="num"><strong>${escapeHtml(currency)}${formatNum(pnlIntelligence.netProfitOrLoss)}</strong></td></tr>
+            </tbody>
+          </table>
+          <table>
+            <thead><tr><th>Top Moving Fabric</th><th>Category</th><th class="num">Sold</th><th class="num">Revenue</th><th class="num">Profit</th></tr></thead>
+            <tbody>
+              ${productMovementStats.topMoving
+                .map(
+                  (p) =>
+                    `<tr><td>${escapeHtml(p.fabric?.name || '')}</td><td>${escapeHtml(p.fabric?.category || '')}</td><td class="num">${formatNum(p.metersSold, 1)}</td><td class="num">${escapeHtml(currency)}${formatNum(p.revenue)}</td><td class="num">${escapeHtml(currency)}${formatNum(p.profit)}</td></tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </body>
+        </html>
+      `;
+      printHtmlDocument(reportHtml, 'Executive_Analytics_Report');
+    }
 
-        <div class="section-title">Financial Summary Ledger</div>
-        <table>
-          <thead>
-            <tr>
-              <th>Accounting Line Item</th>
-              <th>Category</th>
-              <th class="text-right">Amount (${escapeHtml(currency)})</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr><td>Total Gross Billed Sales</td><td>Operating Revenue</td><td class="text-right">${formatNum(pnlMetrics.grossSales, 2)}</td></tr>
-            <tr><td>Promotional & Volume Discounts</td><td>Contra Revenue</td><td class="text-right">-${formatNum(pnlMetrics.totalDiscount, 2)}</td></tr>
-            <tr><td>Product Returns & Credit Adjustments</td><td>Contra Revenue</td><td class="text-right">-${formatNum(pnlMetrics.totalReturnsRefunds, 2)}</td></tr>
-            <tr style="font-weight: 700; background: #f8fafc;"><td>Net Sales Realization (Gross − Discounts − Returns)</td><td>Net Revenue</td><td class="text-right">${formatNum(pnlMetrics.netSales, 2)}</td></tr>
-            <tr><td>Cost of Goods Sold (Net of ${formatNum(pnlMetrics.returnedCogs, 2)} Returned Stock Cost)</td><td>Direct Cost</td><td class="text-right">-${formatNum(pnlMetrics.costOfGoodsSold, 2)}</td></tr>
-            <tr style="font-weight: 700; background: #f8fafc;"><td>Gross Margin Contribution</td><td>Gross Profit</td><td class="text-right">${formatNum(pnlMetrics.grossProfit, 2)}</td></tr>
-            <tr><td>Operating Expenses & Petty Cash</td><td>Indirect Expenses</td><td class="text-right">-${formatNum(pnlMetrics.totalOperatingExpenses, 2)}</td></tr>
-            <tr style="font-weight: 800; background: #eef2ff;"><td>Final Bottom-Line Net Profit / (Loss)</td><td>Net Earnings</td><td class="text-right" style="color: ${pnlMetrics.netProfitOrLoss >= 0 ? '#047857' : '#be123c'};">${formatNum(pnlMetrics.netProfitOrLoss, 2)}</td></tr>
-          </tbody>
-        </table>
-
-        <div class="section-title">Top Moving Fabric Varieties</div>
-        <table>
-          <thead>
-            <tr>
-              <th>Fabric Name</th>
-              <th>Category</th>
-              <th class="text-right">Meters Sold</th>
-              <th class="text-right">Revenue (${escapeHtml(currency)})</th>
-              <th class="text-right">Profit (${escapeHtml(currency)})</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${productMovementStats.topMoving.slice(0, 8).map(p => `
-              <tr>
-                <td><strong>${escapeHtml(p.fabric?.name || 'Fabric Item')}</strong></td>
-                <td>${escapeHtml(p.fabric?.category || 'General')}</td>
-                <td class="text-right">${formatNum(p.metersSold, 1)} ${escapeHtml(p.fabric?.unit || 'm')}</td>
-                <td class="text-right">${formatNum(p.revenue, 2)}</td>
-                <td class="text-right" style="color: #047857; font-weight: 600;">${formatNum(p.profit, 2)}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-
-        <div class="footer">
-          <div>System Generated • Official Business Intelligence Audit</div>
-          <div>Authorized Signatory: __________________________</div>
-        </div>
-      </body>
-      </html>
-    `;
-
-    printHtmlDocument(reportHtml, 'Financial_Analysis_Report');
-    setPrintNotice('Executive analytics report sent to printer spooler!');
+    setPrintNotice('Formatted analytics statement sent to printer!');
     setTimeout(() => setPrintNotice(null), 3000);
   };
 
   return (
-    <div className="w-full bg-slate-50 min-h-screen text-slate-800 p-3 sm:p-6 font-sans space-y-6">
-      {/* 1. Header with Export & Actions */}
+    <div className="w-full bg-slate-50 min-h-screen text-slate-800 p-3 sm:p-6 font-sans space-y-5">
+      {/* 1. Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <div className="p-2.5 bg-indigo-600 text-white rounded-xl shadow-xs">
-              <BarChart2 className="w-6 h-6" />
-            </div>
-            <div>
-              <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
-                Enterprise Business Intelligence & Analysis
-              </h1>
-              <p className="text-xs text-slate-500">
-                P&L audits, velocity curves, aging inventory, customer loyalty, vendor rankings & staff benchmarks
-              </p>
-            </div>
+        <div className="flex items-center gap-3">
+          <div className="p-2.5 bg-indigo-600 text-white rounded-xl shadow-xs shrink-0">
+            <BarChart2 className="w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
+              Enterprise Business Intelligence &amp; Analytics
+            </h1>
+            <p className="text-xs text-slate-500">
+              P&amp;L trends, peak hours &amp; peak days, website visitor search demand, dead-stock aging, cohorts, vendors, staff &amp; operations.
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            onClick={() => setShowAllFilters((v) => !v)}
+            className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
+            <span>{showAllFilters ? 'Collapse Filters' : 'Expand Filters'}</span>
+            {activeFilterCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-mono text-[10px]">
+                {activeFilterCount}
+              </span>
+            )}
+          </button>
           <button
             onClick={handleExportCSV}
-            className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+            className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-indigo-600" />
             <span>Export CSV</span>
           </button>
           <button
             onClick={handlePrintReport}
-            className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs whitespace-nowrap cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />
             <span>Print Report</span>
@@ -876,281 +1323,417 @@ export const AnalyseDashboard: React.FC = () => {
         </div>
       </div>
 
-      {/* 2. UNIVERSAL FILTER BAR WITH ALL POSSIBLE OPTIONS */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-            <Filter className="w-3.5 h-3.5 text-indigo-600" />
-            <span>Comprehensive Filter Controls</span>
-          </span>
-          <span className="text-[11px] font-semibold text-indigo-600">
-            Matching {filteredSales.length} bills • {filteredExpenses.length} expenses • {filteredPurchases.length} POs
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
-          {/* Date Presets */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Date Period</label>
-            <select
-              value={datePreset}
-              onChange={(e) => setDatePreset(e.target.value as any)}
-              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:bg-white"
-            >
-              <option value="all">All Time (All Records)</option>
-              <option value="today">Today</option>
-              <option value="yesterday">Yesterday</option>
-              <option value="7days">Last 7 Days</option>
-              <option value="30days">Last 30 Days</option>
-              <option value="6months">Past 6 Months</option>
-              <option value="this_month">This Month</option>
-              <option value="last_month">Last Month</option>
-              <option value="this_year">This Year</option>
-              <option value="custom">Custom Range...</option>
-            </select>
-          </div>
-
-          {/* Time of Day */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Time of Day</label>
-            <select
-              value={timePeriod}
-              onChange={(e) => setTimePeriod(e.target.value as any)}
-              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:bg-white"
-            >
-              <option value="all">All Hours</option>
-              <option value="morning">Morning (Open - 12 PM)</option>
-              <option value="afternoon">Afternoon (12 PM - 5 PM)</option>
-              <option value="evening">Evening (5 PM - Close)</option>
-            </select>
-          </div>
-
-          {/* Branch / Showroom */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Branch / Showroom</label>
-            <select
-              value={selectedLocation}
-              onChange={(e) => setSelectedLocation(e.target.value)}
-              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:bg-white"
-            >
-              <option value="all">All Showrooms Consolidated</option>
-              {locations.map((loc) => (
-                <option key={loc.id} value={loc.id}>
-                  {loc.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Fabric Category */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fabric Category</label>
-            <select
-              value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
-              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:bg-white"
-            >
-              <option value="all">All Categories</option>
-              {(storeSettings.customCategories && storeSettings.customCategories.length > 0
-                ? storeSettings.customCategories
-                : ['Silk', 'Cotton', 'Linen', 'Wool', 'Brocade', 'Georgette', 'Velvet', 'Denim']
-              ).map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Vendor */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Vendor / Mill</label>
-            <select
-              value={selectedVendor}
-              onChange={(e) => setSelectedVendor(e.target.value)}
-              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:bg-white"
-            >
-              <option value="all">All Vendors</option>
-              {suppliers.map((sup) => (
-                <option key={sup.id} value={sup.id}>
-                  {sup.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Cashier / Staff */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Cashier / Staff</label>
-            <select
-              value={selectedStaff}
-              onChange={(e) => setSelectedStaff(e.target.value)}
-              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:bg-white"
-            >
-              <option value="all">All Staff Members</option>
-              {staffUsers.map((st) => (
-                <option key={st.id} value={st.id}>
-                  {st.name} ({st.role.replace('_', ' ')})
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {/* Optional Custom Date Inputs */}
-        {datePreset === 'custom' && (
-          <div className="flex items-center gap-3 pt-2 border-t border-slate-100 text-xs">
-            <div className="flex items-center gap-1.5">
-              <span className="font-semibold text-slate-600">Start Date:</span>
-              <input
-                type="date"
-                value={customStartDate}
-                onChange={(e) => setCustomStartDate(e.target.value)}
-                className="px-2 py-1 bg-slate-50 border border-slate-300 rounded-md font-mono text-xs"
-              />
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="font-semibold text-slate-600">End Date:</span>
-              <input
-                type="date"
-                value={customEndDate}
-                onChange={(e) => setCustomEndDate(e.target.value)}
-                className="px-2 py-1 bg-slate-50 border border-slate-300 rounded-md font-mono text-xs"
-              />
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* 3. SUB-NAVIGATION FOR ANALYSIS TILES */}
-      <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs">
-        <button
-          onClick={() => setActiveAnalysisView('pnl')}
-          className={`px-4 py-2 rounded-xl font-bold transition-all whitespace-nowrap flex items-center gap-1.5 ${
-            activeAnalysisView === 'pnl'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <DollarSign className="w-4 h-4" />
-          <span>Profit & Loss Intelligence</span>
-        </button>
-
-        <button
-          onClick={() => setActiveAnalysisView('products')}
-          className={`px-4 py-2 rounded-xl font-bold transition-all whitespace-nowrap flex items-center gap-1.5 ${
-            activeAnalysisView === 'products'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <TrendingUp className="w-4 h-4" />
-          <span>Top vs. Low Moving Products</span>
-        </button>
-
-        <button
-          onClick={() => setActiveAnalysisView('inventory_alerts')}
-          className={`px-4 py-2 rounded-xl font-bold transition-all whitespace-nowrap flex items-center gap-1.5 ${
-            activeAnalysisView === 'inventory_alerts'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <AlertTriangle className="w-4 h-4 text-amber-500" />
-          <span>Low Stock & Dead Inventory</span>
-          {inventoryAlerts.lowStockItems.length > 0 && (
-            <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[10px] font-mono font-bold">
-              {inventoryAlerts.lowStockItems.length}
+      {/* 2. EXPANDED MULTI-FILTER CONTROL MATRIX */}
+      {showAllFilters && (
+        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+            <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+              <Filter className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Multi-Dimensional Analytics Filters</span>
             </span>
+            <div className="flex items-center gap-3 text-xs">
+              <span className="font-mono text-slate-600">
+                <strong>{filteredSales.length}</strong> bills · <strong>{filteredReturns.length}</strong> returns ·{' '}
+                <strong>{filteredExpenses.length}</strong> expenses · <strong>{filteredPurchases.length}</strong> POs
+              </span>
+              {activeFilterCount > 0 && (
+                <button
+                  onClick={resetAllFilters}
+                  className="text-rose-700 hover:text-rose-800 font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Clear All
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs">
+            <div className="md:col-span-2">
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                Search Invoice / SKU / Customer / Vendor
+              </label>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchFilter}
+                  onChange={(e) => setSearchFilter(e.target.value)}
+                  placeholder="Search anything..."
+                  className="w-full pl-8 pr-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                Date Period
+              </label>
+              <select
+                value={datePreset}
+                onChange={(e) => setDatePreset(e.target.value as ReportDatePreset)}
+                className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-semibold"
+              >
+                <option value="all">All Time</option>
+                <option value="today">Today</option>
+                <option value="yesterday">Yesterday</option>
+                <option value="7days">Last 7 Days</option>
+                <option value="30days">Last 30 Days</option>
+                <option value="90days">Last 90 Days</option>
+                <option value="6months">Past 6 Months</option>
+                <option value="this_month">This Month</option>
+                <option value="last_month">Last Month</option>
+                <option value="this_year">This Year</option>
+                <option value="custom">Custom Range...</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                Time of Day
+              </label>
+              <select
+                value={timePeriod}
+                onChange={(e) => setTimePeriod(e.target.value as TimeOfDayFilter)}
+                className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium"
+              >
+                <option value="all">All Hours</option>
+                <option value="morning">Morning (Open - 12 PM)</option>
+                <option value="afternoon">Afternoon (12 PM - 5 PM)</option>
+                <option value="evening">Evening (5 PM - Close)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                Branch / Showroom
+              </label>
+              <select
+                value={selectedLocation}
+                onChange={(e) => setSelectedLocation(e.target.value)}
+                disabled={!isGlobalLocation}
+                className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium disabled:opacity-75"
+              >
+                <option value="all">All Showrooms Consolidated</option>
+                {locations.map((loc) => (
+                  <option key={loc.id} value={loc.id}>
+                    {loc.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                Sort By / Order
+              </label>
+              <div className="flex gap-1">
+                <select
+                  value={sortMetric}
+                  onChange={(e) => setSortMetric(e.target.value as any)}
+                  className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium"
+                >
+                  <option value="revenue">Revenue</option>
+                  <option value="profit">Profit</option>
+                  <option value="volume">Volume</option>
+                  <option value="margin">Margin %</option>
+                </select>
+                <button
+                  onClick={() => setSortDirection((d) => (d === 'desc' ? 'asc' : 'desc'))}
+                  className="px-2 py-1.5 bg-slate-100 border border-slate-300 rounded-lg font-mono font-bold text-slate-800 cursor-pointer shrink-0"
+                  title="Toggle ascending/descending"
+                >
+                  {sortDirection === 'desc' ? '↓' : '↑'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Row 2: Product, Vendor, Staff, Payment, Status, Dead Stock Threshold */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-xs pt-2 border-t border-slate-100">
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Category</label>
+              <select
+                value={selectedCategory}
+                onChange={(e) => setSelectedCategory(e.target.value)}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                <option value="all">All Categories</option>
+                {availableCategories.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Weave</label>
+              <select
+                value={selectedWeave}
+                onChange={(e) => setSelectedWeave(e.target.value)}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                <option value="all">All Weaves</option>
+                {availableWeaves.map((w) => (
+                  <option key={w} value={w}>
+                    {w}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Unit Type</label>
+              <select
+                value={selectedProductType}
+                onChange={(e) => setSelectedProductType(e.target.value as any)}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                <option value="all">Rolls &amp; Ready-Made</option>
+                <option value="yards">Meters / Yards Rolls</option>
+                <option value="ready_made">Ready-Made Pcs</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Vendor / Mill</label>
+              <select
+                value={selectedVendor}
+                onChange={(e) => setSelectedVendor(e.target.value)}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                <option value="all">All Vendors</option>
+                <option value="own_production">Own Production</option>
+                {suppliers.map((sup) => (
+                  <option key={sup.id} value={sup.id}>
+                    {sup.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Cashier / Staff</label>
+              <select
+                value={selectedStaff}
+                onChange={(e) => setSelectedStaff(e.target.value)}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                <option value="all">All Staff</option>
+                {staffUsers.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Payment Mode</label>
+              <select
+                value={selectedPaymentMethod}
+                onChange={(e) => setSelectedPaymentMethod(e.target.value)}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                <option value="all">All Modes</option>
+                <option value="cash">Cash</option>
+                <option value="card">Card</option>
+                <option value="upi">UPI / Online</option>
+                <option value="bank_transfer">Bank Transfer</option>
+                <option value="cheque">Cheque</option>
+                <option value="credit">Credit</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Bill Status</label>
+              <select
+                value={selectedPaymentStatus}
+                onChange={(e) => setSelectedPaymentStatus(e.target.value)}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                <option value="all">All Statuses</option>
+                <option value="paid">Paid</option>
+                <option value="partial">Partial</option>
+                <option value="credit">On Credit</option>
+                <option value="refunded">Refunded</option>
+                <option value="credit_adjusted">Credit Adjusted</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Dead Stock Age</label>
+              <select
+                value={deadStockThresholdDays}
+                onChange={(e) => setDeadStockThresholdDays(Number(e.target.value))}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                <option value={30}>30+ Days</option>
+                <option value={60}>60+ Days</option>
+                <option value={90}>90+ Days</option>
+                <option value={120}>120+ Days</option>
+                <option value={180}>180+ Days</option>
+              </select>
+            </div>
+          </div>
+
+          {datePreset === 'custom' && (
+            <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100 text-xs">
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-slate-600">Start Date:</span>
+                <input
+                  type="date"
+                  value={customStartDate}
+                  onChange={(e) => setCustomStartDate(e.target.value)}
+                  className="px-2 py-1 bg-slate-50 border border-slate-300 rounded-md font-mono text-xs"
+                />
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-slate-600">End Date:</span>
+                <input
+                  type="date"
+                  value={customEndDate}
+                  onChange={(e) => setCustomEndDate(e.target.value)}
+                  className="px-2 py-1 bg-slate-50 border border-slate-300 rounded-md font-mono text-xs"
+                />
+              </div>
+            </div>
           )}
-        </button>
+        </div>
+      )}
 
-        <button
-          onClick={() => setActiveAnalysisView('customers')}
-          className={`px-4 py-2 rounded-xl font-bold transition-all whitespace-nowrap flex items-center gap-1.5 ${
-            activeAnalysisView === 'customers'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Users className="w-4 h-4" />
-          <span>Frequent Visiting Customers</span>
-        </button>
-
-        <button
-          onClick={() => setActiveAnalysisView('vendors')}
-          className={`px-4 py-2 rounded-xl font-bold transition-all whitespace-nowrap flex items-center gap-1.5 ${
-            activeAnalysisView === 'vendors'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Building2 className="w-4 h-4" />
-          <span>Top vs. Low Sale Vendors</span>
-        </button>
-
-        <button
-          onClick={() => setActiveAnalysisView('staff')}
-          className={`px-4 py-2 rounded-xl font-bold transition-all whitespace-nowrap flex items-center gap-1.5 ${
-            activeAnalysisView === 'staff'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Award className="w-4 h-4" />
-          <span>Staff Performance Benchmarks</span>
-        </button>
+      {/* 3. SUB-NAVIGATION */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs">
+        {[
+          { id: 'pnl', label: 'P&L & Financial Velocity', icon: <DollarSign className="w-4 h-4" /> },
+          { id: 'peak_time', label: 'Peak Hours & Peak Days', icon: <Clock className="w-4 h-4" /> },
+          {
+            id: 'web_visitors',
+            label: 'Web Visitors & Search Demand',
+            icon: <Globe className="w-4 h-4" />,
+            badge: webAnalyticsReport.totalSessions > 0 ? webAnalyticsReport.totalSessions : undefined,
+          },
+          { id: 'products', label: 'SKU Matrix, Categories & Weaves', icon: <TrendingUp className="w-4 h-4" /> },
+          {
+            id: 'inventory_alerts',
+            label: 'Dead Stock, Zero-Sales & Reorder',
+            icon: <AlertTriangle className="w-4 h-4 text-amber-500" />,
+            badge: inventoryAudit.neverSoldCount + inventoryAudit.lowStockCount,
+          },
+          { id: 'customers', label: 'Customer Cohorts & Credit', icon: <Users className="w-4 h-4" /> },
+          { id: 'vendors', label: 'Vendor Retail & Sell-Through', icon: <Building2 className="w-4 h-4" /> },
+          { id: 'staff', label: 'Staff Productivity & Margins', icon: <Award className="w-4 h-4" /> },
+          { id: 'operations', label: 'All Operations Pulse', icon: <Activity className="w-4 h-4" /> },
+        ].map((tab) => {
+          const isActive = activeAnalysisView === tab.id;
+          return (
+            <button
+              key={tab.id}
+              onClick={() => setActiveAnalysisView(tab.id as AnalysisViewId)}
+              className={`px-3.5 py-2 rounded-xl font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+                isActive
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {tab.icon}
+              <span>{tab.label}</span>
+              {typeof tab.badge === 'number' && tab.badge > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold ${
+                    isActive ? 'bg-white text-indigo-700' : 'bg-rose-100 text-rose-800'
+                  }`}
+                >
+                  {tab.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
-      {/* 4. ACTIVE VIEW CONTENT */}
-      {/* 4.1 VIEW: PROFIT & LOSS INTELLIGENCE */}
+      {/* =====================================================================
+          NEW ANALYTICS VIEWS: PEAK TIME, WEB VISITORS & OPERATIONS PULSE
+         ===================================================================== */}
+      {activeAnalysisView === 'peak_time' && (
+        <PeakTimeAnalyticsPanel peakReport={peakTimeReport} currency={currency} />
+      )}
+
+      {activeAnalysisView === 'web_visitors' && (
+        <WebVisitorsAnalyticsPanel
+          webReport={webAnalyticsReport}
+          peakReport={peakTimeReport}
+          staffPreviewExcludedCount={webVisitorScope.staffPreviewExcludedCount}
+          currency={currency}
+          deviceFilter={webDeviceFilter}
+          onChangeDeviceFilter={setWebDeviceFilter}
+          entryModeFilter={webEntryModeFilter}
+          onChangeEntryModeFilter={setWebEntryModeFilter}
+          includeStaffPreviews={includeStaffPreviews}
+          onChangeIncludeStaffPreviews={setIncludeStaffPreviews}
+        />
+      )}
+
+      {activeAnalysisView === 'operations' && (
+        <OperationsPulsePanel pulse={operationalPulse} currency={currency} />
+      )}
+
+      {/* =====================================================================
+          4.1 VIEW: P&L, TRENDS & HOURLY VELOCITY
+         ===================================================================== */}
       {activeAnalysisView === 'pnl' && (
-        <div className="space-y-6 animate-fadeIn">
-          {/* Top KPI Cards */}
+        <div className="space-y-6">
+          {/* Primary Financial KPIs */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
               <div className="flex items-center justify-between text-slate-500 text-xs font-bold uppercase">
-                <span>Net Sales Revenue</span>
+                <span>Net Sales (Excl Tax)</span>
                 <ShoppingBag className="w-4 h-4 text-indigo-600" />
               </div>
               <div className="mt-2">
-                <span className="text-2xl font-black text-slate-900">
-                  {currency}{formatNum(pnlMetrics.netSales, 2)}
+                <span className="text-2xl font-black font-mono tabular-nums text-slate-900">
+                  {currency}
+                  {formatNum(pnlIntelligence.netSales)}
                 </span>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  Gross: {currency}{formatNum(pnlMetrics.grossSales, 2)} • Disc: {currency}{formatNum(pnlMetrics.totalDiscount, 2)} • Ret: {currency}{formatNum(pnlMetrics.totalReturnsRefunds, 2)}
+                  Gross: {currency}
+                  {formatNum(pnlIntelligence.grossSales)} · Disc: -{currency}
+                  {formatNum(pnlIntelligence.totalDiscount)}
                 </div>
               </div>
             </div>
 
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
               <div className="flex items-center justify-between text-slate-500 text-xs font-bold uppercase">
-                <span>Cost of Goods Sold (COGS)</span>
+                <span>Net COGS</span>
                 <Layers className="w-4 h-4 text-amber-600" />
               </div>
               <div className="mt-2">
-                <span className="text-2xl font-black text-slate-900">
-                  {currency}{formatNum(pnlMetrics.costOfGoodsSold, 2)}
+                <span className="text-2xl font-black font-mono tabular-nums text-slate-900">
+                  {currency}
+                  {formatNum(pnlIntelligence.costOfGoodsSold)}
                 </span>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  {pnlMetrics.returnedCogs > 0
-                    ? `Net after -${currency}${formatNum(pnlMetrics.returnedCogs, 2)} returned stock cost`
-                    : 'Fabric procurement acquisition base'}
+                  {pnlIntelligence.returnedCogs > 0
+                    ? `Reversed -${currency}${formatNum(pnlIntelligence.returnedCogs)} on returns`
+                    : 'Direct inventory cost dispatched'}
                 </div>
               </div>
             </div>
 
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
               <div className="flex items-center justify-between text-slate-500 text-xs font-bold uppercase">
-                <span>Gross Profit Margin</span>
+                <span>Gross Trading Profit</span>
                 <TrendingUp className="w-4 h-4 text-emerald-600" />
               </div>
               <div className="mt-2">
-                <span className="text-2xl font-black text-emerald-700">
-                  {currency}{formatNum(pnlMetrics.grossProfit, 2)}
+                <span className="text-2xl font-black font-mono tabular-nums text-emerald-700">
+                  {currency}
+                  {formatNum(pnlIntelligence.grossProfit)}
                 </span>
-                <div className="text-[11px] font-bold text-emerald-600 mt-0.5">
-                  {formatNum(pnlMetrics.grossMarginPercent, 1)}% Gross Margin
+                <div className="text-[11px] font-bold text-emerald-700 mt-0.5">
+                  {formatNum(pnlIntelligence.grossMarginPercent, 1)}% Gross Margin
                 </div>
               </div>
             </div>
@@ -1158,7 +1741,7 @@ export const AnalyseDashboard: React.FC = () => {
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
               <div className="flex items-center justify-between text-slate-500 text-xs font-bold uppercase">
                 <span>Net Profit / (Loss)</span>
-                {Number(pnlMetrics.netProfitOrLoss) >= 0 ? (
+                {pnlIntelligence.netProfitOrLoss >= 0 ? (
                   <ArrowUpRight className="w-4 h-4 text-emerald-600" />
                 ) : (
                   <ArrowDownRight className="w-4 h-4 text-rose-600" />
@@ -1166,107 +1749,284 @@ export const AnalyseDashboard: React.FC = () => {
               </div>
               <div className="mt-2">
                 <span
-                  className={`text-2xl font-black ${
-                    Number(pnlMetrics.netProfitOrLoss) >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                  className={`text-2xl font-black font-mono tabular-nums ${
+                    pnlIntelligence.netProfitOrLoss >= 0 ? 'text-emerald-700' : 'text-rose-700'
                   }`}
                 >
-                  {currency}{formatNum(pnlMetrics.netProfitOrLoss, 2)}
+                  {currency}
+                  {formatNum(pnlIntelligence.netProfitOrLoss)}
                 </span>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  After {currency}{formatNum(pnlMetrics.totalOperatingExpenses, 2)} expenses ({formatNum(pnlMetrics.netMarginPercent, 1)}% Net)
+                  After {currency}
+                  {formatNum(pnlIntelligence.totalOperatingExpenses)} expenses (
+                  {formatNum(pnlIntelligence.netMarginPercent, 1)}% Net)
                 </div>
               </div>
             </div>
           </div>
 
-          {/* P&L Detailed Ledger Breakdown */}
+          {/* Operational Secondary Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 text-xs">
+              <div className="text-slate-500 font-semibold">Output Tax Collected</div>
+              <div className="text-lg font-black font-mono tabular-nums text-purple-800 mt-0.5">
+                {currency}
+                {formatNum(pnlIntelligence.totalTaxCollected)}
+              </div>
+            </div>
+            <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 text-xs">
+              <div className="text-slate-500 font-semibold">Returns &amp; Refunds Deducted</div>
+              <div className="text-lg font-black font-mono tabular-nums text-amber-800 mt-0.5">
+                {currency}
+                {formatNum(pnlIntelligence.totalReturnsRefunds)}
+              </div>
+            </div>
+            <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 text-xs">
+              <div className="text-slate-500 font-semibold">Vendor Procurement (POs)</div>
+              <div className="text-lg font-black font-mono tabular-nums text-slate-900 mt-0.5">
+                {currency}
+                {formatNum(pnlIntelligence.totalPurchasesProcured)}
+              </div>
+            </div>
+            <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 text-xs">
+              <div className="text-slate-500 font-semibold">Avg Net Bill / Units Cut</div>
+              <div className="text-lg font-black font-mono tabular-nums text-slate-900 mt-0.5">
+                {currency}
+                {formatNum(pnlIntelligence.averageOrderValue)} · {formatNum(pnlIntelligence.totalUnitsSold, 1)}u
+              </div>
+            </div>
+          </div>
+
+          {/* Revenue Trend & Hourly Peak Sales Charts */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+            {/* Daily Trend */}
+            <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-4">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Daily Net Sales vs Gross Profit</h3>
+                  <p className="text-xs text-slate-500">Up to last 14 active trading days in filter scope</p>
+                </div>
+                <BarChart2 className="w-4 h-4 text-indigo-600" />
+              </div>
+
+              {pnlIntelligence.dailySeries.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-400">
+                  No dated sales transactions in current filter scope.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {pnlIntelligence.dailySeries.map((d) => {
+                    const revPct = Math.max(4, (d.revenue / pnlIntelligence.maxDailyRev) * 100);
+                    const profPct = Math.max(0, (Math.max(0, d.profit) / pnlIntelligence.maxDailyRev) * 100);
+                    return (
+                      <div key={d.dateKey} className="space-y-1 text-xs">
+                        <div className="flex justify-between">
+                          <span className="font-semibold text-slate-700">
+                            {d.label} <span className="text-slate-400">({d.bills} bills)</span>
+                          </span>
+                          <span className="font-mono tabular-nums font-bold text-slate-900">
+                            {currency}
+                            {formatNum(d.revenue, 0)}{' '}
+                            <span className="text-emerald-700">
+                              (+{currency}
+                              {formatNum(d.profit, 0)} GP)
+                            </span>
+                          </span>
+                        </div>
+                        <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden relative">
+                          <div
+                            className="h-full bg-indigo-500 rounded-full"
+                            style={{ width: `${Math.min(100, revPct)}%` }}
+                          />
+                          <div
+                            className="h-full bg-emerald-500 rounded-full absolute top-0 left-0 opacity-85"
+                            style={{ width: `${Math.min(100, profPct)}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Hourly Peak Chart + Payment Mix */}
+            <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-4">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Hourly Peak Trading Distribution</h3>
+                  <p className="text-xs text-slate-500">Revenue intensity from 8 AM to 10 PM</p>
+                </div>
+                <Clock className="w-4 h-4 text-amber-600" />
+              </div>
+
+              <div className="grid grid-cols-[repeat(15,minmax(0,1fr))] gap-1 items-end h-36 pt-4 border-b border-slate-200 pb-2">
+                {pnlIntelligence.hourlySeries.map((h) => {
+                  const pct = h.revenue > 0 ? Math.max(8, (h.revenue / pnlIntelligence.maxHourlyRev) * 100) : 3;
+                  return (
+                    <div
+                      key={h.hour}
+                      className="flex flex-col items-center justify-end h-full group"
+                      title={`${h.hour}:00 — ${h.bills} bills — ${currency}${formatNum(h.revenue)}`}
+                    >
+                      <div
+                        className={`w-full rounded-t transition-all ${
+                          h.revenue > 0 ? 'bg-indigo-600 group-hover:bg-indigo-500' : 'bg-slate-200'
+                        }`}
+                        style={{ height: `${pct}%` }}
+                      />
+                      <span className="text-[9px] font-mono text-slate-500 mt-1">{h.hour}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div>
+                <div className="text-xs font-bold text-slate-700 mb-2 flex items-center gap-1.5">
+                  <CreditCard className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Payment Settlement Mix</span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  {Object.entries(pnlIntelligence.paymentMix).map(([mode, amt]) => (
+                    <div key={mode} className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                      <div className="text-[10px] font-bold text-slate-500 uppercase">
+                        {mode.replace('_', ' ')}
+                      </div>
+                      <div className="font-mono font-bold text-slate-900 tabular-nums">
+                        {currency}
+                        {formatNum(amt, 0)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Income Statement Ledger & Operating Expenses */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-3">
               <h3 className="font-bold text-slate-900 text-sm border-b border-slate-100 pb-2 flex items-center justify-between">
-                <span>Income Statement Breakdown</span>
-                <span className="text-xs text-indigo-600 font-mono">Period: {datePreset.toUpperCase()}</span>
+                <span>Formal Income Statement Breakdown</span>
+                <span className="text-xs text-indigo-700 font-mono">{dateBounds.label}</span>
               </h3>
 
-              <div className="space-y-2 text-xs divide-y divide-slate-100">
+              <div className="space-y-1.5 text-xs divide-y divide-slate-100">
                 <div className="flex justify-between py-1.5 font-medium text-slate-700">
-                  <span>Gross Retail Sales (Before Discounts & Returns)</span>
-                  <span className="font-mono font-bold text-slate-900">{currency}{formatNum(pnlMetrics.grossSales, 2)}</span>
-                </div>
-                <div className="flex justify-between py-1.5 text-rose-600">
-                  <span>Less: Line & Bill Discounts + Loyalty</span>
-                  <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.totalDiscount, 2)}</span>
-                </div>
-                <div className="flex justify-between py-1.5 text-amber-700">
-                  <span>Less: Product Returns & Credit Adjustments</span>
-                  <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.totalReturnsRefunds, 2)}</span>
-                </div>
-                <div className="flex justify-between py-1.5 font-bold text-slate-900 bg-slate-50/70 px-2 rounded">
-                  <span>Net Sales (Gross − Discounts − Returns)</span>
-                  <span className="font-mono">{currency}{formatNum(pnlMetrics.netSales, 2)}</span>
-                </div>
-                <div className="flex justify-between py-1.5 text-amber-700">
-                  <span>
-                    Less: Cost of Goods Sold (Net of Returned Stock)
-                    {pnlMetrics.returnedCogs > 0 && (
-                      <span className="text-[10px] text-emerald-700 ml-1">
-                        (-{currency}{formatNum(pnlMetrics.returnedCogs, 2)} reversed)
-                      </span>
-                    )}
+                  <span>Gross Retail Sales (Excl Tax)</span>
+                  <span className="font-mono font-bold text-slate-900 tabular-nums">
+                    {currency}
+                    {formatNum(pnlIntelligence.grossSales)}
                   </span>
-                  <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.costOfGoodsSold, 2)}</span>
                 </div>
-                <div className="flex justify-between py-1.5 font-bold text-emerald-800 bg-emerald-50/70 px-2 rounded">
-                  <span>Gross Trading Margin</span>
-                  <span className="font-mono">{currency}{formatNum(pnlMetrics.grossProfit, 2)} ({formatNum(pnlMetrics.grossMarginPercent, 1)}%)</span>
+                <div className="flex justify-between py-1.5 text-rose-700">
+                  <span>Less: Line, Bill &amp; Loyalty Discounts</span>
+                  <span className="font-mono font-bold tabular-nums">
+                    -{currency}
+                    {formatNum(pnlIntelligence.totalDiscount)}
+                  </span>
+                </div>
+                <div className="flex justify-between py-1.5 text-amber-700">
+                  <span>Less: Product Returns &amp; Credit Notes</span>
+                  <span className="font-mono font-bold tabular-nums">
+                    -{currency}
+                    {formatNum(pnlIntelligence.totalReturnsRefunds)}
+                  </span>
+                </div>
+                <div className="flex justify-between py-2 font-bold text-slate-900 bg-slate-50 px-2 rounded">
+                  <span>Net Sales Realization</span>
+                  <span className="font-mono tabular-nums">
+                    {currency}
+                    {formatNum(pnlIntelligence.netSales)}
+                  </span>
+                </div>
+                <div className="flex justify-between py-1.5 text-amber-700">
+                  <span>Less: Net Cost of Goods Sold</span>
+                  <span className="font-mono font-bold tabular-nums">
+                    -{currency}
+                    {formatNum(pnlIntelligence.costOfGoodsSold)}
+                  </span>
+                </div>
+                <div className="flex justify-between py-2 font-bold text-emerald-800 bg-emerald-50 px-2 rounded">
+                  <span>Gross Profit ({formatNum(pnlIntelligence.grossMarginPercent, 1)}%)</span>
+                  <span className="font-mono tabular-nums">
+                    {currency}
+                    {formatNum(pnlIntelligence.grossProfit)}
+                  </span>
                 </div>
                 <div className="flex justify-between py-1.5 text-slate-600">
-                  <span>Less: Operating & Petty Cash Expenses</span>
-                  <span className="font-mono font-bold">-{currency}{formatNum(pnlMetrics.totalOperatingExpenses, 2)}</span>
+                  <span>Less: Operating &amp; Petty Cash Expenses</span>
+                  <span className="font-mono font-bold tabular-nums">
+                    -{currency}
+                    {formatNum(pnlIntelligence.totalOperatingExpenses)}
+                  </span>
                 </div>
-                <div className="flex justify-between py-2 font-black text-sm text-slate-900 border-t-2 border-slate-900">
-                  <span>Final Net Accounting Profit</span>
-                  <span className={`font-mono ${Number(pnlMetrics.netProfitOrLoss) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                    {currency}{formatNum(pnlMetrics.netProfitOrLoss, 2)}
+                <div className="flex justify-between py-2.5 font-black text-sm text-slate-900 border-t-2 border-slate-900">
+                  <span>Net Operating Profit / (Loss)</span>
+                  <span
+                    className={`font-mono tabular-nums ${
+                      pnlIntelligence.netProfitOrLoss >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                    }`}
+                  >
+                    {currency}
+                    {formatNum(pnlIntelligence.netProfitOrLoss)}
                   </span>
                 </div>
               </div>
             </div>
 
-            {/* Operating Expense Breakdown */}
-            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+            <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-3">
               <h3 className="font-bold text-slate-900 text-sm border-b border-slate-100 pb-2 flex items-center justify-between">
-                <span>Operating Expense Allocation</span>
-                <span className="text-xs text-slate-500 font-normal">
-                  Total: {currency}{formatNum(pnlMetrics.totalOperatingExpenses, 2)}
+                <span>Operating Expenses &amp; Tax Summary</span>
+                <span className="text-xs font-mono font-bold text-rose-700">
+                  -{currency}
+                  {formatNum(pnlIntelligence.totalOperatingExpenses)}
                 </span>
               </h3>
 
               {filteredExpenses.length === 0 ? (
                 <div className="text-center py-8 text-xs text-slate-400">
-                  No operating expenses logged for this filter period.
+                  No operating expenses logged for this filter scope.
                 </div>
               ) : (
-                <div className="space-y-2 max-h-[300px] overflow-y-auto pr-1">
+                <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
                   {filteredExpenses.map((exp) => (
                     <div
                       key={exp.id}
-                      className="p-2.5 rounded-lg border border-slate-200/80 bg-slate-50/50 flex items-center justify-between text-xs"
+                      className="p-2.5 rounded-lg border border-slate-200 bg-slate-50 flex items-center justify-between text-xs"
                     >
                       <div>
                         <div className="font-bold text-slate-900">{exp.description}</div>
-                        <div className="text-[10px] text-slate-500 flex items-center gap-1.5">
-                          <span className="px-1.5 py-0.2 rounded bg-slate-200 text-slate-700 font-medium">
-                            {exp.category}
-                          </span>
-                          <span>•</span>
-                          <span>{parseDateSafe(exp.date)?.toLocaleDateString() || exp.date}</span>
+                        <div className="text-[10px] text-slate-500">
+                          {exp.category} · {parseReportDateSafe(exp.date)?.toLocaleDateString() || exp.date}
                         </div>
                       </div>
-                      <span className="font-mono font-bold text-rose-600 text-sm">
-                        -{currency}{formatNum(exp.amount, 2)}
+                      <span className="font-mono font-bold text-rose-700 tabular-nums">
+                        -{currency}
+                        {formatNum(exp.amount)}
                       </span>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {pnlIntelligence.taxSlabs.length > 0 && (
+                <div className="pt-2 border-t border-slate-100">
+                  <div className="text-[11px] font-bold text-slate-600 uppercase mb-1.5 flex items-center gap-1">
+                    <Receipt className="w-3.5 h-3.5 text-purple-600" />
+                    <span>Tax Slab Breakdown</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+                    {pnlIntelligence.taxSlabs.map((sl) => (
+                      <div key={sl.rate} className="p-2 rounded bg-purple-50 border border-purple-200">
+                        <div className="font-bold text-purple-900">{sl.rate}% Slab</div>
+                        <div className="font-mono text-[11px] text-purple-800">
+                          Tax: {currency}
+                          {formatNum(sl.tax)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -1274,59 +2034,106 @@ export const AnalyseDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* 4.2 VIEW: TOP VS LOW MOVING PRODUCTS */}
+      {/* =====================================================================
+          4.2 VIEW: SKU MATRIX, CATEGORIES & WEAVES
+         ===================================================================== */}
       {activeAnalysisView === 'products' && (
-        <div className="space-y-6 animate-fadeIn">
+        <div className="space-y-6">
+          {/* Category & Weave Breakdown */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Top Moving Products */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                <div className="flex items-center gap-2">
-                  <div className="p-1.5 rounded-lg bg-emerald-100 text-emerald-800">
-                    <TrendingUp className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-sm">Top Moving Products (Fast Velocity)</h3>
-                    <p className="text-xs text-slate-500">Highest sales velocity by linear meters and revenue</p>
-                  </div>
-                </div>
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+              <h3 className="font-bold text-slate-900 text-sm border-b border-slate-100 pb-2">
+                Category Revenue &amp; Margin Share
+              </h3>
+              <div className="space-y-2.5 text-xs">
+                {productMovementStats.categoryBreakdown.slice(0, 8).map((c) => {
+                  const maxCat = Math.max(
+                    1,
+                    productMovementStats.categoryBreakdown[0]?.revenue || 1
+                  );
+                  const pct = Math.max(0, (c.revenue / maxCat) * 100);
+                  const margin = c.revenue > 0 ? (c.profit / c.revenue) * 100 : 0;
+                  return (
+                    <div key={c.category} className="space-y-1">
+                      <div className="flex justify-between">
+                        <span className="font-bold text-slate-800">
+                          {c.category}{' '}
+                          <span className="text-slate-400 font-normal">({formatNum(c.qty, 1)}u)</span>
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-900 font-bold">
+                          {currency}
+                          {formatNum(c.revenue)} ·{' '}
+                          <span className="text-emerald-700">{formatNum(margin, 0)}% GP</span>
+                        </span>
+                      </div>
+                      <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                        <div className="h-full bg-indigo-600 rounded-full" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
+            </div>
 
-              <div className="space-y-2.5">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+              <h3 className="font-bold text-slate-900 text-sm border-b border-slate-100 pb-2">
+                Weave / Fabric Construction Performance
+              </h3>
+              <div className="space-y-2.5 text-xs">
+                {productMovementStats.weaveBreakdown.slice(0, 8).map((w) => {
+                  const maxW = Math.max(1, productMovementStats.weaveBreakdown[0]?.revenue || 1);
+                  const pct = Math.max(0, (w.revenue / maxW) * 100);
+                  return (
+                    <div key={w.weave} className="space-y-1">
+                      <div className="flex justify-between">
+                        <span className="font-bold text-slate-800">
+                          {w.weave}{' '}
+                          <span className="text-slate-400 font-normal">({formatNum(w.qty, 1)}u)</span>
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-900 font-bold">
+                          {currency}
+                          {formatNum(w.revenue)}
+                        </span>
+                      </div>
+                      <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                        <div className="h-full bg-amber-500 rounded-full" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Top vs Low Moving Cards */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <h3 className="font-bold text-slate-900 text-sm">Top Fast-Moving Products</h3>
+                <TrendingUp className="w-4 h-4 text-emerald-600" />
+              </div>
+              <div className="space-y-2">
                 {productMovementStats.topMoving.length === 0 ? (
-                  <div className="text-center py-8 text-xs text-slate-400">
-                    No sales recorded for the selected filter period.
-                  </div>
+                  <div className="text-center py-6 text-xs text-slate-400">No sales in selected filters.</div>
                 ) : (
                   productMovementStats.topMoving.map((item, idx) => (
                     <div
                       key={item.fabric?.id || idx}
-                      className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
+                      className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
                     >
-                      <div className="flex items-center gap-3">
-                        <span className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center text-xs">
-                          {idx + 1}
-                        </span>
-                        <div>
-                          <div className="font-bold text-slate-900">{item.fabric?.name || 'Fabric Item'}</div>
-                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
-                            <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-slate-200 text-slate-700">
-                              {item.fabric?.code || 'FAB'}
-                            </span>
-                            <span>•</span>
-                            <span>{item.fabric?.category || 'General'}</span>
-                            <span>•</span>
-                            <span>{item.txCount || 0} orders</span>
-                          </div>
+                      <div className="min-w-0 pr-2">
+                        <div className="font-bold text-slate-900 truncate">{item.fabric?.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          {item.fabric?.code} · {item.fabric?.category} · {item.txCount} bills
                         </div>
                       </div>
-
-                      <div className="text-right">
-                        <div className="font-black text-slate-900 text-sm">
+                      <div className="text-right shrink-0">
+                        <div className="font-mono font-bold text-slate-900">
                           {formatNum(item.metersSold, 1)} {item.fabric?.unit || 'm'}
                         </div>
-                        <div className="text-[11px] font-bold text-emerald-700">
-                          {currency}{formatNum(item.revenue, 2)}
+                        <div className="font-mono text-[11px] font-bold text-emerald-700">
+                          {currency}
+                          {formatNum(item.revenue)}
                         </div>
                       </div>
                     </div>
@@ -1335,412 +2142,601 @@ export const AnalyseDashboard: React.FC = () => {
               </div>
             </div>
 
-            {/* Low Moving Products */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                <div className="flex items-center gap-2">
-                  <div className="p-1.5 rounded-lg bg-amber-100 text-amber-800">
-                    <TrendingDown className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-sm">Low Moving Products (Slow Velocity)</h3>
-                    <p className="text-xs text-slate-500">Items with minimal turnover requiring promotional push</p>
-                  </div>
-                </div>
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <h3 className="font-bold text-slate-900 text-sm">Slow / Zero-Turnover Products</h3>
+                <TrendingDown className="w-4 h-4 text-amber-600" />
               </div>
-
-              <div className="space-y-2.5">
+              <div className="space-y-2">
                 {productMovementStats.lowMoving.length === 0 ? (
-                  <div className="text-center py-8 text-xs text-slate-400">All products have good velocity!</div>
+                  <div className="text-center py-6 text-xs text-slate-400">All matching SKUs moving well.</div>
                 ) : (
-                  productMovementStats.lowMoving.map((item, idx) => {
-                    const currentStock = computeTotalStock(item.fabric?.stockByLocation);
-                    return (
-                      <div
-                        key={item.fabric?.id || idx}
-                        className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
-                      >
-                        <div className="flex items-center gap-3">
-                          <span className="w-6 h-6 rounded-full bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-xs">
-                            {idx + 1}
-                          </span>
-                          <div>
-                            <div className="font-bold text-slate-900">{item.fabric?.name || 'Fabric Item'}</div>
-                            <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
-                              <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-slate-200 text-slate-700">
-                                {item.fabric?.code || 'FAB'}
-                              </span>
-                              <span>•</span>
-                              <span>Stock: {formatNum(currentStock, 0)}m in racks</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="text-right">
-                          <div className="font-bold text-slate-700 text-xs">
-                            {formatNum(item.metersSold, 1)} {item.fabric?.unit || 'm'} sold
-                          </div>
-                          <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold inline-block mt-0.5">
-                            Slow Turnover
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 4.3 VIEW: INVENTORY HEALTH & ALERTS */}
-      {activeAnalysisView === 'inventory_alerts' && (
-        <div className="space-y-6 animate-fadeIn">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Low Stock Alerts */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                <div className="flex items-center gap-2">
-                  <div className="p-1.5 rounded-lg bg-rose-100 text-rose-800">
-                    <PackageX className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-sm">Low Stock Alerts (Immediate Reorder)</h3>
-                    <p className="text-xs text-slate-500">Items below minimum stock threshold (&lt; 15m / 5pcs)</p>
-                  </div>
-                </div>
-                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-xs">
-                  {inventoryAlerts.lowStockItems.length} Urgent
-                </span>
-              </div>
-
-              <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
-                {inventoryAlerts.lowStockItems.length === 0 ? (
-                  <div className="text-center py-8 text-xs text-slate-400">
-                    All inventory stocks are healthy above reorder thresholds!
-                  </div>
-                ) : (
-                  inventoryAlerts.lowStockItems.map(({ fabric, currentStock, threshold, reorderCost }, idx) => (
+                  productMovementStats.lowMoving.map((item, idx) => (
                     <div
-                      key={fabric?.id || idx}
-                      className="p-3 rounded-xl border border-rose-200 bg-rose-50/40 flex items-center justify-between text-xs"
+                      key={item.fabric?.id || idx}
+                      className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
                     >
-                      <div>
-                        <div className="font-bold text-slate-900">{fabric?.name || 'Fabric Item'}</div>
-                        <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
-                          <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-rose-200 text-rose-900 font-bold">
-                            {fabric?.code || 'FAB'}
-                          </span>
-                          <span>•</span>
-                          <span>{fabric?.category || 'General'}</span>
-                          <span>•</span>
-                          <span className="font-semibold text-rose-700">
-                            Threshold: {threshold}{fabric?.unit || 'm'}
-                          </span>
+                      <div className="min-w-0 pr-2">
+                        <div className="font-bold text-slate-900 truncate">{item.fabric?.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          {item.fabric?.code} · Stock: {formatNum(item.currentStock, 1)} {item.fabric?.unit || 'm'}
                         </div>
                       </div>
-
-                      <div className="text-right">
-                        <div className="font-black text-rose-700 text-sm">
-                          {formatNum(currentStock, 1)} {fabric?.unit || 'm'} Left
+                      <div className="text-right shrink-0">
+                        <div className="font-mono font-bold text-amber-800">
+                          {formatNum(item.metersSold, 1)} sold
                         </div>
-                        <div className="text-[10px] text-slate-500">
-                          Est Reorder: {currency}{formatNum(reorderCost, 2)}
-                        </div>
+                        <div className="text-[10px] text-slate-500">Needs push</div>
                       </div>
                     </div>
                   ))
                 )}
               </div>
             </div>
-
-            {/* Long Staying / Aging Dead Stock Items */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                <div className="flex items-center gap-2">
-                  <div className="p-1.5 rounded-lg bg-amber-100 text-amber-800">
-                    <Timer className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-sm">Long Staying Items (Aging / Dead Stock)</h3>
-                    <p className="text-xs text-slate-500">Bolts unsold &gt; 120 days tying up store liquidity</p>
-                  </div>
-                </div>
-                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-xs">
-                  {inventoryAlerts.longStayingItems.length} Aging Bolts
-                </span>
-              </div>
-
-              <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
-                {inventoryAlerts.longStayingItems.length === 0 ? (
-                  <div className="text-center py-8 text-xs text-slate-400">
-                    No long staying dead stock identified.
-                  </div>
-                ) : (
-                  inventoryAlerts.longStayingItems.map(
-                    ({ fabric, currentStock, daysInStock, tiedUpCapital, suggestedDiscount }, idx) => (
-                      <div
-                        key={fabric?.id || idx}
-                        className="p-3 rounded-xl border border-amber-200 bg-amber-50/40 flex items-center justify-between text-xs"
-                      >
-                        <div>
-                          <div className="font-bold text-slate-900">{fabric?.name || 'Fabric Item'}</div>
-                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
-                            <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-amber-300 text-amber-900 font-bold">
-                              {daysInStock} Days in Stock
-                            </span>
-                            <span>•</span>
-                            <span>{formatNum(currentStock, 0)}m Available</span>
-                          </div>
-                        </div>
-
-                        <div className="text-right">
-                          <div className="font-black text-slate-900 text-xs">
-                            {currency}{formatNum(tiedUpCapital, 2)} Tied Up
-                          </div>
-                          <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold inline-block mt-0.5">
-                            {suggestedDiscount}
-                          </span>
-                        </div>
-                      </div>
-                    )
-                  )
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 4.4 VIEW: FREQUENT / REGULAR VISITING CUSTOMERS */}
-      {activeAnalysisView === 'customers' && (
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4 animate-fadeIn">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <div>
-              <h3 className="font-bold text-slate-900 text-sm">Regular & Frequent Visiting Customers</h3>
-              <p className="text-xs text-slate-500">High-frequency patrons ranked by lifetime value and visit count</p>
-            </div>
-            <span className="text-xs font-bold text-slate-500">{customerAnalytics.length} Identified Clients</span>
           </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-bold">
-                  <th className="p-3">Rank</th>
-                  <th className="p-3">Customer Name</th>
-                  <th className="p-3">Contact Phone</th>
-                  <th className="p-3 text-center">Visit Count</th>
-                  <th className="p-3 text-right">Fabric Purchased</th>
-                  <th className="p-3 text-right">Total Spend</th>
-                  <th className="p-3 text-center">Loyalty Tier</th>
-                  <th className="p-3 text-right">Last Visit Date</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {customerAnalytics.map((cust, idx) => (
-                  <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
-                    <td className="p-3 font-bold text-slate-500">#{idx + 1}</td>
-                    <td className="p-3 font-bold text-slate-900">{cust.name || 'Customer'}</td>
-                    <td className="p-3 font-mono text-slate-600">{cust.phone || 'N/A'}</td>
-                    <td className="p-3 text-center">
-                      <span className="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 font-extrabold text-xs">
-                        {cust.visitCount || 0} visits
-                      </span>
-                    </td>
-                    <td className="p-3 text-right font-medium text-slate-700">{formatNum(cust.metersBought, 1)} m</td>
-                    <td className="p-3 text-right font-black text-slate-900">
-                      {currency}{formatNum(cust.totalSpent, 2)}
-                    </td>
-                    <td className="p-3 text-center">
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          cust.loyaltyTier === 'Platinum'
-                            ? 'bg-purple-100 text-purple-800 border border-purple-300'
-                            : cust.loyaltyTier === 'Gold'
-                            ? 'bg-amber-100 text-amber-800 border border-amber-300'
-                            : 'bg-slate-100 text-slate-700 border border-slate-300'
+          {/* Complete SKU Matrix Table */}
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">Complete SKU Profitability Matrix</h3>
+                <p className="text-xs text-slate-500">All matching catalog items ranked by selected sort metric</p>
+              </div>
+              <span className="text-xs font-mono font-bold text-slate-600">
+                {productMovementStats.allProducts.length} SKUs
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase">
+                  <tr>
+                    <th className="py-2.5 px-4">SKU / Code</th>
+                    <th className="py-2.5 px-4">Category &amp; Weave</th>
+                    <th className="py-2.5 px-4 text-right">Qty Sold</th>
+                    <th className="py-2.5 px-4 text-right">Net Revenue</th>
+                    <th className="py-2.5 px-4 text-right">COGS</th>
+                    <th className="py-2.5 px-4 text-right">Gross Profit</th>
+                    <th className="py-2.5 px-4 text-right">Margin %</th>
+                    <th className="py-2.5 px-4 text-right">Stock Left</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {productMovementStats.allProducts.map((p) => (
+                    <tr key={p.fabric.id} className="hover:bg-slate-50/80">
+                      <td className="py-2.5 px-4">
+                        <div className="font-bold text-slate-900">{p.fabric.name}</div>
+                        <div className="text-[11px] font-mono text-slate-500">{p.fabric.code}</div>
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-700">
+                        {p.fabric.category} {p.fabric.weave ? `· ${p.fabric.weave}` : ''}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
+                        {formatNum(p.metersSold, 1)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-900">
+                        {currency}
+                        {formatNum(p.revenue)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                        {currency}
+                        {formatNum(p.cost)}
+                      </td>
+                      <td
+                        className={`py-2.5 px-4 text-right font-mono tabular-nums font-bold ${
+                          p.profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
                         }`}
                       >
-                        {cust.loyaltyTier || 'Standard'}
-                      </span>
-                    </td>
-                    <td className="p-3 text-right text-slate-500 text-[11px]">
-                      {parseDateSafe(cust.lastVisit)?.toLocaleDateString() || 'Recent'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                        {currency}
+                        {formatNum(p.profit)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                        {formatNum(p.marginPercent, 1)}%
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                        {formatNum(p.currentStock, 1)} {p.fabric.unit || 'm'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
 
-      {/* 4.5 VIEW: TOP VS LOW SALE VENDORS */}
-      {activeAnalysisView === 'vendors' && (
-        <div className="space-y-6 animate-fadeIn">
+      {/* =====================================================================
+          4.3 VIEW: INVENTORY HEALTH, DEAD STOCK & ZERO-SALES SINCE ARRIVAL
+         ===================================================================== */}
+      {activeAnalysisView === 'inventory_alerts' && (
+        <div className="space-y-6">
+          {/* Health KPIs */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-medium text-slate-500">Zero Sales From Arrival</div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-rose-700">
+                {inventoryAudit.neverSoldCount} SKUs
+              </div>
+              <div className="text-[11px] text-slate-500">Not a single piece sold ever</div>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-medium text-slate-500">Unsold in Selected Period</div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-amber-700">
+                {inventoryAudit.unsoldInRangeCount} SKUs
+              </div>
+              <div className="text-[11px] text-slate-500">Zero movement in {dateBounds.label}</div>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-medium text-slate-500">Dead Stock Capital Tied Up</div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-slate-900">
+                {currency}
+                {formatNum(inventoryAudit.deadStockCostValue)}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {inventoryAudit.deadStockCount} items &ge; {deadStockThresholdDays}d stagnant
+              </div>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-medium text-slate-500">Low / Out-of-Stock Alerts</div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-rose-700">
+                {inventoryAudit.lowStockCount} Low / {inventoryAudit.outOfStockCount} Out
+              </div>
+              <div className="text-[11px] text-slate-500">Immediate reorder review</div>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Top Vendors */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                <div className="flex items-center gap-2">
-                  <div className="p-1.5 rounded-lg bg-emerald-100 text-emerald-800">
-                    <Building2 className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-sm">Top Sales Vendors (Primary Mills)</h3>
-                    <p className="text-xs text-slate-500">Highest procurement spend and active catalog assortment</p>
-                  </div>
+            {/* Zero Sales Since Arrival */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">
+                    Not a Single Piece Sold From Arrival
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    In-stock items with zero all-time recorded retail sales
+                  </p>
                 </div>
+                <Timer className="w-4 h-4 text-rose-600" />
               </div>
 
-              <div className="space-y-2.5">
-                {vendorPerformance.topVendors.map((item, idx) => (
-                  <div
-                    key={item.supplier?.id || idx}
-                    className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
-                  >
-                    <div className="flex items-center gap-3">
-                      <span className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center text-xs">
-                        {idx + 1}
-                      </span>
+              <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+                {inventoryAudit.neverSoldRows.length === 0 ? (
+                  <div className="text-center py-8 text-xs text-slate-400">
+                    Every active SKU has recorded at least one sale!
+                  </div>
+                ) : (
+                  inventoryAudit.neverSoldRows.map((r) => (
+                    <div
+                      key={r.fabric.id}
+                      className="p-3 rounded-lg border border-rose-200 bg-rose-50/40 flex items-center justify-between text-xs"
+                    >
                       <div>
-                        <div className="font-bold text-slate-900">{item.supplier?.name || 'Vendor'}</div>
-                        <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
-                          <span className="px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-700">
-                            {item.supplier?.category || 'General'}
-                          </span>
-                          <span>•</span>
-                          <span>{item.supplier?.city || 'HQ'}</span>
-                          <span>•</span>
-                          <span>{item.poCount || 0} PO orders</span>
+                        <div className="font-bold text-slate-900">{r.fabric.name}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {r.vendorName} · Arrived {r.arrivalDate || 'Legacy'}{' '}
+                          {r.daysSinceArrival !== null ? `(${r.daysSinceArrival}d ago)` : ''}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="font-mono font-bold text-rose-800">
+                          {formatNum(r.currentStock, 1)} {r.fabric.unit || 'm'}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-700">
+                          {currency}
+                          {formatNum(r.costValue)} tied up
                         </div>
                       </div>
                     </div>
-
-                    <div className="text-right">
-                      <div className="font-black text-slate-900 text-sm">
-                        {currency}{formatNum(item.totalSuppliedSpend, 2)}
-                      </div>
-                      <div className="text-[10px] text-emerald-700 font-semibold">
-                        {item.fabricCount || 0} linked items
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </div>
 
-            {/* Low Vendors */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                <div className="flex items-center gap-2">
-                  <div className="p-1.5 rounded-lg bg-amber-100 text-amber-800">
-                    <Building2 className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-sm">Low Sale Vendors (Dormant Mills)</h3>
-                    <p className="text-xs text-slate-500">Vendors with low transaction frequency or low movement</p>
-                  </div>
+            {/* Low & Out of Stock Reorder Queue */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">
+                    Low Stock &amp; Out-of-Stock Reorder Queue
+                  </h3>
+                  <p className="text-xs text-slate-500">SKUs at or below safety stock threshold</p>
                 </div>
+                <PackageX className="w-4 h-4 text-amber-600" />
               </div>
 
-              <div className="space-y-2.5">
-                {vendorPerformance.lowVendors.map((item, idx) => (
-                  <div
-                    key={item.supplier?.id || idx}
-                    className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
-                  >
-                    <div className="flex items-center gap-3">
-                      <span className="w-6 h-6 rounded-full bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-xs">
-                        {idx + 1}
-                      </span>
+              <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+                {inventoryAudit.lowStockRows.length === 0 ? (
+                  <div className="text-center py-8 text-xs text-slate-400">
+                    All filtered SKUs are healthy above reorder levels.
+                  </div>
+                ) : (
+                  inventoryAudit.lowStockRows.map((r) => (
+                    <div
+                      key={r.fabric.id}
+                      className="p-3 rounded-lg border border-amber-200 bg-amber-50/40 flex items-center justify-between text-xs"
+                    >
                       <div>
-                        <div className="font-bold text-slate-900">{item.supplier?.name || 'Vendor'}</div>
-                        <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
-                          <span className="px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-700">
-                            {item.supplier?.category || 'General'}
-                          </span>
-                          <span>•</span>
-                          <span>{item.poCount || 0} POs completed</span>
+                        <div className="font-bold text-slate-900">{r.fabric.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          {r.fabric.code} · {r.vendorName} · Min {r.lowStockThreshold}
+                          {r.fabric.unit || 'm'}
                         </div>
                       </div>
-                    </div>
-
-                    <div className="text-right">
-                      <div className="font-bold text-slate-700 text-xs">
-                        {currency}{formatNum(item.totalSuppliedSpend, 2)}
+                      <div className="text-right shrink-0">
+                        <div className="font-mono font-black text-rose-700">
+                          {formatNum(r.currentStock, 1)} {r.fabric.unit || 'm'} Left
+                        </div>
+                        <div className="text-[11px] text-slate-600">{r.statusLabel}</div>
                       </div>
-                      <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-semibold inline-block mt-0.5">
-                        Low Procurement
-                      </span>
                     </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* 4.6 VIEW: STAFF PERFORMANCE BENCHMARKS */}
+      {/* =====================================================================
+          4.4 VIEW: CUSTOMER COHORTS & CREDIT EXPOSURE
+         ===================================================================== */}
+      {activeAnalysisView === 'customers' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-medium text-slate-500">Active Buyers in Scope</div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-slate-900">
+                {customerIntelligence.totalCount}
+              </div>
+            </div>
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-medium text-slate-500">Repeat Buyers (2+ Visits)</div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-emerald-700">
+                {customerIntelligence.repeatCount} ({formatNum(customerIntelligence.repeatRatePercent, 0)}%)
+              </div>
+            </div>
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-medium text-slate-500">Credit Exposure Outstanding</div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-rose-700">
+                {currency}
+                {formatNum(customerIntelligence.totalCreditExposure)}
+              </div>
+            </div>
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-medium text-slate-500">Segment / Tier Filter</div>
+              <div className="mt-1.5 flex gap-1.5 text-xs">
+                <select
+                  value={customerTierFilter}
+                  onChange={(e) => setCustomerTierFilter(e.target.value as any)}
+                  className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded-lg font-medium"
+                >
+                  <option value="all">All Tiers</option>
+                  <option value="Platinum">Platinum</option>
+                  <option value="Gold">Gold</option>
+                  <option value="Silver">Silver</option>
+                </select>
+                <select
+                  value={customerSegmentFilter}
+                  onChange={(e) => setCustomerSegmentFilter(e.target.value as any)}
+                  className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded-lg font-medium"
+                >
+                  <option value="all">All Buyers</option>
+                  <option value="repeat">Repeat Only</option>
+                  <option value="credit_due">With Credit Due</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">Customer Cohort &amp; Credit Intelligence</h3>
+                <p className="text-xs text-slate-500">
+                  Ranked by spend, repeat visits, favorite category &amp; current credit exposure
+                </p>
+              </div>
+              <span className="text-xs font-mono font-bold text-slate-600">
+                {customerIntelligence.rows.length} Customers
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase">
+                  <tr>
+                    <th className="py-3 px-4">#</th>
+                    <th className="py-3 px-4">Customer &amp; City</th>
+                    <th className="py-3 px-4">Phone</th>
+                    <th className="py-3 px-4 text-center">Visits</th>
+                    <th className="py-3 px-4">Top Category</th>
+                    <th className="py-3 px-4 text-right">Units Bought</th>
+                    <th className="py-3 px-4 text-right">Avg Ticket</th>
+                    <th className="py-3 px-4 text-right">Total Spend</th>
+                    <th className="py-3 px-4 text-right">Credit Due</th>
+                    <th className="py-3 px-4 text-center">Tier</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {customerIntelligence.rows.map((cust, idx) => (
+                    <tr key={cust.id} className="hover:bg-slate-50/80">
+                      <td className="py-3 px-4 font-mono text-slate-500">#{idx + 1}</td>
+                      <td className="py-3 px-4">
+                        <div className="font-bold text-slate-900">{cust.name}</div>
+                        <div className="text-[11px] text-slate-500">{cust.city}</div>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-600">{cust.phone}</td>
+                      <td className="py-3 px-4 text-center font-mono font-bold text-indigo-700">
+                        {cust.visitCount}
+                      </td>
+                      <td className="py-3 px-4 text-slate-700">{cust.topCategory}</td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">
+                        {formatNum(cust.metersBought, 1)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                        {currency}
+                        {formatNum(cust.avgOrderValue)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
+                        {currency}
+                        {formatNum(cust.totalSpent)}
+                      </td>
+                      <td
+                        className={`py-3 px-4 text-right font-mono tabular-nums font-bold ${
+                          cust.outstandingDue > 0 ? 'text-rose-700' : 'text-slate-400'
+                        }`}
+                      >
+                        {cust.outstandingDue > 0 ? `${currency}${formatNum(cust.outstandingDue)}` : '-'}
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            cust.loyaltyTier === 'Platinum'
+                              ? 'bg-purple-100 text-purple-800 border border-purple-300'
+                              : cust.loyaltyTier === 'Gold'
+                              ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                              : 'bg-slate-100 text-slate-700 border border-slate-300'
+                          }`}
+                        >
+                          {cust.loyaltyTier}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          4.5 VIEW: VENDOR RETAIL TURNOVER & SELL-THROUGH
+         ===================================================================== */}
+      {activeAnalysisView === 'vendors' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+              <h3 className="font-bold text-slate-900 text-sm border-b border-slate-100 pb-2">
+                Top Performing Vendors (Retail Sales &amp; Margin)
+              </h3>
+              <div className="space-y-2">
+                {vendorPerformance.topVendors.map((v, idx) => (
+                  <div
+                    key={v.vendorId}
+                    className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
+                  >
+                    <div>
+                      <div className="font-bold text-slate-900">
+                        #{idx + 1} {v.vendorName}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {v.skuCount} SKUs · {v.metersSold.toFixed(1)} sold · Sell-thru{' '}
+                        {v.sellThroughPercent.toFixed(0)}%
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="font-mono font-black text-slate-900">
+                        {currency}
+                        {formatNum(v.netRevenue)}
+                      </div>
+                      <div className="font-mono text-[11px] font-bold text-emerald-700">
+                        GP {currency}
+                        {formatNum(v.grossProfit)} ({v.marginPercent.toFixed(0)}%)
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+              <h3 className="font-bold text-slate-900 text-sm border-b border-slate-100 pb-2">
+                Lowest Retail Velocity Vendors
+              </h3>
+              <div className="space-y-2">
+                {vendorPerformance.lowVendors.map((v, idx) => (
+                  <div
+                    key={v.vendorId}
+                    className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
+                  >
+                    <div>
+                      <div className="font-bold text-slate-900">
+                        #{idx + 1} {v.vendorName}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Stock: {v.currentStockQty.toFixed(1)}u ({currency}
+                        {formatNum(v.currentStockCostValue)} cost)
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="font-mono font-bold text-amber-800">
+                        {currency}
+                        {formatNum(v.netRevenue)}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Payable: {currency}
+                        {formatNum(v.outstandingPayable)}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="font-bold text-slate-900 text-sm">Consolidated Vendor Intelligence Table</h3>
+              <span className="text-xs font-mono font-bold text-slate-600">
+                {vendorPerformance.allVendors.length} Vendors
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase">
+                  <tr>
+                    <th className="py-3 px-4">Vendor / Mill</th>
+                    <th className="py-3 px-4 text-center">SKUs / Orders</th>
+                    <th className="py-3 px-4 text-right">Qty Sold</th>
+                    <th className="py-3 px-4 text-right">Net Retail Revenue</th>
+                    <th className="py-3 px-4 text-right">Gross Profit</th>
+                    <th className="py-3 px-4 text-right">Margin</th>
+                    <th className="py-3 px-4 text-right">Sell-Thru</th>
+                    <th className="py-3 px-4 text-right">PO Spend</th>
+                    <th className="py-3 px-4 text-right">Payable Due</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {vendorPerformance.allVendors.map((v) => (
+                    <tr key={v.vendorId} className="hover:bg-slate-50/80">
+                      <td className="py-3 px-4">
+                        <div className="font-bold text-slate-900">{v.vendorName}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {v.category} · {v.city}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-center font-mono">
+                        {v.skuCount} / {v.ordersCount}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">
+                        {formatNum(v.metersSold, 1)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
+                        {currency}
+                        {formatNum(v.netRevenue)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700">
+                        {currency}
+                        {formatNum(v.grossProfit)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">
+                        {formatNum(v.marginPercent, 1)}%
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">
+                        {formatNum(v.sellThroughPercent, 0)}%
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                        {currency}
+                        {formatNum(v.totalPurchasedSpend)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-rose-700">
+                        {v.outstandingPayable > 0
+                          ? `${currency}${formatNum(v.outstandingPayable)}`
+                          : '-'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          4.6 VIEW: STAFF PRODUCTIVITY & MARGIN BENCHMARKS
+         ===================================================================== */}
       {activeAnalysisView === 'staff' && (
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4 animate-fadeIn">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+        <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+          <div className="p-4 border-b border-slate-200 flex items-center justify-between">
             <div>
-              <h3 className="font-bold text-slate-900 text-sm">Staff & Cashier Sales Benchmarks</h3>
+              <h3 className="font-bold text-slate-900 text-sm">
+                Staff Sales, Discount Discipline &amp; Margin Benchmarks
+              </h3>
               <p className="text-xs text-slate-500">
-                Staff member sales volume, revenue generated, fabric cuts, and average ticket size
+                Tracks gross sales, approved discounts, return rate, net revenue, and gross profit by cashier
               </p>
             </div>
-            <span className="text-xs font-bold text-slate-500">{staffPerformance.allStaff.length} Employees</span>
+            <span className="text-xs font-mono font-bold text-slate-600">
+              {staffPerformance.allStaff.length} Employees
+            </span>
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-bold">
-                  <th className="p-3">Rank</th>
-                  <th className="p-3">Employee Name</th>
-                  <th className="p-3">Role</th>
-                  <th className="p-3 text-center">Bills Processed</th>
-                  <th className="p-3 text-right">Fabric Cuts (Meters)</th>
-                  <th className="p-3 text-right">Avg Ticket Size</th>
-                  <th className="p-3 text-right">Total Revenue Dispatched</th>
-                  <th className="p-3 text-center">Performance Rating</th>
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase">
+                <tr>
+                  <th className="py-3 px-4">#</th>
+                  <th className="py-3 px-4">Staff Member</th>
+                  <th className="py-3 px-4 text-right">Bills</th>
+                  <th className="py-3 px-4 text-right">Returns</th>
+                  <th className="py-3 px-4 text-right">Qty Cut</th>
+                  <th className="py-3 px-4 text-right">Discounts</th>
+                  <th className="py-3 px-4 text-right">Net Revenue</th>
+                  <th className="py-3 px-4 text-right">Gross Profit</th>
+                  <th className="py-3 px-4 text-right">Margin</th>
+                  <th className="py-3 px-4 text-right">Avg Ticket</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {staffPerformance.allStaff.map((st, idx) => (
-                  <tr key={st.staff?.id || idx} className="hover:bg-slate-50/80 transition-colors">
-                    <td className="p-3 font-bold text-slate-500">#{idx + 1}</td>
-                    <td className="p-3 font-bold text-slate-900">{st.staff?.name || 'Staff Member'}</td>
-                    <td className="p-3">
-                      <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-medium text-[10px]">
-                        {(st.staff?.role || 'staff').replace('_', ' ')}
-                      </span>
+                  <tr key={st.staffId} className="hover:bg-slate-50/80">
+                    <td className="py-3 px-4 font-mono text-slate-500">#{idx + 1}</td>
+                    <td className="py-3 px-4">
+                      <div className="font-bold text-slate-900">{st.staffName}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {st.role.replace(/_/g, ' ')} · {st.assignedLocationName}
+                      </div>
                     </td>
-                    <td className="p-3 text-center font-bold text-slate-800">{st.salesCount || 0}</td>
-                    <td className="p-3 text-right font-medium text-slate-700">{formatNum(st.metersCut, 1)} m</td>
-                    <td className="p-3 text-right font-mono font-medium text-slate-700">
-                      {currency}{formatNum(st.averageBillValue, 2)}
+                    <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
+                      {st.billsCount}
                     </td>
-                    <td className="p-3 text-right font-black text-slate-900">
-                      {currency}{formatNum(st.totalRevenue, 2)}
+                    <td className="py-3 px-4 text-right font-mono text-slate-700">
+                      {st.returnCount} ({formatNum(st.returnRatePercent, 1)}%)
                     </td>
-                    <td className="p-3 text-center">
-                      <span
-                        className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                          idx === 0
-                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                            : idx === 1
-                            ? 'bg-sky-100 text-sky-800 border border-sky-300'
-                            : 'bg-slate-100 text-slate-700 border border-slate-300'
-                        }`}
-                      >
-                        {idx === 0 ? 'Top Performer' : idx === 1 ? 'High Achiever' : 'Standard'}
-                      </span>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums">
+                      {formatNum(st.metersCut, 1)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-rose-700">
+                      {currency}
+                      {formatNum(st.discountsGranted)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
+                      <div>
+                        {currency}
+                        {formatNum(st.netRevenue)}
+                      </div>
+                      <div className="text-[10px] font-normal text-slate-500">
+                        Cash {currency}
+                        {formatNum(st.cashCollected, 0)} · Dig {currency}
+                        {formatNum(st.digitalAndCardCollected, 0)}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700">
+                      {currency}
+                      {formatNum(st.grossProfit)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums">
+                      {formatNum(st.marginPercent, 1)}%
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums">
+                      {currency}
+                      {formatNum(st.averageBillValue)}
                     </td>
                   </tr>
                 ))}
@@ -1751,11 +2747,11 @@ export const AnalyseDashboard: React.FC = () => {
       )}
 
       {printNotice && (
-        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 border border-slate-700 animate-in fade-in slide-in-from-bottom-2 duration-150">
+        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 border border-slate-700">
           <Printer className="w-5 h-5 text-indigo-400 shrink-0" />
           <div>
             <div className="text-xs font-bold">{printNotice}</div>
-            <div className="text-[10px] text-slate-300">Clean formatted report sent to print dialog</div>
+            <div className="text-[10px] text-slate-300">Clean formatted report ready</div>
           </div>
         </div>
       )}

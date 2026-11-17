@@ -28,6 +28,14 @@ export interface SearchQueryStat {
   count: number;
 }
 
+export interface CustomerSearchInsight {
+  query: string;
+  count: number;
+  matchingProductsCount: number;
+  hasCatalogMatch: boolean;
+  lastSearchedAt: string | null;
+}
+
 export interface DailyTrafficPoint {
   dateKey: string;
   label: string;
@@ -64,6 +72,10 @@ export interface WebsiteAnalyticsReport {
   zeroViewProducts: ProductEngagementSummary[];
   topCategories: CategoryInterestStat[];
   topSearches: SearchQueryStat[];
+  customerSearchInsights: CustomerSearchInsight[];
+  totalSearchEvents: number;
+  uniqueSearchTermsCount: number;
+  unmatchedSearchTermsCount: number;
   deviceBreakdown: DeviceBreakdownStat;
   dailyTraffic: DailyTrafficPoint[];
   recentSessions: StorefrontVisitorSession[];
@@ -155,7 +167,7 @@ export function aggregateWebsiteAnalytics(params: {
   };
 
   const categoryMap = new Map<string, { sessionsCount: number; productViewsCount: number }>();
-  const searchMap = new Map<string, number>();
+  const searchMap = new Map<string, { count: number; lastSearchedAt: string | null }>();
 
   // Map existing catalog items first so zero-view products are preserved accurately
   const productAggMap = new Map<string, ProductEngagementSummary>();
@@ -211,11 +223,20 @@ export function aggregateWebsiteAnalytics(params: {
 
     // Search queries logged in session
     const seenQueriesInSession = new Set<string>();
+    const sessionTimestamp = session.lastActiveAt || session.startedAt || null;
     for (const rawQ of session.searchQueries || []) {
       const cleanQ = (rawQ || '').trim().toLowerCase();
       if (cleanQ.length < 2 || seenQueriesInSession.has(cleanQ)) continue;
       seenQueriesInSession.add(cleanQ);
-      searchMap.set(cleanQ, (searchMap.get(cleanQ) || 0) + 1);
+      const existingQ = searchMap.get(cleanQ) || { count: 0, lastSearchedAt: null };
+      const nextLastSearchedAt =
+        sessionTimestamp && (!existingQ.lastSearchedAt || sessionTimestamp > existingQ.lastSearchedAt)
+          ? sessionTimestamp
+          : existingQ.lastSearchedAt;
+      searchMap.set(cleanQ, {
+        count: existingQ.count + 1,
+        lastSearchedAt: nextLastSearchedAt,
+      });
     }
 
     // Per-product views
@@ -328,10 +349,42 @@ export function aggregateWebsiteAnalytics(params: {
       return scoreB - scoreA;
     });
 
-  const topSearches: SearchQueryStat[] = Array.from(searchMap.entries())
-    .map(([query, count]) => ({ query, count }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 10);
+  const customerSearchInsights: CustomerSearchInsight[] = Array.from(searchMap.entries())
+    .map(([query, meta]) => {
+      const matchingProductsCount = (fabrics || []).filter((f) => {
+        if (!f) return false;
+        return (
+          (f.name && f.name.toLowerCase().includes(query)) ||
+          (f.category && f.category.toLowerCase().includes(query)) ||
+          (f.color && f.color.toLowerCase().includes(query)) ||
+          (f.description && f.description.toLowerCase().includes(query)) ||
+          (f.code && f.code.toLowerCase().includes(query))
+        );
+      }).length;
+
+      return {
+        query,
+        count: meta.count,
+        matchingProductsCount,
+        hasCatalogMatch: matchingProductsCount > 0,
+        lastSearchedAt: meta.lastSearchedAt,
+      };
+    })
+    .sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      if (a.matchingProductsCount !== b.matchingProductsCount) {
+        return a.matchingProductsCount - b.matchingProductsCount;
+      }
+      return a.query.localeCompare(b.query);
+    });
+
+  const topSearches: SearchQueryStat[] = customerSearchInsights
+    .slice(0, 10)
+    .map(({ query, count }) => ({ query, count }));
+
+  const totalSearchEvents = customerSearchInsights.reduce((sum, item) => sum + item.count, 0);
+  const uniqueSearchTermsCount = customerSearchInsights.length;
+  const unmatchedSearchTermsCount = customerSearchInsights.filter((item) => !item.hasCatalogMatch).length;
 
   // Daily traffic breakdown (last 7 days up to `now` for compact chart visibility)
   const dayBuckets = new Map<
@@ -397,6 +450,10 @@ export function aggregateWebsiteAnalytics(params: {
     zeroViewProducts,
     topCategories,
     topSearches,
+    customerSearchInsights,
+    totalSearchEvents,
+    uniqueSearchTermsCount,
+    unmatchedSearchTermsCount,
     deviceBreakdown,
     dailyTraffic,
     recentSessions,
@@ -435,6 +492,23 @@ export function buildWebsiteAnalyticsCsv(report: WebsiteAnalyticsReport): string
         p.inquiries,
         p.totalStock,
         p.isInCatalog ? 'Yes' : 'Archived',
+      ].join(',')
+    );
+  }
+
+  for (const s of report.customerSearchInsights) {
+    lines.push(
+      [
+        'Customer Web Search',
+        escapeCsv(s.query),
+        '',
+        escapeCsv(s.hasCatalogMatch ? 'Matched' : 'No Catalog Match'),
+        s.count,
+        '',
+        '',
+        '',
+        s.matchingProductsCount,
+        s.hasCatalogMatch ? 'Yes' : 'No',
       ].join(',')
     );
   }

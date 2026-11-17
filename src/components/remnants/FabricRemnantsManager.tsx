@@ -93,14 +93,15 @@ export const FabricRemnantsManager: React.FC = () => {
     const orig = fabrics.find((f) => f.id === remnant.originalFabricId);
     if (orig) {
       // Add to cart with custom unit price matching discounted price
-      const effectiveRate = remnant.totalDiscountedPrice / remnant.lengthMeters;
+      const effectiveRate = remnant.lengthMeters > 0 ? remnant.totalDiscountedPrice / remnant.lengthMeters : orig.retailPrice;
       addToCart(
         {
           ...orig,
           name: `${orig.name} [Remnant: ${remnant.lengthMeters}m]`,
-          retailPricePerMeter: effectiveRate,
+          retailPrice: effectiveRate,
         },
-        remnant.lengthMeters
+        remnant.lengthMeters,
+        effectiveRate
       );
       markRemnantSold(remnant.id);
       setActionSuccess(`Added ${remnant.lengthMeters}m cut piece (${remnant.barcode}) to POS checkout cart!`);
@@ -339,7 +340,7 @@ export const FabricRemnantsManager: React.FC = () => {
                 >
                   {fabrics.map((f) => (
                     <option key={f.id} value={f.id}>
-                      {f.name} ({f.code}) — Stock: {f.stockByLocation[currentLocation.id] || 0}m @ {currency}{f.retailPricePerMeter}/m
+                      {f.name} ({f.code}) — Stock: {f.stockByLocation[currentLocation.id] || 0}m @ {currency}{f.retailPrice}/m
                     </option>
                   ))}
                 </select>
@@ -384,18 +385,18 @@ export const FabricRemnantsManager: React.FC = () => {
               {selectedFabric && (
                 <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5 text-xs">
                   <div className="flex justify-between text-slate-500">
-                    <span>Standard Line Price ({remnantMeters}m @ {currency}{selectedFabric.retailPricePerMeter}):</span>
-                    <span>{currency}{(remnantMeters * selectedFabric.retailPricePerMeter).toFixed(2)}</span>
+                    <span>Standard Line Price ({remnantMeters}m @ {currency}{selectedFabric.retailPrice}):</span>
+                    <span>{currency}{(remnantMeters * selectedFabric.retailPrice).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between text-rose-600 font-medium">
                     <span>Clearance Discount ({discountPercent}%):</span>
-                    <span>- {currency}{((remnantMeters * selectedFabric.retailPricePerMeter) * (discountPercent / 100)).toFixed(2)}</span>
+                    <span>- {currency}{((remnantMeters * selectedFabric.retailPrice) * (discountPercent / 100)).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between text-slate-900 font-bold pt-1.5 border-t border-slate-200 text-sm">
                     <span>Remnant Sticker Price:</span>
                     <span className="text-emerald-600">
                       {currency}
-                      {((remnantMeters * selectedFabric.retailPricePerMeter) * (1 - discountPercent / 100)).toFixed(2)}
+                      {((remnantMeters * selectedFabric.retailPrice) * (1 - discountPercent / 100)).toFixed(2)}
                     </span>
                   </div>
                 </div>
@@ -454,7 +455,7 @@ export const FabricRemnantsManager: React.FC = () => {
             {/* Sticker Graphic Preview */}
             <div className="border-2 border-dashed border-slate-300 p-4 rounded-xl text-center bg-slate-50 space-y-2">
               <div className="font-bold text-slate-800 text-xs tracking-wider uppercase">
-                {storeSettings.storeName}
+                {storeSettings.businessName || storeSettings.posHeading || 'Store'}
               </div>
               <div className="text-[10px] font-semibold text-rose-600 uppercase tracking-widest bg-rose-50 border border-rose-200 py-0.5 rounded">
                 ★ REMNANT CLEARANCE ({selectedPrintRemnant.discountPercent}% OFF) ★

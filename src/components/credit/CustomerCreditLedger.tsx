@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { CustomerCreditAccount, CustomerCreditTransaction, Customer } from '../../types';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { getOrgNameFontInlineCssString } from '../../utils/customFontManager';
+import { printHtmlDocument } from '../../utils/printReceipt';
 import {
   CreditCard,
   Search,
@@ -86,6 +87,7 @@ export const CustomerCreditLedger: React.FC = () => {
   );
 
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Build unified account list combining customers with their credit ledger info
   const allAccounts: CustomerCreditAccount[] = useMemo(() => {
@@ -279,8 +281,9 @@ export const CustomerCreditLedger: React.FC = () => {
   // Submit Register New Customer
   const handleRegisterCustomer = (e: React.FormEvent) => {
     e.preventDefault();
+    setActionError(null);
     if (!newCustPhone.trim()) {
-      alert('Phone number is required.');
+      setActionError('Phone number is required to register a credit customer.');
       return;
     }
 
@@ -305,8 +308,9 @@ export const CustomerCreditLedger: React.FC = () => {
 
   // 1-Click WhatsApp Balance Reminder
   const handleSendReminder = (acc: CustomerCreditAccount) => {
+    setActionError(null);
     if (!acc.customerPhone) {
-      alert('Customer does not have a phone number on file.');
+      setActionError(`Customer "${acc.customerName}" does not have a phone number on file.`);
       return;
     }
     const daysTerm = acc.creditPeriodDays || 30;
@@ -347,11 +351,7 @@ export const CustomerCreditLedger: React.FC = () => {
   // Print Statement of Account
   const handlePrintStatement = () => {
     if (!selectedCustomerForHistory) return;
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) {
-      alert('Please allow popups to print statement of account.');
-      return;
-    }
+    setActionError(null);
 
     const rows = customerTxsWithRunningBalance.map((t) => {
       const isCreditReduction = t.type === 'payment_received' || t.type === 'credit_note_return' || t.type === 'adjustment';
@@ -395,7 +395,7 @@ export const CustomerCreditLedger: React.FC = () => {
       `;
     }).join('');
 
-    printWindow.document.write(`
+    const statementHtml = `
       <!DOCTYPE html>
       <html>
         <head>
@@ -476,12 +476,14 @@ export const CustomerCreditLedger: React.FC = () => {
           </div>
         </body>
       </html>
-    `);
-    printWindow.document.close();
-    printWindow.focus();
-    setTimeout(() => {
-      printWindow.print();
-    }, 400);
+    `;
+    const printed = printHtmlDocument(
+      statementHtml,
+      `Statement_${selectedCustomerForHistory.customerName.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+    );
+    if (!printed) {
+      setActionError('Unable to initiate print dialog. Please check your browser print settings.');
+    }
   };
 
   return (
@@ -514,6 +516,22 @@ export const CustomerCreditLedger: React.FC = () => {
         <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl flex items-center gap-3 text-emerald-800 dark:text-emerald-300 text-sm animate-fade-in shadow-xs">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
           <span>{actionSuccess}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-4 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl flex items-center justify-between gap-3 text-rose-800 dark:text-rose-300 text-sm animate-fade-in shadow-xs">
+          <div className="flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-rose-700 hover:text-rose-900 font-bold cursor-pointer"
+          >
+            ✕
+          </button>
         </div>
       )}
 

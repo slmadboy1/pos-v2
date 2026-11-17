@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Percent, DollarSign, Split, X, Check, Tag, Info, AlertCircle } from 'lucide-react';
 import { CartItem, AdditionalDiscountConfig } from '../../types';
 import { distributeAdditionalDiscount } from '../../utils/discountUtils';
@@ -20,8 +20,6 @@ export const AdditionalDiscountModal: React.FC<AdditionalDiscountModalProps> = (
   onApplyDiscount,
   currency,
 }) => {
-  if (!isOpen) return null;
-
   // Calculate bill subtotal net before additional discount
   const { subtotalGross, itemDiscountsTotal, billNetBeforeAddl } = useMemo(() => {
     let gross = 0;
@@ -54,6 +52,15 @@ export const AdditionalDiscountModal: React.FC<AdditionalDiscountModalProps> = (
   );
   const [reason, setReason] = useState<string>(currentDiscount?.reason || '');
 
+  useEffect(() => {
+    if (isOpen) {
+      setType(currentDiscount?.type || 'fixed');
+      setValue(currentDiscount?.value ?? 0);
+      setMethod(currentDiscount?.distributionMethod || 'equal');
+      setReason(currentDiscount?.reason || '');
+    }
+  }, [isOpen, currentDiscount]);
+
   // Calculate exact target discount amount
   const calculatedDiscountAmount = useMemo(() => {
     if (value <= 0 || billNetBeforeAddl <= 0) return 0;
@@ -79,6 +86,8 @@ export const AdditionalDiscountModal: React.FC<AdditionalDiscountModalProps> = (
     };
     return distributeAdditionalDiscount(cart, tempConfig);
   }, [cart, calculatedDiscountAmount, method, type, value, reason]);
+
+  if (!isOpen) return null;
 
   const handleApply = (e: React.FormEvent) => {
     e.preventDefault();

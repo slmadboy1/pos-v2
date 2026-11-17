@@ -40,6 +40,7 @@ export const ProductImageUploader: React.FC<ProductImageUploaderProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [showUrlInput, setShowUrlInput] = useState(false);
   const [customUrl, setCustomUrl] = useState('');
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -49,8 +50,9 @@ export const ProductImageUploader: React.FC<ProductImageUploaderProps> = ({
   };
 
   const readFile = (file: File) => {
+    setUploadError(null);
     if (!file.type.startsWith('image/')) {
-      alert('Please upload a valid image file (PNG, JPG, WEBP, etc.)');
+      setUploadError('Please upload a valid image file (PNG, JPG, WEBP, etc.).');
       return;
     }
     const reader = new FileReader();
@@ -104,6 +106,12 @@ export const ProductImageUploader: React.FC<ProductImageUploaderProps> = ({
           <span>{showUrlInput ? 'Upload File' : 'Paste Image URL'}</span>
         </button>
       </div>
+
+      {uploadError && (
+        <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-semibold">
+          {uploadError}
+        </div>
+      )}
 
       {showUrlInput ? (
         <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">

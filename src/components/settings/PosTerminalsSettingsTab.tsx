@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { PosTerminal } from '../../types';
+import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
   Monitor,
   Plus,
@@ -33,7 +34,7 @@ export const PosTerminalsSettingsTab: React.FC = () => {
     cloudDbSyncState,
   } = useApp();
 
-  const currency = storeSettings.currencySymbol || 'Rs';
+  const currency = getCurrencySymbol(storeSettings);
   const isSuperAdmin = currentUser.role === 'super_admin' || isDummyAdminActive;
 
   // Modal States

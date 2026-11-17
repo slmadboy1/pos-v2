@@ -1504,7 +1504,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                       </span>
                     ) : differenceAmount < 0 ? (
                       <span className="text-rose-800 bg-rose-100 px-3 py-1 rounded-lg">
-                        Store Refunds Customer: -{currency} {Math.abs(differenceAmount).toFixed(2)} ({settlementMethod === 'store_credit' ? 'Credit Adjustment' : 'from Daily Cash'})
+                        Store Refunds Customer: -{currency} {Math.abs(differenceAmount).toFixed(2)} ({settlementMethod === 'store_credit' ? 'Credit Adjustment' : settlementMethod === 'card' ? 'via Card Refund' : settlementMethod === 'upi' ? 'via UPI Refund' : 'from Daily Cash'})
                       </span>
                     ) : (
                       <span className="text-emerald-800 bg-emerald-100 px-3 py-1 rounded-lg">

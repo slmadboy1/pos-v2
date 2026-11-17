@@ -119,11 +119,13 @@ export function sanitizePosShift(raw: any): PosShift {
 
   const openingFloat = Number(raw.openingFloat) || 0;
   const cashSales = Number(raw.cashSales) || 0;
+  const nonSaleCashIn = Number(raw.nonSaleCashIn) || 0;
   const cashRefunds = Number(raw.cashRefunds) || 0;
   const cashExpenses = Number(raw.cashExpenses) || 0;
-  const expected = openingFloat + cashSales - cashRefunds - cashExpenses;
+  const expected = openingFloat + cashSales + nonSaleCashIn - cashRefunds - cashExpenses;
 
   return {
+    ...raw,
     id: String(raw.id || `shift_${Date.now()}`),
     shiftNumber: String(raw.shiftNumber || `SH-${Date.now().toString().slice(-6)}`),
     operatorId: String(raw.operatorId || 'usr_staff'),
@@ -136,6 +138,7 @@ export function sanitizePosShift(raw: any): PosShift {
     status: raw.status === 'closed' ? 'closed' : 'open',
     openingFloat,
     cashSales,
+    nonSaleCashIn,
     cardSales: Number(raw.cardSales) || 0,
     creditSales: Number(raw.creditSales) || 0,
     chequeSales: Number(raw.chequeSales) || 0,
@@ -159,8 +162,11 @@ export function sanitizeSaleTransaction(raw: any): SaleTransaction {
   }
 
   const payments = raw.payments && typeof raw.payments === 'object' ? raw.payments : {};
+  const validPaymentStatuses = new Set(['paid', 'partial', 'credit', 'refunded', 'credit_adjusted']);
+  const paymentStatus = validPaymentStatuses.has(raw.paymentStatus) ? raw.paymentStatus : 'paid';
 
   return {
+    ...raw,
     id: String(raw.id || `sale_${Date.now()}`),
     invoiceNumber: String(raw.invoiceNumber || `INV-${Date.now().toString().slice(-6)}`),
     locationId: String(raw.locationId || 'loc_main'),
@@ -188,7 +194,7 @@ export function sanitizeSaleTransaction(raw: any): SaleTransaction {
       chequeBank: payments.chequeBank,
       chequeDueDate: payments.chequeDueDate,
     },
-    paymentStatus: raw.paymentStatus === 'credit' || raw.paymentStatus === 'partial' ? raw.paymentStatus : 'paid',
+    paymentStatus,
     notes: raw.notes ? String(raw.notes) : undefined,
     customNotes: raw.customNotes ? String(raw.customNotes) : undefined,
     cashierName: String(raw.cashierName || 'Cashier'),

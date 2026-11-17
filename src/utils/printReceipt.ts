@@ -9,7 +9,13 @@ import {
   ReceiptPartPreference,
 } from '../types';
 import { getCurrencySymbol } from './currencyUtils';
-import { resolveFontFamilyCss, getOrgNameFontInlineCssString } from './customFontManager';
+import {
+  resolveFontFamilyCss,
+  getOrgNameFontInlineCssString,
+  sanitizeFontDataUrl,
+  sanitizeFontFamilyName,
+  sanitizeFontFormat,
+} from './customFontManager';
 import { extractCleanBranchCode } from './invoiceNumberUtils';
 import { safeImageSrc } from './imageUtils';
 import { formatLiveReceiptDateTime, resolveReceiptFontSizes } from './liveDateTime';
@@ -625,16 +631,20 @@ export function generateReceiptHtml(
         <style>
           /* User-Uploaded Custom Receipt Fonts (Base64 embedded for 100% offline print reliability) */
           ${(settings.customReceiptFonts || [])
-            .map(
-              (f) => `
+            .map((f) => {
+              const safeUrl = sanitizeFontDataUrl(f?.dataUrl);
+              const safeFamily = sanitizeFontFamilyName(f?.family);
+              if (!safeUrl || !safeFamily) return '';
+              return `
             @font-face {
-              font-family: '${escapeHtml(f.family)}';
-              src: url('${f.dataUrl}') format('${f.format || 'truetype'}');
+              font-family: '${safeFamily}';
+              src: url('${safeUrl}') format('${sanitizeFontFormat(f?.format)}');
               font-weight: normal;
               font-style: normal;
               font-display: swap;
-            }`
-            )
+            }`;
+            })
+            .filter(Boolean)
             .join('\n')}
 
           @page {

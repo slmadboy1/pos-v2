@@ -43,11 +43,6 @@ export const WebsiteCashierChatWidget: React.FC<WebsiteCashierChatWidgetProps> =
     deleteBranchChatMessage,
   } = useApp();
 
-  // If chat feature is disabled in settings, do not render
-  if (branchChatSettings?.enabled === false) {
-    return null;
-  }
-
   const [isOpen, setIsOpen] = useState(defaultOpen || !!initialFabric);
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [selectedLocationId, setSelectedLocationId] = useState<string>(locations[0]?.id || 'loc_main');
@@ -194,6 +189,11 @@ export const WebsiteCashierChatWidget: React.FC<WebsiteCashierChatWidgetProps> =
   };
 
   const autoDeleteHours = branchChatSettings?.autoDeleteUnrepliedHours ?? 24;
+
+  // If chat feature is disabled in settings, do not render
+  if (branchChatSettings?.enabled === false) {
+    return null;
+  }
 
   return (
     <div

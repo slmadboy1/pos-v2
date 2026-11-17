@@ -49,7 +49,9 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
 
   const currentUser = useApp().currentUser;
   const isDirectlyAuthorized =
-    currentUser?.role === 'manager' || currentUser?.role === 'super_admin';
+    currentUser?.role === 'store_manager' ||
+    currentUser?.role === 'branch_admin' ||
+    currentUser?.role === 'super_admin';
 
   // Authorization state
   const [authorizedBy, setAuthorizedBy] = useState<string>(
@@ -58,6 +60,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
   const [selectedApproverId, setSelectedApproverId] = useState<string>('');
   const [enteredPin, setEnteredPin] = useState<string>('');
   const [authError, setAuthError] = useState<string>('');
+  const [formError, setFormError] = useState<string>('');
   const [isUnlocked, setIsUnlocked] = useState<boolean>(isDirectlyAuthorized);
 
   // Editable fields
@@ -74,7 +77,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
   // Managers & Super Admins list
   const eligibleApprovers = useMemo(() => {
     return staffUsers.filter(
-      (u) => u.role === 'manager' || u.role === 'super_admin'
+      (u) => u.role === 'store_manager' || u.role === 'branch_admin' || u.role === 'super_admin'
     );
   }, [staffUsers]);
 
@@ -93,6 +96,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
       setCustomNotes(sale.customNotes || sale.notes || '');
       setEditReason('');
       setAuthError('');
+      setFormError('');
       const initialTaxActive = sale.isTaxEnabled !== undefined
         ? sale.isTaxEnabled
         : (sale.taxTotal || 0) > 0 && storeSettings.isTaxEnabled !== false;
@@ -109,7 +113,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
       }
 
       // Default payment method
-      if (sale.payments?.credit && sale.payments.credit > 0) setPaymentMethod('credit');
+      if (sale.payments?.creditHandExchange && sale.payments.creditHandExchange > 0) setPaymentMethod('credit');
       else if (sale.payments?.card && sale.payments.card > 0) setPaymentMethod('card');
       else if (sale.payments?.upiOnline && sale.payments.upiOnline > 0) setPaymentMethod('upi');
       else setPaymentMethod('cash');
@@ -142,10 +146,18 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
 
   // Recalculations
   const subtotal = items.reduce((sum, it) => sum + (it.unitPrice || 0) * (it.quantity || 0), 0);
+  const discountTotal = items.reduce((sum, it) => {
+    const gross = (it.unitPrice || 0) * (it.quantity || 0);
+    if (it.discountType === 'fixed') {
+      return sum + Math.min(gross, Math.max(0, it.discountAmount || 0));
+    }
+    const pct = Math.min(100, Math.max(0, it.discountPercent || 0));
+    return sum + gross * (pct / 100);
+  }, 0);
+  const taxableSubtotal = Math.max(0, subtotal - discountTotal);
   const effectiveTaxRate = isTaxEnabled && storeSettings.isTaxEnabled !== false ? taxRate : 0;
-  const taxTotal = Math.round(subtotal * (effectiveTaxRate / 100) * 100) / 100;
-  const discountTotal = items.reduce((sum, it) => sum + (it.itemDiscountAmount || 0), 0);
-  const grandTotal = Math.max(0, subtotal - discountTotal + taxTotal);
+  const taxTotal = Math.round(taxableSubtotal * (effectiveTaxRate / 100) * 100) / 100;
+  const grandTotal = Math.max(0, taxableSubtotal + taxTotal);
 
   // Line Item Handlers
   const handleQuantityChange = (index: number, newQty: number) => {
@@ -180,9 +192,10 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
 
   const handleRemoveItem = (index: number) => {
     if (items.length <= 1) {
-      alert('A sale invoice must contain at least one item. If you wish to void the entire sale, please use Return/Refund or void actions.');
+      setFormError('A sale invoice must contain at least one item. If you wish to void the entire sale, please use Return/Refund or void actions.');
       return;
     }
+    setFormError('');
     setItems((prev) => prev.filter((_, i) => i !== index));
   };
 
@@ -204,18 +217,19 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
 
   // Save changes
   const handleSave = (shouldReprint = false) => {
+    setFormError('');
     if (!isUnlocked) {
       setAuthError('Manager or Super Admin approval is strictly required to finalize changes.');
       return;
     }
 
     if (items.length === 0) {
-      alert('Cannot save an invoice without items.');
+      setFormError('Cannot save an invoice without items.');
       return;
     }
 
     if (!editReason.trim()) {
-      alert('Please enter a brief reason for editing this sale (required for the audit log).');
+      setFormError('Please enter a brief reason for editing this sale (required for the audit log).');
       return;
     }
 
@@ -232,7 +246,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
       taxBreakdown: [
         {
           taxRate: effectiveTaxRate,
-          taxableAmount: subtotal,
+          taxableAmount: taxableSubtotal,
           taxAmount: taxTotal,
         },
       ],
@@ -241,7 +255,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
       payments: {
         cash: paymentMethod === 'cash' ? grandTotal : 0,
         card: paymentMethod === 'card' ? grandTotal : 0,
-        cheque: paymentMethod === 'cheque' ? grandTotal : 0,
+        cheque: 0,
         creditHandExchange: paymentMethod === 'credit' ? grandTotal : 0,
         upiOnline: paymentMethod === 'upi' ? grandTotal : 0,
       },
@@ -263,16 +277,10 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
           cashierName: sale.cashierName,
           customerName: updatedSaleData.customerName || 'Walk-in',
           customerPhone: updatedSaleData.customerPhone,
-          items: items.map((it) => ({
-            name: it.fabric.name,
-            code: it.fabric.code,
-            quantity: it.quantity,
-            unit: it.fabric.productType === 'ready_made' ? 'pcs' : 'yards',
-            unitPrice: it.unitPrice,
-            totalPrice: it.totalPrice || it.unitPrice * it.quantity,
-          })),
+          items,
           subtotal,
           taxTotal,
+          isTaxEnabled: updatedSaleData.isTaxEnabled,
           discountTotal,
           grandTotal,
           paymentMethod,
@@ -418,6 +426,14 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
             </div>
           )}
 
+          {/* Validation error banner */}
+          {formError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-xs font-semibold text-rose-700">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+              <span>{formError}</span>
+            </div>
+          )}
+
           {/* Customer Details */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -471,7 +487,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
                     <option value="">+ Add Product from Inventory...</option>
                     {fabrics.map((f) => (
                       <option key={f.id} value={f.id}>
-                        {f.name} ({f.productType === 'ready_made' ? 'Ready-Made' : 'Yards'}) - ${f.retailPrice}
+                        {f.name} ({f.productType === 'ready_made' ? 'Ready-Made' : 'Yards'}) - {currency}{f.retailPrice}
                       </option>
                     ))}
                   </select>

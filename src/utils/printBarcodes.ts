@@ -491,6 +491,8 @@ export function generateBarcodesHtml(
       ? options.enableProductName
       : cipherConfig?.enableProductName !== false;
 
+  const columnsCount = options.columnsCount || (isZebra3 ? 3 : 1);
+
   // Render Zebra3 layout
   if (isZebra3) {
     // Group into rows of 3 labels
@@ -754,7 +756,6 @@ export function generateBarcodesHtml(
     })
     .join('');
 
-  const columnsCount = options.columnsCount || 1;
   const borderStyleClass =
     options.borderStyle === 'solid_hairline'
       ? 'border: 0.5px solid #888;'

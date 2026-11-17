@@ -2054,7 +2054,7 @@ export const AccountingDashboard: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Price Range (${currency})</label>
+                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Price Range ({currency})</label>
                   <div className="flex items-center gap-1.5">
                     <input
                       type="number"
@@ -3113,7 +3113,7 @@ export const AccountingDashboard: React.FC = () => {
                     <th className="py-2.5 px-3">Paid From ➔ To</th>
                     <th className="py-2.5 px-3">Description / Payee</th>
                     <th className="py-2.5 px-3">Handled By</th>
-                    <th className="py-2.5 px-3 text-right">Amount (${currency})</th>
+                    <th className="py-2.5 px-3 text-right">Amount ({currency})</th>
                     <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
@@ -3585,11 +3585,11 @@ export const AccountingDashboard: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="text-slate-700 font-bold block mb-1">Amount (${currency}) *</label>
+                  <label className="text-slate-700 font-bold block mb-1">Amount ({currency}) *</label>
                   <input
                     type="number"
                     step="0.01"
-                    min="1"
+                    min="0.01"
                     required
                     value={newCheque.amount ?? 0}
                     onChange={(e) => setNewCheque({ ...newCheque, amount: parseFloat(e.target.value) || 0 })}
@@ -4587,7 +4587,7 @@ export const AccountingDashboard: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="text-slate-700 font-bold block mb-1">Amount (${currency}) *</label>
+                  <label className="text-slate-700 font-bold block mb-1">Amount ({currency}) *</label>
                   <input
                     type="number"
                     step="1"
@@ -4687,7 +4687,7 @@ export const AccountingDashboard: React.FC = () => {
                 <input
                   type="number"
                   step="0.01"
-                  min="1"
+                  min="0.01"
                   max={Math.max(0, Number(selectedHandExchange?.amount || 0) - Number(selectedHandExchange?.settledAmount || 0))}
                   required
                   value={settleAmount ?? 0}
@@ -4781,7 +4781,7 @@ export const AccountingDashboard: React.FC = () => {
                   <input
                     type="number"
                     step="0.01"
-                    min="1"
+                    min="0.01"
                     max={Number(selectedCustomerForPayment?.outstandingBalance || 0)}
                     required
                     value={receivedPaymentAmount ?? 0}

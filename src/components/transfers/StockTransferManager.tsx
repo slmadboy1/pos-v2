@@ -82,6 +82,7 @@ export const StockTransferManager: React.FC = () => {
   const [selectedStnForTimeline, setSelectedStnForTimeline] = useState<StockTransferNote | null>(null);
   const [managerConfirmStn, setManagerConfirmStn] = useState<StockTransferNote | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [transferFormError, setTransferFormError] = useState<string | null>(null);
 
   // Stage Advance Modal state
   const [stageAdvanceStn, setStageAdvanceStn] = useState<{
@@ -152,15 +153,25 @@ export const StockTransferManager: React.FC = () => {
         fabricCode: fab?.code || '',
         metersTransferred: 10,
         rollsTransferredCount: 1,
-        unitCostPrice: fab?.costPricePerMeter || 10,
+        unitCostPrice: fab?.costPrice || 10,
       },
     ]);
   };
 
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setTransferFormError(null);
     if (sourceLocationId === destinationLocationId) {
-      alert('Source and destination branches must be different!');
+      setTransferFormError('Source and destination branches must be different.');
+      return;
+    }
+    if (items.length === 0) {
+      setTransferFormError('Please add at least one fabric line item to transfer.');
+      return;
+    }
+    const hasInvalidQty = items.some((it) => (it.metersTransferred || it.metersToTransfer || 0) <= 0);
+    if (hasInvalidQty) {
+      setTransferFormError('All transfer items must have meters greater than zero.');
       return;
     }
 
@@ -696,6 +707,12 @@ export const StockTransferManager: React.FC = () => {
             </div>
 
             <form onSubmit={handleCreateSubmit} className="space-y-4 overflow-y-auto flex-1 pr-1">
+              {transferFormError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs font-semibold text-rose-700 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{transferFormError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">
@@ -836,7 +853,7 @@ export const StockTransferManager: React.FC = () => {
                                       fabricId: fab.id,
                                       fabricName: fab.name,
                                       fabricCode: fab.code,
-                                      unitCostPrice: fab.costPricePerMeter,
+                                      unitCostPrice: fab.costPrice,
                                     }
                                   : item
                               )
@@ -1355,7 +1372,7 @@ export const StockTransferManager: React.FC = () => {
             </div>
 
             <div className="p-4 border-2 border-slate-800 rounded-xl bg-slate-50 space-y-2.5 text-xs overflow-y-auto flex-1 font-sans">
-              <div className="text-center font-extrabold text-base text-slate-900">{storeSettings.storeName}</div>
+              <div className="text-center font-extrabold text-base text-slate-900">{storeSettings.businessName || storeSettings.posHeading || 'Store'}</div>
               <div className="text-center font-bold text-indigo-700 uppercase tracking-widest text-[11px]">
                 INTER-BRANCH STOCK TRANSFER DELIVERY NOTE
               </div>

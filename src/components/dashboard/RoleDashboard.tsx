@@ -73,6 +73,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     resolveFloatDiscrepancyAlert,
     storefrontSessions,
     clearStorefrontAnalytics,
+    getRegisterBalance,
   } = useApp();
 
   const currency = getCurrencySymbol(storeSettings);
@@ -248,8 +249,12 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
 
   // Pending Transfers
   const pendingTransfers = useMemo(() => {
-    return (stockTransfers || []).filter((t) => t.status === 'in_transit');
-  }, [stockTransfers]);
+    const active = (stockTransfers || []).filter((t) => t.status === 'in_transit');
+    if (isGlobalLocation) return active;
+    return active.filter(
+      (t) => t.fromLocationId === currentLocation.id || t.toLocationId === currentLocation.id
+    );
+  }, [stockTransfers, isGlobalLocation, currentLocation.id]);
 
   // Staff on duty at this branch
   const staffOnDuty = useMemo(() => {
@@ -713,7 +718,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
               : userRole === 'wholesale_manager'
               ? (wholesaleOrders || []).length
               : userRole === 'accountant'
-              ? `${currency}${cashTransactions.reduce((acc, t) => acc + (t.type === 'cash_in' ? t.amount : -t.amount), 0).toFixed(0)}`
+              ? `${currency}${getRegisterBalance(isGlobalLocation ? 'all' : currentLocation.id).toFixed(0)}`
               : staffOnDuty.length}
           </div>
           <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">

@@ -38,6 +38,7 @@ import {
   ArrowDown,
   Camera,
   Smile,
+  AlertTriangle,
 } from 'lucide-react';
 import { StoreSettings, WebCustomizerSettings, BranchPhoneContact, HappyCustomerStory } from '../../types';
 import { DEFAULT_WEB_CUSTOMIZER, INITIAL_BRANCH_PHONE_CONTACTS, INITIAL_HAPPY_CUSTOMERS } from '../../data/initialData';
@@ -92,6 +93,7 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
     triggerSuccess('Web page customization reset to initial defaults and saved to Cloud DB.');
   };
 
+  const [webError, setWebError] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<
     'announcement' | 'header' | 'branch_phones' | 'hero' | 'badges' | 'offers' | 'happy_customers' | 'catalog' | 'footer'
   >('header');
@@ -104,8 +106,10 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
+    setWebError(null);
     if (file.size > 8 * 1024 * 1024) {
-      alert('Selected file is too large! Please choose an image under 8MB.');
+      setWebError('Selected file is too large! Please choose an image under 8MB.');
+      e.target.value = '';
       return;
     }
 
@@ -122,7 +126,7 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
       );
     } catch (err) {
       console.error('Error optimizing image:', err);
-      alert('Could not process image file. Please use a PNG, JPG, or WebP image.');
+      setWebError('Could not process image file. Please use a PNG, JPG, or WebP image.');
     } finally {
       e.target.value = '';
     }
@@ -178,12 +182,13 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
 
   const handleSavePhoneContact = (e: React.FormEvent) => {
     e.preventDefault();
+    setWebError(null);
     if (!phoneFormData.phoneNumber.trim()) {
-      alert('Please enter a phone number.');
+      setWebError('Please enter a phone number.');
       return;
     }
     if (!phoneFormData.branchName.trim()) {
-      alert('Please enter or select a branch name.');
+      setWebError('Please enter or select a branch name.');
       return;
     }
 
@@ -223,8 +228,9 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
   };
 
   const handleDeletePhoneContact = (id: string, branchName: string) => {
+    setWebError(null);
     if (currentContacts.length <= 1) {
-      alert('At least one branch phone contact is required for customer inquiries.');
+      setWebError('At least one branch phone contact is required for customer inquiries.');
       return;
     }
     const updatedList = currentContacts.filter((c) => c.id !== id);
@@ -313,8 +319,10 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
+    setWebError(null);
     if (file.size > 8 * 1024 * 1024) {
-      alert('Selected photo is too large! Please choose an image under 8MB.');
+      setWebError('Selected photo is too large! Please choose an image under 8MB.');
+      e.target.value = '';
       return;
     }
 
@@ -330,7 +338,7 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
       triggerSuccess('Customer photo uploaded & compressed for high-speed web display!');
     } catch (err) {
       console.error('Error optimizing photo:', err);
-      alert('Could not process photo. Please select a valid JPG, PNG, or WebP photo.');
+      setWebError('Could not process photo. Please select a valid JPG, PNG, or WebP photo.');
     } finally {
       setIsUploadingStoryPhoto(false);
       e.target.value = '';
@@ -474,6 +482,22 @@ export const WebCustomizerTab: React.FC<WebCustomizerTabProps> = ({
           </button>
         </div>
       </div>
+
+      {webError && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between text-xs text-rose-800 animate-fadeIn">
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{webError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setWebError(null)}
+            className="text-rose-700 hover:text-rose-900 font-bold ml-2 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Live Preview Card */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">

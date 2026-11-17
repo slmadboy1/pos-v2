@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Loader2,
   Check,
+  AlertTriangle,
 } from 'lucide-react';
 import { StoreSettings, Location } from '../../types';
 import { printTestReceipt } from '../../utils/printReceipt';
@@ -45,6 +46,7 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
   const [optimizingField, setOptimizingField] = useState<string | null>(null);
   const [isSavingToCloud, setIsSavingToCloud] = useState(false);
   const [cloudNotice, setCloudNotice] = useState<string | null>(null);
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const currency = getCurrencySymbol(formSettings);
 
   const dashboardFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -60,8 +62,10 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
+    setErrorNotice(null);
     if (file.size > 8 * 1024 * 1024) {
-      alert('Selected file is too large! Please choose an image under 8MB.');
+      setErrorNotice('Selected file is too large! Please choose an image under 8MB.');
+      e.target.value = '';
       return;
     }
 
@@ -104,7 +108,7 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
       }
     } catch (err) {
       console.error('Logo optimization/upload error:', err);
-      alert('Failed to process image. Please try a different image format (PNG, JPG, WebP).');
+      setErrorNotice('Failed to process image. Please try a different image format (PNG, JPG, WebP).');
     } finally {
       setOptimizingField(null);
       e.target.value = '';
@@ -114,6 +118,7 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
   const handleTestPrint = async () => {
     setIsTestingPrint(true);
     setPrintSuccessNotice(null);
+    setErrorNotice(null);
     try {
       const ok = await printTestReceipt(formSettings, currentLocation);
       if (ok) {
@@ -124,7 +129,7 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
       }
     } catch (err) {
       console.error(err);
-      alert('Failed to launch printer. Please ensure popups/printing are allowed.');
+      setErrorNotice('Failed to launch printer. Please ensure popups/printing are allowed.');
     } finally {
       setIsTestingPrint(false);
     }
@@ -188,6 +193,22 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
           </button>
         </div>
       </div>
+
+      {errorNotice && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg flex items-center justify-between text-xs text-rose-800 animate-fadeIn">
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{errorNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorNotice(null)}
+            className="text-rose-700 hover:text-rose-900 font-bold ml-2 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {cloudNotice && (
         <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-lg flex items-center justify-between text-xs text-indigo-900 animate-fadeIn">

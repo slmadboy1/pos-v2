@@ -95,6 +95,25 @@ export const PRESET_RECEIPT_FONTS: PresetFontOption[] = [
   },
 ];
 
+const VALID_FONT_FORMATS = new Set(['truetype', 'opentype', 'woff', 'woff2']);
+
+export function sanitizeFontFormat(format?: string): 'truetype' | 'opentype' | 'woff' | 'woff2' {
+  return format && VALID_FONT_FORMATS.has(format) ? (format as 'truetype' | 'opentype' | 'woff' | 'woff2') : 'truetype';
+}
+
+export function sanitizeFontDataUrl(dataUrl?: string): string {
+  if (!dataUrl || typeof dataUrl !== 'string') return '';
+  const trimmed = dataUrl.trim();
+  if (!/^data:(?:font|application)\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return '';
+  }
+  return trimmed.replace(/['"\\<>]/g, '');
+}
+
+export function sanitizeFontFamilyName(family?: string): string {
+  return String(family || '').replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
 /**
  * Dynamically injects uploaded fonts into document.head as @font-face rules
  * so they instantly render in both the live DOM preview and modal windows.
@@ -104,8 +123,11 @@ export function injectCustomReceiptFonts(fonts?: CustomUploadedFont[]): void {
 
   fonts.forEach((font) => {
     if (!font || !font.id || !font.family || !font.dataUrl) return;
+    const safeUrl = sanitizeFontDataUrl(font.dataUrl);
+    const safeFamily = sanitizeFontFamilyName(font.family);
+    if (!safeUrl || !safeFamily) return;
 
-    const styleId = `custom-receipt-font-${font.id}`;
+    const styleId = `custom-receipt-font-${String(font.id).replace(/[^a-zA-Z0-9_-]/g, '')}`;
     let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
 
     if (!styleEl) {
@@ -116,8 +138,8 @@ export function injectCustomReceiptFonts(fonts?: CustomUploadedFont[]): void {
 
     styleEl.textContent = `
       @font-face {
-        font-family: '${font.family}';
-        src: url('${font.dataUrl}') format('${font.format || 'truetype'}');
+        font-family: '${safeFamily}';
+        src: url('${safeUrl}') format('${sanitizeFontFormat(font.format)}');
         font-weight: normal;
         font-style: normal;
         font-display: swap;

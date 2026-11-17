@@ -181,6 +181,9 @@ export const VendorManager: React.FC = () => {
   const [ackVendorCascade, setAckVendorCascade] = useState(false);
   const [supplierTxToDelete, setSupplierTxToDelete] = useState<GroupedLedgerEntry | null>(null);
   const [bankToDelete, setBankToDelete] = useState<BankAccount | null>(null);
+  const [bankAdjustState, setBankAdjustState] = useState<{ account: BankAccount; mode: 'deposit' | 'withdraw' } | null>(null);
+  const [bankAdjustAmount, setBankAdjustAmount] = useState<string>('1000');
+  const [bankAdjustError, setBankAdjustError] = useState<string | null>(null);
   const [rtvToDelete, setRtvToDelete] = useState<VendorReturn | null>(null);
   const [vendorToast, setVendorToast] = useState<string | null>(null);
 
@@ -1872,20 +1875,24 @@ export const VendorManager: React.FC = () => {
 
                 <div className="flex items-center gap-1.5 pt-1">
                   <button
+                    type="button"
                     onClick={() => {
-                      const deposit = parseFloat(prompt(`Enter amount to deposit into ${acc.bankName}:`, '1000') || '0');
-                      if (deposit > 0) updateBankAccountBalance(acc.id, deposit);
+                      setBankAdjustState({ account: acc, mode: 'deposit' });
+                      setBankAdjustAmount('1000');
+                      setBankAdjustError(null);
                     }}
-                    className="flex-1 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold text-[11px] rounded"
+                    className="flex-1 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold text-[11px] rounded cursor-pointer"
                   >
                     + Deposit Funds
                   </button>
                   <button
+                    type="button"
                     onClick={() => {
-                      const withdraw = parseFloat(prompt(`Enter amount to withdraw from ${acc.bankName}:`, '500') || '0');
-                      if (withdraw > 0) updateBankAccountBalance(acc.id, -withdraw);
+                      setBankAdjustState({ account: acc, mode: 'withdraw' });
+                      setBankAdjustAmount('500');
+                      setBankAdjustError(null);
                     }}
-                    className="flex-1 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-rose-700 font-bold text-[11px] rounded"
+                    className="flex-1 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-rose-700 font-bold text-[11px] rounded cursor-pointer"
                   >
                     - Withdraw Funds
                   </button>
@@ -3898,6 +3905,87 @@ export const VendorManager: React.FC = () => {
                 Confirm Delete
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {bankAdjustState && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-sm w-full p-4 shadow-xl border border-slate-200 space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+              <h3 className="font-bold text-slate-900 text-sm">
+                {bankAdjustState.mode === 'deposit' ? 'Deposit Funds to Bank Account' : 'Withdraw Funds from Bank Account'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setBankAdjustState(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Account: <strong className="text-slate-900">{bankAdjustState.account.bankName}</strong> ({bankAdjustState.account.accountNumber})
+            </p>
+            {bankAdjustError && (
+              <div className="p-2 rounded bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
+                {bankAdjustError}
+              </div>
+            )}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const amt = parseFloat(bankAdjustAmount);
+                if (!Number.isFinite(amt) || amt <= 0) {
+                  setBankAdjustError('Please enter a valid positive amount.');
+                  return;
+                }
+                const delta = bankAdjustState.mode === 'deposit' ? amt : -amt;
+                updateBankAccountBalance(bankAdjustState.account.id, delta);
+                showVendorToast(
+                  `${bankAdjustState.mode === 'deposit' ? 'Deposited' : 'Withdrew'} ${currency}${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })} ${bankAdjustState.mode === 'deposit' ? 'to' : 'from'} ${bankAdjustState.account.bankName}`
+                );
+                setBankAdjustState(null);
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="font-semibold text-slate-700 block mb-1">
+                  Amount ({currency}) *
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  value={bankAdjustAmount}
+                  onChange={(e) => {
+                    setBankAdjustAmount(e.target.value);
+                    setBankAdjustError(null);
+                  }}
+                  className="w-full px-3 py-1.5 border border-slate-300 rounded-lg font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setBankAdjustState(null)}
+                  className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className={`px-4 py-1.5 text-white font-bold rounded text-xs shadow-xs cursor-pointer ${
+                    bankAdjustState.mode === 'deposit'
+                      ? 'bg-indigo-600 hover:bg-indigo-700'
+                      : 'bg-rose-600 hover:bg-rose-700'
+                  }`}
+                >
+                  {bankAdjustState.mode === 'deposit' ? 'Confirm Deposit' : 'Confirm Withdrawal'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -147,6 +147,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   const [showGuide, setShowGuide] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [autoCreateSuppliers, setAutoCreateSuppliers] = useState(true);
+  const [csvError, setCsvError] = useState<string | null>(null);
 
   // Result / Success summary state
   const [importResult, setImportResult] = useState<{
@@ -243,6 +244,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   };
 
   const handleClear = () => {
+    setCsvError(null);
     setParsedProducts([]);
     setParsedTransfers([]);
     setSelectedProductRowNumbers([]);
@@ -260,9 +262,10 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   // Product CSV Validation & Parsing
   // -------------------------------------------------------------
   const parseAndValidateProducts = (rawText: string) => {
+    setCsvError(null);
     const { headers, rows } = parseCsvText(rawText);
     if (rows.length === 0) {
-      alert('The CSV does not contain any data rows.');
+      setCsvError('The CSV does not contain any data rows.');
       return;
     }
 
@@ -745,9 +748,10 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   // Transfer CSV Validation & Parsing
   // -------------------------------------------------------------
   const parseAndValidateTransfers = (rawText: string) => {
+    setCsvError(null);
     const { headers: _, rows } = parseCsvText(rawText);
     if (rows.length === 0) {
-      alert('The CSV does not contain any data rows.');
+      setCsvError('The CSV does not contain any data rows.');
       return;
     }
 
@@ -885,9 +889,10 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   // Execution: Bulk Add Products & Post Accounts
   // -------------------------------------------------------------
   const handleExecuteProductsImport = () => {
+    setCsvError(null);
     const validItems = parsedProducts.filter((p) => p.isValid);
     if (validItems.length === 0) {
-      alert('No valid products to import. Please resolve the highlighted errors.');
+      setCsvError('No valid products to import. Please resolve the highlighted errors.');
       return;
     }
 
@@ -1026,7 +1031,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       setPreviewPage(1);
       setFileName(null);
     } catch (err: any) {
-      alert(`Import failed: ${err?.message || 'Unknown error'}`);
+      setCsvError(`Import failed: ${err?.message || 'Unknown error'}`);
     } finally {
       setIsProcessing(false);
     }
@@ -1036,9 +1041,10 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   // Execution: Bulk Stock Transfers
   // -------------------------------------------------------------
   const handleExecuteTransfers = () => {
+    setCsvError(null);
     const validTransfers = parsedTransfers.filter((t) => t.isValid && t.fabricId);
     if (validTransfers.length === 0) {
-      alert('No valid stock transfers to execute. Please review the errors.');
+      setCsvError('No valid stock transfers to execute. Please review the errors.');
       return;
     }
 
@@ -1096,7 +1102,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       setParsedTransfers([]);
       setFileName(null);
     } catch (err: any) {
-      alert(`Transfer failed: ${err?.message || 'Unknown error'}`);
+      setCsvError(`Transfer failed: ${err?.message || 'Unknown error'}`);
     } finally {
       setIsProcessing(false);
     }
@@ -1413,6 +1419,22 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             </>
           )}
         </div>
+
+        {csvError && (
+          <div className="mb-3 p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg flex items-center justify-between text-xs text-rose-800 dark:text-rose-200">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{csvError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCsvError(null)}
+              className="text-rose-700 dark:text-rose-300 hover:text-rose-900 font-bold ml-2 cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {/* Zero-Autofill Rule Assurance Badge */}
         <div className="bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 rounded-lg p-2.5 mb-3 flex items-center justify-between text-xs text-sky-900 dark:text-sky-200">

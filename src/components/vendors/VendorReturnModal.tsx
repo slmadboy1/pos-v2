@@ -85,6 +85,7 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
 
   // Created RTV for printing
   const [createdRtv, setCreatedRtv] = useState<VendorReturn | null>(null);
+  const [rtvError, setRtvError] = useState<string | null>(null);
 
   // Available fabrics for current location (filtered by search when catalog is large)
   const availableFabrics = useMemo(() => {
@@ -119,8 +120,9 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
 
   const handleAddItem = (e: React.FormEvent) => {
     e.preventDefault();
+    setRtvError(null);
     if (!selectedFabricId) {
-      alert('Please select a fabric to return');
+      setRtvError('Please select a fabric to return');
       return;
     }
 
@@ -128,7 +130,7 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
     if (!fabric) return;
 
     if (itemQty <= 0) {
-      alert('Return quantity must be greater than 0');
+      setRtvError('Return quantity must be greater than 0');
       return;
     }
 
@@ -178,12 +180,13 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
   }, [locations, selectedLocationId]);
 
   const handleSubmitReturn = () => {
+    setRtvError(null);
     if (!activeSupplier) {
-      alert('Please select a supplier');
+      setRtvError('Please select a supplier');
       return;
     }
     if (items.length === 0) {
-      alert('Please add at least one fabric item to return to vendor');
+      setRtvError('Please add at least one fabric item to return to vendor');
       return;
     }
 
@@ -252,6 +255,21 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
 
         {/* Modal Content */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-5 text-xs text-slate-700">
+          {rtvError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between text-rose-800">
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{rtvError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRtvError(null)}
+                className="text-rose-700 hover:text-rose-900 font-bold ml-2 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+          )}
           {createdRtv ? (
             /* Success & Print Confirmation View */
             <div className="space-y-4 py-3 text-center">
@@ -481,7 +499,7 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
 
                   <div className="sm:col-span-2">
                     <label className="font-semibold text-slate-700 block mb-1">
-                      Unit Cost ($)
+                      Unit Cost ({currency})
                     </label>
                     <input
                       type="number"

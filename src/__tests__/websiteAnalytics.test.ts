@@ -170,10 +170,62 @@ describe('Website Visitor & Product Activity Analytics', () => {
     expect(report.topSearches[0]).toEqual({ query: 'banarasi silk', count: 2 });
     expect(report.topCategories[0].category).toBe('Silk');
 
+    // Viewed vs zero-view separation
+    expect(report.productRankings.filter((p) => p.views > 0).map((p) => p.fabricId)).toEqual(['f1', 'f2']);
+    expect(report.zeroViewProducts.map((p) => p.fabricId)).toEqual(['f3']);
+
+    // Detailed Customer Search Insights
+    expect(report.totalSearchEvents).toBe(3);
+    expect(report.uniqueSearchTermsCount).toBe(2);
+    expect(report.unmatchedSearchTermsCount).toBe(0);
+    expect(report.customerSearchInsights[0]).toEqual({
+      query: 'banarasi silk',
+      count: 2,
+      matchingProductsCount: 1,
+      hasCatalogMatch: true,
+      lastSearchedAt: '2026-11-14T08:00:00.000Z',
+    });
+
     // CSV output includes products & summary
     const csv = buildWebsiteAnalyticsCsv(report);
     expect(csv).toContain('Royal Banarasi Silk');
     expect(csv).toContain('Unvisited Cotton Twill');
+    expect(csv).toContain('Customer Web Search,banarasi silk');
+  });
+
+  it('tracks unmatched customer searches so admins can spot missing inventory demand', () => {
+    const sessions: StorefrontVisitorSession[] = [
+      makeSession('s_search_1', 'vis_x', '2026-11-14T07:00:00.000Z', 45, {
+        searchQueries: ['organza floral', 'Banarasi Silk'],
+      }),
+      makeSession('s_search_2', 'vis_y', '2026-11-14T09:15:00.000Z', 60, {
+        searchQueries: ['organza floral', 'velvet bridal'],
+      }),
+    ];
+
+    const report = aggregateWebsiteAnalytics({
+      sessions,
+      fabrics: catalog,
+      range: 'today',
+      includeStaffPreviews: false,
+      now,
+    });
+
+    expect(report.totalSearchEvents).toBe(4);
+    expect(report.uniqueSearchTermsCount).toBe(3);
+    expect(report.unmatchedSearchTermsCount).toBe(2);
+
+    const organza = report.customerSearchInsights.find((i) => i.query === 'organza floral');
+    expect(organza).toEqual({
+      query: 'organza floral',
+      count: 2,
+      matchingProductsCount: 0,
+      hasCatalogMatch: false,
+      lastSearchedAt: '2026-11-14T09:15:00.000Z',
+    });
+
+    const csv = buildWebsiteAnalyticsCsv(report);
+    expect(csv).toContain('Customer Web Search,organza floral,,No Catalog Match,2');
   });
 
   it('filters by time range and excludes staff preview sessions unless toggled on', () => {

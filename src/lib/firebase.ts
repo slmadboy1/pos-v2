@@ -585,7 +585,7 @@ export async function testFirestoreConnection(): Promise<{ success: boolean; lat
 export async function saveSaleToFirestore(sale: SaleTransaction): Promise<boolean> {
   try {
     const docRef = doc(db, SALES_COLLECTION, sale.id);
-    await withTimeout(setDoc(docRef, sale), 3000);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(sale), { merge: true }), 3000);
     return true;
   } catch {
     return false;
@@ -2374,7 +2374,7 @@ export async function pushAllLocalDataToFirestore(data: {
   }
 
   // 3. Inventory & Operations
-  await commitChunked(FABRICS_COLLECTION, data.fabrics);
+  await commitChunked(FABRICS_COLLECTION, data.fabrics?.map(sanitizeFabricForFirestoreRule));
   await commitChunked(CUSTOMERS_COLLECTION, data.customers);
   await commitChunked(SUPPLIERS_COLLECTION, data.suppliers);
   await commitChunked(SALES_COLLECTION, data.sales);

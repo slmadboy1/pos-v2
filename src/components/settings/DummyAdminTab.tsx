@@ -60,7 +60,7 @@ export const DummyAdminTab: React.FC = () => {
       (Boolean(config.username && u.username) && u.username.toLowerCase() === config.username.toLowerCase())
   );
 
-  const handleSaveAndSync = () => {
+  const handleSaveAndSync = (): StaffUser | undefined => {
     // 1. Update store settings
     updateStoreSettings({
       dummyAdminSettings: {
@@ -69,8 +69,9 @@ export const DummyAdminTab: React.FC = () => {
     });
 
     // 2. Ensure user account in staff list exists or updates
+    let targetUser: StaffUser | undefined;
     if (matchedStaffUser) {
-      updateStaffUser(matchedStaffUser.id, {
+      const updates: Partial<StaffUser> = {
         name: config.name,
         username: config.username,
         password: config.password,
@@ -79,9 +80,11 @@ export const DummyAdminTab: React.FC = () => {
         isDummyAdmin: true,
         assignedLocationId: config.assignedLocationId || 'all',
         active: config.enabled,
-      });
+      };
+      updateStaffUser(matchedStaffUser.id, updates);
+      targetUser = { ...matchedStaffUser, ...updates };
     } else {
-      addStaffUser({
+      targetUser = addStaffUser({
         name: config.name,
         username: config.username,
         password: config.password,
@@ -97,19 +100,16 @@ export const DummyAdminTab: React.FC = () => {
 
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 3000);
+    return targetUser;
   };
 
   const handleTestSwitch = () => {
     if (matchedStaffUser) {
       switchUser(matchedStaffUser.id, matchedStaffUser.pin);
     } else {
-      handleSaveAndSync();
-      // Try finding again
-      const refreshedUser = staffUsers.find(
-        (u) => Boolean(u.username && config.username) && u.username.toLowerCase() === config.username.toLowerCase()
-      );
-      if (refreshedUser) {
-        switchUser(refreshedUser.id, refreshedUser.pin);
+      const createdOrUpdatedUser = handleSaveAndSync();
+      if (createdOrUpdatedUser) {
+        switchUser(createdOrUpdatedUser.id, createdOrUpdatedUser.pin);
       }
     }
   };
@@ -176,12 +176,13 @@ export const DummyAdminTab: React.FC = () => {
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-mono font-bold text-[10px] uppercase">
-                        {item.category} • {item.action}
+                        {item.actionType.replace(/_/g, ' ')}
                       </span>
-                      <span className="text-xs font-bold text-slate-900">{item.summary}</span>
+                      <span className="text-xs font-bold text-slate-900">{item.title}</span>
                     </div>
+                    <div className="text-[11px] text-slate-600 mt-0.5">{item.description}</div>
                     <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
-                      By {item.createdByName} (@{item.createdByUsername}) • {new Date(item.createdAt).toLocaleString()}
+                      By {item.submittedBy} • {new Date(item.createdAt).toLocaleString()}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">

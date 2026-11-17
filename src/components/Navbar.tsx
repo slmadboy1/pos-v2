@@ -1296,7 +1296,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
         {/* 3. Bill Tracking */}
         <button
           type="button"
-          onClick={() => setShowBillTrackingModal(true)}
+          onClick={handleOpenBillTracking}
           className="flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer text-slate-400 hover:text-slate-200"
         >
           <FileText className="w-5 h-5 text-sky-400" />

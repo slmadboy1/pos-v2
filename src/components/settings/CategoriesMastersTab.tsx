@@ -1044,8 +1044,8 @@ export const CategoriesMastersTab: React.FC<CategoriesMastersTabProps> = ({
                                 setEditingTaxId(slab.id);
                                 setEditingTaxName(slab.name);
                                 setEditingTaxRate(slab.rate);
-                                setNewTaxHsn(slab.hsnCode || '');
-                                setNewTaxDesc(slab.description || '');
+                                setEditingTaxHsn(slab.hsnCode || '');
+                                setEditingTaxDesc(slab.description || '');
                               }}
                               className="p-1 text-slate-400 hover:text-indigo-600 rounded hover:bg-slate-100"
                               title="Edit"

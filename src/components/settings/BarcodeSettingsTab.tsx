@@ -1334,7 +1334,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
                       onClick={() => setSimPrice(amt)}
                       className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 rounded text-slate-300 font-mono transition-colors"
                     >
-                      ${amt}
+                      {getCurrencySymbol(formSettings)}{amt}
                     </button>
                   ))}
                 </div>
@@ -1347,7 +1347,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
                     Enter any numeric price to test encoding:
                   </label>
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-bold text-slate-400 font-mono">{formSettings?.currencySymbol || 'Rs'}</span>
+                    <span className="text-sm font-bold text-slate-400 font-mono">{getCurrencySymbol(formSettings)}</span>
                     <input
                       type="number"
                       value={simPrice}
@@ -1370,7 +1370,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
                       {simulation.finalCipher || '(empty)'}
                     </span>
                     <span className="text-xs text-slate-400 font-mono">
-                      ← Output for ${simPrice}
+                      ← Output for {getCurrencySymbol(formSettings)}{simPrice}
                     </span>
                   </div>
                 </div>

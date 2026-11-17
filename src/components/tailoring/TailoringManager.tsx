@@ -145,7 +145,7 @@ export const TailoringManager: React.FC = () => {
 
     // Optional WhatsApp initial confirmation
     if (customerPhone) {
-      const msg = `Dear ${customerName}, your tailoring order (${newOrder.orderNumber}) for ${garmentType} is confirmed at ${storeSettings.storeName}. Trial: ${trialDate}, Delivery: ${deliveryDate}. Advance: ${storeSettings.currencySymbol}${advancePaid}, Balance: ${storeSettings.currencySymbol}${balance}. Thank you!`;
+      const msg = `Dear ${customerName}, your tailoring order (${newOrder.orderNumber}) for ${garmentType} is confirmed at ${storeSettings.businessName || storeSettings.posHeading || 'our store'}. Trial: ${trialDate}, Delivery: ${deliveryDate}. Advance: ${storeSettings.currencySymbol}${advancePaid}, Balance: ${storeSettings.currencySymbol}${balance}. Thank you!`;
       sendWhatsAppNotification(customerName, customerPhone, 'receipt', msg, newOrder.orderNumber, false);
     }
   };
@@ -155,7 +155,7 @@ export const TailoringManager: React.FC = () => {
       order.status === 'trial_ready'
         ? `Dear ${order.customerName}, your tailored ${order.garmentType} (${order.orderNumber}) is ready for trial fitting at ${currentLocation.name}. Kindly drop in!`
         : order.status === 'ready_for_delivery'
-        ? `Dear ${order.customerName}, your tailored ${order.garmentType} (${order.orderNumber}) is ready for pickup! Balance due: ${storeSettings.currencySymbol}${order.balanceDue}. Visit ${storeSettings.storeName}.`
+        ? `Dear ${order.customerName}, your tailored ${order.garmentType} (${order.orderNumber}) is ready for pickup! Balance due: ${storeSettings.currencySymbol}${order.balanceDue}. Visit ${storeSettings.businessName || storeSettings.posHeading || 'our store'}.`
         : `Dear ${order.customerName}, update on your tailoring order (${order.orderNumber}): Status is now "${order.status.replace('_', ' ').toUpperCase()}". Expected delivery: ${order.deliveryDate}.`;
 
     sendWhatsAppNotification(order.customerName, order.customerPhone, 'receipt', msg, order.orderNumber, true);
@@ -612,7 +612,7 @@ export const TailoringManager: React.FC = () => {
             </div>
 
             <div className="p-4 border-2 border-slate-800 rounded-xl bg-slate-50 space-y-2 text-xs">
-              <div className="text-center font-bold text-base text-slate-900">{storeSettings.storeName}</div>
+              <div className="text-center font-bold text-base text-slate-900">{storeSettings.businessName || storeSettings.posHeading || 'Store'}</div>
               <div className="text-center font-bold text-indigo-700 uppercase tracking-widest text-xs">
                 MASTER TAILOR JOB-WORK SLIP ({selectedOrderForJobCard.orderNumber})
               </div>
@@ -765,7 +765,7 @@ export const TailoringManager: React.FC = () => {
                   cancelTailoringOrder(orderToCancel.id, finalReason);
 
                   if (notifyWhatsAppOnCancel && orderToCancel.customerPhone) {
-                    const msg = `Dear ${orderToCancel.customerName}, your tailoring order (${orderToCancel.orderNumber}) for ${orderToCancel.garmentType} has been cancelled. Reason: ${finalReason}. Please visit or call ${storeSettings.storeName} for further assistance.`;
+                    const msg = `Dear ${orderToCancel.customerName}, your tailoring order (${orderToCancel.orderNumber}) for ${orderToCancel.garmentType} has been cancelled. Reason: ${finalReason}. Please visit or call ${storeSettings.businessName || storeSettings.posHeading || 'our store'} for further assistance.`;
                     sendWhatsAppNotification(
                       orderToCancel.customerName,
                       orderToCancel.customerPhone,

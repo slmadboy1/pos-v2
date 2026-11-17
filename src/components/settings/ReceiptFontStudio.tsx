@@ -31,6 +31,7 @@ import {
 import { printTestReceipt } from '../../utils/printReceipt';
 import { safeImageSrc } from '../../utils/imageUtils';
 import { useLiveClock, formatLiveReceiptDateTime, resolveReceiptFontSizes } from '../../utils/liveDateTime';
+import { getCurrencySymbol } from '../../utils/currencyUtils';
 
 interface ReceiptFontStudioProps {
   settings: StoreSettings;
@@ -55,6 +56,7 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
   const [customFontNameInput, setCustomFontNameInput] = useState('');
   const [isTestPrinting, setIsTestPrinting] = useState(false);
+  const [confirmDeleteFontId, setConfirmDeleteFontId] = useState<string | null>(null);
   const liveClockNow = useLiveClock();
 
   const customFonts = settings.customReceiptFonts || [];
@@ -176,8 +178,6 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
 
   // Remove a Custom Font
   const handleDeleteFont = (fontId: string, fontName: string) => {
-    if (!confirm(`Are you sure you want to remove font "${fontName}"?`)) return;
-
     const filtered = customFonts.filter((f) => f.id !== fontId);
     onUpdateSettings({
       customReceiptFonts: filtered,
@@ -191,6 +191,7 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
       updateBranchFont({ fontFamily: 'Outfit', fontSource: 'preset', customFontId: undefined });
     }
 
+    setConfirmDeleteFontId(null);
     notifyUser(`Font "${fontName}" removed.`);
   };
 
@@ -877,14 +878,33 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
                           >
                             Use as Branch
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteFont(f.id, f.name)}
-                            className="p-1.5 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50 transition-colors cursor-pointer"
-                            title="Delete font"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {confirmDeleteFontId === f.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteFont(f.id, f.name)}
+                                className="px-2 py-1 text-[10px] font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-md cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteFontId(null)}
+                                className="px-2 py-1 text-[10px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-md cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteFontId(f.id)}
+                              className="p-1.5 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50 transition-colors cursor-pointer"
+                              title="Delete font"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1097,7 +1117,7 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
                   style={{ fontSize: `${resolveReceiptFontSizes(settings, location, previewPaperSize).totalsPx}px` }}
                 >
                   <span>TOTAL PAYABLE</span>
-                  <span>$ 213.50</span>
+                  <span>{getCurrencySymbol(settings)} 213.50</span>
                 </div>
 
                 {/* Footer Note */}
