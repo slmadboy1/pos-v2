@@ -1,9 +1,10 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { CustomerCreditAccount, CustomerCreditTransaction, Customer } from '../../types';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { getOrgNameFontInlineCssString } from '../../utils/customFontManager';
 import { printHtmlDocument } from '../../utils/printReceipt';
+import { buildAdaptiveDocumentCss, resolveDocumentPaperProfile } from '../../utils/documentPaperUtils';
 import {
   CreditCard,
   Search,
@@ -46,12 +47,32 @@ export const CustomerCreditLedger: React.FC = () => {
     sendWhatsAppNotification,
     storeSettings,
     currentUser,
+    navigationTarget,
+    clearNavigationTarget,
   } = useApp();
 
   const currency = getCurrencySymbol(storeSettings);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'outstanding' | 'settled' | 'overdue' | 'loyalty'>('all');
+
+  useEffect(() => {
+    if (navigationTarget?.tab === 'credit_ledger') {
+      if (navigationTarget.subTab === 'overdue') {
+        setFilterType('overdue');
+      } else if (navigationTarget.subTab === 'outstanding' || navigationTarget.subTab === 'accounts') {
+        setFilterType('outstanding');
+      } else if (navigationTarget.subTab === 'settled') {
+        setFilterType('settled');
+      } else {
+        setFilterType('all');
+      }
+      if (navigationTarget.filter) {
+        setSearchQuery(navigationTarget.filter);
+      }
+      clearNavigationTarget();
+    }
+  }, [navigationTarget, clearNavigationTarget]);
   const [selectedCustomerForHistory, setSelectedCustomerForHistory] = useState<CustomerCreditAccount | null>(null);
   const [paymentModalAccount, setPaymentModalAccount] = useState<CustomerCreditAccount | null>(null);
   const [editTermsAccount, setEditTermsAccount] = useState<CustomerCreditAccount | null>(null);
@@ -395,12 +416,14 @@ export const CustomerCreditLedger: React.FC = () => {
       `;
     }).join('');
 
+    const ledgerPaper = resolveDocumentPaperProfile(storeSettings, 'ledgers', currentLocation);
     const statementHtml = `
       <!DOCTYPE html>
       <html>
         <head>
           <title>Statement of Account - ${selectedCustomerForHistory.customerName}</title>
           <style>
+            @page { size: ${ledgerPaper.pageCssSize}; margin: ${ledgerPaper.pageMarginCss}; }
             body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 25px; color: #1e293b; }
             table { width: 100%; border-collapse: collapse; margin-top: 15px; }
             th { background: #f8fafc; text-align: left; padding: 8px; font-size: 11px; text-transform: uppercase; border-bottom: 2px solid #cbd5e1; }
@@ -409,6 +432,7 @@ export const CustomerCreditLedger: React.FC = () => {
             .totals-box { width: 280px; background: #f8fafc; padding: 12px; border-radius: 8px; border: 1px solid #e2e8f0; font-size: 13px; }
             .totals-row { display: flex; justify-content: space-between; margin-bottom: 6px; }
             .signatures { margin-top: 50px; display: flex; justify-content: space-between; font-size: 12px; }
+            ${buildAdaptiveDocumentCss(ledgerPaper)}
           </style>
         </head>
         <body>

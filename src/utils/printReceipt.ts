@@ -20,6 +20,7 @@ import { extractCleanBranchCode } from './invoiceNumberUtils';
 import { safeImageSrc } from './imageUtils';
 import { formatLiveReceiptDateTime, resolveReceiptFontSizes } from './liveDateTime';
 import { VendorLedgerStatement } from './vendorLedgerUtils';
+import { buildAdaptiveDocumentCss, resolveDocumentPaperProfile } from './documentPaperUtils';
 
 export const RECEIPT_WEIGHT_MAP: Record<ReceiptFontWeightLevel, string> = {
   normal: '400',
@@ -159,6 +160,14 @@ export interface ReceiptPrintData {
   creditDueDate?: string;
   customerCreditLimit?: number;
   customerOutstandingBalance?: number;
+  appliedReturnVouchers?: Array<{
+    voucherId: string;
+    voucherNumber: string;
+    redeemedAmount: number;
+    originLocationId: string;
+    originLocationName: string;
+  }>;
+  returnVoucherCreditUsed?: number;
   paperSizeOverride?: '80mm' | '58mm' | 'a4';
 }
 
@@ -175,29 +184,15 @@ export function generateReceiptHtml(
   // Branch-specific settings override (distributed branch-wise)
   const bSettings = location?.branchSettings?.useCustomReceiptProfile ? location.branchSettings : undefined;
 
-  // Paper size determination:
-  // 1) Explicit data.paperSizeOverride
-  // 2) Branch profile override (if branch has explicit custom paper size)
-  // 3) Global store settings (settings.receiptPaperSize)
-  const reqPaper = data.paperSizeOverride;
-  const is58mm =
-    reqPaper === '58mm' ||
-    (!reqPaper && (
-      (bSettings?.branchPaperSize === 'thermal_58mm') ||
-      (!bSettings?.branchPaperSize && settings.receiptPaperSize === 'thermal_58mm') ||
-      settings.selectedReceiptPrinterId === 'xprinter_pos58'
-    ));
-  const isA4 =
-    reqPaper === 'a4' ||
-    (!reqPaper && !is58mm && (
-      (bSettings?.branchPaperSize === 'a4_standard') ||
-      (!bSettings?.branchPaperSize && (settings.receiptPaperSize === 'a4_standard' || settings.receiptPaperSize === 'a5_landscape')) ||
-      settings.selectedReceiptPrinterId === 'standard_laser_a4'
-    ));
+  const paperProfile = resolveDocumentPaperProfile(settings, 'posReceipt', location, {
+    paperSizeOverride: data.paperSizeOverride,
+  });
+  const is58mm = paperProfile.is58mm;
+  const isA4 = paperProfile.isA4 || paperProfile.isA5;
 
-  const widthMm = is58mm ? '52mm' : isA4 ? '190mm' : '74mm';
-  const fontSize = is58mm ? '10px' : isA4 ? '12px' : '11px';
-  const pageSize = isA4 ? 'A4 portrait' : is58mm ? '58mm auto' : '80mm auto';
+  const widthMm = paperProfile.containerWidthCss;
+  const fontSize = `${paperProfile.baseFontSizePx}px`;
+  const pageSize = paperProfile.pageCssSize;
   const currency = getCurrencySymbol(settings);
 
   // Invoice Header Customization Config (with branch overrides)
@@ -402,7 +397,12 @@ export function generateReceiptHtml(
   });
 
   const numCols = activeCols.length;
-  const resolvedFontSizes = resolveReceiptFontSizes(settings, location, reqPaper, numCols);
+  const resolvedPaperToken: '80mm' | '58mm' | 'a4' = paperProfile.is58mm
+    ? '58mm'
+    : paperProfile.isA4 || paperProfile.isA5
+    ? 'a4'
+    : '80mm';
+  const resolvedFontSizes = resolveReceiptFontSizes(settings, location, resolvedPaperToken, numCols);
   const receiptFontSize = `${resolvedFontSizes.basePx}px`;
   const tableFontSize = `${resolvedFontSizes.tablePx}px`;
   const metaFontSize = `${resolvedFontSizes.metaPx}px`;
@@ -503,6 +503,7 @@ export function generateReceiptHtml(
                     ${it.isCrossBranchReturn && it.returnOriginLocationName ? `<div style="font-size: 76%; font-weight: 800; margin-top: 1px; word-break: break-word;">[RESTOCK: ${escapeHtml(it.returnOriginLocationName)}]</div>` : ''}
                     ${it.returnReason ? `<div style="font-size: 75%; font-style: italic; word-break: break-word;">${escapeHtml(it.returnReason)}</div>` : ''}
                     ${it.selectedPriceVariantLabel ? `<div style="font-size: 78%; font-weight: 700; word-break: break-word;">🏷️ ${escapeHtml(it.selectedPriceVariantLabel)}</div>` : ''}
+                    ${(it.selectedVariantColor || it.selectedVariantSize) ? `<div style="font-size: 76%; font-weight: 700; word-break: break-word;">[${escapeHtml([it.selectedVariantColor, it.selectedVariantSize].filter(Boolean).join(' / '))}]</div>` : ''}
                     ${showInlineDetails ? `<div style="font-size: 80%; word-break: break-word; font-weight: 600;">${isReturn ? 'Ret' : 'Sold'}: ${it.quantity || 1}${it.fabric?.unit === 'pieces' ? 'p' : 'm'} @ ${currency}${unitPrice.toFixed(2)}</div>` : ''}
                     ${
                       !isReturn && !cols.showDiscount && totalDisc > 0
@@ -958,6 +959,29 @@ export function generateReceiptHtml(
         }
 
         ${
+          (data.returnVoucherCreditUsed ?? 0) > 0
+            ? `
+            <div style="margin-top: 4px; padding: 4px 6px; border: 1.5px dashed #000; font-size: 90%; color: #000;">
+              <div style="display: flex; justify-content: space-between; font-weight: 800;">
+                <span>RETURN VOUCHER CREDIT APPLIED:</span>
+                <span>-${currency}${(data.returnVoucherCreditUsed ?? 0).toFixed(2)}</span>
+              </div>
+              ${
+                (data.appliedReturnVouchers || [])
+                  .map(
+                    (rv) => `<div style="font-size: 80%; display: flex; justify-content: space-between;">
+                      <span>Voucher #${escapeHtml(rv.voucherNumber)} (${escapeHtml(rv.originLocationName)})</span>
+                      <span>-${currency}${Number(rv.redeemedAmount || 0).toFixed(2)}</span>
+                    </div>`
+                  )
+                  .join('')
+              }
+            </div>
+            `
+            : ''
+        }
+
+        ${
           stPaidAndChange.visible && (data.totalPaidAmount !== undefined || data.balanceGiven !== undefined)
             ? `
             <div style="margin-top: 4px; padding-top: 4px; border-top: 1px dashed #000; font-size: 95%; color: #000;">
@@ -1092,6 +1116,8 @@ export function generateDebitNoteHtml(
     )
     .join('');
 
+  const opsPaper = resolveDocumentPaperProfile(settings, 'operations', location);
+
   return `
     <!DOCTYPE html>
     <html>
@@ -1100,8 +1126,8 @@ export function generateDebitNoteHtml(
       <title>Debit Note - ${escapeHtml(rtv.debitNoteNumber)}</title>
       <style>
         @page {
-          size: A4 portrait;
-          margin: 10mm;
+          size: ${opsPaper.pageCssSize};
+          margin: ${opsPaper.pageMarginCss};
         }
         body {
           font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -1183,6 +1209,7 @@ export function generateDebitNoteHtml(
             visibility: hidden !important;
           }
         }
+        ${buildAdaptiveDocumentCss(opsPaper)}
       </style>
     </head>
     <body>
@@ -1851,6 +1878,8 @@ export function generateChequeSlipHtml(
 ): string {
   const currency = settings.currencySymbol || 'Rs';
   const amountWords = numberToWords(data.amount);
+  const opsPaper = resolveDocumentPaperProfile(settings, 'operations', location);
+  const useCustomChequePage = opsPaper.isThermal || opsPaper.isA5 || opsPaper.orientation === 'landscape';
 
   return `
 <!DOCTYPE html>
@@ -1860,8 +1889,8 @@ export function generateChequeSlipHtml(
   <title>Bank Cheque / Payment Voucher - ${escapeHtml(data.chequeNumber)}</title>
   <style>
     @page {
-      size: 210mm 100mm;
-      margin: 8mm;
+      size: ${useCustomChequePage ? opsPaper.pageCssSize : '210mm 100mm'};
+      margin: ${useCustomChequePage ? opsPaper.pageMarginCss : '8mm'};
     }
     body {
       font-family: 'Courier New', Courier, monospace, system-ui, sans-serif;
@@ -2116,6 +2145,7 @@ export function generateProductAuditDossierHtml(
 ): string {
   const currency = getCurrencySymbol(settings);
   const unitLabel = data.fabric.unit === 'pieces' ? 'pcs' : 'meters';
+  const reportsPaper = resolveDocumentPaperProfile(settings, 'reports');
 
   return `
 <!DOCTYPE html>
@@ -2125,6 +2155,7 @@ export function generateProductAuditDossierHtml(
   <title>Audit_Dossier_${escapeHtml(data.fabric.code)}</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    ${buildAdaptiveDocumentCss(reportsPaper)}
     body {
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
       color: #0f172a;
@@ -2488,6 +2519,7 @@ export function generateVendorLedgerHtml(
   const address = settings.address?.trim() || location?.address || '';
   const phone = settings.phone?.trim() || location?.phone || '';
   const printedOn = new Date().toLocaleString();
+  const ledgerPaper = resolveDocumentPaperProfile(settings, 'ledgers', location);
 
   return `
 <!DOCTYPE html>
@@ -2496,7 +2528,7 @@ export function generateVendorLedgerHtml(
   <meta charset="utf-8" />
   <title>Vendor Ledger Statement - ${escapeHtml(supplier.name)} (${escapeHtml(fromDate)} to ${escapeHtml(toDate)})</title>
   <style>
-    @page { size: A4; margin: 14mm; }
+    @page { size: ${ledgerPaper.pageCssSize}; margin: ${ledgerPaper.pageMarginCss}; }
     * { box-sizing: border-box; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -2598,6 +2630,7 @@ export function generateVendorLedgerHtml(
         visibility: hidden !important;
       }
     }
+    ${buildAdaptiveDocumentCss(ledgerPaper)}
   </style>
 </head>
 <body>

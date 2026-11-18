@@ -1,12 +1,12 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { FabricItem, UnitOfMeasure } from '../../types';
+import { FabricItem, ProductVariant, UnitOfMeasure } from '../../types';
 import { BulkCsvManager } from './BulkCsvManager';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
 import { requestPrintPreview } from '../../utils/printReceipt';
 import { generateInventoryStockSheetHtml } from '../../utils/printDocumentGenerators';
-import { getFabricBranchStock, getFabricTotalStock } from '../../utils/productInventoryUtils';
+import { getFabricBranchStock, getFabricTotalStock, recomputeFabricStockFromVariants } from '../../utils/productInventoryUtils';
 import {
   UnitConverterModal,
   BoltSettlementModal,
@@ -104,6 +104,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     checkPermission,
     checkModuleFeature,
     getRegisterBalance,
+    navigationTarget,
+    clearNavigationTarget,
   } = useApp();
 
   const currencySymbol = getCurrencySymbol(storeSettings);
@@ -226,6 +228,29 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     setSelectedLocation(isGlobalLocation ? 'All' : operationalLocation.id);
   }, [isGlobalLocation, operationalLocation.id]);
 
+  useEffect(() => {
+    if (navigationTarget?.tab === 'inventory') {
+      if (navigationTarget.subTab === 'transfers' || navigationTarget.subTab === 'bulk_csv' || navigationTarget.subTab === 'matrix') {
+        setActiveSubTab(navigationTarget.subTab);
+      } else {
+        setActiveSubTab('matrix');
+      }
+      if (navigationTarget.filter === 'low_stock') {
+        setStockStatusFilter('low_stock');
+      }
+      if (navigationTarget.id) {
+        const matched = fabrics.find((f) => f.id === navigationTarget.id);
+        if (matched) {
+          setSearchQuery(matched.code || matched.barcode || matched.name);
+        }
+      } else if (navigationTarget.filter && navigationTarget.filter !== 'low_stock') {
+        setSearchQuery(navigationTarget.filter);
+      }
+      setMatrixPage(1);
+      clearNavigationTarget();
+    }
+  }, [navigationTarget, fabrics, clearNavigationTarget]);
+
   // Modals
   const [showAddFabricModal, setShowAddFabricModal] = useState(false);
   const [showTransferModal, setShowTransferModal] = useState(false);
@@ -260,6 +285,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     weave: FabricItem['weave'];
     color: string;
     colorHex: string;
+    size: string;
+    allowSingleBarcodeMultiVariant: boolean;
+    variants: ProductVariant[];
     widthInches: number;
     gsm: number;
     rollId: string;
@@ -292,6 +320,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     weave: 'Jacquard',
     color: '',
     colorHex: '#991B1B',
+    size: '',
+    allowSingleBarcodeMultiVariant: false,
+    variants: [],
     widthInches: 44,
     gsm: 120,
     rollId: 'R-',
@@ -314,6 +345,26 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     paymentMethod: 'bank_transfer',
     loomNumber: '',
     sourcingNotes: '',
+  });
+
+  const [variantDraft, setVariantDraft] = useState<{
+    color: string;
+    colorHex: string;
+    size: string;
+    sku: string;
+    retailPrice: string;
+    costPrice: string;
+    wholesalePrice: string;
+    qty: string;
+  }>({
+    color: '',
+    colorHex: '#4F46E5',
+    size: '',
+    sku: '',
+    retailPrice: '',
+    costPrice: '',
+    wholesalePrice: '',
+    qty: '10',
   });
 
   // Dynamic Location Inwarding Controls (Single Branch vs Multi-Branch Breakdown)
@@ -838,7 +889,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const buildCurrentFabricPayload = () => {
     const finalBarcode = (newFabric.barcode?.trim() || getNextSequentialBarcode()).trim();
     const finalCode = (newFabric.code?.trim() || finalBarcode || ('SKU-' + Date.now().toString().slice(-6)));
-    const totalUnits = (Object.values(newFabric.stock) as number[]).reduce((a: number, b: number) => a + (Number(b) || 0), 0);
+    const hasVariants = Boolean(newFabric.allowSingleBarcodeMultiVariant && newFabric.variants.length > 0);
+    const effectiveStockByLocation = hasVariants
+      ? recomputeFabricStockFromVariants(newFabric.variants, locations)
+      : newFabric.stock;
+    const totalUnits = (Object.values(effectiveStockByLocation) as number[]).reduce((a: number, b: number) => a + (Number(b) || 0), 0);
     const totalCost = Number((newFabric.costPrice * totalUnits).toFixed(2));
     const matchedSupplier = suppliers.find((s) => s.id === newFabric.supplierId);
 
@@ -850,14 +905,17 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       productType: newFabric.productType,
       category: newFabric.category,
       weave: newFabric.weave,
-      color: newFabric.color?.trim() || 'Custom',
+      color: newFabric.color?.trim() || (hasVariants ? `${newFabric.variants.length} Variants` : 'Custom'),
       colorHex: newFabric.colorHex,
+      size: newFabric.size?.trim() || undefined,
+      allowSingleBarcodeMultiVariant: newFabric.allowSingleBarcodeMultiVariant || undefined,
+      variants: hasVariants ? newFabric.variants : undefined,
       widthInches: newFabric.productType === 'ready_made' ? 0 : newFabric.widthInches,
       gsm: newFabric.gsm,
       rollId: newFabric.rollId,
       batchNumber: newFabric.batchNumber,
       unit: newFabric.unit,
-      stockByLocation: newFabric.stock,
+      stockByLocation: effectiveStockByLocation,
       costPrice: newFabric.costPrice,
       retailPrice: newFabric.retailPrice,
       wholesalePrice: newFabric.wholesalePrice,
@@ -930,6 +988,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       code: '',
       barcode: nextBarcode,
       color: '',
+      size: '',
+      allowSingleBarcodeMultiVariant: false,
+      variants: [],
       stock: {},
       rollId: prev.productType === 'ready_made' ? `LOT-${Date.now().toString().slice(-4)}` : `R-${Date.now().toString().slice(-4)}`,
       batchNumber: `BT-${Date.now().toString().slice(-4)}`,
@@ -954,6 +1015,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       weave: f.weave || 'Jacquard',
       color: f.color || '',
       colorHex: f.colorHex || '#991B1B',
+      size: f.size || '',
+      allowSingleBarcodeMultiVariant: Boolean(f.allowSingleBarcodeMultiVariant),
+      variants: f.variants ? f.variants.map((v) => ({ ...v, stockByLocation: { ...v.stockByLocation } })) : [],
       widthInches: f.widthInches || 0,
       gsm: f.gsm || 0,
       rollId: f.rollId || '',
@@ -1043,6 +1107,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       code: '',
       barcode: '',
       color: '',
+      size: '',
+      allowSingleBarcodeMultiVariant: false,
+      variants: [],
       stock: {},
       purchaseBillRef: '',
       sourcingNotes: '',
@@ -2129,7 +2196,17 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                             >
                               {fabric.color}
                             </button>
+                            {fabric.size && (
+                              <span className="text-[10px] text-slate-500 font-mono">
+                                · Size {fabric.size}
+                              </span>
+                            )}
                           </div>
+                          {fabric.allowSingleBarcodeMultiVariant && fabric.variants && fabric.variants.length > 0 && (
+                            <div className="text-[10px] font-semibold text-indigo-700 mt-0.5">
+                              {fabric.variants.length} Color/Size Variant{fabric.variants.length === 1 ? '' : 's'}
+                            </div>
+                          )}
                         </td>
 
                         {/* Origin / Supplier */}
@@ -3157,7 +3234,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div>
                   <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Color Name</label>
                   <input
@@ -3165,6 +3242,16 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                     placeholder="Teal Peacock"
                     value={newFabric.color}
                     onChange={(e) => setNewFabric({ ...newFabric, color: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Size (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. L, XL, 42, 6 Yards"
+                    value={newFabric.size}
+                    onChange={(e) => setNewFabric({ ...newFabric, size: e.target.value })}
                     className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
                   />
                 </div>
@@ -3188,6 +3275,239 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                     className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 uppercase font-mono focus:outline-none focus:bg-white"
                   />
                 </div>
+              </div>
+
+              {/* Optional Single-Barcode Multi-Variant (Colors & Sizes) Configuration */}
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">
+                      Single Barcode · Multi-Variant (Colors &amp; Sizes)
+                    </div>
+                    <div className="text-[10.5px] text-slate-500">
+                      Optional: Share one parent barcode across multiple color &amp; size combinations. Branch totals roll up automatically.
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={newFabric.allowSingleBarcodeMultiVariant}
+                      onChange={(e) =>
+                        setNewFabric((prev) => ({
+                          ...prev,
+                          allowSingleBarcodeMultiVariant: e.target.checked,
+                        }))
+                      }
+                      className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
+                    />
+                    <span>Enable Multi-Variant Matrix</span>
+                  </label>
+                </div>
+
+                {newFabric.allowSingleBarcodeMultiVariant && (
+                  <div className="pt-2 border-t border-slate-200 space-y-2.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 items-end bg-white p-2.5 rounded-lg border border-slate-200">
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Color *</label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="color"
+                            value={variantDraft.colorHex}
+                            onChange={(e) => setVariantDraft({ ...variantDraft, colorHex: e.target.value })}
+                            className="w-7 h-7 p-0.5 border border-slate-300 rounded cursor-pointer shrink-0"
+                          />
+                          <input
+                            type="text"
+                            placeholder="Crimson"
+                            value={variantDraft.color}
+                            onChange={(e) => setVariantDraft({ ...variantDraft, color: e.target.value })}
+                            className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Size</label>
+                        <input
+                          type="text"
+                          placeholder="M / XL / Free"
+                          value={variantDraft.size}
+                          onChange={(e) => setVariantDraft({ ...variantDraft, size: e.target.value })}
+                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Variant SKU</label>
+                        <input
+                          type="text"
+                          placeholder="Optional"
+                          value={variantDraft.sku}
+                          onChange={(e) => setVariantDraft({ ...variantDraft, sku: e.target.value })}
+                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Retail Override</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          placeholder={`${newFabric.retailPrice || 0}`}
+                          value={variantDraft.retailPrice}
+                          onChange={(e) => setVariantDraft({ ...variantDraft, retailPrice: e.target.value })}
+                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">
+                          Qty ({locations.find((l) => l.id === selectedInwardLocId)?.code || 'Branch'})
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={variantDraft.qty}
+                          onChange={(e) => setVariantDraft({ ...variantDraft, qty: e.target.value })}
+                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const colorName = variantDraft.color.trim() || newFabric.color.trim() || 'Default';
+                          const sizeName = variantDraft.size.trim() || 'Free';
+                          const qtyNum = Math.max(0, parseFloat(variantDraft.qty) || 0);
+                          const newVar: ProductVariant = {
+                            id: `var_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                            color: colorName,
+                            colorHex: variantDraft.colorHex || newFabric.colorHex,
+                            size: sizeName,
+                            sku: variantDraft.sku.trim() || undefined,
+                            retailPrice: variantDraft.retailPrice ? Number(variantDraft.retailPrice) : undefined,
+                            costPrice: variantDraft.costPrice ? Number(variantDraft.costPrice) : undefined,
+                            wholesalePrice: variantDraft.wholesalePrice ? Number(variantDraft.wholesalePrice) : undefined,
+                            stockByLocation: {
+                              [selectedInwardLocId]: qtyNum,
+                            },
+                          };
+                          const nextVariants = [...newFabric.variants, newVar];
+                          const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
+                          setNewFabric((prev) => ({
+                            ...prev,
+                            variants: nextVariants,
+                            stock: rolledUp,
+                          }));
+                          setVariantDraft((d) => ({ ...d, size: '', sku: '' }));
+                        }}
+                        className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs cursor-pointer"
+                      >
+                        + Add Variant
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                      <span className="text-slate-500 font-semibold mr-1">Quick Size:</span>
+                      {['XS', 'S', 'M', 'L', 'XL', 'XXL', 'Free'].map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => setVariantDraft((d) => ({ ...d, size: sz }))}
+                          className={`px-2 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+                            variantDraft.size === sz
+                              ? 'bg-indigo-600 text-white border-indigo-600 font-bold'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {sz}
+                        </button>
+                      ))}
+                    </div>
+
+                    {newFabric.variants.length > 0 && (
+                      <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
+                        <table className="w-full text-left text-[11px]">
+                          <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
+                            <tr>
+                              <th className="py-1.5 px-2">Color</th>
+                              <th className="py-1.5 px-2">Size</th>
+                              <th className="py-1.5 px-2">SKU</th>
+                              <th className="py-1.5 px-2 text-right">Retail Override</th>
+                              <th className="py-1.5 px-2">Branch Qty ({locations.find((l) => l.id === selectedInwardLocId)?.code || 'Target'})</th>
+                              <th className="py-1.5 px-2 text-right">Remove</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {newFabric.variants.map((v, vIdx) => (
+                              <tr key={v.id}>
+                                <td className="py-1.5 px-2 flex items-center gap-1.5">
+                                  <span
+                                    className="w-3 h-3 rounded-full border border-slate-300 inline-block shrink-0"
+                                    style={{ backgroundColor: v.colorHex || '#64748b' }}
+                                  />
+                                  <span className="font-semibold text-slate-800">{v.color}</span>
+                                </td>
+                                <td className="py-1.5 px-2 font-mono">{v.size}</td>
+                                <td className="py-1.5 px-2 font-mono text-slate-500">{v.sku || '—'}</td>
+                                <td className="py-1.5 px-2 text-right font-mono">
+                                  {v.retailPrice != null ? `${currencySymbol}${v.retailPrice.toFixed(2)}` : 'Base'}
+                                </td>
+                                <td className="py-1.5 px-2">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="1"
+                                    value={v.stockByLocation[selectedInwardLocId] ?? 0}
+                                    onChange={(e) => {
+                                      const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                      const nextVariants = newFabric.variants.map((item, i) =>
+                                        i === vIdx
+                                          ? {
+                                              ...item,
+                                              stockByLocation: {
+                                                ...item.stockByLocation,
+                                                [selectedInwardLocId]: val,
+                                              },
+                                            }
+                                          : item
+                                      );
+                                      const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
+                                      setNewFabric((prev) => ({
+                                        ...prev,
+                                        variants: nextVariants,
+                                        stock: rolledUp,
+                                      }));
+                                    }}
+                                    className="w-20 px-2 py-0.5 border border-slate-300 rounded font-mono text-xs"
+                                  />
+                                </td>
+                                <td className="py-1.5 px-2 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextVariants = newFabric.variants.filter((item) => item.id !== v.id);
+                                      const rolledUp =
+                                        nextVariants.length > 0
+                                          ? recomputeFabricStockFromVariants(nextVariants, locations)
+                                          : {};
+                                      setNewFabric((prev) => ({
+                                        ...prev,
+                                        variants: nextVariants,
+                                        stock: nextVariants.length > 0 ? rolledUp : prev.stock,
+                                      }));
+                                    }}
+                                    className="text-rose-600 hover:text-rose-800 p-1 cursor-pointer"
+                                    title="Remove variant"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Product Image Uploader with File Drop & Swatch Presets */}
@@ -3564,7 +3884,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
 
                 {/* Stock Inward Summary Footer */}
                 {(() => {
-                  const totalUnits = (Object.values(newFabric.stock) as number[]).reduce((a, b) => a + (Number(b) || 0), 0);
+                  const effectiveStockMap =
+                    newFabric.allowSingleBarcodeMultiVariant && newFabric.variants.length > 0
+                      ? recomputeFabricStockFromVariants(newFabric.variants, locations)
+                      : newFabric.stock;
+                  const totalUnits = (Object.values(effectiveStockMap) as number[]).reduce((a, b) => a + (Number(b) || 0), 0);
                   const totalValuation = (newFabric.costPrice || 0) * totalUnits;
                   return (
                     <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -3702,7 +4026,10 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                     {f.productType === 'ready_made' ? 'Ready-Made' : 'Fabric'} • {f.unit}
                                   </span>
                                 </td>
-                                <td className="py-1.5 px-2 text-slate-600">{f.color || '-'}</td>
+                                <td className="py-1.5 px-2 text-slate-600">
+                                  {f.color || '-'}{f.size ? ` · ${f.size}` : ''}
+                                  {f.allowSingleBarcodeMultiVariant && f.variants && f.variants.length > 0 ? ` (${f.variants.length} vars)` : ''}
+                                </td>
                                 <td className="py-1.5 px-2 font-mono text-[10px] text-indigo-700">
                                   {branchSummary || `Total: ${staged.totalUnits}`}
                                 </td>

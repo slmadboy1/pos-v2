@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { FabricItem, UnitOfMeasure } from '../../types';
+import { FabricItem, ProductVariant, UnitOfMeasure } from '../../types';
 import { ProductImageUploader } from './ProductImageUploader';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
+import { recomputeFabricStockFromVariants } from '../../utils/productInventoryUtils';
 import {
   X,
   Save,
@@ -42,6 +43,19 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
   const [formData, setFormData] = useState<FabricItem | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'pricing' | 'stock' | 'sourcing'>('details');
   const [formError, setFormError] = useState<string>('');
+  const [newVariantDraft, setNewVariantDraft] = useState<{
+    color: string;
+    colorHex: string;
+    size: string;
+    sku: string;
+    retailPrice: string;
+  }>({
+    color: '',
+    colorHex: '#4F46E5',
+    size: '',
+    sku: '',
+    retailPrice: '',
+  });
 
   useEffect(() => {
     if (fabric) {
@@ -49,6 +63,12 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
         ...fabric,
         productType: fabric.productType || (fabric.unit === 'pieces' ? 'ready_made' : 'yards'),
         stockByLocation: { ...fabric.stockByLocation },
+        variants: fabric.variants
+          ? fabric.variants.map((v) => ({
+              ...v,
+              stockByLocation: { ...(v.stockByLocation || {}) },
+            }))
+          : [],
       });
       setFormError('');
     }
@@ -79,12 +99,20 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
     }
     const finalBarcode = formData.barcode?.trim() || ('890' + Math.floor(100000000 + Math.random() * 900000000).toString());
     const finalCode = formData.code?.trim() || finalBarcode || ('SKU-' + Date.now().toString().slice(-6));
+    const hasVariants = Boolean(formData.allowSingleBarcodeMultiVariant && formData.variants && formData.variants.length > 0);
+    const rolledUpStock = hasVariants
+      ? recomputeFabricStockFromVariants(formData.variants || [], locations)
+      : formData.stockByLocation;
 
     onSave({
       ...formData,
       name: formData.name.trim(),
       barcode: finalBarcode,
       code: finalCode,
+      size: formData.size?.trim() || undefined,
+      allowSingleBarcodeMultiVariant: Boolean(formData.allowSingleBarcodeMultiVariant),
+      variants: hasVariants ? formData.variants : undefined,
+      stockByLocation: rolledUpStock,
     });
     onClose();
   };
@@ -360,7 +388,7 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="font-bold text-slate-700 block mb-1">Color Name & Swatch</label>
+                  <label className="font-bold text-slate-700 block mb-1">Color Name &amp; Swatch</label>
                   <div className="flex items-center gap-2">
                     <input
                       type="color"
@@ -376,6 +404,19 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
                       className="flex-1 px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none text-xs"
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">
+                    Size / Dimensions <span className="text-[10px] text-slate-400 font-normal">(Optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.size || ''}
+                    onChange={(e) => setFormData({ ...formData, size: e.target.value })}
+                    placeholder="e.g. L, XL, 42, 6 Yards"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none text-xs"
+                  />
                 </div>
 
                 <div>
@@ -667,38 +708,262 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-2.5">
-                {locations.map((loc) => {
-                  const qty = formData.stockByLocation[loc.id] || 0;
-                  return (
-                    <div
-                      key={loc.id}
-                      className="p-3 bg-white border border-slate-200 rounded-xl flex items-center justify-between gap-3 hover:border-indigo-300 transition-colors"
-                    >
+              {/* Optional Single-Barcode Multi-Variant (Colors & Sizes) */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-slate-900">Single Barcode · Multi-Variant (Colors &amp; Sizes)</div>
+                    <div className="text-[11px] text-slate-500">
+                      Track stock per Color + Size under one barcode. Parent branch stock updates automatically from variants.
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-semibold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(formData.allowSingleBarcodeMultiVariant)}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        setFormData((prev) => {
+                          if (!prev) return prev;
+                          const vars = prev.variants || [];
+                          return {
+                            ...prev,
+                            allowSingleBarcodeMultiVariant: enabled,
+                            stockByLocation:
+                              enabled && vars.length > 0
+                                ? recomputeFabricStockFromVariants(vars, locations)
+                                : prev.stockByLocation,
+                          };
+                        });
+                      }}
+                      className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
+                    />
+                    <span>Enable Multi-Variant Matrix</span>
+                  </label>
+                </div>
+
+                {formData.allowSingleBarcodeMultiVariant && (
+                  <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 items-end bg-white p-2.5 rounded-lg border border-slate-200">
                       <div>
-                        <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                          <span>{loc.name}</span>
-                          <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 text-slate-600">
-                            {loc.code}
-                          </span>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Color *</label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="color"
+                            value={newVariantDraft.colorHex}
+                            onChange={(e) => setNewVariantDraft({ ...newVariantDraft, colorHex: e.target.value })}
+                            className="w-7 h-7 p-0.5 border border-slate-300 rounded cursor-pointer shrink-0"
+                          />
+                          <input
+                            type="text"
+                            placeholder="Navy"
+                            value={newVariantDraft.color}
+                            onChange={(e) => setNewVariantDraft({ ...newVariantDraft, color: e.target.value })}
+                            className="w-full px-2 py-1 border border-slate-300 rounded text-xs"
+                          />
                         </div>
-                        <div className="text-[11px] text-slate-500 capitalize">{loc.type.replace('_', ' ')} • {loc.address}</div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Size</label>
+                        <input
+                          type="text"
+                          placeholder="S / M / L / XL"
+                          value={newVariantDraft.size}
+                          onChange={(e) => setNewVariantDraft({ ...newVariantDraft, size: e.target.value })}
+                          className="w-full px-2 py-1 border border-slate-300 rounded text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Variant SKU</label>
+                        <input
+                          type="text"
+                          placeholder="Optional"
+                          value={newVariantDraft.sku}
+                          onChange={(e) => setNewVariantDraft({ ...newVariantDraft, sku: e.target.value })}
+                          className="w-full px-2 py-1 border border-slate-300 rounded font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Retail Price</label>
                         <input
                           type="number"
-                          step="0.5"
-                          min="0"
-                          value={qty}
-                          onChange={(e) => handleStockChange(loc.id, parseFloat(e.target.value))}
-                          className="w-24 px-3 py-1.5 border border-slate-300 rounded-lg text-right font-mono font-bold text-sm text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                          step="0.01"
+                          placeholder={`${formData.retailPrice}`}
+                          value={newVariantDraft.retailPrice}
+                          onChange={(e) => setNewVariantDraft({ ...newVariantDraft, retailPrice: e.target.value })}
+                          className="w-full px-2 py-1 border border-slate-300 rounded font-mono text-xs"
                         />
-                        <span className="text-xs font-medium text-slate-500">{formData.unit}</span>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const vColor = newVariantDraft.color.trim() || formData.color || 'Default';
+                          const vSize = newVariantDraft.size.trim() || 'Free';
+                          const initialLocStocks: Record<string, number> = {};
+                          locations.forEach((loc) => {
+                            initialLocStocks[loc.id] = 0;
+                          });
+                          const added: ProductVariant = {
+                            id: `var_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                            color: vColor,
+                            colorHex: newVariantDraft.colorHex || formData.colorHex,
+                            size: vSize,
+                            sku: newVariantDraft.sku.trim() || undefined,
+                            retailPrice: newVariantDraft.retailPrice ? Number(newVariantDraft.retailPrice) : undefined,
+                            stockByLocation: initialLocStocks,
+                          };
+                          setFormData((prev) => {
+                            if (!prev) return prev;
+                            const nextVars = [...(prev.variants || []), added];
+                            return {
+                              ...prev,
+                              variants: nextVars,
+                              stockByLocation: recomputeFabricStockFromVariants(nextVars, locations),
+                            };
+                          });
+                          setNewVariantDraft((d) => ({ ...d, size: '', sku: '' }));
+                        }}
+                        className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs cursor-pointer"
+                      >
+                        + Add Variant
+                      </button>
                     </div>
-                  );
-                })}
+
+                    {(formData.variants || []).length > 0 && (
+                      <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
+                        <table className="w-full text-left text-[11px]">
+                          <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
+                            <tr>
+                              <th className="py-1.5 px-2">Color &amp; Size</th>
+                              <th className="py-1.5 px-2">SKU</th>
+                              <th className="py-1.5 px-2 text-right">Price</th>
+                              {locations.map((loc) => (
+                                <th key={loc.id} className="py-1.5 px-2 text-right">{loc.code}</th>
+                              ))}
+                              <th className="py-1.5 px-2 text-right">Action</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {(formData.variants || []).map((v, idx) => (
+                              <tr key={v.id}>
+                                <td className="py-1.5 px-2">
+                                  <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                                    <span
+                                      className="w-3 h-3 rounded-full border border-slate-300 inline-block shrink-0"
+                                      style={{ backgroundColor: v.colorHex || '#64748b' }}
+                                    />
+                                    <span>{v.color}</span>
+                                    <span className="text-slate-400">·</span>
+                                    <span className="font-mono">{v.size}</span>
+                                  </div>
+                                </td>
+                                <td className="py-1.5 px-2 font-mono text-slate-500">{v.sku || '—'}</td>
+                                <td className="py-1.5 px-2 text-right font-mono">
+                                  {v.retailPrice != null ? `${currencySymbol}${v.retailPrice.toFixed(2)}` : 'Base'}
+                                </td>
+                                {locations.map((loc) => (
+                                  <td key={loc.id} className="py-1.5 px-2 text-right">
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.5"
+                                      value={v.stockByLocation?.[loc.id] ?? 0}
+                                      onChange={(e) => {
+                                        const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                        setFormData((prev) => {
+                                          if (!prev) return prev;
+                                          const nextVars = (prev.variants || []).map((item, i) =>
+                                            i === idx
+                                              ? {
+                                                  ...item,
+                                                  stockByLocation: {
+                                                    ...(item.stockByLocation || {}),
+                                                    [loc.id]: val,
+                                                  },
+                                                }
+                                              : item
+                                          );
+                                          return {
+                                            ...prev,
+                                            variants: nextVars,
+                                            stockByLocation: recomputeFabricStockFromVariants(nextVars, locations),
+                                          };
+                                        });
+                                      }}
+                                      className="w-16 px-1.5 py-0.5 border border-slate-300 rounded text-right font-mono text-xs"
+                                    />
+                                  </td>
+                                ))}
+                                <td className="py-1.5 px-2 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setFormData((prev) => {
+                                        if (!prev) return prev;
+                                        const nextVars = (prev.variants || []).filter((item) => item.id !== v.id);
+                                        return {
+                                          ...prev,
+                                          variants: nextVars,
+                                          stockByLocation:
+                                            nextVars.length > 0
+                                              ? recomputeFabricStockFromVariants(nextVars, locations)
+                                              : prev.stockByLocation,
+                                        };
+                                      });
+                                    }}
+                                    className="text-rose-600 hover:underline text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Remove
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {!(formData.allowSingleBarcodeMultiVariant && (formData.variants || []).length > 0) ? (
+                <div className="space-y-2.5">
+                  {locations.map((loc) => {
+                    const qty = formData.stockByLocation[loc.id] || 0;
+                    return (
+                      <div
+                        key={loc.id}
+                        className="p-3 bg-white border border-slate-200 rounded-xl flex items-center justify-between gap-3 hover:border-indigo-300 transition-colors"
+                      >
+                        <div>
+                          <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                            <span>{loc.name}</span>
+                            <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 text-slate-600">
+                              {loc.code}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 capitalize">{loc.type.replace('_', ' ')} • {loc.address}</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            value={qty}
+                            onChange={(e) => handleStockChange(loc.id, parseFloat(e.target.value))}
+                            className="w-24 px-3 py-1.5 border border-slate-300 rounded-lg text-right font-mono font-bold text-sm text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                          />
+                          <span className="text-xs font-medium text-slate-500">{formData.unit}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="p-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-600">
+                  Branch totals above are automatically summed from your {(formData.variants || []).length} Color/Size variants. Edit individual variant branch quantities in the table above.
+                </div>
+              )}
             </div>
           )}
 

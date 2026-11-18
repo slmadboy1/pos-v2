@@ -54,6 +54,7 @@ import {
   SupplierTransaction,
   ActivityLog,
   StorefrontVisitorSession,
+  ReturnVoucher,
 } from '../types';
 
 // Silence internal Firestore SDK retry and transient connection warnings so browser stays clean
@@ -180,6 +181,7 @@ const INTER_BRANCH_COLLECTION = 'interBranchSettlements';
 const SUPPLIER_TXS_COLLECTION = 'supplierTransactions';
 const ACTIVITY_LOGS_COLLECTION = 'activityLogs';
 const STOREFRONT_SESSIONS_COLLECTION = 'storefrontSessions';
+const RETURN_VOUCHERS_COLLECTION = 'returnVouchers';
 
 // Timeout helper for graceful offline fallback (4s timeout) with Single-DB Isolation Guard
 function withTimeout<T>(promise: Promise<T>, timeoutMs = 4000): Promise<T> {
@@ -1724,6 +1726,70 @@ export async function saveReturnToFirestore(returnRec: ReturnExchangeRecord): Pr
   }
 }
 
+export async function fetchReturnVouchersFromFirestore(): Promise<ReturnVoucher[] | null> {
+  try {
+    await ensureAuthReady();
+    const colRef = collection(db, RETURN_VOUCHERS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 6000);
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as ReturnVoucher);
+  } catch (err) {
+    console.warn('[Firestore DB] fetchReturnVouchers error:', err);
+    return null;
+  }
+}
+
+export async function saveReturnVoucherToFirestore(voucher: ReturnVoucher): Promise<boolean> {
+  try {
+    await ensureAuthReady();
+    const docRef = doc(db, RETURN_VOUCHERS_COLLECTION, voucher.id);
+    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(voucher), { merge: true }), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] saveReturnVoucher error:', err);
+    return false;
+  }
+}
+
+export async function deleteReturnVoucherFromFirestore(voucherId: string): Promise<boolean> {
+  try {
+    await ensureAuthReady();
+    const docRef = doc(db, RETURN_VOUCHERS_COLLECTION, voucherId);
+    await withTimeout(deleteDoc(docRef), 3500);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] deleteReturnVoucher error:', err);
+    return false;
+  }
+}
+
+export function subscribeReturnVouchersFromFirestore(
+  onUpdate: (vouchers: ReturnVoucher[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return () => {};
+  }
+  try {
+    const colRef = collection(db, RETURN_VOUCHERS_COLLECTION);
+    return onSnapshot(
+      colRef,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) => d.data() as ReturnVoucher);
+        onUpdate(list);
+      },
+      (error) => {
+        if (onError) onError(error);
+        console.warn('[Firestore DB] Real-time returnVouchers listener notice:', error);
+      }
+    );
+  } catch (err) {
+    console.warn('[Firestore DB] Subscribe returnVouchers error:', err);
+    return () => {};
+  }
+}
+
 export async function fetchDayClosingReportsFromFirestore(): Promise<DayClosingZReport[] | null> {
   try {
     const colRef = collection(db, DAY_CLOSING_COLLECTION);
@@ -2238,6 +2304,7 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
     SUPPLIER_TXS_COLLECTION,
     ACTIVITY_LOGS_COLLECTION,
     STOREFRONT_SESSIONS_COLLECTION,
+    RETURN_VOUCHERS_COLLECTION,
   ];
 
   let deletedCount = 0;

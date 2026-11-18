@@ -1,17 +1,20 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
-import { FabricItem, Customer, CartItem, PaymentBreakdown, UnitOfMeasure, AdditionalDiscountConfig } from '../../types';
+import { FabricItem, Customer, CartItem, PaymentBreakdown, UnitOfMeasure, AdditionalDiscountConfig, ReturnVoucher, ReturnVoucherItem } from '../../types';
 import { distributeAdditionalDiscount } from '../../utils/discountUtils';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
 import { encodePriceToCipher } from '../../utils/printBarcodes';
 import { formatUnitQuantity, getUnitNoun } from '../../utils/unitUtils';
-import { getFabricBranchStock } from '../../utils/productInventoryUtils';
+import { getFabricBranchStock, getVariantBranchStock } from '../../utils/productInventoryUtils';
+import { validateBillReturnQuantities } from '../../utils/returnPriceUtils';
+import { generateReturnVoucherSlipHtml } from '../../utils/printDocumentGenerators';
 import {
   executePrintReceipt,
   generateReceiptHtml,
   ReceiptPrintData,
   executePrintChequeSlip,
+  printHtmlDocument,
 } from '../../utils/printReceipt';
 import { triggerCashDrawerKick } from '../../utils/hardwareBridge';
 import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
@@ -116,6 +119,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     storeSettings,
     updateStoreSettings,
     sales,
+    allSales,
+    returns,
+    allReturns,
+    returnVouchers,
     currentShift,
     customerCreditAccounts,
     currentUser,
@@ -125,9 +132,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     clearNavigationTarget,
     branchChats,
     branchChatSettings,
+    findReturnVoucherByCode,
+    issueReturnVoucher,
   } = useApp();
 
   const currentLocation = operationalLocation;
+  const crossBranchSales = allSales && allSales.length > 0 ? allSales : sales;
+  const crossBranchReturns = allReturns && allReturns.length > 0 ? allReturns : returns;
 
   const currency = getCurrencySymbol(storeSettings);
 
@@ -344,12 +355,32 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       customerOutstandingBalance: inv.customerOutstandingBalance,
       notes: inv.notes,
       customNotes: inv.customNotes,
+      returnVoucherCreditUsed: inv.returnVoucherCreditUsed,
+      appliedReturnVouchers: inv.appliedReturnVouchers,
     };
     setReceiptPrintModalData(printData);
     setShowReceiptPrintModal(true);
   };
   const [drawerKickToast, setDrawerKickToast] = useState(false);
   const [printToast, setPrintToast] = useState<{ message: string; type: 'success' | 'warning' } | null>(null);
+
+  // Return Credit Voucher Redemption State
+  const [appliedReturnVouchers, setAppliedReturnVouchers] = useState<
+    Array<{
+      voucherId: string;
+      voucherNumber: string;
+      redeemedAmount: number;
+      originLocationId: string;
+      originLocationName: string;
+    }>
+  >([]);
+  const [scannedVoucherModal, setScannedVoucherModal] = useState<ReturnVoucher | null>(null);
+  const [voucherApplyAmountInput, setVoucherApplyAmountInput] = useState<string>('');
+  const [voucherModalError, setVoucherModalError] = useState<string | null>(null);
+  const [showVoucherCodeEntry, setShowVoucherCodeEntry] = useState<boolean>(false);
+  const [voucherCodeInput, setVoucherCodeInput] = useState<string>('');
+  const [issuedVoucherModal, setIssuedVoucherModal] = useState<ReturnVoucher | null>(null);
+  const [issuedVoucherSlipPrinted, setIssuedVoucherSlipPrinted] = useState<boolean>(false);
 
   const triggerPrintToast = (message: string, type: 'success' | 'warning' = 'success') => {
     setPrintToast({ message, type });
@@ -493,7 +524,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       setScannedStockAlert(null);
     }
 
-    if (fabric.allowSameBarcodeMultiPrice && fabric.barcodePriceVariants && fabric.barcodePriceVariants.length > 0) {
+    const hasColorSizeVariants = Boolean(
+      fabric.allowSingleBarcodeMultiVariant && fabric.variants && fabric.variants.length > 0
+    );
+    const hasMultiPriceVariants = Boolean(
+      fabric.allowSameBarcodeMultiPrice && fabric.barcodePriceVariants && fabric.barcodePriceVariants.length > 0
+    );
+
+    if (hasColorSizeVariants || hasMultiPriceVariants) {
       setVariantModalItem(fabric);
       setVariantModalQty(quantity);
     } else {
@@ -553,13 +591,33 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Handle barcode or text search submission (strictly limited to active branch stock)
+  // Handle barcode or text search submission (Return Voucher interception + strict active branch product match)
+  const openScannedVoucherModal = (voucher: ReturnVoucher) => {
+    const alreadyApplied = appliedReturnVouchers.some((v) => v.voucherId === voucher.id);
+    const currentDueBefore = Math.max(0, netBeforeVouchers - appliedVoucherCreditTotal);
+    const suggested = alreadyApplied ? 0 : Math.min(voucher.remainingBalance, currentDueBefore);
+    setVoucherApplyAmountInput(
+      suggested > 0 ? suggested.toFixed(2) : voucher.remainingBalance.toFixed(2)
+    );
+    setVoucherModalError(null);
+    setScannedVoucherModal(voucher);
+  };
+
   const handleBarcodeSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const query = barcodeSearch.trim().toLowerCase();
+    const rawQuery = barcodeSearch.trim();
+    const query = rawQuery.toLowerCase();
     if (!query) return;
 
-    // Look for exact match by barcode or code
+    // 1. Intercept Return Credit Voucher barcode across same or other branches
+    const matchedVoucher = findReturnVoucherByCode(rawQuery);
+    if (matchedVoucher) {
+      openScannedVoucherModal(matchedVoucher);
+      setBarcodeSearch('');
+      return;
+    }
+
+    // 2. Look for exact product match by barcode or code
     const exactMatch = fabrics.find(
       (f) =>
         (f.barcode && f.barcode.toLowerCase() === query) ||
@@ -747,12 +805,25 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       ? Math.min(maxLoyaltyDiscountAllowed, loyaltyPointsToRedeem * (loyaltySettings.currencyPerPoint || 1))
       : 0;
 
-  // Net amount payable: sold goods - discounts - loyalty + tax - returned goods
+  // Net amount payable: sold goods - discounts - loyalty + tax - returned goods - applied return vouchers
   // Strictly enforce that if tax is disabled, 0 tax is added to the bill
   const appliedTax = isTaxEnabledForBill && storeSettings.isTaxEnabled !== false ? totalTax : 0;
-  const netPayable = (salesSubtotal - totalDiscounts - loyaltyDiscountAmount + appliedTax) - returnsSubtotal;
+  const appliedVoucherCreditTotal = useMemo(
+    () =>
+      Number(
+        appliedReturnVouchers
+          .reduce((sum, v) => sum + (Number(v.redeemedAmount) || 0), 0)
+          .toFixed(2)
+      ),
+    [appliedReturnVouchers]
+  );
+  const netBeforeVouchers = (salesSubtotal - totalDiscounts - loyaltyDiscountAmount + appliedTax) - returnsSubtotal;
+  const netPayable =
+    netBeforeVouchers >= 0
+      ? Number(Math.max(0, netBeforeVouchers - appliedVoucherCreditTotal).toFixed(2))
+      : netBeforeVouchers;
   const totalAmount = Math.max(0, netPayable);
-  const refundDue = netPayable < 0 ? Math.abs(netPayable) : 0;
+  const refundDue = netBeforeVouchers < 0 ? Math.abs(netBeforeVouchers) : 0;
 
   // Loyalty Points Rule: ONLY cash purchases add loyalty points (0 pts for credit, non-cash, or refunds)
   const isCashLoyaltyEligible =
@@ -939,6 +1010,50 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       return;
     }
 
+    if (appliedVoucherCreditTotal > 0 && appliedVoucherCreditTotal > Math.max(0, netBeforeVouchers) + 0.01) {
+      triggerPrintToast(
+        'Applied Return Voucher credit exceeds the current bill payable amount. Adjust or remove the voucher first.',
+        'warning'
+      );
+      return;
+    }
+
+    // Anti-double-return validation for bill-linked cart return items across all branches
+    const cartReturnGroups = new Map<string, CartItem[]>();
+    cartWithAllocations.forEach((ci) => {
+      if (!ci.isReturn) return;
+      const srcInv = (ci.returnSourceInvoice || returnedInvoiceRef || '').trim().replace(/^#/, '').toUpperCase();
+      if (!srcInv || srcInv.startsWith('MANUAL')) return;
+      const list = cartReturnGroups.get(srcInv) || [];
+      list.push(ci);
+      cartReturnGroups.set(srcInv, list);
+    });
+    for (const [srcInv, retLines] of cartReturnGroups.entries()) {
+      const origSale = crossBranchSales.find(
+        (s) => (s.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase() === srcInv
+      );
+      if (origSale) {
+        const check = validateBillReturnQuantities({
+          sale: origSale,
+          requestedItems: retLines.map((rl) => ({
+            fabricId: rl.fabric?.id || '',
+            fabricCode: rl.fabric?.code || '',
+            fabricName: rl.fabric?.name || '',
+            variantId: rl.selectedVariantId,
+            quantity: Number(rl.quantity || 0),
+          })),
+          allSales: crossBranchSales,
+          returns: crossBranchReturns,
+          returnVouchers,
+          locations,
+        });
+        if (!check.valid) {
+          triggerPrintToast(check.error || `Duplicate return blocked for Bill #${origSale.invoiceNumber}.`, 'warning');
+          return;
+        }
+      }
+    }
+
     const isRefundTransaction = refundDue > 0;
     const shouldAdjustCreditBalance =
       isRefundTransaction &&
@@ -1025,6 +1140,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       loyaltyPointsUsed: loyaltyPointsToRedeem,
       loyaltyDiscount: loyaltyDiscountAmount,
       loyaltyPointsEarned: loyaltyPointsToEarn,
+      appliedReturnVouchers: appliedReturnVouchers.length > 0 ? appliedReturnVouchers : undefined,
+      returnVoucherCreditUsed: appliedVoucherCreditTotal > 0 ? appliedVoucherCreditTotal : undefined,
       grandTotal: finalGrandTotal,
       totalPaidAmount: isRefundTransaction ? 0 : paymentMethod === 'credit' ? 0 : paidAmount,
       balanceGiven: isRefundTransaction ? remainingCashRefund : paymentMethod === 'credit' ? 0 : balanceGiven,
@@ -1056,6 +1173,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setTenderedAmount('');
     setReturnedInvoiceRef('');
     setLoyaltyPointsToRedeem(0);
+    setAppliedReturnVouchers([]);
     setCustomBillNotes('');
     setAdditionalDiscount(null);
     setCreditLimitApprovedBy(null);
@@ -1074,6 +1192,99 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
         }
       });
     }
+  };
+
+  // Issue Return Credit Voucher directly from Cart Return Items (instead of paying Cash Refund)
+  const handleIssueReturnVoucherFromCart = () => {
+    if (!currentShift) {
+      setShowShiftModal(true);
+      return;
+    }
+    const returnItemsInCart = cartWithAllocations.filter((c) => c.isReturn);
+    const positiveItemsInCart = cartWithAllocations.filter((c) => !c.isReturn);
+    if (returnItemsInCart.length === 0 || refundDue <= 0) {
+      triggerPrintToast('No net refund due on returned items to convert into a Return Voucher.', 'warning');
+      return;
+    }
+    if (positiveItemsInCart.length > 0) {
+      triggerPrintToast(
+        'Remove new sale items from this cart (or issue the voucher inside RETURN PRODUCT) to convert returned goods into a standalone Return Credit Voucher.',
+        'warning'
+      );
+      return;
+    }
+
+    const normalizedRef = returnedInvoiceRef.trim().replace(/^#/, '').toUpperCase();
+    const matchedOrigSale = normalizedRef
+      ? crossBranchSales.find((s) => (s.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase() === normalizedRef)
+      : undefined;
+
+    const voucherItems: ReturnVoucherItem[] = returnItemsInCart.map((ci) => {
+      const qty = Math.abs(Number(ci.quantity || 0));
+      const unitRate = Number(ci.unitPrice || 0);
+      const sub = Number((qty * unitRate).toFixed(2));
+      return {
+        fabricId: ci.fabric.id,
+        fabricName: ci.fabric.name,
+        fabricCode: ci.fabric.code || '',
+        quantity: qty,
+        unit: ci.fabric.unit || 'meters',
+        unitPrice: unitRate,
+        refundSubtotal: sub,
+        variantId: ci.selectedVariantId,
+        variantColor: ci.selectedVariantColor,
+        variantSize: ci.selectedVariantSize,
+      };
+    });
+
+    if (matchedOrigSale) {
+      const check = validateBillReturnQuantities({
+        sale: matchedOrigSale,
+        requestedItems: voucherItems.map((vi) => ({
+          fabricId: vi.fabricId,
+          fabricCode: vi.fabricCode,
+          fabricName: vi.fabricName,
+          variantId: vi.variantId,
+          quantity: vi.quantity,
+        })),
+        allSales: crossBranchSales,
+        returns: crossBranchReturns,
+        returnVouchers,
+        locations,
+      });
+      if (!check.valid) {
+        triggerPrintToast(check.error || 'Duplicate return blocked for this invoice.', 'warning');
+        return;
+      }
+    }
+
+    const voucher = issueReturnVoucher({
+      originalSaleId: matchedOrigSale?.id,
+      originalInvoiceNumber: matchedOrigSale?.invoiceNumber || returnedInvoiceRef.trim() || 'POS-RETURN',
+      isManualReturn: !matchedOrigSale,
+      customerId: selectedCustomer?.id || matchedOrigSale?.customerId,
+      customerName: selectedCustomer?.name || matchedOrigSale?.customerName || 'Walk-in Customer',
+      customerPhone: selectedCustomer?.phone || matchedOrigSale?.customerPhone,
+      reason: returnItemsInCart[0]?.returnReason || 'Deferred Return Credit Voucher (No Cash Refund)',
+      notes: customBillNotes.trim() || undefined,
+      returnedItems: voucherItems,
+      processedBy: currentUser?.name || 'Cashier',
+    });
+
+    if (!voucher) {
+      triggerPrintToast('Unable to issue voucher: returned item or quantity has already been returned.', 'warning');
+      return;
+    }
+
+    clearCart();
+    setTenderedAmount('');
+    setReturnedInvoiceRef('');
+    setAppliedReturnVouchers([]);
+    setCustomBillNotes('');
+    setAdditionalDiscount(null);
+    setIssuedVoucherSlipPrinted(false);
+    setIssuedVoucherModal(voucher);
+    triggerPrintToast(`Issued Return Credit Voucher ${voucher.voucherNumber}`, 'success');
   };
 
   // Open popup receipt preview for current cart items & returns
@@ -1099,6 +1310,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       totalPaidAmount: isRefundTransaction ? 0 : paidAmount,
       balanceGiven: isRefundTransaction ? refundDue : balanceGiven,
       returnedInvoiceRef: returnedInvoiceRef.trim() || undefined,
+      returnVoucherCreditUsed: appliedVoucherCreditTotal > 0 ? appliedVoucherCreditTotal : undefined,
+      appliedReturnVouchers: appliedReturnVouchers.length > 0 ? appliedReturnVouchers : undefined,
       creditDueDate: paymentMethod === 'credit' ? creditDueDate : undefined,
       customerCreditLimit: paymentMethod === 'credit' ? customerCreditLimit : undefined,
       customerOutstandingBalance: paymentMethod === 'credit' ? customerOutstanding + totalAmount : undefined,
@@ -2130,7 +2343,41 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                               if (maxStock !== undefined && nextQty > maxStock + 0.0001) {
                                 triggerPrintToast(`Max ${formatUnitQuantity(maxStock, item.fabric.unit, { short: true })} available at ${currentLocation.name}.`, 'warning');
                               }
-                              updateCartItemQty(index, Math.max(minVal, clamped));
+                              const finalQty = Math.max(minVal, clamped);
+                              if (isReturn && item.returnSourceInvoice && !item.returnSourceInvoice.startsWith('MANUAL')) {
+                                const normInv = item.returnSourceInvoice.trim().replace(/^#/, '').toUpperCase();
+                                const origSale = crossBranchSales.find(
+                                  (s) => (s.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase() === normInv
+                                );
+                                if (origSale) {
+                                  const hypotheticalItems = cartWithAllocations
+                                    .map((c, cIdx) => (cIdx === index ? { ...c, quantity: finalQty } : c))
+                                    .filter(
+                                      (c) =>
+                                        c.isReturn &&
+                                        (c.returnSourceInvoice || '').trim().replace(/^#/, '').toUpperCase() === normInv
+                                    );
+                                  const check = validateBillReturnQuantities({
+                                    sale: origSale,
+                                    requestedItems: hypotheticalItems.map((hi) => ({
+                                      fabricId: hi.fabric?.id || '',
+                                      fabricCode: hi.fabric?.code || '',
+                                      fabricName: hi.fabric?.name || '',
+                                      variantId: hi.selectedVariantId,
+                                      quantity: Number(hi.quantity || 0),
+                                    })),
+                                    allSales: crossBranchSales,
+                                    returns: crossBranchReturns,
+                                    returnVouchers,
+                                    locations,
+                                  });
+                                  if (!check.valid) {
+                                    triggerPrintToast(check.error || 'Cannot exceed remaining returnable bill quantity.', 'warning');
+                                    return;
+                                  }
+                                }
+                              }
+                              updateCartItemQty(index, finalQty);
                             };
                             return (
                               <div className="inline-flex items-center border border-slate-300 rounded-lg bg-white overflow-hidden shadow-2xs">
@@ -2506,7 +2753,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               {cart.length > 0 && (
                 <button
                   type="button"
-                  onClick={clearCart}
+                  onClick={() => {
+                    clearCart();
+                    setAppliedReturnVouchers([]);
+                  }}
                   className="text-[11px] font-semibold text-rose-600 hover:text-rose-800 transition-colors cursor-pointer"
                 >
                   Clear Cart
@@ -2529,7 +2779,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   const lineTotal = isReturn ? lineGross : Math.max(0, lineGross - lineDiscount - addlDisc);
 
                   return (
-                    <div key={`${item.fabric.id}_${index}`} className="py-2 flex items-center justify-between gap-2 text-xs">
+                    <div key={`${item.fabric.id}_${item.selectedVariantId || item.variantLabel || index}`} className="py-2 flex items-center justify-between gap-2 text-xs">
                       <div className="min-w-0 flex-1">
                         <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
                           {isReturn && (
@@ -2539,6 +2789,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                           )}
                           <span>{item.fabric.name}</span>
                         </div>
+                        {(item.selectedVariantColor || item.selectedVariantSize || item.variantLabel) && (
+                          <div className="text-[10.5px] font-medium text-indigo-700 truncate">
+                            Variant:{' '}
+                            {item.selectedVariantColor || item.selectedVariantSize
+                              ? [item.selectedVariantColor, item.selectedVariantSize].filter(Boolean).join(' · ')
+                              : item.variantLabel}
+                          </div>
+                        )}
                         <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1 flex-wrap">
                           <span>{currency} {item.unitPrice.toFixed(2)}/{item.fabric.unit === 'pieces' ? 'pc' : 'm'}</span>
                           {lineDiscount > 0 && (
@@ -2566,7 +2824,41 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                             if (maxStock !== undefined && nextQty > maxStock + 0.0001) {
                               triggerPrintToast(`Max ${formatUnitQuantity(maxStock, item.fabric.unit, { short: true })} available at ${currentLocation.name}.`, 'warning');
                             }
-                            updateCartItemQty(index, Math.max(minVal, clamped));
+                            const finalQty = Math.max(minVal, clamped);
+                            if (isReturn && item.returnSourceInvoice && !item.returnSourceInvoice.startsWith('MANUAL')) {
+                              const normInv = item.returnSourceInvoice.trim().replace(/^#/, '').toUpperCase();
+                              const origSale = crossBranchSales.find(
+                                (s) => (s.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase() === normInv
+                              );
+                              if (origSale) {
+                                const hypotheticalItems = cartWithAllocations
+                                  .map((c, cIdx) => (cIdx === index ? { ...c, quantity: finalQty } : c))
+                                  .filter(
+                                    (c) =>
+                                      c.isReturn &&
+                                      (c.returnSourceInvoice || '').trim().replace(/^#/, '').toUpperCase() === normInv
+                                  );
+                                const check = validateBillReturnQuantities({
+                                  sale: origSale,
+                                  requestedItems: hypotheticalItems.map((hi) => ({
+                                    fabricId: hi.fabric?.id || '',
+                                    fabricCode: hi.fabric?.code || '',
+                                    fabricName: hi.fabric?.name || '',
+                                    variantId: hi.selectedVariantId,
+                                    quantity: Number(hi.quantity || 0),
+                                  })),
+                                  allSales: crossBranchSales,
+                                  returns: crossBranchReturns,
+                                  returnVouchers,
+                                  locations,
+                                });
+                                if (!check.valid) {
+                                  triggerPrintToast(check.error || 'Cannot exceed remaining returnable bill quantity.', 'warning');
+                                  return;
+                                }
+                              }
+                            }
+                            updateCartItemQty(index, finalQty);
                           };
                           return (
                             <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
@@ -2710,6 +3002,103 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 <span className="font-mono font-bold">-{currency} {loyaltyDiscountAmount.toFixed(2)}</span>
               </div>
             )}
+
+            {/* Applied Return Credit Vouchers & Quick Scan Trigger */}
+            <div className="space-y-1.5">
+              {appliedReturnVouchers.map((av) => (
+                <div
+                  key={av.voucherId}
+                  className="p-2 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono font-bold text-amber-950 truncate">
+                      {av.voucherNumber}
+                    </div>
+                    <div className="text-[10px] text-amber-800 truncate">
+                      Issued at {av.originLocationName}
+                      {av.originLocationId !== currentLocation.id ? ' (Cross-Branch)' : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono font-bold text-amber-900 tabular-nums">
+                      -{currency} {av.redeemedAmount.toFixed(2)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAppliedReturnVouchers((prev) =>
+                          prev.filter((item) => item.voucherId !== av.voucherId)
+                        )
+                      }
+                      className="p-1 text-amber-700 hover:text-rose-700 rounded cursor-pointer"
+                      title="Remove return voucher from bill"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              {!showVoucherCodeEntry ? (
+                <button
+                  type="button"
+                  onClick={() => setShowVoucherCodeEntry(true)}
+                  className="w-full py-1.5 px-2.5 rounded-xl border border-dashed border-amber-400 bg-amber-50/40 hover:bg-amber-50 text-amber-900 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Barcode className="w-3.5 h-3.5 text-amber-700" />
+                  <span>Scan / Enter Return Credit Voucher</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5 p-1.5 rounded-xl border border-amber-300 bg-amber-50/50">
+                  <input
+                    type="text"
+                    value={voucherCodeInput}
+                    onChange={(e) => setVoucherCodeInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const found = findReturnVoucherByCode(voucherCodeInput);
+                        if (found) {
+                          openScannedVoucherModal(found);
+                          setVoucherCodeInput('');
+                          setShowVoucherCodeEntry(false);
+                        } else {
+                          triggerPrintToast('No return voucher matched that barcode.', 'warning');
+                        }
+                      }
+                    }}
+                    placeholder="Scan or enter voucher # (e.g. BR1RV...)"
+                    className="flex-1 px-2 py-1 text-xs font-mono bg-white border border-amber-200 rounded-lg focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const found = findReturnVoucherByCode(voucherCodeInput);
+                      if (found) {
+                        openScannedVoucherModal(found);
+                        setVoucherCodeInput('');
+                        setShowVoucherCodeEntry(false);
+                      } else {
+                        triggerPrintToast('No return voucher matched that barcode.', 'warning');
+                      }
+                    }}
+                    className="px-2.5 py-1 bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    Find
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowVoucherCodeEntry(false);
+                      setVoucherCodeInput('');
+                    }}
+                    className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
 
             {/* Additional Bill Discount Section */}
             {additionalDiscount ? (
@@ -3286,7 +3675,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               </div>
             )}
 
-            {/* Large Process Sale Button */}
+            {/* Large Process Sale / Refund Action Group */}
             <button
               onClick={handleProcessSale}
               disabled={cart.length === 0 && !!currentShift}
@@ -3326,6 +3715,19 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 <span>Process Sale ({currency} {totalAmount.toFixed(2)})</span>
               )}
             </button>
+
+            {/* Quick Return Credit Voucher Distribution Button right near Refund Out */}
+            {currentShift && cart.length > 0 && refundDue > 0 && (
+              <button
+                type="button"
+                onClick={handleIssueReturnVoucherFromCart}
+                className="w-full py-2.5 px-3 rounded-xl border-2 border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-950 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-2xs"
+                title="Do not pay cash refund now. Restock items and print a scannable Return Credit Voucher Barcode usable at any branch."
+              >
+                <Barcode className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>ISSUE RETURN VOUCHER BARCODE ({currency} {refundDue.toFixed(2)} · No Cash Out)</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -4400,6 +4802,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                         notes: completedInvoice.notes,
                         customNotes: completedInvoice.customNotes,
                         returnedInvoiceRef: completedInvoice.returnedInvoiceRef,
+                        returnVoucherCreditUsed: completedInvoice.returnVoucherCreditUsed,
+                        appliedReturnVouchers: completedInvoice.appliedReturnVouchers,
                         creditDueDate: completedInvoice.creditDueDate,
                       },
                       storeSettings,
@@ -4745,19 +5149,25 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
         </div>
       )}
 
-      {/* SAME BARCODE MULTI-PRICE VARIANT PICKER MODAL */}
+      {/* VARIANT / MULTI-PRICE PICKER MODAL (Colors, Sizes & Barcode Price Tiers) */}
       {variantModalItem && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
+          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[88vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 bg-indigo-500/20 text-indigo-400 rounded-lg border border-indigo-500/30">
                   <Barcode className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-sm text-white">Select Price Tier</h3>
+                  <h3 className="font-bold text-sm text-white">
+                    {variantModalItem.allowSingleBarcodeMultiVariant && variantModalItem.variants?.length
+                      ? 'Select Color & Size Variant'
+                      : 'Select Price Tier'}
+                  </h3>
                   <p className="text-[11px] text-slate-300">
-                    Same Barcode Multi-Price Options ({variantModalItem.barcodePriceVariants?.length || 0} variants)
+                    {variantModalItem.allowSingleBarcodeMultiVariant && variantModalItem.variants?.length
+                      ? `Single Barcode · ${variantModalItem.variants.length} Color/Size Variants`
+                      : `Same Barcode Multi-Price Options (${variantModalItem.barcodePriceVariants?.length || 0} variants)`}
                   </p>
                 </div>
               </div>
@@ -4769,7 +5179,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               </button>
             </div>
 
-            <div className="p-4 space-y-4">
+            <div className="p-4 space-y-4 overflow-y-auto">
               {/* Product Summary Header */}
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between">
                 <div>
@@ -4780,7 +5190,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                       style={{ backgroundColor: variantModalItem.colorHex }}
                     />
                     <span>{variantModalItem.color}</span>
-                    <span>•</span>
+                    {variantModalItem.size && (
+                      <>
+                        <span>·</span>
+                        <span>Size {variantModalItem.size}</span>
+                      </>
+                    )}
+                    <span>·</span>
                     <span className="font-mono">{variantModalItem.code}</span>
                   </div>
                 </div>
@@ -4790,68 +5206,131 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 </div>
               </div>
 
-              {/* Price Options List */}
-              <div className="space-y-2">
-                <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider">
-                  Available Pricing Options
-                </label>
+              {/* Color & Size Matrix Variants (Single-Barcode Multi-Variant) */}
+              {variantModalItem.allowSingleBarcodeMultiVariant &&
+                variantModalItem.variants &&
+                variantModalItem.variants.length > 0 && (
+                  <div className="space-y-2">
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider">
+                      Available Colors &amp; Sizes ({currentLocation.name})
+                    </label>
+                    <div className="space-y-2">
+                      {variantModalItem.variants.map((v) => {
+                        const branchQty = getVariantBranchStock(v, currentLocation.id);
+                        const unitPrice = v.retailPrice ?? variantModalItem.retailPrice;
+                        const isOut = branchQty <= 0;
+                        return (
+                          <button
+                            key={v.id}
+                            type="button"
+                            disabled={isOut}
+                            onClick={() => {
+                              addToCart(
+                                variantModalItem,
+                                variantModalQty,
+                                unitPrice,
+                                `${v.color}${v.size ? ' / ' + v.size : ''}`,
+                                { id: v.id, color: v.color, size: v.size }
+                              );
+                              setVariantModalItem(null);
+                            }}
+                            className={`w-full p-3 rounded-xl border text-left transition-all flex items-center justify-between ${
+                              isOut
+                                ? 'border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed'
+                                : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer group'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <span
+                                className="w-4 h-4 rounded-full border border-slate-300 shrink-0"
+                                style={{ backgroundColor: v.colorHex || '#64748b' }}
+                              />
+                              <div>
+                                <div className="font-bold text-xs text-slate-900">
+                                  {v.color} <span className="text-slate-400">·</span>{' '}
+                                  <span className="font-mono">Size {v.size}</span>
+                                </div>
+                                <div className="text-[11px] text-slate-500 font-mono">
+                                  {v.sku ? `SKU ${v.sku} · ` : ''}
+                                  Stock here: {formatUnitQuantity(branchQty, variantModalItem.unit, { short: true })}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="text-right">
+                              <div className="font-mono font-bold text-sm text-slate-900 tabular-nums">
+                                {currency} {Number(unitPrice || 0).toFixed(2)}
+                              </div>
+                              <span className="text-[10px] font-semibold text-indigo-600">
+                                {isOut ? 'Out of Stock' : 'Select →'}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
-                {/* Default Base Retail Price */}
-                <div
-                  onClick={() => {
-                    addToCart(variantModalItem, variantModalQty, variantModalItem.retailPrice, 'Standard Base');
-                    setVariantModalItem(null);
-                  }}
-                  className="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 transition-all cursor-pointer flex items-center justify-between group"
-                >
-                  <div>
-                    <div className="flex items-center gap-1.5 font-bold text-xs text-slate-900">
-                      <span>Standard Base Price</span>
-                      <span className="text-[9px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 font-normal">
-                        Default
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">Regular catalog showroom rate</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="font-mono font-bold text-sm text-slate-900 group-hover:text-indigo-600">
-                      Rs {((variantModalItem as any)?.retailPrice ?? 0).toFixed(2)}
-                    </div>
-                    <span className="text-[10px] font-semibold text-indigo-600 group-hover:underline">Select &rarr;</span>
-                  </div>
-                </div>
+              {/* Same Barcode Multi-Price Tiers */}
+              {variantModalItem.allowSameBarcodeMultiPrice &&
+                variantModalItem.barcodePriceVariants &&
+                variantModalItem.barcodePriceVariants.length > 0 && (
+                  <div className="space-y-2">
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider">
+                      Available Pricing Options
+                    </label>
 
-                {/* Custom Configured Barcode Variants */}
-                {(variantModalItem.barcodePriceVariants || []).map((v) => (
-                  <div
-                    key={v.id}
-                    onClick={() => {
-                      addToCart(variantModalItem, variantModalQty, v.retailPrice, v.label);
-                      setVariantModalItem(null);
-                    }}
-                    className="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 transition-all cursor-pointer flex items-center justify-between group"
-                  >
-                    <div>
-                      <div className="flex items-center gap-1.5 font-bold text-xs text-slate-900">
-                        <span>{v.label}</span>
-                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 font-mono font-bold">
-                          Tier
-                        </span>
+                    {/* Default Base Retail Price */}
+                    <div
+                      onClick={() => {
+                        addToCart(variantModalItem, variantModalQty, variantModalItem.retailPrice, 'Standard Base');
+                        setVariantModalItem(null);
+                      }}
+                      className="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 transition-all cursor-pointer flex items-center justify-between group"
+                    >
+                      <div>
+                        <div className="font-bold text-xs text-slate-900">
+                          Standard Base Price · <span className="font-normal text-slate-500">Default</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">Regular catalog showroom rate</div>
                       </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5">
-                        {v.costPrice ? `Cost: Rs ${(v.costPrice ?? 0).toFixed(2)} | ` : ''}
-                        Special barcode variant rate
+                      <div className="text-right">
+                        <div className="font-mono font-bold text-sm text-slate-900 group-hover:text-indigo-600 tabular-nums">
+                          {currency} {((variantModalItem as any)?.retailPrice ?? 0).toFixed(2)}
+                        </div>
+                        <span className="text-[10px] font-semibold text-indigo-600 group-hover:underline">Select &rarr;</span>
                       </div>
                     </div>
-                    <div className="text-right">
-                      <div className="font-mono font-bold text-sm text-indigo-700 group-hover:text-indigo-900">
-                        Rs {(v.retailPrice ?? 0).toFixed(2)}
+
+                    {/* Custom Configured Barcode Variants */}
+                    {(variantModalItem.barcodePriceVariants || []).map((v) => (
+                      <div
+                        key={v.id}
+                        onClick={() => {
+                          addToCart(variantModalItem, variantModalQty, v.retailPrice, v.label);
+                          setVariantModalItem(null);
+                        }}
+                        className="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 transition-all cursor-pointer flex items-center justify-between group"
+                      >
+                        <div>
+                          <div className="font-bold text-xs text-slate-900">
+                            {v.label} · <span className="font-mono font-semibold text-indigo-700">Tier</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {v.costPrice ? `Cost: ${currency} ${(v.costPrice ?? 0).toFixed(2)} | ` : ''}
+                            Special barcode variant rate
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="font-mono font-bold text-sm text-indigo-700 group-hover:text-indigo-900 tabular-nums">
+                            {currency} {(v.retailPrice ?? 0).toFixed(2)}
+                          </div>
+                          <span className="text-[10px] font-semibold text-indigo-600 group-hover:underline">Select &rarr;</span>
+                        </div>
                       </div>
-                      <span className="text-[10px] font-semibold text-indigo-600 group-hover:underline">Select &rarr;</span>
-                    </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                )}
 
               <div className="pt-2 flex justify-end">
                 <button
@@ -4862,6 +5341,300 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   Cancel
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SCANNED RETURN CREDIT VOUCHER MODAL (Same Branch & Cross-Branch) */}
+      {scannedVoucherModal && (() => {
+        const isCrossBranch = scannedVoucherModal.originLocationId !== currentLocation.id;
+        const alreadyApplied = appliedReturnVouchers.some((v) => v.voucherId === scannedVoucherModal.id);
+        const isUsable =
+          (scannedVoucherModal.status === 'active' || scannedVoucherModal.status === 'partially_redeemed') &&
+          scannedVoucherModal.remainingBalance > 0;
+        const maxBillRemaining = Math.max(0, netBeforeVouchers - appliedVoucherCreditTotal);
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+              <div className="p-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 bg-amber-500/20 text-amber-300 rounded-lg border border-amber-500/30">
+                    <Barcode className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-sm text-white">Return Credit Voucher Scanned</h3>
+                    <p className="text-[11px] font-mono text-slate-300">{scannedVoucherModal.voucherNumber}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setScannedVoucherModal(null)}
+                  className="p-1 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-4 space-y-3.5 overflow-y-auto text-xs">
+                {isCrossBranch && (
+                  <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-bold">Cross-Branch Return Voucher</div>
+                      <div className="text-[11px] text-amber-800">
+                        Returned &amp; stocked at <strong>{scannedVoucherModal.originLocationName}</strong>. Valid for credit redemption here at <strong>{currentLocation.name}</strong>.
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">Status</span>
+                    <span className={`font-bold capitalize ${isUsable ? 'text-emerald-700' : 'text-rose-700'}`}>
+                      {scannedVoucherModal.status.replace('_', ' ')}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">Origin Branch</span>
+                    <span className="font-semibold text-slate-900">{scannedVoucherModal.originLocationName}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">Customer</span>
+                    <span className="font-semibold text-slate-900">
+                      {scannedVoucherModal.customerName}
+                      {scannedVoucherModal.customerPhone ? ` · ${scannedVoucherModal.customerPhone}` : ''}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 block">Original Invoice / Date</span>
+                    <span className="font-mono text-slate-800">
+                      {scannedVoucherModal.originalInvoiceNumber} · {scannedVoucherModal.issuedAt.slice(0, 10)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Returned Goods Recorded on Voucher */}
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="px-3 py-2 bg-slate-100 font-bold text-slate-700 border-b border-slate-200">
+                    Returned Goods Covered by Voucher
+                  </div>
+                  <div className="divide-y divide-slate-100 max-h-36 overflow-y-auto">
+                    {scannedVoucherModal.returnedItems.map((item, idx) => (
+                      <div key={idx} className="px-3 py-2 flex items-center justify-between">
+                        <div>
+                          <div className="font-semibold text-slate-900">{item.fabricName}</div>
+                          <div className="text-[10.5px] text-slate-500 font-mono">
+                            {item.fabricCode}
+                            {item.variantColor || item.variantSize
+                              ? ` · ${[item.variantColor, item.variantSize].filter(Boolean).join(' / ')}`
+                              : ''}
+                            {' '}· Qty: {item.quantity}
+                          </div>
+                        </div>
+                        <div className="font-mono font-semibold text-slate-800 tabular-nums">
+                          {currency} {Number(item.refundSubtotal ?? (item as any).refundAmount ?? 0).toFixed(2)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Financial Balance Summary */}
+                <div className="grid grid-cols-2 gap-2.5 p-3 bg-indigo-50/70 border border-indigo-200 rounded-xl">
+                  <div>
+                    <span className="text-[10.5px] text-slate-600 block">Original Voucher Credit</span>
+                    <span className="font-mono font-bold text-sm text-slate-800 tabular-nums">
+                      {currency} {Number(scannedVoucherModal.totalCreditAmount ?? (scannedVoucherModal as any).totalReturnCredit ?? 0).toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10.5px] text-indigo-700 font-semibold block">Remaining Balance</span>
+                    <span className="font-mono font-extrabold text-base text-indigo-900 tabular-nums">
+                      {currency} {Number(scannedVoucherModal.remainingBalance || 0).toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+
+                {scannedVoucherModal.redemptions && scannedVoucherModal.redemptions.length > 0 && (
+                  <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
+                    <div className="font-semibold text-slate-700">Previous Redemptions</div>
+                    {scannedVoucherModal.redemptions.map((r) => (
+                      <div key={r.id} className="flex justify-between text-[11px] text-slate-600 font-mono">
+                        <span>{r.invoiceNumber} · {r.redeemedAtLocationName}</span>
+                        <span>-{currency} {Number(r.redeemedAmount ?? (r as any).amountRedeemed ?? 0).toFixed(2)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {voucherModalError && (
+                  <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 font-semibold">
+                    {voucherModalError}
+                  </div>
+                )}
+
+                {alreadyApplied ? (
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 font-semibold">
+                    This Return Credit Voucher is already applied to the current bill.
+                  </div>
+                ) : isUsable ? (
+                  <div className="space-y-1.5">
+                    <label className="font-bold text-slate-700 block">
+                      Amount to Apply to Current Bill (Max Redeemable Now: {currency}{' '}
+                      {Math.min(scannedVoucherModal.remainingBalance, maxBillRemaining).toFixed(2)})
+                    </label>
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      max={scannedVoucherModal.remainingBalance}
+                      value={voucherApplyAmountInput}
+                      onChange={(e) => {
+                        setVoucherApplyAmountInput(e.target.value);
+                        setVoucherModalError(null);
+                      }}
+                      className="w-full px-3 py-2 border border-indigo-300 rounded-xl font-mono font-bold text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                ) : null}
+
+                <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setScannedVoucherModal(null)}
+                    className="px-4 py-2 border border-slate-300 rounded-xl font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Close
+                  </button>
+                  {isUsable && !alreadyApplied && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const parsed = parseFloat(voucherApplyAmountInput);
+                        if (isNaN(parsed) || parsed <= 0) {
+                          setVoucherModalError('Enter a valid amount greater than 0.');
+                          return;
+                        }
+                        if (parsed > scannedVoucherModal.remainingBalance + 0.005) {
+                          setVoucherModalError(
+                            `Cannot apply more than voucher remaining balance (${currency} ${scannedVoucherModal.remainingBalance.toFixed(2)}).`
+                          );
+                          return;
+                        }
+                        if (maxBillRemaining <= 0) {
+                          setVoucherModalError('Add sale items to the bill first before applying voucher credit.');
+                          return;
+                        }
+                        if (parsed > maxBillRemaining + 0.005) {
+                          setVoucherModalError(
+                            `Cannot exceed current unpaid bill total (${currency} ${maxBillRemaining.toFixed(2)}).`
+                          );
+                          return;
+                        }
+                        setAppliedReturnVouchers((prev) => [
+                          ...prev,
+                          {
+                            voucherId: scannedVoucherModal.id,
+                            voucherNumber: scannedVoucherModal.voucherNumber,
+                            redeemedAmount: Number(parsed.toFixed(2)),
+                            originLocationId: scannedVoucherModal.originLocationId,
+                            originLocationName: scannedVoucherModal.originLocationName,
+                          },
+                        ]);
+                        triggerPrintToast(
+                          `Applied ${currency} ${parsed.toFixed(2)} credit from voucher ${scannedVoucherModal.voucherNumber}.`,
+                          'success'
+                        );
+                        setScannedVoucherModal(null);
+                      }}
+                      className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl cursor-pointer"
+                    >
+                      Apply Voucher Credit to Bill
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ISSUED RETURN CREDIT VOUCHER SLIP MODAL */}
+      {issuedVoucherModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden p-5 space-y-4 text-center">
+            <div className="w-14 h-14 rounded-full bg-amber-100 text-amber-700 mx-auto flex items-center justify-center">
+              <Barcode className="w-8 h-8" />
+            </div>
+
+            <div>
+              <div className="inline-flex items-center gap-1.5 text-emerald-700 font-bold text-xs mb-1">
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Goods Restocked at {issuedVoucherModal.originLocationName}</span>
+              </div>
+              <h3 className="text-lg font-bold text-slate-900">Return Credit Voucher Issued</h3>
+              <p className="text-lg font-mono font-extrabold text-indigo-700 mt-1 tracking-wide">
+                {issuedVoucherModal.voucherNumber}
+              </p>
+              <p className="text-xs text-slate-500 mt-1">
+                No cash refunded. Customer can scan this barcode at any branch for future purchases.
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-left text-xs space-y-2">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Customer:</span>
+                <span className="font-semibold text-slate-900">{issuedVoucherModal.customerName}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Reference:</span>
+                <span className="font-mono font-bold text-slate-900">{issuedVoucherModal.originalInvoiceNumber || 'POS'}</span>
+              </div>
+              <div className="border-t border-slate-200 pt-2 space-y-1 max-h-36 overflow-y-auto">
+                {issuedVoucherModal.returnedItems.map((it, idx) => (
+                  <div key={idx} className="flex justify-between text-slate-800">
+                    <span className="truncate pr-2">{it.fabricName} × {it.quantity} {it.unit}</span>
+                    <span className="font-mono font-semibold tabular-nums shrink-0">
+                      {currency} {it.refundSubtotal.toFixed(2)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div className="flex justify-between border-t border-slate-200 pt-2 font-bold text-sm text-indigo-900">
+                <span>Available Credit Value:</span>
+                <span className="font-mono tabular-nums">
+                  {currency} {issuedVoucherModal.remainingBalance.toFixed(2)}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const html = generateReturnVoucherSlipHtml(issuedVoucherModal, storeSettings, currentLocation);
+                  printHtmlDocument(html, `Return Voucher ${issuedVoucherModal.voucherNumber}`);
+                  setIssuedVoucherSlipPrinted(true);
+                }}
+                className={`px-4 py-2 border rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all ${
+                  issuedVoucherSlipPrinted
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                    : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border-indigo-300'
+                }`}
+              >
+                <Printer className="w-4 h-4" />
+                <span>{issuedVoucherSlipPrinted ? 'Slip Sent to Printer!' : 'Print Return Barcode Slip'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIssuedVoucherModal(null)}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Done &amp; Close
+              </button>
             </div>
           </div>
         </div>

@@ -466,7 +466,35 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 17. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
+    // 17. DEFERRED RETURN CREDIT VOUCHERS (Cross-Branch Redeemable Barcodes)
+    // =========================================================================
+    match /returnVouchers/{voucherId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+                    && isValidDocId(voucherId)
+                    && request.resource.data.voucherNumber is string
+                    && request.resource.data.voucherNumber.size() >= 6
+                    && request.resource.data.voucherNumber.size() <= 40
+                    && isValidBranch(request.resource.data.originLocationId)
+                    && isValidPrice(request.resource.data.totalCreditAmount)
+                    && request.resource.data.remainingBalance is number
+                    && request.resource.data.remainingBalance >= 0
+                    && request.resource.data.remainingBalance <= request.resource.data.totalCreditAmount
+                    && request.resource.data.status in ['active', 'partially_redeemed', 'redeemed', 'voided', 'expired'];
+      allow update: if isStaff()
+                    && isValidDocId(voucherId)
+                    && request.resource.data.voucherNumber == resource.data.voucherNumber
+                    && request.resource.data.originLocationId == resource.data.originLocationId
+                    && request.resource.data.totalCreditAmount == resource.data.totalCreditAmount
+                    && request.resource.data.remainingBalance is number
+                    && request.resource.data.remainingBalance >= 0
+                    && request.resource.data.remainingBalance <= resource.data.totalCreditAmount
+                    && request.resource.data.status in ['active', 'partially_redeemed', 'redeemed', 'voided', 'expired'];
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 18. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
     // =========================================================================
     match /{document=**} {
       allow read, write: if false;

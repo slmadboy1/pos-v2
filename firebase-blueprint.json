@@ -197,6 +197,23 @@
         "totalProductViews": { "type": "number", "description": "Count of product detail inspections" },
         "totalInquiries": { "type": "number", "description": "Count of WhatsApp or branch chat inquiries" }
       }
+    },
+    "returnVouchers": {
+      "title": "ReturnVoucher",
+      "description": "Deferred return credit voucher barcodes usable at any branch",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Voucher document ID" },
+        "voucherNumber": { "type": "string", "description": "Scannable barcode e.g. MFSRV261117001" },
+        "barcode": { "type": "string", "description": "Barcode payload" },
+        "originLocationId": { "type": "string", "description": "Issuing branch location ID" },
+        "originLocationName": { "type": "string", "description": "Issuing branch name" },
+        "customerName": { "type": "string", "description": "Customer name" },
+        "totalCreditAmount": { "type": "number", "description": "Original issued credit amount" },
+        "remainingBalance": { "type": "number", "description": "Remaining redeemable credit balance" },
+        "status": { "type": "string", "description": "active | partially_redeemed | redeemed | voided | expired" },
+        "issuedAt": { "type": "string", "description": "Issued timestamp ISO" }
+      }
     }
   },
   "firestore": {
@@ -263,6 +280,10 @@
     "/storefrontSessions/{sessionId}": {
       "schema": "storefrontSessions",
       "description": "Website storefront visitor analytics sessions and product engagement stats"
+    },
+    "/returnVouchers/{voucherId}": {
+      "schema": "returnVouchers",
+      "description": "Cross-branch scannable deferred return credit vouchers"
     }
   }
 }

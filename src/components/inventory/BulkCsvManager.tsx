@@ -44,10 +44,11 @@ import {
   getLocationReceiptShortCode,
   getProductCsvColumnSpecs,
   getTransferCsvColumnSpecs,
+  filterCsvSpecsBySelectedColumns,
 } from '../../utils/csvHelpers';
-import { FabricItem, Location, UnitOfMeasure, BarcodePriceVariant } from '../../types';
+import { FabricItem, Location, UnitOfMeasure, BarcodePriceVariant, ProductVariant } from '../../types';
 import { sanitizeCsvField } from '../../utils/securityUtils';
-import { parseCsvNumber } from '../../utils/productInventoryUtils';
+import { parseCsvNumber, recomputeFabricStockFromVariants } from '../../utils/productInventoryUtils';
 
 interface BulkCsvManagerProps {
   onClose?: () => void;
@@ -91,6 +92,9 @@ interface ParsedProductRow {
   barcode: string;
   loomNumber?: string;
   notes?: string;
+  size?: string;
+  allowSingleBarcodeMultiVariant?: boolean;
+  variants?: ProductVariant[];
   allowSameBarcodeMultiPrice?: boolean;
   barcodePriceVariants?: BarcodePriceVariant[];
   ratesSource?: 'separate' | 'calculated_markup' | 'missing_cost';
@@ -179,17 +183,31 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   const productColumnSpecs = getProductCsvColumnSpecs(locations);
   const transferColumnSpecs = getTransferCsvColumnSpecs(locations);
 
+  const [showColumnSelector, setShowColumnSelector] = useState<boolean>(false);
+  const [selectedCsvColumns, setSelectedCsvColumns] = useState<string[]>(() =>
+    getProductCsvColumnSpecs(locations).map((s) => s.key)
+  );
+
+  const ensureSelectedColumnsIncludeName = (cols: string[]) => {
+    const validKeys = new Set(productColumnSpecs.map((s) => s.key));
+    const filtered = cols.filter((k) => validKeys.has(k));
+    if (!filtered.includes('Name')) filtered.unshift('Name');
+    return filtered;
+  };
+
   // -------------------------------------------------------------
   // Template Download Handlers
   // -------------------------------------------------------------
   const handleDownloadProductTemplate = () => {
-    const csvContent = generateProductsCsvTemplate(locations, suppliers);
+    const activeCols = ensureSelectedColumnsIncludeName(selectedCsvColumns);
+    const csvContent = generateProductsCsvTemplate(locations, suppliers, activeCols);
     downloadCsvFile('textile_products_import_template.csv', csvContent);
   };
 
   const handleExportCurrentCatalog = () => {
     if (fabrics.length === 0) return;
-    const csvContent = generateProductsCsvExport(fabrics, locations, suppliers);
+    const activeCols = ensureSelectedColumnsIncludeName(selectedCsvColumns);
+    const csvContent = generateProductsCsvExport(fabrics, locations, suppliers, activeCols);
     downloadCsvFile(`textile_catalog_export_${new Date().toISOString().slice(0, 10)}.csv`, csvContent);
   };
 
@@ -290,6 +308,9 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       'purchasebillref', 'billref', 'billno', 'invoiceno', 'paymentstatus', 'payment', 'billstatus',
       'paymentmethod', 'paymethod', 'method', 'mode', 'loomnumber', 'loom', 'loomno',
       'notes', 'description', 'remarks', 'comment',
+      'size', 'garmentsize', 'dimensions',
+      'multivariantenabled', 'allowsinglebarcodemultivariant', 'multivariant', 'hasvariants',
+      'colorsizevariants', 'variantdetails', 'variantslist', 'colorsizes',
       'samebarcodemultiprice', 'multiprice', 'allowsamebarcode', 'allowsamebarcodemultiprice',
       'barcodepricevariants', 'pricevariants', 'variants',
     ]);
@@ -388,6 +409,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       const rawWeave = getVal(['weave', 'weavetype', 'structure']);
       const color = getVal(['color', 'shade', 'colour']) || '';
       const colorHex = getVal(['colorhex', 'hex']) || '';
+      const size = getVal(['size', 'garmentsize', 'dimensions']) || '';
       const parsedWidth = parseCsvNumber(getVal(['widthinches', 'width', 'widthin']));
       const widthInches = !isNaN(parsedWidth) && parsedWidth >= 0 ? parsedWidth : 0;
       const parsedGsm = parseCsvNumber(getVal(['gsm', 'weight']));
@@ -692,6 +714,70 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         }
       }
 
+      // Multi-Variant (Colors & Sizes under Single Barcode)
+      const rawMultiVarFlag = getVal([
+        'multivariantenabled',
+        'allowsinglebarcodemultivariant',
+        'multivariant',
+        'hasvariants',
+      ]).toLowerCase();
+      const rawColorSizeVariants = getVal([
+        'colorsizevariants',
+        'variantdetails',
+        'variantslist',
+        'colorsizes',
+      ]);
+      const parsedVariants: ProductVariant[] = [];
+      if (rawColorSizeVariants) {
+        const primaryLocId =
+          Object.keys(stockByLocation).find((k) => (stockByLocation[k] || 0) > 0) ||
+          currentLocation?.id ||
+          locations[0]?.id ||
+          'loc_main';
+
+        rawColorSizeVariants
+          .split(';')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .forEach((entry, vIdx) => {
+            const colonIdx = entry.lastIndexOf(':');
+            const metaPart = colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
+            const qtyPart = colonIdx >= 0 ? parseFloat(entry.slice(colonIdx + 1)) : 0;
+            const qtyVal = !isNaN(qtyPart) && qtyPart > 0 ? qtyPart : 0;
+
+            const fields = metaPart.split('|').map((f) => f.trim());
+            const vColor = fields[0] || color || 'Standard';
+            const vHex = fields[1] && fields[1].startsWith('#') ? fields[1] : (colorHex || '#64748b');
+            const vSize = fields[2] || size || 'Free';
+            const vSku = fields[3] || undefined;
+            const vRetail = fields[4] && !isNaN(parseFloat(fields[4])) ? parseFloat(fields[4]) : undefined;
+            const vCost = fields[5] && !isNaN(parseFloat(fields[5])) ? parseFloat(fields[5]) : undefined;
+
+            parsedVariants.push({
+              id: `var_csv_${rowNum}_${vIdx}_${Date.now().toString().slice(-4)}`,
+              color: vColor,
+              colorHex: vHex,
+              size: vSize,
+              sku: vSku,
+              retailPrice: vRetail,
+              costPrice: vCost,
+              stockByLocation: qtyVal > 0 ? { [primaryLocId]: qtyVal } : {},
+            });
+          });
+      }
+
+      const allowSingleBarcodeMultiVariant =
+        rawMultiVarFlag === 'true' ||
+        rawMultiVarFlag === 'yes' ||
+        rawMultiVarFlag === '1' ||
+        parsedVariants.length > 0;
+
+      if (allowSingleBarcodeMultiVariant && parsedVariants.length > 0 && totalStock === 0) {
+        const rolledUp = recomputeFabricStockFromVariants(parsedVariants, locations);
+        Object.assign(stockByLocation, rolledUp);
+        totalStock = Object.values(stockByLocation).reduce((a, b) => a + (Number(b) || 0), 0);
+      }
+
       parsedList.push({
         rowNumber: rowNum,
         name,
@@ -701,6 +787,9 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         weave,
         color,
         colorHex,
+        size: size || undefined,
+        allowSingleBarcodeMultiVariant,
+        variants: parsedVariants.length > 0 ? parsedVariants : undefined,
         widthInches,
         gsm,
         rollId,
@@ -724,7 +813,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         paymentMethod,
         stockByLocation,
         totalStock,
-        totalCost,
+        totalCost: Number((costPrice * totalStock).toFixed(2)),
         barcode,
         loomNumber,
         notes,
@@ -972,6 +1061,9 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             purchaseBillRef: item.purchaseBillRef,
             loomNumber: item.loomNumber,
             addedDate: new Date().toISOString().slice(0, 10),
+            size: item.size,
+            allowSingleBarcodeMultiVariant: item.allowSingleBarcodeMultiVariant || undefined,
+            variants: item.variants,
             allowSameBarcodeMultiPrice: item.allowSameBarcodeMultiPrice,
             barcodePriceVariants: item.barcodePriceVariants,
           },
@@ -1207,7 +1299,9 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
 
   const handleExportCleanCsv = () => {
     if (parsedProducts.length === 0) return;
-    const specs = getProductCsvColumnSpecs(locations);
+    const allSpecs = getProductCsvColumnSpecs(locations);
+    const activeCols = ensureSelectedColumnsIncludeName(selectedCsvColumns);
+    const specs = filterCsvSpecsBySelectedColumns(allSpecs, activeCols);
     const headers = specs.map((s) => s.key).join(',');
 
     const rows = parsedProducts.map((p) => {
@@ -1216,6 +1310,13 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         const headerKey = `Stock_${getLocationReceiptShortCode(l, locations)}`;
         locStockByHeader[headerKey] = (p.stockByLocation[l.id] || 0).toFixed(1);
       });
+
+      const colorSizeSerialized = (p.variants || [])
+        .map((v) => {
+          const totalVarQty = Object.values(v.stockByLocation || {}).reduce<number>((s, q) => s + (Number(q) || 0), 0);
+          return `${v.color}|${v.colorHex || '#64748b'}|${v.size}|${v.sku || ''}|${v.retailPrice ?? ''}|${v.costPrice ?? ''}:${totalVarQty}`;
+        })
+        .join(';');
 
       const rowMap: Record<string, string | number> = {
         Name: sanitizeCsvField(p.name),
@@ -1226,6 +1327,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         Weave: sanitizeCsvField(p.weave),
         Color: sanitizeCsvField(p.color),
         ColorHex: sanitizeCsvField(p.colorHex),
+        Size: sanitizeCsvField(p.size || ''),
         WidthInches: p.widthInches,
         GSM: p.gsm,
         RollId: sanitizeCsvField(p.rollId),
@@ -1250,6 +1352,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         PaymentMethod: sanitizeCsvField(p.paymentMethod),
         LoomNumber: sanitizeCsvField(p.loomNumber || ''),
         Notes: sanitizeCsvField(p.notes || ''),
+        MultiVariantEnabled: p.allowSingleBarcodeMultiVariant ? 'TRUE' : 'FALSE',
+        ColorSizeVariants: sanitizeCsvField(colorSizeSerialized),
         SameBarcodeMultiPrice: p.allowSameBarcodeMultiPrice ? 'TRUE' : 'FALSE',
         BarcodePriceVariants: sanitizeCsvField(
           (p.barcodePriceVariants || []).map((v) => `${v.label}:${v.retailPrice}`).join(';')
@@ -1362,18 +1466,31 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
           {activeTab === 'products' ? (
             <>
               <button
+                type="button"
+                onClick={() => setShowColumnSelector((prev) => !prev)}
+                className={`px-2.5 py-1.5 rounded text-xs font-semibold flex items-center gap-1.5 border shadow-xs transition-colors cursor-pointer ${
+                  showColumnSelector
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
+                }`}
+                title="Choose which CSV column headers to include in your Template & Exports"
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>Select Columns ({selectedCsvColumns.length}/{productColumnSpecs.length})</span>
+              </button>
+              <button
                 onClick={handleDownloadProductTemplate}
                 className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-indigo-700 rounded text-xs font-semibold flex items-center gap-1.5 border border-indigo-200 shadow-xs transition-colors cursor-pointer"
-                title={`Download CSV Template (${productColumnSpecs.length} columns matched to your active system locations)`}
+                title={`Download CSV Template (${selectedCsvColumns.length} selected columns)`}
               >
                 <Download className="w-3.5 h-3.5 text-indigo-600" />
-                <span>Download Template ({productColumnSpecs.length} Cols)</span>
+                <span>Download Template ({selectedCsvColumns.length} Cols)</span>
               </button>
               {fabrics.length > 0 && (
                 <button
                   onClick={handleExportCurrentCatalog}
                   className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 rounded text-xs font-semibold flex items-center gap-1.5 border border-slate-300 shadow-xs transition-colors cursor-pointer"
-                  title="Export all current catalog products & branch stock quantities to CSV"
+                  title="Export all current catalog products & branch stock quantities to CSV using selected columns"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5 text-slate-600" />
                   <span>Export Catalog CSV</span>
@@ -1419,6 +1536,128 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             </>
           )}
         </div>
+
+        {/* Selectable CSV Column Headers Drawer */}
+        {activeTab === 'products' && showColumnSelector && (
+          <div className="w-full mb-3 p-3.5 bg-white rounded-xl border border-indigo-200 shadow-xs space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+              <div>
+                <div className="font-bold text-slate-900">
+                  Customize CSV Template &amp; Export Columns ({selectedCsvColumns.length} of {productColumnSpecs.length} selected)
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Choose only the column headers needed for your import template or catalog export. Product Name is always required.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCsvColumns(productColumnSpecs.map((s) => s.key))}
+                  className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-[11px] cursor-pointer"
+                >
+                  All Columns
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const essentials = new Set([
+                      'Name',
+                      'Barcode',
+                      'Code',
+                      'ProductType',
+                      'Category',
+                      'Unit',
+                      'CostPrice',
+                      'RetailPrice',
+                      'Quantity',
+                    ]);
+                    setSelectedCsvColumns(
+                      productColumnSpecs.filter((s) => essentials.has(s.key)).map((s) => s.key)
+                    );
+                  }}
+                  className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-[11px] cursor-pointer"
+                >
+                  Essential Only
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const multiVarSet = new Set([
+                      'Name',
+                      'Barcode',
+                      'Code',
+                      'ProductType',
+                      'Category',
+                      'Color',
+                      'Size',
+                      'Unit',
+                      'CostPrice',
+                      'RetailPrice',
+                      'Quantity',
+                      'MultiVariantEnabled',
+                      'ColorSizeVariants',
+                    ]);
+                    setSelectedCsvColumns(
+                      productColumnSpecs
+                        .filter((s) => multiVarSet.has(s.key) || s.key.startsWith('Stock_'))
+                        .map((s) => s.key)
+                    );
+                  }}
+                  className="px-2 py-1 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold text-[11px] cursor-pointer"
+                >
+                  Multi-Variant Preset
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedCsvColumns(['Name'])}
+                  className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 font-semibold text-[11px] cursor-pointer"
+                >
+                  Minimal (Name Only)
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-1.5 max-h-56 overflow-y-auto pr-1">
+              {productColumnSpecs.map((spec) => {
+                const isName = spec.key === 'Name';
+                const checked = isName || selectedCsvColumns.includes(spec.key);
+                return (
+                  <label
+                    key={spec.key}
+                    className={`flex items-center gap-2 px-2 py-1.5 rounded border text-[11px] select-none transition-colors ${
+                      isName
+                        ? 'bg-slate-100 border-slate-300 text-slate-800 cursor-not-allowed font-semibold'
+                        : checked
+                        ? 'bg-indigo-50/70 border-indigo-300 text-indigo-950 font-medium cursor-pointer'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer'
+                    }`}
+                    title={spec.description}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={isName}
+                      onChange={(e) => {
+                        if (isName) return;
+                        if (e.target.checked) {
+                          setSelectedCsvColumns((prev) =>
+                            ensureSelectedColumnsIncludeName([...prev, spec.key])
+                          );
+                        } else {
+                          setSelectedCsvColumns((prev) =>
+                            ensureSelectedColumnsIncludeName(prev.filter((k) => k !== spec.key))
+                          );
+                        }
+                      }}
+                      className="rounded text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span className="truncate font-mono">{spec.key}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {csvError && (
           <div className="mb-3 p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg flex items-center justify-between text-xs text-rose-800 dark:text-rose-200">
@@ -2114,12 +2353,20 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                             {p.productType === 'ready_made' ? 'Ready-Made' : 'Yards'}
                           </span>
                         </div>
-                        <div className="text-[10px] font-mono text-slate-600 flex items-center gap-2 mt-0.5">
+                        <div className="text-[10px] font-mono text-slate-600 flex flex-wrap items-center gap-2 mt-0.5">
                           <span className="font-bold text-indigo-700">BAR: {p.barcode}</span>
                           <span className="text-slate-400">|</span>
                           <span>SKU: {p.code}</span>
                           <span className="text-slate-400">|</span>
-                          <span>{p.color} ({p.widthInches}&quot;)</span>
+                          <span>{p.color || 'Default'}{p.size ? ` · ${p.size}` : ''} ({p.widthInches}&quot;)</span>
+                          {p.allowSingleBarcodeMultiVariant && p.variants && p.variants.length > 0 && (
+                            <>
+                              <span className="text-slate-400">|</span>
+                              <span className="font-semibold text-indigo-700">
+                                {p.variants.length} Variant{p.variants.length === 1 ? '' : 's'}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </td>
                       <td className="py-2.5 px-3">

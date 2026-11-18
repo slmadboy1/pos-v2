@@ -1,5 +1,6 @@
-import { StockTransferNote, DayClosingZReport, TailoringOrder, FabricRemnant, FabricItem, Location, StoreSettings, SaleTransaction } from '../types';
+import { StockTransferNote, DayClosingZReport, TailoringOrder, FabricRemnant, FabricItem, Location, StoreSettings, SaleTransaction, ReturnVoucher } from '../types';
 import { getCurrencySymbol } from './currencyUtils';
+import { generateBarcodeSvg } from './printBarcodes';
 import {
   PartyBalanceRow,
   InventoryAuditRow,
@@ -10,6 +11,8 @@ import {
   getSalePaymentMethodsList,
 } from './reportingAnalyticsUtils';
 import { WebsiteAnalyticsReport, formatDuration } from './websiteAnalyticsUtils';
+import { DocumentPaperSectionKey } from '../types';
+import { buildAdaptiveDocumentCss, resolveDocumentPaperProfile } from './documentPaperUtils';
 
 function escapeHtml(str: string | number | undefined | null): string {
   if (str === undefined || str === null) return '';
@@ -50,6 +53,8 @@ export function generateGatePassHtml(
     )
     .join('');
 
+  const opsPaper = resolveDocumentPaperProfile(settings, 'operations', location);
+
   return `
     <!DOCTYPE html>
     <html>
@@ -57,7 +62,7 @@ export function generateGatePassHtml(
         <meta charset="utf-8" />
         <title>GatePass_${escapeHtml(stn.stnNumber)}</title>
         <style>
-          @page { size: A4 portrait; margin: 15mm; }
+          @page { size: ${opsPaper.pageCssSize}; margin: ${opsPaper.pageMarginCss}; }
           body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
             color: #0f172a;
@@ -87,6 +92,7 @@ export function generateGatePassHtml(
           .sign-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 36px; padding-top: 16px; border-top: 1px dashed #cbd5e1; font-size: 11px; color: #475569; }
           .sign-col { border-top: 1px solid #0f172a; padding-top: 8px; text-align: center; }
           .stamp-box { border: 1px dashed #94a3b8; height: 60px; margin-bottom: 8px; display: flex; align-items: center; justify-content: center; font-size: 10px; color: #94a3b8; }
+          ${buildAdaptiveDocumentCss(opsPaper)}
         </style>
       </head>
       <body>
@@ -171,6 +177,8 @@ export function generateZReportHtml(
   const counted = Number(report.countedPhysicalCash ?? report.actualCountedCash ?? 0);
   const variance = Number(report.cashVariance ?? report.varianceAmount ?? (counted - expected));
 
+  const posPaper = resolveDocumentPaperProfile(settings, 'posReceipt');
+
   return `
     <!DOCTYPE html>
     <html>
@@ -178,13 +186,13 @@ export function generateZReportHtml(
         <meta charset="utf-8" />
         <title>ZReport_${escapeHtml(report.reportNumber)}</title>
         <style>
-          @page { size: 80mm auto; margin: 3mm; }
+          @page { size: ${posPaper.pageCssSize}; margin: ${posPaper.pageMarginCss}; }
           body {
             font-family: 'Courier New', Courier, monospace;
-            font-size: 11px;
+            font-size: ${posPaper.baseFontSizePx}px;
             color: #000;
             background: #fff;
-            width: 74mm;
+            width: ${posPaper.containerWidthCss};
             margin: 0 auto;
             padding: 8px 4px;
             line-height: 1.35;
@@ -271,6 +279,8 @@ export function generateGrnHtml(
     )
     .join('');
 
+  const opsPaper = resolveDocumentPaperProfile(settings, 'operations');
+
   return `
     <!DOCTYPE html>
     <html>
@@ -278,7 +288,7 @@ export function generateGrnHtml(
         <meta charset="utf-8" />
         <title>GRN_${escapeHtml(grn.grnNumber)}</title>
         <style>
-          @page { size: A4 portrait; margin: 15mm; }
+          @page { size: ${opsPaper.pageCssSize}; margin: ${opsPaper.pageMarginCss}; }
           body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
             color: #0f172a;
@@ -295,6 +305,7 @@ export function generateGrnHtml(
           table { width: 100%; border-collapse: collapse; margin-top: 12px; margin-bottom: 16px; }
           th { background: #0f172a; color: #ffffff; font-size: 10px; text-transform: uppercase; padding: 8px 6px; }
           .total-box { display: flex; justify-content: space-between; border-top: 2px solid #0f172a; padding-top: 10px; font-size: 14px; font-weight: 800; }
+          ${buildAdaptiveDocumentCss(opsPaper)}
         </style>
       </head>
       <body>
@@ -384,6 +395,8 @@ export function generateTailoringJobCardHtml(
     )
     .join('');
 
+  const opsPaper = resolveDocumentPaperProfile(settings, 'operations');
+
   return `
     <!DOCTYPE html>
     <html>
@@ -391,7 +404,7 @@ export function generateTailoringJobCardHtml(
         <meta charset="utf-8" />
         <title>JobCard_${escapeHtml(order.orderNumber)}</title>
         <style>
-          @page { size: A4 portrait; margin: 15mm; }
+          @page { size: ${opsPaper.pageCssSize}; margin: ${opsPaper.pageMarginCss}; }
           body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
             color: #0f172a;
@@ -407,6 +420,7 @@ export function generateTailoringJobCardHtml(
           .grid-info { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; background: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0; }
           .meas-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; margin-bottom: 16px; }
           .total-box { display: flex; justify-content: space-between; border-top: 2px solid #0f172a; padding-top: 10px; font-size: 14px; font-weight: 800; }
+          ${buildAdaptiveDocumentCss(opsPaper)}
         </style>
       </head>
       <body>
@@ -566,6 +580,8 @@ export function generateInventoryStockSheetHtml(
     })
     .join('');
 
+  const reportsPaper = resolveDocumentPaperProfile(settings, 'reports', undefined, { defaultLandscape: true });
+
   return `
     <!DOCTYPE html>
     <html>
@@ -573,7 +589,7 @@ export function generateInventoryStockSheetHtml(
         <meta charset="utf-8" />
         <title>Inventory_Valuation_Sheet</title>
         <style>
-          @page { size: A4 landscape; margin: 10mm; }
+          @page { size: ${reportsPaper.pageCssSize}; margin: ${reportsPaper.pageMarginCss}; }
           body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
             color: #0f172a;
@@ -591,6 +607,7 @@ export function generateInventoryStockSheetHtml(
           .sum-card { text-align: center; }
           .sum-label { font-size: 9px; text-transform: uppercase; color: #64748b; font-weight: 600; }
           .sum-val { font-size: 16px; font-weight: 900; font-family: monospace; margin-top: 2px; }
+          ${buildAdaptiveDocumentCss(reportsPaper)}
         </style>
       </head>
       <body>
@@ -653,16 +670,30 @@ function buildStatementShellHtml(params: {
   settings: StoreSettings;
   filterSummary: string;
   landscape?: boolean;
+  paperSection?: DocumentPaperSectionKey;
   kpiHtml: string;
   tableHtml: string;
   footerLeft?: string;
 }): string {
-  const { title, subtitle, settings, filterSummary, landscape = true, kpiHtml, tableHtml, footerLeft } = params;
+  const {
+    title,
+    subtitle,
+    settings,
+    filterSummary,
+    landscape = true,
+    paperSection = 'reports',
+    kpiHtml,
+    tableHtml,
+    footerLeft,
+  } = params;
   const storeName = escapeHtml((settings as any).storeName || settings.businessName || 'Textile Hub');
   const address = escapeHtml(settings.address || '');
   const phone = escapeHtml(settings.phone || '');
   const taxId = escapeHtml(settings.gstinTaxId || '');
   const now = escapeHtml(new Date().toLocaleString());
+  const paperProfile = resolveDocumentPaperProfile(settings, paperSection, undefined, {
+    defaultLandscape: landscape,
+  });
 
   return `
     <!DOCTYPE html>
@@ -671,7 +702,7 @@ function buildStatementShellHtml(params: {
         <meta charset="utf-8" />
         <title>${escapeHtml(title.replace(/\s+/g, '_'))}</title>
         <style>
-          @page { size: A4 ${landscape ? 'landscape' : 'portrait'}; margin: 11mm; }
+          @page { size: ${paperProfile.pageCssSize}; margin: ${paperProfile.pageMarginCss}; }
           * { box-sizing: border-box; }
           body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -757,10 +788,11 @@ function buildStatementShellHtml(params: {
             font-size: 10px;
             color: #64748b;
           }
+          ${buildAdaptiveDocumentCss(paperProfile)}
         </style>
       </head>
       <body>
-        <div class="header">
+        <div class="header store-header-block">
           <div>
             <div class="store">${storeName}</div>
             <div class="store-meta">${[address, phone ? `Tel: ${phone}` : '', taxId ? `Tax/GST ID: ${taxId}` : ''].filter(Boolean).join(' · ')}</div>
@@ -913,6 +945,7 @@ export function generatePartyBalancesStatementHtml(params: {
     settings,
     filterSummary,
     landscape: true,
+    paperSection: 'ledgers',
     kpiHtml,
     tableHtml,
   });
@@ -1733,5 +1766,221 @@ export function generateOperationsPulseStatementHtml(params: {
     tableHtml,
   });
 }
+
+/**
+ * Generates printable Deferred Return Credit Voucher Slip with scannable Code-128 SVG barcode.
+ * Valid for redemption at ANY branch (same branch or cross-branch).
+ */
+export function generateReturnVoucherSlipHtml(
+  voucher: ReturnVoucher,
+  settings: StoreSettings,
+  location?: Location
+): string {
+  const storeName = escapeHtml((settings as any).storeName || settings.businessName || 'Textile Hub');
+  const currency = getCurrencySymbol(settings);
+  const barcodeSvg = generateBarcodeSvg(voucher.barcode || voucher.voucherNumber, 240, 56, false);
+
+  const itemsHtml = (voucher.returnedItems || [])
+    .map(
+      (item, idx) => `
+      <tr style="border-bottom: 1px dashed #cbd5e1;">
+        <td style="padding: 6px 4px; color: #0f172a;">
+          <div style="font-weight: 700;">${idx + 1}. ${escapeHtml(item.fabricName)}</div>
+          <div style="font-size: 10px; color: #475569; font-family: monospace;">
+            ${escapeHtml(item.fabricCode)}${
+              item.variantColor || item.variantSize
+                ? ` · Variant: ${escapeHtml([item.variantColor, item.variantSize].filter(Boolean).join(' / '))}`
+                : ''
+            }
+          </div>
+        </td>
+        <td style="padding: 6px 4px; text-align: center; font-family: monospace; font-weight: 600;">
+          ${Number(item.quantity || 0)} ${escapeHtml(item.unit || 'm')}
+        </td>
+        <td style="padding: 6px 4px; text-align: right; font-family: monospace;">
+          ${currency}${Number(item.unitPrice || 0).toFixed(2)}
+        </td>
+        <td style="padding: 6px 4px; text-align: right; font-family: monospace; font-weight: 700;">
+          ${currency}${Number(item.refundSubtotal || 0).toFixed(2)}
+        </td>
+      </tr>
+    `
+    )
+    .join('');
+
+  const rvPaper = resolveDocumentPaperProfile(settings, 'returnVoucher', location);
+
+  return `
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <meta charset="utf-8" />
+        <title>Return_Credit_Voucher_${escapeHtml(voucher.voucherNumber)}</title>
+        <style>
+          @page { size: ${rvPaper.pageCssSize}; margin: ${rvPaper.pageMarginCss}; }
+          body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            color: #0f172a;
+            margin: 0 auto;
+            padding: ${rvPaper.isThermal ? '6px 4px' : '12px'};
+            background: #ffffff;
+            font-size: ${rvPaper.baseFontSizePx}px;
+            max-width: ${rvPaper.isThermal ? rvPaper.containerWidthCss : '100%'};
+          }
+          .slip {
+            max-width: ${rvPaper.isThermal ? rvPaper.containerWidthCss : rvPaper.isA5 ? '520px' : '680px'};
+            margin: 0 auto;
+            border: 2px solid #0f172a;
+            border-radius: 6px;
+            padding: ${rvPaper.is58mm ? '8px' : '14px'};
+          }
+          .header {
+            text-align: center;
+            border-bottom: 1.5px dashed #0f172a;
+            padding-bottom: 10px;
+            margin-bottom: 10px;
+          }
+          .store { font-size: 16px; font-weight: 900; letter-spacing: 0.4px; text-transform: uppercase; }
+          .badge {
+            display: inline-block;
+            margin-top: 5px;
+            padding: 3px 10px;
+            background: #0f172a;
+            color: #fff;
+            font-size: 10px;
+            font-weight: 800;
+            letter-spacing: 0.8px;
+            text-transform: uppercase;
+            border-radius: 4px;
+          }
+          .barcode-box {
+            text-align: center;
+            padding: 10px 8px;
+            margin: 10px 0;
+            border: 1.5px solid #0f172a;
+            border-radius: 6px;
+            background: #f8fafc;
+          }
+          .voucher-code {
+            font-family: monospace;
+            font-size: 15px;
+            font-weight: 900;
+            letter-spacing: 1.2px;
+            margin-top: 4px;
+            color: #0f172a;
+          }
+          .meta {
+            font-size: 10.5px;
+            line-height: 1.45;
+            margin-bottom: 10px;
+            border-bottom: 1px dashed #cbd5e1;
+            padding-bottom: 8px;
+          }
+          .meta-row { display: flex; justify-content: space-between; gap: 8px; }
+          table { width: 100%; border-collapse: collapse; font-size: 10.5px; margin-bottom: 10px; }
+          th {
+            background: #f1f5f9;
+            color: #0f172a;
+            text-align: left;
+            padding: 5px 4px;
+            font-size: 9.5px;
+            text-transform: uppercase;
+            border-bottom: 1.5px solid #0f172a;
+          }
+          .credit-box {
+            border-top: 2px solid #0f172a;
+            border-bottom: 2px solid #0f172a;
+            padding: 8px 4px;
+            margin: 8px 0;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 14px;
+            font-weight: 900;
+          }
+          .cross-branch-note {
+            background: #f1f5f9;
+            border: 1px dashed #475569;
+            padding: 7px 8px;
+            font-size: 9.5px;
+            line-height: 1.35;
+            text-align: center;
+            font-weight: 700;
+            margin-top: 8px;
+          }
+          @media print {
+            body { padding: 0; }
+            .slip { border-width: 1.5px; }
+          }
+          ${buildAdaptiveDocumentCss(rvPaper)}
+        </style>
+      </head>
+      <body>
+        <div class="slip">
+          <div class="header">
+            <div class="store">${storeName}</div>
+            <div style="font-size: 10px; color: #475569; margin-top: 2px;">
+              ${escapeHtml(location?.name || voucher.originLocationName)}
+            </div>
+            <div class="badge">RETURN CREDIT VOUCHER</div>
+          </div>
+
+          <div class="barcode-box">
+            <div style="display: flex; justify-content: center;">${barcodeSvg}</div>
+            <div class="voucher-code">${escapeHtml(voucher.voucherNumber)}</div>
+            <div style="font-size: 9px; color: #475569; margin-top: 2px;">
+              Scan at any POS counter to view items & redeem credit
+            </div>
+          </div>
+
+          <div class="meta">
+            <div class="meta-row"><span>Issued Date:</span><strong>${escapeHtml(voucher.issuedDate)}</strong></div>
+            <div class="meta-row"><span>Issued Branch:</span><strong>${escapeHtml(voucher.originLocationName)} (${escapeHtml(voucher.originBranchCode)})</strong></div>
+            <div class="meta-row"><span>Customer:</span><strong>${escapeHtml(voucher.customerName)}</strong></div>
+            ${voucher.customerPhone ? `<div class="meta-row"><span>Phone:</span><strong>${escapeHtml(voucher.customerPhone)}</strong></div>` : ''}
+            ${voucher.originalInvoiceNumber ? `<div class="meta-row"><span>Original Bill:</span><strong>#${escapeHtml(voucher.originalInvoiceNumber)}</strong></div>` : ''}
+            <div class="meta-row"><span>Processed By:</span><strong>${escapeHtml(voucher.issuedBy)}</strong></div>
+            ${voucher.expiresAt ? `<div class="meta-row"><span>Valid Until:</span><strong>${escapeHtml(voucher.expiresAt)}</strong></div>` : ''}
+          </div>
+
+          <table>
+            <thead>
+              <tr>
+                <th>Returned Item</th>
+                <th style="text-align: center;">Qty</th>
+                <th style="text-align: right;">Rate</th>
+                <th style="text-align: right;">Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${itemsHtml}
+            </tbody>
+          </table>
+
+          <div class="credit-box">
+            <span>STORE CREDIT VALUE</span>
+            <span style="font-family: monospace;">${currency}${Number(voucher.totalCreditAmount || 0).toFixed(2)}</span>
+          </div>
+          <div class="meta-row" style="font-size: 11px; font-weight: 700; padding: 0 4px;">
+            <span>Remaining Redeemable Balance:</span>
+            <span style="font-family: monospace;">${currency}${Number(voucher.remainingBalance || 0).toFixed(2)}</span>
+          </div>
+
+          ${
+            voucher.notes
+              ? `<div style="margin-top: 6px; font-size: 9.5px; color: #334155;"><strong>Notes:</strong> ${escapeHtml(voucher.notes)}</div>`
+              : ''
+          }
+
+          <div class="cross-branch-note">
+            ✦ REDEEMABLE AT ANY BRANCH ✦<br/>
+            Returned goods have been restocked. Present this barcode at any branch checkout to redeem full or partial value against future purchases.
+          </div>
+        </div>
+      </body>
+    </html>
+  `;
+}
+
 
 

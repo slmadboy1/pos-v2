@@ -913,6 +913,13 @@ export const INITIAL_STORE_SETTINGS: StoreSettings = {
   transferPrefix: 'TRF-',
   wholesalePrefix: 'WO-',
   receiptPaperSize: 'thermal_80mm',
+  documentPaperSettings: {
+    posReceipt: { paperSize: 'inherit', orientation: 'auto', showStoreHeader: true, compactMode: false },
+    returnVoucher: { paperSize: 'inherit', orientation: 'portrait', showStoreHeader: true, compactMode: false },
+    ledgers: { paperSize: 'a4_standard', orientation: 'portrait', showStoreHeader: true, compactMode: false },
+    reports: { paperSize: 'a4_standard', orientation: 'landscape', showStoreHeader: true, compactMode: false },
+    operations: { paperSize: 'a4_standard', orientation: 'portrait', showStoreHeader: true, compactMode: false },
+  },
   showTaxBreakupOnReceipt: true,
   termsAndConditions: '1. Fabric cut from running bolts cannot be returned or refunded.\n2. In case of manufacturing defect, return claim must be lodged within 7 days with bill intact.\n3. Overdue invoices attract 18% p.a. interest.',
 

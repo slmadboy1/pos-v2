@@ -109,6 +109,14 @@ export const VendorManager: React.FC = () => {
         }
       } else if (navigationTarget.subTab === 'ledger') {
         setActiveTab('ledger');
+        if (navigationTarget.filter) {
+          setSearchQuery(navigationTarget.filter);
+        }
+      } else if (navigationTarget.subTab === 'reminders') {
+        setActiveTab('reminders');
+        setReminderFilterStatus('active');
+        setReminderFilterType('all');
+        setReminderSearch(navigationTarget.filter || '');
       } else {
         setActiveTab('suppliers');
         if (navigationTarget.filter) {
@@ -122,6 +130,7 @@ export const VendorManager: React.FC = () => {
   // Supplier Payment Reminders Filtering & Modal
   const [reminderFilterStatus, setReminderFilterStatus] = useState<'all' | 'active' | 'completed'>('active');
   const [reminderFilterType, setReminderFilterType] = useState<'all' | 'specific_date' | 'recurrent'>('all');
+  const [reminderSearch, setReminderSearch] = useState('');
   const [showAddReminderModal, setShowAddReminderModal] = useState(false);
   const [newReminderData, setNewReminderData] = useState<{
     supplierId: string;
@@ -1334,7 +1343,26 @@ export const VendorManager: React.FC = () => {
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={reminderSearch}
+                  onChange={(e) => setReminderSearch(e.target.value)}
+                  placeholder="Search supplier, ref, or notes..."
+                  className="pl-7 pr-6 py-1 text-xs border border-slate-300 rounded bg-white w-52 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+                {reminderSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setReminderSearch('')}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
               <span className="text-[11px] font-bold text-slate-600">Type:</span>
               <select
                 value={reminderFilterType}
@@ -1350,9 +1378,14 @@ export const VendorManager: React.FC = () => {
 
           {/* Reminders Table / List */}
           {(() => {
+            const q = reminderSearch.trim().toLowerCase();
             const filtered = (supplierPaymentReminders || []).filter((r) => {
               if (reminderFilterStatus !== 'all' && r.status !== reminderFilterStatus) return false;
               if (reminderFilterType !== 'all' && r.reminderType !== reminderFilterType) return false;
+              if (q) {
+                const hay = `${r.supplierName || ''} ${r.notes || ''} ${r.invoiceOrPoRef || ''}`.toLowerCase();
+                if (!hay.includes(q)) return false;
+              }
               return true;
             });
 

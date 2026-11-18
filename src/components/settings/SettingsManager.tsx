@@ -50,8 +50,9 @@ import {
   RefreshCw,
   Zap,
 } from 'lucide-react';
-import { Location, StoreSettings, ReceiptPartKey, ReceiptFontWeightLevel, ReceiptPartPreference, InvoiceHeaderSettings } from '../../types';
+import { Location, StoreSettings, ReceiptPartKey, ReceiptFontWeightLevel, ReceiptPartPreference, InvoiceHeaderSettings, DocumentPaperSectionKey, DocumentSectionPaperConfig } from '../../types';
 import { DEFAULT_WEB_CUSTOMIZER, INITIAL_STORE_SETTINGS } from '../../data/initialData';
+import { DOCUMENT_PAPER_SECTIONS, resolveDocumentPaperProfile } from '../../utils/documentPaperUtils';
 import { WORLD_CURRENCIES } from '../../data/currencies';
 import { LogosBrandingTab } from './LogosBrandingTab';
 import { CategoriesMastersTab } from './CategoriesMastersTab';
@@ -962,10 +963,10 @@ export const SettingsManager: React.FC = () => {
       id: 'invoice',
       group: 'receipts_hardware',
       title: 'Invoicing & Receipt Paper',
-      subtitle: 'branchcodeyymmddxxx, 80mm/58mm, Terms',
+      subtitle: 'POS, RV, Ledgers, Reports & 80mm/58mm/A4',
       icon: Receipt,
       isVisible: canAccessSettingsTab('invoice'),
-      keywords: 'invoice receipt paper size 80mm 58mm a4 branchcodeyymmddxxx numbering prefix sequence terms return policy columns table',
+      keywords: 'invoice receipt paper size 80mm 58mm a4 a5 branchcodeyymmddxxx numbering prefix sequence terms return policy columns table ledger rv voucher report statement',
     },
     {
       id: 'receipt_fonts',
@@ -2438,6 +2439,160 @@ export const SettingsManager: React.FC = () => {
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg text-slate-900 font-mono text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                     placeholder="1. Goods once cut cannot be exchanged..."
                   />
+                </div>
+              </div>
+
+              {/* DOCUMENT SECTION PAPER PROFILES (POS RECEIPTS, RETURN VOUCHERS RV, LEDGERS, REPORTS & OPS) */}
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                  <div className="flex items-center gap-2">
+                    <div className="p-2 bg-indigo-100 text-indigo-700 rounded-lg">
+                      <Printer className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                        Printable Document Paper Sections (RV, Ledgers, Reports &amp; Vouchers)
+                      </h4>
+                      <p className="text-[11px] text-slate-500">
+                        Manage paper roll / sheet dimensions, orientation, and header density for every printable receipt, ledger, return voucher (RV), and statement across the ERP.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSetting('documentPaperSettings', {
+                          posReceipt: { paperSize: 'inherit', orientation: 'auto', showStoreHeader: true, compactMode: false },
+                          returnVoucher: { paperSize: 'inherit', orientation: 'portrait', showStoreHeader: true, compactMode: false },
+                          ledgers: { paperSize: 'inherit', orientation: 'portrait', showStoreHeader: true, compactMode: false },
+                          reports: { paperSize: 'inherit', orientation: 'landscape', showStoreHeader: true, compactMode: false },
+                          operations: { paperSize: 'inherit', orientation: 'portrait', showStoreHeader: true, compactMode: false },
+                        })
+                      }
+                      className="px-2.5 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-[10px] font-semibold text-slate-700 cursor-pointer"
+                    >
+                      All Inherit Global ({formSettings.receiptPaperSize})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSetting('documentPaperSettings', INITIAL_STORE_SETTINGS.documentPaperSettings)
+                      }
+                      className="px-2.5 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-[10px] font-semibold text-indigo-700 cursor-pointer"
+                    >
+                      Reset Recommended
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+                  {DOCUMENT_PAPER_SECTIONS.map((sec) => {
+                    const currentCfg: DocumentSectionPaperConfig = {
+                      paperSize: sec.recommendedPaper,
+                      orientation: sec.defaultOrientation,
+                      showStoreHeader: true,
+                      compactMode: false,
+                      ...(formSettings.documentPaperSettings?.[sec.key] || {}),
+                    };
+                    const resolved = resolveDocumentPaperProfile(formSettings, sec.key, currentLocation);
+                    const patchSection = (patch: Partial<DocumentSectionPaperConfig>) => {
+                      updateSetting('documentPaperSettings', {
+                        ...(formSettings.documentPaperSettings || {}),
+                        [sec.key]: {
+                          ...currentCfg,
+                          ...patch,
+                        },
+                      });
+                    };
+
+                    return (
+                      <div
+                        key={sec.key}
+                        className="p-3 bg-white border border-slate-200 rounded-xl space-y-2.5 shadow-2xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-slate-900 text-white">
+                                {sec.shortCode}
+                              </span>
+                              <span className="font-bold text-slate-900">{sec.title}</span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">{sec.description}</p>
+                          </div>
+                          <span className="font-mono text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded shrink-0">
+                            {resolved.label}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-600 uppercase block mb-0.5">
+                              Paper Size
+                            </label>
+                            <select
+                              value={currentCfg.paperSize}
+                              onChange={(e) =>
+                                patchSection({
+                                  paperSize: e.target.value as DocumentSectionPaperConfig['paperSize'],
+                                })
+                              }
+                              className="w-full px-2 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold text-slate-900 bg-slate-50 focus:bg-white focus:outline-none focus:border-indigo-500"
+                            >
+                              <option value="inherit">Inherit Global ({formSettings.receiptPaperSize})</option>
+                              <option value="thermal_80mm">Thermal 80mm Roll</option>
+                              <option value="thermal_58mm">Thermal 58mm Roll</option>
+                              <option value="a4_standard">A4 Standard Sheet</option>
+                              <option value="a5_landscape">A5 Half Sheet</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-600 uppercase block mb-0.5">
+                              Orientation
+                            </label>
+                            <select
+                              value={currentCfg.orientation || 'auto'}
+                              disabled={resolved.isThermal}
+                              onChange={(e) =>
+                                patchSection({
+                                  orientation: e.target.value as DocumentSectionPaperConfig['orientation'],
+                                })
+                              }
+                              className="w-full px-2 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold text-slate-900 bg-slate-50 disabled:opacity-50 focus:bg-white focus:outline-none focus:border-indigo-500"
+                            >
+                              <option value="auto">Auto (Document Default)</option>
+                              <option value="portrait">Portrait</option>
+                              <option value="landscape">Landscape</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[11px]">
+                          <label className="flex items-center gap-1.5 cursor-pointer text-slate-700 font-medium">
+                            <input
+                              type="checkbox"
+                              checked={currentCfg.showStoreHeader !== false}
+                              onChange={(e) => patchSection({ showStoreHeader: e.target.checked })}
+                              className="w-3.5 h-3.5 text-indigo-600 rounded border-slate-300"
+                            />
+                            <span>Show Store Header</span>
+                          </label>
+                          <label className="flex items-center gap-1.5 cursor-pointer text-slate-700 font-medium">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(currentCfg.compactMode)}
+                              onChange={(e) => patchSection({ compactMode: e.target.checked })}
+                              className="w-3.5 h-3.5 text-indigo-600 rounded border-slate-300"
+                            />
+                            <span>Compact Print Density</span>
+                          </label>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 

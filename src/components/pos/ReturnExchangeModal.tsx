@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
-import { SaleTransaction, FabricItem, CartItem, ReturnExchangeRecord } from '../../types';
+import { SaleTransaction, FabricItem, CartItem, ReturnExchangeRecord, ReturnVoucher } from '../../types';
 import {
   RotateCcw,
   Search,
@@ -17,9 +17,17 @@ import {
   FileSearch,
   UserCheck,
   Tag,
+  Barcode,
+  Lock,
 } from 'lucide-react';
-import { executePrintReceipt } from '../../utils/printReceipt';
-import { computeSaleItemNetReturnPricing, parseBranchInvoiceNumber } from '../../utils/returnPriceUtils';
+import { executePrintReceipt, printHtmlDocument } from '../../utils/printReceipt';
+import { generateReturnVoucherSlipHtml } from '../../utils/printDocumentGenerators';
+import {
+  computeSaleItemNetReturnPricing,
+  computeSaleReturnStatus,
+  parseBranchInvoiceNumber,
+  validateBillReturnQuantities,
+} from '../../utils/returnPriceUtils';
 import { getFabricBranchStock } from '../../utils/productInventoryUtils';
 import { formatUnitQuantity } from '../../utils/unitUtils';
 
@@ -37,6 +45,9 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   const {
     sales,
     allSales,
+    returns,
+    allReturns,
+    returnVouchers,
     fabrics,
     allFabrics,
     locations,
@@ -46,6 +57,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
     operationalLocation,
     currentUser,
     processReturnOrExchange,
+    issueReturnVoucher,
     getRegisterBalance,
     checkCashAvailability,
     storeSettings,
@@ -53,6 +65,8 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
 
   const currentLocation = operationalLocation;
   const currency = storeSettings.currencySymbol || 'Rs';
+  const crossBranchSales = allSales && allSales.length > 0 ? allSales : sales;
+  const crossBranchReturns = allReturns && allReturns.length > 0 ? allReturns : returns;
 
   // Lookup tab: current branch bill list vs multi-branch bill verification vs manual no-bill return
   const [lookupMode, setLookupMode] = useState<'branch_bill' | 'multi_branch' | 'manual'>('branch_bill');
@@ -92,7 +106,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   >([]);
 
   // Return Configuration
-  const [mode, setMode] = useState<'cash_refund' | 'exchange' | 'credit_adjustment'>('cash_refund');
+  const [mode, setMode] = useState<'cash_refund' | 'exchange' | 'credit_adjustment' | 'deferred_voucher'>('cash_refund');
   // Map of itemIndex -> returned quantity
   const [returnQtys, setReturnQtys] = useState<Record<number, number>>({});
 
@@ -107,6 +121,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
 
   // Success summary
   const [completedRecord, setCompletedRecord] = useState<ReturnExchangeRecord | null>(null);
+  const [issuedVoucher, setIssuedVoucher] = useState<ReturnVoucher | null>(null);
 
   const searchableFabrics = allFabrics && allFabrics.length > 0 ? allFabrics : fabrics;
   const drawerCashAvailable = getRegisterBalance(currentLocation.id);
@@ -329,6 +344,17 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
     setStep('configure');
   };
 
+  const selectedSaleReturnStatus = useMemo(() => {
+    if (isManualReturnMode || !selectedSale) return null;
+    return computeSaleReturnStatus({
+      sale: selectedSale,
+      allSales: crossBranchSales,
+      returns: crossBranchReturns,
+      returnVouchers,
+      locations,
+    });
+  }, [isManualReturnMode, selectedSale, crossBranchSales, crossBranchReturns, returnVouchers, locations]);
+
   // Discount-aware breakdown for every sold item on selectedSale
   const saleItemBreakdowns = useMemo(() => {
     if (!selectedSale || !Array.isArray(selectedSale.items)) return [];
@@ -352,8 +378,10 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
     if (!selectedSale || !Array.isArray(selectedSale.items)) return [];
     return selectedSale.items
       .map((item, idx) => {
-        const qty = returnQtys[idx] || 0;
-        if (qty <= 0) return null;
+        const lineStat = selectedSaleReturnStatus?.lineStatuses[idx];
+        const maxRem = lineStat ? lineStat.remainingReturnableQty : Number(item.quantity || 0);
+        const qty = Math.min(maxRem, Math.max(0, returnQtys[idx] || 0));
+        if (qty <= 0.001) return null;
         const pricing = saleItemBreakdowns[idx] || computeSaleItemNetReturnPricing(selectedSale, item);
         const unitPrice = pricing.netUnitPrice;
         const refundAmount = parseFloat((qty * unitPrice).toFixed(2));
@@ -361,6 +389,9 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
           fabricId: item.fabric?.id || '',
           fabricName: item.fabric?.name || 'Fabric',
           fabricCode: item.fabric?.code || '',
+          variantId: item.selectedVariantId,
+          variantColor: item.selectedVariantColor,
+          variantSize: item.selectedVariantSize,
           quantity: qty,
           unitPrice,
           refundAmount,
@@ -370,6 +401,9 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       fabricId: string;
       fabricName: string;
       fabricCode: string;
+      variantId?: string;
+      variantColor?: string;
+      variantSize?: string;
       quantity: number;
       unitPrice: number;
       refundAmount: number;
@@ -460,6 +494,20 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       setFormError('Please select at least one item and quantity to return.');
       return;
     }
+    if (!isManualReturnMode && selectedSale) {
+      const returnValidation = validateBillReturnQuantities({
+        sale: selectedSale,
+        requestedItems: returnedItems,
+        allSales: crossBranchSales,
+        returns: crossBranchReturns,
+        returnVouchers,
+        locations,
+      });
+      if (!returnValidation.valid) {
+        setFormError(returnValidation.error || 'This product has already been returned and cannot be returned again.');
+        return;
+      }
+    }
     if (mode === 'exchange' && exchangeCart.length === 0) {
       setFormError('Please select at least one replacement item for product exchange.');
       return;
@@ -503,6 +551,47 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       ? (manualSelectedCustomer?.phone || manualCustomCustomerPhone.trim() || '')
       : selectedSale!.customerPhone;
 
+    if (mode === 'deferred_voucher') {
+      const voucherItems = returnedItems.map((ri) => {
+        const fabMatch = searchableFabrics.find((f) => f.id === ri.fabricId);
+        return {
+          fabricId: ri.fabricId,
+          fabricName: ri.fabricName,
+          fabricCode: ri.fabricCode,
+          quantity: ri.quantity,
+          unit: fabMatch?.unit || 'meters',
+          unitPrice: ri.unitPrice,
+          refundSubtotal: ri.refundAmount,
+          variantId: ri.variantId,
+          variantColor: ri.variantColor,
+          variantSize: ri.variantSize,
+        };
+      });
+      const voucher = issueReturnVoucher({
+        originalSaleId: isManualReturnMode ? undefined : selectedSale?.id,
+        originalInvoiceNumber: isManualReturnMode ? 'MANUAL-NO-BILL' : selectedSale!.invoiceNumber,
+        isManualReturn: isManualReturnMode,
+        customerId: matchedCustomer?.id || (isManualReturnMode ? manualSelectedCustomer?.id : selectedSale?.customerId),
+        customerName: custName,
+        customerPhone: custPhone,
+        reason: 'Deferred Store Credit (No Immediate Refund)',
+        notes: isManualReturnMode ? `[Manual Return — No Bill] ${returnNotes}`.trim() : returnNotes,
+        returnedItems: voucherItems,
+        processedBy: currentUser?.name || 'Cashier',
+      });
+
+      if (!voucher) {
+        setFormError('Could not issue Return Credit Voucher. Ensure valid returned items and value > 0.');
+        return;
+      }
+
+      setCompletedRecord(null);
+      setIssuedVoucher(voucher);
+      setSlipPrinted(false);
+      setStep('success');
+      return;
+    }
+
     const record = processReturnOrExchange({
       isManualReturn: isManualReturnMode,
       originalInvoiceNumber: isManualReturnMode ? 'MANUAL-NO-BILL' : selectedSale!.invoiceNumber,
@@ -534,6 +623,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       return;
     }
 
+    setIssuedVoucher(null);
     setCompletedRecord(record);
     setStep('success');
   };
@@ -709,11 +799,22 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                       <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-96 overflow-y-auto">
                         {filteredSales.map((sale) => {
                           const saleLoc = locations.find((l) => l.id === sale.locationId);
+                          const billStatus = computeSaleReturnStatus({
+                            sale,
+                            allSales: crossBranchSales,
+                            returns: crossBranchReturns,
+                            returnVouchers,
+                            locations,
+                          });
                           return (
                             <div
                               key={sale.id}
                               onClick={() => handleSelectSale(sale)}
-                              className="p-3.5 hover:bg-sky-50/70 cursor-pointer transition-colors flex items-center justify-between group"
+                              className={`p-3.5 cursor-pointer transition-colors flex items-center justify-between group ${
+                                billStatus.isBillFullyReturned
+                                  ? 'bg-slate-50/90 hover:bg-slate-100 opacity-85'
+                                  : 'hover:bg-sky-50/70'
+                              }`}
                             >
                               <div className="space-y-1">
                                 <div className="flex items-center gap-2 flex-wrap">
@@ -731,11 +832,20 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                                   {sale.customerPhone && (
                                     <span className="text-xs text-slate-500">({sale.customerPhone})</span>
                                   )}
-                                  {sale.returnStatus && sale.returnStatus !== 'none' && (
+                                  {billStatus.isBillFullyReturned ? (
+                                    <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 inline-flex items-center gap-1">
+                                      <Lock className="w-2.5 h-2.5" />
+                                      Fully Returned
+                                    </span>
+                                  ) : billStatus.hasAnyReturn ? (
+                                    <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                                      Partial Return ({billStatus.totalAlreadyReturnedQty}/{billStatus.totalPurchasedQty})
+                                    </span>
+                                  ) : sale.returnStatus && sale.returnStatus !== 'none' ? (
                                     <span className="text-[10px] uppercase font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800">
                                       {sale.returnStatus}
                                     </span>
-                                  )}
+                                  ) : null}
                                 </div>
                                 <p className="text-xs text-slate-500">
                                   {sale.date} • 📍 {saleLoc?.name || currentLocation.name} • {sale.items.length} items (
@@ -1109,6 +1219,19 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                 </div>
               )}
 
+              {/* Already Fully Returned Lock Banner */}
+              {!isManualReturnMode && selectedSaleReturnStatus?.isBillFullyReturned && (
+                <div className="p-3.5 bg-slate-100 border border-slate-300 rounded-xl flex items-start gap-3 text-xs text-slate-800">
+                  <Lock className="w-5 h-5 text-slate-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-sm">All Items Already Returned — Bill Locked</div>
+                    <p className="text-xs text-slate-600">
+                      All purchased quantities on Bill #{selectedSale!.invoiceNumber} have already been returned across branch records. Duplicate returns on already-returned items are blocked.
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* Cross-Branch Alert Banner */}
               {!isManualReturnMode && selectedSale?.locationId && selectedSale.locationId !== currentLocation.id && (
                 <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-3 text-xs text-amber-900">
@@ -1131,12 +1254,12 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                 </div>
               )}
 
-              {/* Mode Toggle: Cash Refund vs Product Exchange vs Credit Adjustment */}
+              {/* Mode Toggle: Cash Refund vs Product Exchange vs Credit Adjustment vs Deferred Voucher */}
               <div>
                 <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">
                   Choose Customer Preference
                 </label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <button
                     type="button"
                     onClick={() => {
@@ -1164,6 +1287,28 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                     </div>
                     <p className="text-xs text-slate-500">
                       Deduct return value from customer's Credit Balance & issue a Credit Note (Cash drawer untouched).
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('deferred_voucher');
+                      setSettlementMethod('store_credit');
+                      setFormError(null);
+                    }}
+                    className={`p-3.5 rounded-xl border-2 text-left transition-all cursor-pointer ${
+                      mode === 'deferred_voucher'
+                        ? 'border-amber-500 bg-amber-50/60 text-amber-950 shadow-xs'
+                        : 'border-slate-200 hover:border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-bold text-sm mb-1">
+                      <Barcode className="w-4 h-4 text-amber-600" />
+                      <span>Return Credit Voucher</span>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Take goods back now without cash refund or exchange. Issue a scannable barcode voucher usable at any branch.
                     </p>
                   </button>
 
@@ -1238,7 +1383,13 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                 ) : (
                   <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100">
                     {(selectedSale?.items || []).map((item, idx) => {
-                      const returnQty = returnQtys[idx] || 0;
+                      const lineStat = selectedSaleReturnStatus?.lineStatuses[idx];
+                      const alreadyReturnedQty = lineStat ? lineStat.alreadyReturnedQty : 0;
+                      const maxReturnableQty = lineStat ? lineStat.remainingReturnableQty : Number(item.quantity || 0);
+                      const isLocked = maxReturnableQty <= 0.001;
+                      const unitLabel = item.fabric?.unit || 'm';
+                      const stepVal = unitLabel === 'pieces' ? 1 : 0.5;
+                      const returnQty = isLocked ? 0 : Math.min(maxReturnableQty, returnQtys[idx] || 0);
                       const isReturned = returnQty > 0;
                       const breakdown = saleItemBreakdowns[idx] || computeSaleItemNetReturnPricing(selectedSale!, item);
                       const hasDiscount = breakdown.totalDiscountApplied > 0.005;
@@ -1247,14 +1398,39 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                         <div
                           key={idx}
                           className={`p-3 flex items-center justify-between gap-3 ${
-                            isReturned ? 'bg-amber-50/40' : 'bg-white'
+                            isLocked
+                              ? 'bg-slate-50 opacity-75'
+                              : isReturned
+                              ? 'bg-amber-50/40'
+                              : 'bg-white'
                           }`}
                         >
-                          <div className="flex-1">
-                            <p className="text-sm font-bold text-slate-900">{item.fabric?.name || 'Fabric'}</p>
-                            <div className="text-xs text-slate-500 flex items-center gap-2 flex-wrap">
-                              <span>
-                                Code: {item.fabric?.code || '-'} • Purchased: {item.quantity}{item.fabric?.unit || 'm'}
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="text-sm font-bold text-slate-900">{item.fabric?.name || 'Fabric'}</p>
+                              {(item.selectedVariantColor || item.selectedVariantSize) && (
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                  {[item.selectedVariantColor, item.selectedVariantSize].filter(Boolean).join(' / ')}
+                                </span>
+                              )}
+                              {isLocked && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-200 text-slate-700 uppercase inline-flex items-center gap-1">
+                                  <Lock className="w-2.5 h-2.5" />
+                                  Already Returned
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-slate-500 flex items-center gap-2 flex-wrap mt-0.5">
+                              <span className="tabular-nums">
+                                Code: {item.fabric?.code || '-'} • Purchased: {item.quantity}{unitLabel}
+                              </span>
+                              {alreadyReturnedQty > 0 && (
+                                <span className="font-semibold text-amber-800 bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200 tabular-nums">
+                                  Returned: {alreadyReturnedQty}{unitLabel}
+                                </span>
+                              )}
+                              <span className={`font-bold tabular-nums ${isLocked ? 'text-rose-700' : 'text-emerald-700'}`}>
+                                Remaining: {maxReturnableQty}{unitLabel}
                               </span>
                               {hasDiscount ? (
                                 <span className="inline-flex items-center gap-1.5">
@@ -1262,58 +1438,73 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                                     {currency} {breakdown.originalUnitPrice.toFixed(2)}
                                   </span>
                                   <span className="font-mono font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
-                                    After Disc: {currency} {breakdown.netUnitPrice.toFixed(2)}/{item.fabric?.unit || 'm'}
+                                    After Disc: {currency} {breakdown.netUnitPrice.toFixed(2)}/{unitLabel}
                                   </span>
                                 </span>
                               ) : (
                                 <span className="font-mono font-semibold text-slate-700">
-                                  @ {currency} {breakdown.netUnitPrice.toFixed(2)}/{item.fabric?.unit || 'm'}
+                                  @ {currency} {breakdown.netUnitPrice.toFixed(2)}/{unitLabel}
                                 </span>
                               )}
                             </div>
+                            {lineStat && lineStat.historyRefs.length > 0 && (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {lineStat.historyRefs.map((hr, hIdx) => (
+                                  <span
+                                    key={hIdx}
+                                    className="text-[10px] font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200"
+                                  >
+                                    {hr.typeLabel} ({hr.quantity}{unitLabel} @ {hr.branchName})
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-3">
                             <div className="flex items-center border border-slate-300 rounded-lg overflow-hidden bg-white">
                               <button
                                 type="button"
+                                disabled={isLocked}
                                 onClick={() =>
                                   setReturnQtys((prev) => ({
                                     ...prev,
-                                    [idx]: Math.max(0, parseFloat(((prev[idx] || 0) - 0.5).toFixed(2))),
+                                    [idx]: Math.max(0, parseFloat(((prev[idx] || 0) - stepVal).toFixed(2))),
                                   }))
                                 }
-                                className="px-2.5 py-1 text-slate-600 hover:bg-slate-100 font-bold"
+                                className="px-2.5 py-1 text-slate-600 hover:bg-slate-100 disabled:opacity-40 font-bold"
                               >
                                 -
                               </button>
                               <input
                                 type="number"
-                                step="0.1"
+                                step={unitLabel === 'pieces' ? '1' : '0.1'}
                                 min="0"
-                                max={item.quantity}
+                                max={maxReturnableQty}
+                                disabled={isLocked}
                                 value={returnQty ?? 0}
                                 onChange={(e) => {
                                   const val = parseFloat(e.target.value) || 0;
                                   setReturnQtys((prev) => ({
                                     ...prev,
-                                    [idx]: Math.min(item.quantity, Math.max(0, val)),
+                                    [idx]: Math.min(maxReturnableQty, Math.max(0, val)),
                                   }));
                                 }}
-                                className="w-16 text-center font-bold text-sm border-x border-slate-200 py-1 focus:outline-none"
+                                className="w-16 text-center font-bold text-sm border-x border-slate-200 py-1 focus:outline-none disabled:bg-slate-100 tabular-nums"
                               />
                               <button
                                 type="button"
+                                disabled={isLocked}
                                 onClick={() =>
                                   setReturnQtys((prev) => ({
                                     ...prev,
                                     [idx]: Math.min(
-                                      item.quantity,
-                                      parseFloat(((prev[idx] || 0) + 0.5).toFixed(2))
+                                      maxReturnableQty,
+                                      parseFloat(((prev[idx] || 0) + stepVal).toFixed(2))
                                     ),
                                   }))
                                 }
-                                className="px-2.5 py-1 text-slate-600 hover:bg-slate-100 font-bold"
+                                className="px-2.5 py-1 text-slate-600 hover:bg-slate-100 disabled:opacity-40 font-bold"
                               >
                                 +
                               </button>
@@ -1321,7 +1512,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
 
                             <div className="w-24 text-right">
                               <span className="text-xs text-slate-400 block">Refund Val:</span>
-                              <span className="text-sm font-bold text-slate-800 font-mono">
+                              <span className="text-sm font-bold text-slate-800 font-mono tabular-nums">
                                 {currency} {(returnQty * breakdown.netUnitPrice).toFixed(2)}
                               </span>
                             </div>
@@ -1571,12 +1762,95 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
                 >
                   <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                   <span>
-                    {mode === 'credit_adjustment'
+                    {mode === 'deferred_voucher'
+                      ? `Issue Return Credit Voucher Barcode (${currency} ${totalRefundValue.toFixed(2)})`
+                      : mode === 'credit_adjustment'
                       ? `Confirm Credit Note Adjustment (${currency} ${totalRefundValue.toFixed(2)})`
                       : mode === 'cash_refund'
                       ? `Confirm Cash Refund (${currency} ${totalRefundValue.toFixed(2)})`
                       : `Complete Product Exchange (${differenceAmount >= 0 ? '+' : ''}${currency} ${differenceAmount.toFixed(2)})`}
                   </span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {step === 'success' && issuedVoucher && (
+            <div className="py-6 text-center space-y-4 max-w-lg mx-auto">
+              <div className="w-16 h-16 rounded-full bg-amber-100 text-amber-700 mx-auto flex items-center justify-center">
+                <Barcode className="w-9 h-9" />
+              </div>
+
+              <div>
+                <h3 className="text-xl font-bold text-slate-900">Return Credit Voucher Issued</h3>
+                <p className="text-lg font-mono font-extrabold text-indigo-700 mt-1 tracking-wide">
+                  {issuedVoucher.voucherNumber}
+                </p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Returned items restocked at <strong>{issuedVoucher.originLocationName}</strong>. Cash drawer untouched.
+                  Valid across all branches at any time.
+                </p>
+              </div>
+
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-left text-xs space-y-2">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Origin Branch:</span>
+                  <span className="font-semibold text-slate-900">{issuedVoucher.originLocationName}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Original Invoice:</span>
+                  <span className="font-mono font-bold text-slate-900">{issuedVoucher.originalInvoiceNumber}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Customer:</span>
+                  <span className="font-semibold text-slate-900">{issuedVoucher.customerName}</span>
+                </div>
+                <div className="border-t border-slate-200/70 pt-2 space-y-1">
+                  <span className="text-slate-500 font-semibold block">Returned Goods Recorded:</span>
+                  {issuedVoucher.returnedItems.map((item, idx) => (
+                    <div key={idx} className="flex justify-between text-slate-800">
+                      <span>
+                        {item.fabricName}
+                        {item.variantColor || item.variantSize ? ` (${[item.variantColor, item.variantSize].filter(Boolean).join(' / ')})` : ''}
+                        {' '}× {item.quantity}
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        {currency} {Number(item.refundSubtotal ?? (item as any).refundAmount ?? 0).toFixed(2)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex justify-between border-t border-slate-200 pt-2 font-bold text-sm text-indigo-900">
+                  <span>Available Credit Value:</span>
+                  <span className="font-mono tabular-nums">
+                    {currency} {issuedVoucher.remainingBalance.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-center gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const html = generateReturnVoucherSlipHtml(issuedVoucher, storeSettings, currentLocation);
+                    printHtmlDocument(html, `Return Voucher ${issuedVoucher.voucherNumber}`);
+                    setSlipPrinted(true);
+                  }}
+                  className={`px-4 py-2 border rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                    slipPrinted
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                      : 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800'
+                  }`}
+                >
+                  <Printer className={`w-4 h-4 ${slipPrinted ? 'text-emerald-600' : 'text-indigo-700'}`} />
+                  <span>{slipPrinted ? 'Voucher Dispatched to Printer!' : 'Print Return Barcode Slip'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Done &amp; Close
                 </button>
               </div>
             </div>

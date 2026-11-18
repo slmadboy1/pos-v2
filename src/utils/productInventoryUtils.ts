@@ -2,6 +2,7 @@ import {
   FabricItem,
   InwardPurchaseOrder,
   Location,
+  ProductVariant,
   ReturnExchangeRecord,
   SaleTransaction,
   VendorReturn,
@@ -400,3 +401,132 @@ export function mergeAndDedupeFabrics(
     missingInRemote,
   };
 }
+
+/**
+ * Returns sanitized branch stock for a single color/size variant at a location.
+ */
+export function getVariantBranchStock(variant: ProductVariant | null | undefined, locationId: string): number {
+  if (!variant || !variant.stockByLocation || !locationId) return 0;
+  const num = Number(variant.stockByLocation[locationId]);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return parseFloat(num.toFixed(2));
+}
+
+/**
+ * Recomputes stockByLocation from an array of color/size variants (optionally seeding 0 for all locations)
+ * OR recomputes a FabricItem's parent stockByLocation when passed a FabricItem.
+ */
+export function recomputeFabricStockFromVariants(fabric: FabricItem): FabricItem;
+export function recomputeFabricStockFromVariants(
+  variants: ProductVariant[],
+  locations?: Location[]
+): Record<string, number>;
+export function recomputeFabricStockFromVariants(
+  fabricOrVariants: FabricItem | ProductVariant[],
+  locations?: Location[]
+): FabricItem | Record<string, number> {
+  if (Array.isArray(fabricOrVariants)) {
+    const rolledStock: Record<string, number> = {};
+    (locations || []).forEach((loc) => {
+      if (loc?.id) rolledStock[loc.id] = 0;
+    });
+    fabricOrVariants.forEach((v) => {
+      if (!v || !v.stockByLocation) return;
+      Object.entries(v.stockByLocation).forEach(([locId, qty]) => {
+        const val = Number(qty);
+        if (Number.isFinite(val) && val > 0) {
+          rolledStock[locId] = parseFloat(((rolledStock[locId] || 0) + val).toFixed(2));
+        } else if (rolledStock[locId] === undefined) {
+          rolledStock[locId] = 0;
+        }
+      });
+    });
+    return rolledStock;
+  }
+
+  const fabric = fabricOrVariants;
+  if (!fabric.allowSingleBarcodeMultiVariant || !Array.isArray(fabric.variants) || fabric.variants.length === 0) {
+    return fabric;
+  }
+  const rolledStock = recomputeFabricStockFromVariants(fabric.variants, locations);
+
+  // Preserve location keys existing on parent even if zero
+  Object.keys(fabric.stockByLocation || {}).forEach((locId) => {
+    if (rolledStock[locId] === undefined) {
+      rolledStock[locId] = 0;
+    }
+  });
+
+  return {
+    ...fabric,
+    stockByLocation: rolledStock,
+  };
+}
+
+/**
+ * Applies a stock delta (+restock or -deduct) to a specific variant (or parent stock when no variantId).
+ * Automatically recomputes parent stockByLocation when variants are present.
+ */
+export function applyVariantStockDelta(
+  fabric: FabricItem,
+  variantId: string | undefined,
+  locationId: string,
+  delta: number
+): FabricItem {
+  if (
+    variantId &&
+    fabric.allowSingleBarcodeMultiVariant &&
+    Array.isArray(fabric.variants) &&
+    fabric.variants.length > 0
+  ) {
+    const hasMatch = fabric.variants.some((v) => v.id === variantId);
+    if (hasMatch) {
+      const nextVariants = fabric.variants.map((v) => {
+        if (v.id !== variantId) return v;
+        const cur = Number(v.stockByLocation?.[locationId] || 0) || 0;
+        const nextQty = Math.max(0, parseFloat((cur + delta).toFixed(2)));
+        return {
+          ...v,
+          stockByLocation: {
+            ...(v.stockByLocation || {}),
+            [locationId]: nextQty,
+          },
+        };
+      });
+      return recomputeFabricStockFromVariants({
+        ...fabric,
+        variants: nextVariants,
+      });
+    }
+  }
+
+  const cur = Number(fabric.stockByLocation?.[locationId] || 0) || 0;
+  const nextQty = Math.max(0, parseFloat((cur + delta).toFixed(2)));
+  return {
+    ...fabric,
+    stockByLocation: {
+      ...(fabric.stockByLocation || {}),
+      [locationId]: nextQty,
+    },
+  };
+}
+
+/**
+ * Restricts POS Web Offers product visibility strictly to the active branch's stocked products.
+ * Only super_admin operating in Global All-Branches mode (`isGlobalLocation === true`) sees all products.
+ */
+export function filterWebOfferProductsForTerminal(params: {
+  fabrics: FabricItem[];
+  operationalLocationId: string;
+  isGlobalLocation: boolean;
+  userRole: string;
+}): FabricItem[] {
+  const { fabrics, operationalLocationId, isGlobalLocation, userRole } = params;
+  const canSeeAllBranches = userRole === 'super_admin' && isGlobalLocation;
+  if (canSeeAllBranches) {
+    return fabrics;
+  }
+  return fabrics.filter((f) => getFabricBranchStock(f, operationalLocationId) > 0);
+}
+
+

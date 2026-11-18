@@ -1,22 +1,73 @@
 ================================================================================
-FIRST-TIME FIRESTORE SETUP — TEMPORARY SUPER ADMIN BOOTSTRAP TEMPLATE & GUIDE
+FIRST-TIME FIRESTORE SETUP — CONFIG, FIREBASE CONSOLE & SUPER ADMIN GUIDE
 ================================================================================
 
-Use this guide when setting up a brand-new Cloud Firestore database from scratch
-and you want to create the very first Super Admin user manually/custom in
-Firebase Console before signing in.
+Use this guide when connecting the app to a brand-new Firebase project &
+Cloud Firestore database from scratch, configuring `firebase-applet-config.json`,
+and creating the very first Super Admin user before signing in.
 
 --------------------------------------------------------------------------------
-1. PREREQUISITES IN FIREBASE CONSOLE
+1. CONFIGURE `firebase-applet-config.json` (APP -> FIREBASE CONNECTION)
 --------------------------------------------------------------------------------
-Before launching the app against a fresh Firebase project:
+The frontend initializes Firebase Auth & Cloud Firestore directly from the root
+file `/firebase-applet-config.json` (imported in `src/lib/firebase.ts`).
 
-1) Enable Anonymous Authentication (required for staff terminal session RBAC):
-   Firebase Console -> Authentication -> Sign-in method -> Anonymous -> Enable
+How to get your Web App keys in Firebase Console:
+  1) Open https://console.firebase.google.com and create or open your project.
+  2) Click the Gear icon (Project Settings) -> General tab.
+  3) Scroll down to "Your apps" -> click the Web icon (</>) to register a
+     Web App (e.g., "Textile POS Web") if one does not exist yet.
+  4) Copy the `firebaseConfig` fields into `/firebase-applet-config.json` at
+     the repository root:
 
-2) Publish Security Rules:
-   Firebase Console -> Firestore Database -> Rules -> paste contents of
-   `firestore.rules` -> Click "Publish"
+{
+  "apiKey": "YOUR_FIREBASE_WEB_API_KEY",
+  "authDomain": "YOUR_PROJECT_ID.firebaseapp.com",
+  "projectId": "YOUR_PROJECT_ID",
+  "storageBucket": "YOUR_PROJECT_ID.firebasestorage.app",
+  "messagingSenderId": "YOUR_MESSAGING_SENDER_ID",
+  "appId": "1:YOUR_MESSAGING_SENDER_ID:web:YOUR_WEB_APP_ID",
+  "measurementId": "G-XXXXXXXXXX",
+  "firestoreDatabaseId": "(default)"
+}
+
+Field notes:
+  - `apiKey`, `authDomain`, `projectId`, `storageBucket`, `messagingSenderId`,
+    `appId`: Required standard Firebase Web SDK credentials.
+  - `measurementId`: Optional (Google Analytics for Firebase); omit or leave out
+    if Analytics is not enabled on your project.
+  - `firestoreDatabaseId`:
+      * Use `"(default)"` for the standard Firestore database (recommended).
+      * If you created a custom named Firestore database in Firebase Console,
+        set `"firestoreDatabaseId"` to that exact database ID — `src/lib/firebase.ts`
+        automatically routes `initializeFirestore(app, ..., databaseId)` to it.
+  - Note: Firebase Web API keys are public client identifiers protected by
+    `firestore.rules` and Authorized Domains — security relies on Anonymous
+    Auth + `/terminalSessions/{authUid}` + `firestore.rules`, never on hiding
+    client config.
+
+--------------------------------------------------------------------------------
+2. PREREQUISITES IN FIREBASE CONSOLE
+--------------------------------------------------------------------------------
+Before launching the app against your fresh Firebase project:
+
+1) Create the Cloud Firestore Database:
+   Firebase Console -> Build -> Firestore Database -> Create database
+   -> Choose Production mode -> Select your region -> Enable.
+   (Default database name is `(default)`.)
+
+2) Enable Anonymous Authentication (REQUIRED for staff terminal session RBAC):
+   Firebase Console -> Build -> Authentication -> Get started ->
+   Sign-in method -> Anonymous -> Enable -> Save.
+
+3) Authorize Your Hosting / Preview Domain (if deploying to a custom domain):
+   Firebase Console -> Authentication -> Settings -> Authorized domains ->
+   Add any custom production/preview domain if needed (`localhost` is included
+   automatically for local dev).
+
+4) Publish Security Rules:
+   Firebase Console -> Firestore Database -> Rules -> paste the complete
+   contents of `/firestore.rules` from this repo -> Click "Publish".
 
    Note on Bootstrap Mode:
    While `storeSettings/global_config` does NOT exist yet in Firestore,
@@ -26,7 +77,7 @@ Before launching the app against a fresh Firebase project:
    verified document in `/staffUsers/{staffId}`.
 
 --------------------------------------------------------------------------------
-2. CREATE THE TEMPORARY SUPER ADMIN DOCUMENT IN FIRESTORE
+3. CREATE THE TEMPORARY SUPER ADMIN DOCUMENT IN FIRESTORE
 --------------------------------------------------------------------------------
 Open: Firebase Console -> Firestore Database -> Data -> "+ Start collection"
 
@@ -52,7 +103,7 @@ Add the following fields with their exact Firestore data types:
   lastLogin           string           ""
 
 --------------------------------------------------------------------------------
-3. COPYABLE JSON TEMPLATE (FOR SCRIPTS / IMPORT / REFERENCE)
+4. COPYABLE JSON TEMPLATE (FOR SCRIPTS / IMPORT / REFERENCE)
 --------------------------------------------------------------------------------
 Document Path: /staffUsers/usr_superadmin
 
@@ -73,15 +124,16 @@ Document Path: /staffUsers/usr_superadmin
 }
 
 --------------------------------------------------------------------------------
-4. IMPORTANT SECURITY RULES & FIRST-LOGIN STEPS
+5. IMPORTANT SECURITY RULES & FIRST-LOGIN STEPS
 --------------------------------------------------------------------------------
-1. Open the app and sign in with:
+1. Start the app (`npm run dev` on http://localhost:3000) and navigate to `/login`
+   or click Staff Login from the storefront:
      Username : superadmin
      Password : TempAdmin@2026   (or PIN: 9999)
 
 2. IMMEDIATELY change the temporary password and PIN:
-     Go to Settings -> Staff & Users -> Edit "Primary Super Admin" ->
-     Set a strong private password and PIN -> Save.
+     Go to Settings -> Access Control (Staff & Users) -> Edit
+     "Primary Super Admin" -> Set a strong private password and PIN -> Save.
 
    Why this matters:
    When you save from inside the app, `saveStaffUserToFirestore()` updates the
@@ -89,12 +141,12 @@ Document Path: /staffUsers/usr_superadmin
    to Firestore so raw credentials do not remain readable in cloud documents.
 
 3. Configure your organization & branches:
-     Go to Settings -> Global Organization & Branches -> Save.
+     Go to Settings -> Company Profile / Branch Outlets -> Save.
    Saving `storeSettings/global_config` completes bootstrap mode and locks all
-   database collections under full RBAC verification.
+   31 database collections under full RBAC verification.
 
 --------------------------------------------------------------------------------
-5. VALID ROLE VALUES IN `firestore.rules` (REFERENCE)
+6. VALID ROLE VALUES IN `firestore.rules` & TROUBLESHOOTING
 --------------------------------------------------------------------------------
 Only these exact `role` strings are accepted by `firestore.rules` and
 `terminalSessions`:
@@ -111,10 +163,15 @@ Only these exact `role` strings are accepted by `firestore.rules` and
   - auditor
   - staff
 
-Rules reminder:
-- `Document ID` of `/staffUsers/{userId}` MUST equal the `id` field inside the
-  document (`usr_superadmin`), otherwise `/terminalSessions/{authUid}` role
-  verification will fail with "Missing or insufficient permissions".
-- `isDummyAdmin` MUST be `false` for the real Super Admin account so full
-  system settings, wipe actions, and cloud saves remain unlocked.
+Common First-Time Setup Checks:
+- "Missing or insufficient permissions" right after login:
+    1) Verify Anonymous Authentication is enabled in Firebase Console.
+    2) Verify `/staffUsers` Document ID (`usr_superadmin`) matches the `id` field.
+    3) Verify `firestore.rules` has been published cleanly to the same database
+       configured in `firebase-applet-config.json` (`firestoreDatabaseId`).
+- App connects to the wrong database or fails offline/live sync:
+    Check `projectId` and `firestoreDatabaseId` inside `/firebase-applet-config.json`
+    (then rebuild/restart the dev server if running in production).
+- Settings / Wipe actions appear restricted for Super Admin:
+    Ensure `isDummyAdmin` is strictly `false` (boolean) on `/staffUsers/usr_superadmin`.
 ================================================================================

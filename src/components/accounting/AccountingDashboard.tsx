@@ -263,6 +263,7 @@ export const AccountingDashboard: React.FC = () => {
   // Search & Filter
   const [customerSearch, setCustomerSearch] = useState('');
   const [chequeFilterType, setChequeFilterType] = useState<'all' | 'received' | 'issued'>('all');
+  const [chequeSearch, setChequeSearch] = useState('');
   const [handExchangeFilter, setHandExchangeFilter] = useState<'all' | 'given' | 'taken'>('all');
 
   // Handle incoming deep link navigation target
@@ -282,6 +283,16 @@ export const AccountingDashboard: React.FC = () => {
         setActiveTab('customers');
         if (navigationTarget.filter) {
           setCustomerSearch(navigationTarget.filter);
+        }
+      } else if (navigationTarget.subTab === 'cheques') {
+        setActiveTab('cheques');
+        const filterVal = navigationTarget.filter || '';
+        if (filterVal === 'received' || filterVal === 'issued') {
+          setChequeFilterType(filterVal);
+          setChequeSearch('');
+        } else {
+          setChequeFilterType('all');
+          setChequeSearch(filterVal);
         }
       }
       clearNavigationTarget();
@@ -2633,13 +2644,35 @@ export const AccountingDashboard: React.FC = () => {
               </button>
             </div>
 
-            <button
-              onClick={() => setShowAddChequeModal(true)}
-              className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-md text-xs flex items-center gap-1 shadow-xs"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Cheque</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={chequeSearch}
+                  onChange={(e) => setChequeSearch(e.target.value)}
+                  placeholder="Cheque #, party, bank..."
+                  className="pl-7 pr-6 py-1 text-xs border border-slate-300 rounded-md bg-white w-48 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+                {chequeSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setChequeSearch('')}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <button
+                onClick={() => setShowAddChequeModal(true)}
+                className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-md text-xs flex items-center gap-1 shadow-xs"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Cheque</span>
+              </button>
+            </div>
           </div>
 
           {/* Cheques Table */}
@@ -2660,6 +2693,12 @@ export const AccountingDashboard: React.FC = () => {
                 <tbody className="divide-y divide-slate-200">
                   {cheques
                     .filter((c) => chequeFilterType === 'all' || c.type === chequeFilterType)
+                    .filter((c) => {
+                      const q = chequeSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      const hay = `${c.chequeNumber || ''} ${c.partyName || ''} ${c.bankName || ''} ${c.notes || ''}`.toLowerCase();
+                      return hay.includes(q);
+                    })
                     .map((chq) => (
                       <tr key={chq.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-2 px-3">

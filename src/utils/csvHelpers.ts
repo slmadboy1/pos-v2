@@ -128,6 +128,13 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
       example: '#990022',
     },
     {
+      key: 'Size',
+      group: 'identification',
+      description: 'Primary size label (e.g. M, L, XL, 42, Free Size)',
+      aliases: ['GarmentSize', 'Dimensions'],
+      example: 'L',
+    },
+    {
       key: 'WidthInches',
       group: 'identification',
       description: 'Fabric width in inches (0 for ready-made garments)',
@@ -328,6 +335,20 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
       aliases: ['PriceVariants', 'Variants'],
       example: 'Standard:115.00;Clearance:95.00;Wholesale:85.00',
     },
+    {
+      key: 'MultiVariantEnabled',
+      group: 'notes_variants',
+      description: 'TRUE or FALSE — enable multiple Color & Size variants on this single barcode',
+      aliases: ['AllowSingleBarcodeMultiVariant', 'MultiVariant', 'HasVariants'],
+      example: 'TRUE',
+    },
+    {
+      key: 'ColorSizeVariants',
+      group: 'notes_variants',
+      description: 'Semicolon-separated Color|Hex|Size|SKU|RetailPrice|CostPrice:Stock entries',
+      aliases: ['VariantDetails', 'VariantsList', 'ColorSizes'],
+      example: 'Navy Blue|#1E3A8A|M|SH-NV-M|220.00|85.00:12;Navy Blue|#1E3A8A|L|SH-NV-L|220.00|85.00:15',
+    },
   ];
 
   return [
@@ -510,16 +531,37 @@ export function downloadCsvFile(filename: string, content: string) {
 }
 
 /**
- * Generates Product CSV Template with real-world sample rows aligned 1-to-1
- * with getProductCsvColumnSpecs(locations) and user-created receipt short codes.
+ * Filters a column spec list to the user's selected column keys while always preserving
+ * column order and keeping required columns (Name) intact.
  */
-export function generateProductsCsvTemplate(locations: Location[], suppliers: Supplier[]): string {
-  const specs = getProductCsvColumnSpecs(locations);
+export function filterCsvSpecsBySelectedColumns(
+  specs: CsvColumnSpec[],
+  selectedColumnKeys?: string[]
+): CsvColumnSpec[] {
+  if (!selectedColumnKeys || selectedColumnKeys.length === 0) {
+    return specs;
+  }
+  const selectedSet = new Set(selectedColumnKeys);
+  const filtered = specs.filter((s) => s.required || selectedSet.has(s.key));
+  return filtered.length > 0 ? filtered : specs;
+}
+
+/**
+ * Generates Product CSV Template with real-world sample rows aligned 1-to-1
+ * with getProductCsvColumnSpecs(locations) and user-selected columns.
+ */
+export function generateProductsCsvTemplate(
+  locations: Location[],
+  suppliers: Supplier[],
+  selectedColumnKeys?: string[]
+): string {
+  const allSpecs = getProductCsvColumnSpecs(locations);
+  const specs = filterCsvSpecsBySelectedColumns(allSpecs, selectedColumnKeys);
   const headers = specs.map((s) => s.key).join(',');
 
   const sampleSup1 = suppliers[0]?.name || 'Highland Silk Mills';
   const sampleSup2 = suppliers[1]?.name || 'Royal Silk & Brocade Weavers';
-  const locSpecs = specs.filter((s) => s.isDynamicLocation);
+  const locSpecs = allSpecs.filter((s) => s.isDynamicLocation);
 
   const buildRow = (valuesByKey: Record<string, string>): string => {
     return specs.map((s) => (valuesByKey[s.key] !== undefined ? valuesByKey[s.key] : '')).join(',');
@@ -539,6 +581,7 @@ export function generateProductsCsvTemplate(locations: Location[], suppliers: Su
     Weave: 'Jacquard',
     Color: '"Royal Crimson Gold"',
     ColorHex: '#990022',
+    Size: '',
     WidthInches: '48',
     GSM: '180',
     RollId: 'ROL-90481',
@@ -565,9 +608,11 @@ export function generateProductsCsvTemplate(locations: Location[], suppliers: Su
     Notes: '"High density gold brocade for bridal trousseau - sold by yards"',
     SameBarcodeMultiPrice: 'TRUE',
     BarcodePriceVariants: '"Standard:115.00;Clearance:95.00;Wholesale:85.00"',
+    MultiVariantEnabled: 'FALSE',
+    ColorSizeVariants: '',
   });
 
-  // Sample row 2: Ready-Made Garment / Piece (Pieces) with Fixed Discount
+  // Sample row 2: Single Barcode Multi-Variant Ready-Made Garment (Colors & Sizes)
   const row2LocValues: Record<string, string> = {};
   let row2Total = 0;
   locSpecs.forEach((ls, i) => {
@@ -582,8 +627,9 @@ export function generateProductsCsvTemplate(locations: Location[], suppliers: Su
     ProductType: 'ready_made',
     Category: 'Brocade',
     Weave: 'Jacquard',
-    Color: '"Antique Gold & Ivory"',
+    Color: '"Antique Gold"',
     ColorHex: '#dfd3c3',
+    Size: 'M',
     WidthInches: '0',
     GSM: '240',
     RollId: 'ROL-90482',
@@ -607,9 +653,11 @@ export function generateProductsCsvTemplate(locations: Location[], suppliers: Su
     PaymentStatus: 'paid',
     PaymentMethod: 'bank_transfer',
     LoomNumber: '',
-    Notes: '"Ready-to-wear tailored royal designer piece sold per unit"',
+    Notes: '"Ready-to-wear designer piece with color & size variants under one barcode"',
     SameBarcodeMultiPrice: 'FALSE',
     BarcodePriceVariants: '',
+    MultiVariantEnabled: 'TRUE',
+    ColorSizeVariants: '"Antique Gold|#DFD3C3|M|SHER-GLD-M|220.00|85.00:12;Antique Gold|#DFD3C3|L|SHER-GLD-L|220.00|85.00:13;Midnight Navy|#1E3A8A|M|SHER-NVY-M|230.00|90.00:15"',
   });
 
   // Sample row 3: In-House Mill Production Fabric (Yards)
@@ -627,6 +675,7 @@ export function generateProductsCsvTemplate(locations: Location[], suppliers: Su
     Weave: 'Plain',
     Color: '"Natural Ecru White"',
     ColorHex: '#f5f5f0',
+    Size: '',
     WidthInches: '58',
     GSM: '165',
     RollId: 'ROL-90483',
@@ -653,6 +702,8 @@ export function generateProductsCsvTemplate(locations: Location[], suppliers: Su
     Notes: '"Produced at own powerloom cluster batch B-402"',
     SameBarcodeMultiPrice: 'FALSE',
     BarcodePriceVariants: '',
+    MultiVariantEnabled: 'FALSE',
+    ColorSizeVariants: '',
   });
 
   return `${headers}\n${row1}\n${row2}\n${row3}`;
@@ -661,8 +712,14 @@ export function generateProductsCsvTemplate(locations: Location[], suppliers: Su
 /**
  * Generates Full Product Catalog CSV Export aligned 1-to-1 with getProductCsvColumnSpecs(locations)
  */
-export function generateProductsCsvExport(fabrics: FabricItem[], locations: Location[], _suppliers: Supplier[]): string {
-  const specs = getProductCsvColumnSpecs(locations);
+export function generateProductsCsvExport(
+  fabrics: FabricItem[],
+  locations: Location[],
+  _suppliers: Supplier[],
+  selectedColumnKeys?: string[]
+): string {
+  const allSpecs = getProductCsvColumnSpecs(locations);
+  const specs = filterCsvSpecsBySelectedColumns(allSpecs, selectedColumnKeys);
   const headers = specs.map((s) => s.key).join(',');
   const effectiveLocations: Location[] =
     locations.length > 0
@@ -690,6 +747,13 @@ export function generateProductsCsvExport(fabrics: FabricItem[], locations: Loca
       locStockByHeader[headerKey] = (f.stockByLocation?.[loc.id] || 0).toFixed(1);
     });
 
+    const colorSizeSerialized = (f.variants || [])
+      .map((v) => {
+        const varTotal = Object.values(v.stockByLocation || {}).reduce((s, q) => s + (Number(q) || 0), 0);
+        return `${v.color || ''}|${v.colorHex || '#64748b'}|${v.size || 'Free'}|${v.sku || ''}|${Number(v.retailPrice ?? f.retailPrice ?? 0).toFixed(2)}|${Number(v.costPrice ?? f.costPrice ?? 0).toFixed(2)}:${varTotal}`;
+      })
+      .join(';');
+
     const rowMap: Record<string, string | number> = {
       Name: sanitizeCsvField(f.name),
       Barcode: sanitizeCsvField(f.barcode),
@@ -699,6 +763,7 @@ export function generateProductsCsvExport(fabrics: FabricItem[], locations: Loca
       Weave: sanitizeCsvField(f.weave),
       Color: sanitizeCsvField(f.color),
       ColorHex: sanitizeCsvField(f.colorHex),
+      Size: sanitizeCsvField(f.size || ''),
       WidthInches: f.widthInches ?? 0,
       GSM: f.gsm ?? 0,
       RollId: sanitizeCsvField(f.rollId || ''),
@@ -729,6 +794,8 @@ export function generateProductsCsvExport(fabrics: FabricItem[], locations: Loca
           .map((v) => `${v.label}:${v.retailPrice}`)
           .join(';')
       ),
+      MultiVariantEnabled: f.allowSingleBarcodeMultiVariant ? 'TRUE' : 'FALSE',
+      ColorSizeVariants: sanitizeCsvField(colorSizeSerialized),
     };
 
     return specs.map((s) => (rowMap[s.key] !== undefined ? rowMap[s.key] : '')).join(',');

@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { printHtmlDocument } from '../../utils/printReceipt';
+import { buildAdaptiveDocumentCss, resolveDocumentPaperProfile } from '../../utils/documentPaperUtils';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
   computePnlMetrics,
@@ -1208,13 +1209,14 @@ export const AnalyseDashboard: React.FC = () => {
       });
       printHtmlDocument(html, 'Staff_Performance_Analytics');
     } else {
+      const reportsPaper = resolveDocumentPaperProfile(storeSettings, 'reports');
       const reportHtml = `
         <!DOCTYPE html>
         <html>
         <head>
           <title>Executive P&amp;L &amp; Velocity Report</title>
           <style>
-            @page { size: A4; margin: 14mm; }
+            @page { size: ${reportsPaper.pageCssSize}; margin: ${reportsPaper.pageMarginCss}; }
             body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; font-size: 11px; margin: 0; }
             .header { border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 14px; display: flex; justify-content: space-between; }
             .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
@@ -1225,6 +1227,7 @@ export const AnalyseDashboard: React.FC = () => {
             th { text-align: left; padding: 6px; background: #0f172a; color: #fff; font-size: 9px; text-transform: uppercase; }
             td { padding: 6px; border-bottom: 1px solid #e2e8f0; }
             .num { text-align: right; font-family: monospace; }
+            ${buildAdaptiveDocumentCss(reportsPaper)}
           </style>
         </head>
         <body>

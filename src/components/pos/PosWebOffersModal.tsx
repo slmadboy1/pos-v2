@@ -4,6 +4,11 @@ import { DEFAULT_WEB_CUSTOMIZER } from '../../data/initialData';
 import { WebCustomizerSettings, FabricItem } from '../../types';
 import { safeImageSrc } from '../../utils/imageUtils';
 import {
+  filterWebOfferProductsForTerminal,
+  getFabricBranchStock,
+  getFabricTotalStock,
+} from '../../utils/productInventoryUtils';
+import {
   Globe,
   Tag,
   Megaphone,
@@ -26,7 +31,17 @@ interface PosWebOffersModalProps {
 }
 
 export const PosWebOffersModal: React.FC<PosWebOffersModalProps> = ({ onClose, onSavedToast }) => {
-  const { storeSettings, updateStoreSettings, fabrics, updateFabric, currentUser, checkPermission } = useApp();
+  const {
+    storeSettings,
+    updateStoreSettings,
+    fabrics,
+    updateFabric,
+    currentUser,
+    checkPermission,
+    operationalLocation,
+    isGlobalLocation,
+    locations,
+  } = useApp();
 
   const isAuthorized =
     currentUser.role === 'super_admin' ||
@@ -74,14 +89,24 @@ export const PosWebOffersModal: React.FC<PosWebOffersModalProps> = ({ onClose, o
     });
   };
 
-  const filteredFabrics = fabrics.filter(
+  const isGlobalSuperAdmin = currentUser.role === 'super_admin' && isGlobalLocation;
+
+  const scopedFabrics = filterWebOfferProductsForTerminal({
+    fabrics,
+    operationalLocationId: operationalLocation.id,
+    isGlobalLocation,
+    userRole: currentUser.role,
+  });
+
+  const filteredFabrics = scopedFabrics.filter(
     (f) =>
       f.name.toLowerCase().includes(productSearch.toLowerCase()) ||
       f.code.toLowerCase().includes(productSearch.toLowerCase()) ||
-      f.category.toLowerCase().includes(productSearch.toLowerCase())
+      f.category.toLowerCase().includes(productSearch.toLowerCase()) ||
+      (f.barcode || '').toLowerCase().includes(productSearch.toLowerCase())
   );
 
-  const offerFabricsCount = fabrics.filter((f) => f.isOfferItem).length;
+  const offerFabricsCount = scopedFabrics.filter((f) => f.isOfferItem).length;
 
   if (!isAuthorized) {
     return (
@@ -415,6 +440,30 @@ export const PosWebOffersModal: React.FC<PosWebOffersModalProps> = ({ onClose, o
         {/* Tab 3: Quick Offer Products Toggle */}
         {activeSubTab === 'products' && (
           <div className="space-y-3 text-xs">
+            <div
+              className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 ${
+                isGlobalSuperAdmin
+                  ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                  : 'bg-cyan-50 border-cyan-200 text-cyan-950'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                {isGlobalSuperAdmin ? (
+                  <Globe className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                ) : (
+                  <Building2 className="w-3.5 h-3.5 text-cyan-700 shrink-0" />
+                )}
+                <span>
+                  {isGlobalSuperAdmin
+                    ? `Global Branch Mode: Showing all ${scopedFabrics.length} products across all branches`
+                    : `Branch Isolated (${operationalLocation.name}): Showing only ${scopedFabrics.length} products in stock at this branch`}
+                </span>
+              </div>
+              <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-white/80 border border-current/20 shrink-0">
+                {isGlobalSuperAdmin ? 'ALL BRANCHES' : operationalLocation.name}
+              </span>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="relative flex-1 min-w-[200px]">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
@@ -422,20 +471,31 @@ export const PosWebOffersModal: React.FC<PosWebOffersModalProps> = ({ onClose, o
                   type="text"
                   value={productSearch}
                   onChange={(e) => setProductSearch(e.target.value)}
-                  placeholder="Filter products to toggle as Web Offer..."
+                  placeholder="Filter branch products by name, code, barcode, or category..."
                   className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs focus:bg-white focus:outline-hidden focus:border-indigo-500"
                 />
               </div>
-              <span className="text-slate-500 font-semibold">
+              <span className="text-slate-500 font-semibold tabular-nums">
                 {offerFabricsCount} active web offer items
               </span>
             </div>
 
             <div className="max-h-72 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100 bg-white">
-              {filteredFabrics.map((fabric) => {
-                const isOffer = Boolean(fabric.isOfferItem);
-                const discount = fabric.offerDiscountPercent || 0;
-                const discountedPrice = isOffer && discount > 0 ? fabric.retailPrice * (1 - discount / 100) : fabric.retailPrice;
+              {filteredFabrics.length === 0 ? (
+                <div className="p-6 text-center text-slate-500 text-xs">
+                  {productSearch.trim()
+                    ? `No stocked products matched "${productSearch}" in ${isGlobalSuperAdmin ? 'any branch' : operationalLocation.name}.`
+                    : `No in-stock products found in ${operationalLocation.name}.`}
+                </div>
+              ) : (
+                filteredFabrics.map((fabric) => {
+                  const isOffer = Boolean(fabric.isOfferItem);
+                  const discount = fabric.offerDiscountPercent || 0;
+                  const discountedPrice =
+                    isOffer && discount > 0 ? fabric.retailPrice * (1 - discount / 100) : fabric.retailPrice;
+                  const displayStock = isGlobalSuperAdmin
+                    ? getFabricTotalStock(fabric, locations)
+                    : getFabricBranchStock(fabric, operationalLocation.id);
 
                 return (
                   <div
@@ -461,8 +521,12 @@ export const PosWebOffersModal: React.FC<PosWebOffersModalProps> = ({ onClose, o
                           <span className="font-bold text-slate-900">{fabric.name}</span>
                           <span className="font-mono text-[10px] text-slate-500">{fabric.code}</span>
                         </div>
-                        <div className="text-[11px] text-slate-500 flex items-center gap-2 mt-0.5">
+                        <div className="text-[11px] text-slate-500 flex items-center flex-wrap gap-2 mt-0.5">
                           <span>{fabric.category}</span>
+                          <span>•</span>
+                          <span className="font-mono font-semibold text-cyan-800 bg-cyan-50 px-1.5 py-0.5 rounded border border-cyan-200">
+                            {isGlobalSuperAdmin ? 'All Stock' : `${operationalLocation.name} Stock`}: {displayStock} {fabric.unit}
+                          </span>
                           <span>•</span>
                           <span>
                             Regular: {currency} {fabric.retailPrice.toFixed(2)}
@@ -505,7 +569,8 @@ export const PosWebOffersModal: React.FC<PosWebOffersModalProps> = ({ onClose, o
                     </div>
                   </div>
                 );
-              })}
+              })
+              )}
             </div>
           </div>
         )}

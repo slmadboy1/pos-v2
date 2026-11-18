@@ -1,6 +1,10 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
 import { isSaleVisibleToDummyAdmin, isItemVisibleToDummyAdmin } from '../utils/dummyAdminUtils';
-import { mergeAndDedupeFabrics } from '../utils/productInventoryUtils';
+import {
+  mergeAndDedupeFabrics,
+  applyVariantStockDelta,
+} from '../utils/productInventoryUtils';
+import { computeSaleReturnStatus, validateBillReturnQuantities } from '../utils/returnPriceUtils';
 import { sanitizeUpdatedSupplier, propagateSupplierRename } from '../utils/vendorProfileUtils';
 import {
   fetchFabricsFromFirestore,
@@ -84,6 +88,10 @@ import {
   saveStockTransferNoteToFirestore,
   fetchReturnsFromFirestore,
   saveReturnToFirestore,
+  fetchReturnVouchersFromFirestore,
+  saveReturnVoucherToFirestore,
+  deleteReturnVoucherFromFirestore,
+  subscribeReturnVouchersFromFirestore,
   fetchDayClosingReportsFromFirestore,
   saveDayClosingReportToFirestore,
   fetchInterBranchSettlementsFromFirestore,
@@ -171,6 +179,9 @@ import {
   OfflineQueueItem,
   StorefrontProductViewStat,
   StorefrontVisitorSession,
+  ReturnVoucher,
+  ReturnVoucherItem,
+  ReturnVoucherRedemption,
 } from '../types';
 import {
   idbGet,
@@ -196,7 +207,11 @@ import {
   sanitizeNumber,
 } from '../utils/securityUtils';
 import { injectCustomReceiptFonts } from '../utils/customFontManager';
-import { generateStandardInvoiceNumber } from '../utils/invoiceNumberUtils';
+import {
+  generateStandardInvoiceNumber,
+  generateReturnVoucherNumber,
+  extractCleanBranchCode,
+} from '../utils/invoiceNumberUtils';
 import {
   GLOBAL_LOCATION_ID,
   computeCashRegisterBalance,
@@ -392,6 +407,14 @@ interface AppContextType {
     creditDueDate?: string;
     customerCreditLimit?: number;
     customerOutstandingBalance?: number;
+    appliedReturnVouchers?: Array<{
+      voucherId: string;
+      voucherNumber: string;
+      redeemedAmount: number;
+      originLocationId: string;
+      originLocationName: string;
+    }>;
+    returnVoucherCreditUsed?: number;
   }) => SaleTransaction;
   addBillTrackingLog: (invoiceNumber: string, note: string) => void;
   deleteSale: (saleId: string) => void;
@@ -401,6 +424,31 @@ interface AppContextType {
   // Returns & Product Exchanges
   returns: ReturnExchangeRecord[];
   processReturnOrExchange: (data: Omit<ReturnExchangeRecord, 'id' | 'returnNumber' | 'date'>) => ReturnExchangeRecord | null;
+
+  // Deferred Return Credit Vouchers (Scannable Cross-Branch Barcodes)
+  returnVouchers: ReturnVoucher[];
+  issueReturnVoucher: (data: {
+    originalSaleId?: string;
+    originalInvoiceNumber?: string;
+    isManualReturn?: boolean;
+    customerId?: string;
+    customerName: string;
+    customerPhone?: string;
+    reason?: string;
+    notes?: string;
+    returnedItems: ReturnVoucherItem[];
+    processedBy: string;
+    expiresInDays?: number;
+  }) => ReturnVoucher | null;
+  findReturnVoucherByCode: (barcodeOrVoucherNumber: string) => ReturnVoucher | undefined;
+  redeemReturnVoucher: (params: {
+    voucherId: string;
+    redeemAmount: number;
+    invoiceNumber: string;
+    saleId?: string;
+    cashierName: string;
+  }) => ReturnVoucher | null;
+  voidReturnVoucher: (voucherId: string, reason?: string) => void;
 
   // Inter-Branch Clearing & Cross-Branch Settlements
   interBranchSettlements: InterBranchSettlementEntry[];
@@ -589,7 +637,13 @@ interface AppContextType {
 
   // Active terminal state
   cart: CartItem[];
-  addToCart: (fabric: FabricItem, quantity?: number, customUnitPrice?: number, variantLabel?: string) => void;
+  addToCart: (
+    fabric: FabricItem,
+    quantity?: number,
+    customUnitPrice?: number,
+    variantLabel?: string,
+    variant?: { id: string; color: string; size: string }
+  ) => void;
   addReturnItemToCart: (
     fabric: FabricItem,
     quantity?: number,
@@ -597,7 +651,8 @@ interface AppContextType {
     sourceInvoiceNumber?: string,
     reason?: string,
     originLocationId?: string,
-    originLocationName?: string
+    originLocationName?: string,
+    variant?: { id?: string; color?: string; size?: string }
   ) => void;
   updateCartItemQty: (index: number, quantity: number) => void;
   updateCartItemDiscount: (index: number, discountValue: number, discountType: 'percent' | 'fixed') => void;
@@ -1071,6 +1126,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const saved = localStorage.getItem('textile_returns');
     return saved ? JSON.parse(saved) : [];
   });
+
+  // Deferred Return Credit Vouchers (Cross-Branch Scannable Barcodes)
+  const [returnVouchers, setReturnVouchers] = useState<ReturnVoucher[]>(() => {
+    try {
+      const saved = localStorage.getItem('textile_return_vouchers');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const returnVouchersRef = useRef<ReturnVoucher[]>(returnVouchers);
+  returnVouchersRef.current = returnVouchers;
+
+  useEffect(() => {
+    safeLocalStorageSet('textile_return_vouchers', JSON.stringify(returnVouchers));
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_return_vouchers', returnVouchers);
+    }
+  }, [returnVouchers]);
 
   // Inter-Branch Clearing & Cross-Branch Settlements
   const [interBranchSettlements, setInterBranchSettlements] = useState<InterBranchSettlementEntry[]>(() => {
@@ -2009,6 +2083,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let unsubscribeShifts: (() => void) | null = null;
     let unsubscribeAlerts: (() => void) | null = null;
     let unsubscribeBranchChats: (() => void) | null = null;
+    let unsubscribeReturnVouchers: (() => void) | null = null;
 
     const activeProvider = storeSettings.databaseConfig?.activeProvider || 'firestore';
     setActiveDatabaseProvider(activeProvider);
@@ -2174,6 +2249,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         localStorage.setItem('textile_branch_chats', JSON.stringify(cleaned));
       }
     );
+
+    // 4b. Subscribe to deferred return credit vouchers across all branches in real time
+    unsubscribeReturnVouchers = subscribeReturnVouchersFromFirestore((liveVouchers) => {
+      if (!isMounted || !liveVouchers) return;
+      setReturnVouchers((prev) => {
+        const mergedMap = new Map<string, ReturnVoucher>();
+        liveVouchers.forEach((v) => {
+          if (v && v.id) mergedMap.set(v.id, v);
+        });
+        prev.forEach((lv) => {
+          if (lv && lv.id && !mergedMap.has(lv.id)) {
+            mergedMap.set(lv.id, lv);
+          }
+        });
+        const next = Array.from(mergedMap.values()).sort(
+          (a, b) => new Date(b.issuedAt || 0).getTime() - new Date(a.issuedAt || 0).getTime()
+        );
+        safeLocalStorageSet('textile_return_vouchers', JSON.stringify(next));
+        return next;
+      });
+    });
 
     const syncFirestoreData = async () => {
       // Direct store settings fetch to guarantee instant hydration
@@ -2572,6 +2668,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore returns sync:', err);
       }
 
+      // 5r-2. Sync Cross-Branch Deferred Return Vouchers from Firestore DB
+      try {
+        const remoteVouchers = await fetchReturnVouchersFromFirestore();
+        if (isMounted && remoteVouchers) {
+          const remoteIds = new Set(remoteVouchers.map((v) => v.id));
+          const missingLocal = returnVouchersRef.current.filter((v) => v && v.id && !remoteIds.has(v.id));
+          if (remoteVouchers.length > 0) {
+            setReturnVouchers((prev) => {
+              const map = new Map<string, ReturnVoucher>();
+              remoteVouchers.forEach((rv) => {
+                if (rv && rv.id) map.set(rv.id, rv);
+              });
+              prev.forEach((lv) => {
+                if (lv && lv.id && !map.has(lv.id)) map.set(lv.id, lv);
+              });
+              const next = Array.from(map.values()).sort(
+                (a, b) => new Date(b.issuedAt || 0).getTime() - new Date(a.issuedAt || 0).getTime()
+              );
+              safeLocalStorageSet('textile_return_vouchers', JSON.stringify(next));
+              return next;
+            });
+          }
+          missingLocal.forEach((lv) => {
+            saveReturnVoucherToFirestore(lv).catch(() => {});
+          });
+        }
+      } catch (err) {
+        console.warn('Firestore returnVouchers sync:', err);
+      }
+
       // 5s. Sync Day Closing Reports (Z-Reports) from Firestore DB
       try {
         const remoteZReports = await fetchDayClosingReportsFromFirestore();
@@ -2649,6 +2775,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (unsubscribeShifts) unsubscribeShifts();
       if (unsubscribeAlerts) unsubscribeAlerts();
       if (unsubscribeBranchChats) unsubscribeBranchChats();
+      if (unsubscribeReturnVouchers) unsubscribeReturnVouchers();
     };
   }, [currentUserId, storeSettings.databaseConfig?.activeProvider]);
 
@@ -3523,7 +3650,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     fabric: FabricItem,
     quantity: number = 1,
     customUnitPrice?: number,
-    variantLabel?: string
+    variantLabel?: string,
+    variant?: { id: string; color: string; size: string }
   ) => {
     const validQty = sanitizeNumber(quantity, 1, 0.01, 100000);
     const validUnitPrice = sanitizeNumber(
@@ -3538,6 +3666,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (item) =>
           item.fabric.id === fabric.id &&
           (variantLabel ? item.selectedPriceVariantLabel === variantLabel : !item.selectedPriceVariantLabel) &&
+          (variant?.id ? item.selectedVariantId === variant.id : !item.selectedVariantId) &&
           item.unitPrice === validUnitPrice
       );
       
@@ -3584,6 +3713,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           taxRatePercent: fabric.taxRatePercent,
           rollNumber: fabric.rollId,
           selectedPriceVariantLabel: variantLabel,
+          selectedVariantId: variant?.id,
+          selectedVariantColor: variant?.color,
+          selectedVariantSize: variant?.size,
         },
       ];
     });
@@ -3596,7 +3728,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sourceInvoiceNumber?: string,
     reason?: string,
     originLocationId?: string,
-    originLocationName?: string
+    originLocationName?: string,
+    variant?: { id?: string; color?: string; size?: string }
   ) => {
     const validQty = sanitizeNumber(quantity, 1, 0.01, 100000);
     const validUnitPrice = sanitizeNumber(
@@ -3619,6 +3752,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           discountAmount: 0,
           taxRatePercent: 0,
           rollNumber: fabric.rollId,
+          selectedVariantId: variant?.id,
+          selectedVariantColor: variant?.color,
+          selectedVariantSize: variant?.size,
           isReturn: true,
           returnSourceInvoice: sourceInvoiceNumber,
           returnReason: reason,
@@ -4984,6 +5120,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         )
       : undefined;
 
+    if (!data.isManualReturn && origSale) {
+      const returnValidation = validateBillReturnQuantities({
+        sale: origSale,
+        requestedItems: data.returnedItems,
+        allSales: sales,
+        returns,
+        returnVouchers: returnVouchersRef.current,
+        locations,
+      });
+      if (!returnValidation.valid) {
+        return null;
+      }
+    }
+
     const isCreditAdjustmentMode =
       data.type === 'credit_adjustment' ||
       (data.type === 'cash_refund' && data.settlementMethod === 'store_credit') ||
@@ -5077,21 +5227,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     }
 
-    // 1. Replenish returned fabric items into the returning branch inventory
+    // 1. Replenish returned fabric items into the returning branch inventory (variant-aware)
     setFabrics((prev) =>
       prev.map((fab) => {
         const returnedMatches = data.returnedItems.filter((ri) => ri.fabricId === fab.id);
         if (returnedMatches.length > 0) {
-          const totalReturnedQty = returnedMatches.reduce((s, r) => s + Number(r.quantity || 0), 0);
-          const currentStock = fab.stockByLocation[returningLocId] || 0;
-          const updatedStock = parseFloat((currentStock + totalReturnedQty).toFixed(2));
-          const updatedFab = {
-            ...fab,
-            stockByLocation: {
-              ...fab.stockByLocation,
-              [returningLocId]: updatedStock,
-            },
-          };
+          let updatedFab = fab;
+          returnedMatches.forEach((rm) => {
+            updatedFab = applyVariantStockDelta(
+              updatedFab,
+              rm.variantId,
+              returningLocId,
+              Number(rm.quantity || 0)
+            );
+          });
           saveFabricToFirestore(updatedFab).catch(() => {});
           return updatedFab;
         }
@@ -5099,22 +5248,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     );
 
-    // 2. If exchange items selected, deduct replacement goods from the returning branch inventory
+    // 2. If exchange items selected, deduct replacement goods from the returning branch inventory (variant-aware)
     if (data.type === 'exchange' && data.exchangeItems && data.exchangeItems.length > 0) {
       setFabrics((prev) =>
         prev.map((fab) => {
           const exchangeMatches = data.exchangeItems!.filter((ei) => ei.fabric.id === fab.id);
           if (exchangeMatches.length > 0) {
-            const totalExQty = exchangeMatches.reduce((s, e) => s + Number(e.quantity || 0), 0);
-            const currentStock = fab.stockByLocation[returningLocId] || 0;
-            const updatedStock = Math.max(0, parseFloat((currentStock - totalExQty).toFixed(2)));
-            const updatedFab = {
-              ...fab,
-              stockByLocation: {
-                ...fab.stockByLocation,
-                [returningLocId]: updatedStock,
-              },
-            };
+            let updatedFab = fab;
+            exchangeMatches.forEach((em) => {
+              updatedFab = applyVariantStockDelta(
+                updatedFab,
+                em.selectedVariantId,
+                returningLocId,
+                -Number(em.quantity || 0)
+              );
+            });
             saveFabricToFirestore(updatedFab).catch(() => {});
             return updatedFab;
           }
@@ -5233,6 +5381,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSales((prev) =>
         prev.map((sale) => {
           if (sale.id === origSale.id || sale.invoiceNumber === data.originalInvoiceNumber) {
+            const postStatus = computeSaleReturnStatus({
+              sale,
+              allSales: prev,
+              returns: [newRecord, ...returns],
+              returnVouchers: returnVouchersRef.current,
+              locations,
+            });
+            const nextReturnStatus: SaleTransaction['returnStatus'] =
+              data.type === 'exchange'
+                ? 'exchanged'
+                : postStatus.isBillFullyReturned
+                ? 'fully_returned'
+                : 'partial_return';
             const logNote = isCreditAdjustmentMode
               ? `Credit Note Adjustment (${returnNumber}): ${currSym}${(creditAdjustedAmount || data.totalRefundValue).toFixed(2)} reduced from Customer Credit Balance for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
               : data.type === 'cash_refund'
@@ -5242,7 +5403,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const existingLogs = sale.trackingLogs || [];
             const updatedSale: SaleTransaction = {
               ...sale,
-              returnStatus: data.type === 'exchange' ? 'exchanged' : 'fully_returned',
+              returnStatus: nextReturnStatus,
               trackingLogs: [
                 ...existingLogs,
                 {
@@ -5283,6 +5444,358 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     return newRecord;
+  };
+
+  // Deferred Return Credit Voucher Issuance & Cross-Branch Redemption
+  const issueReturnVoucher = (data: {
+    originalSaleId?: string;
+    originalInvoiceNumber?: string;
+    isManualReturn?: boolean;
+    customerId?: string;
+    customerName: string;
+    customerPhone?: string;
+    reason?: string;
+    notes?: string;
+    returnedItems: ReturnVoucherItem[];
+    processedBy: string;
+    expiresInDays?: number;
+  }): ReturnVoucher | null => {
+    const now = new Date();
+    const issuedAt = now.toISOString();
+    const issuedDate = issuedAt.slice(0, 10);
+    const dateStr = `${issuedDate} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    const totalCreditAmount = parseFloat(
+      data.returnedItems.reduce((sum, item) => sum + Number(item.refundSubtotal || 0), 0).toFixed(2)
+    );
+    if (!data.returnedItems || data.returnedItems.length === 0 || totalCreditAmount <= 0) {
+      return null;
+    }
+
+    const origSale =
+      !data.isManualReturn && (data.originalSaleId || data.originalInvoiceNumber)
+        ? sales.find(
+            (s) =>
+              (data.originalSaleId && s.id === data.originalSaleId) ||
+              (data.originalInvoiceNumber && s.invoiceNumber === data.originalInvoiceNumber)
+          )
+        : undefined;
+
+    if (!data.isManualReturn && origSale) {
+      const returnValidation = validateBillReturnQuantities({
+        sale: origSale,
+        requestedItems: data.returnedItems.map((ri) => ({
+          fabricId: ri.fabricId,
+          fabricCode: ri.fabricCode,
+          fabricName: ri.fabricName,
+          variantId: ri.variantId,
+          quantity: ri.quantity,
+        })),
+        allSales: sales,
+        returns,
+        returnVouchers: returnVouchersRef.current,
+        locations,
+      });
+      if (!returnValidation.valid) {
+        return null;
+      }
+    }
+
+    const voucherNumber = generateReturnVoucherNumber(
+      operationalLocation,
+      returnVouchersRef.current,
+      effectiveStoreSettings,
+      now
+    );
+    const branchCode = extractCleanBranchCode(operationalLocation, effectiveStoreSettings.invoicePrefix || 'MFS');
+
+    const isCrossBranchReturn = Boolean(
+      origSale && origSale.locationId && origSale.locationId !== operationalLocationId
+    );
+    const originSaleLoc = origSale ? locations.find((l) => l.id === origSale.locationId) : undefined;
+
+    const yy = String(now.getFullYear()).slice(-2);
+    const dd = String(now.getDate()).padStart(2, '0');
+    const returnNumber = `RET-${yy}${dd}${String(returns.length + 1).padStart(3, '0')}`;
+    const returnRecordId = `ret_${Date.now()}`;
+    const voucherId = `rv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const expiresAt =
+      data.expiresInDays && data.expiresInDays > 0
+        ? new Date(now.getTime() + data.expiresInDays * 86400000).toISOString().slice(0, 10)
+        : undefined;
+
+    const newVoucher: ReturnVoucher = {
+      id: voucherId,
+      voucherNumber,
+      barcode: voucherNumber,
+      originLocationId: operationalLocationId,
+      originLocationName: operationalLocation.name,
+      originBranchCode: branchCode,
+      originalSaleId: origSale?.id || data.originalSaleId,
+      originalInvoiceNumber: origSale?.invoiceNumber || data.originalInvoiceNumber,
+      isManualReturn: Boolean(data.isManualReturn || !origSale),
+      customerId: data.customerId || origSale?.customerId,
+      customerName: data.customerName || origSale?.customerName || 'Walk-in Customer',
+      customerPhone: data.customerPhone || origSale?.customerPhone || '',
+      reason: data.reason || 'Deferred Store Credit (No Immediate Refund)',
+      notes: data.notes,
+      returnedItems: data.returnedItems,
+      totalCreditAmount,
+      remainingBalance: totalCreditAmount,
+      status: 'active',
+      issuedAt,
+      issuedDate,
+      issuedBy: data.processedBy,
+      expiresAt,
+      returnRecordId,
+      redemptions: [],
+    };
+
+    // 1. Restock returned goods into returning branch inventory (with variant-level update)
+    setFabrics((prev) =>
+      prev.map((fab) => {
+        const matched = data.returnedItems.filter((ri) => ri.fabricId === fab.id);
+        if (matched.length === 0) return fab;
+        let updatedFab = fab;
+        matched.forEach((ri) => {
+          updatedFab = applyVariantStockDelta(
+            updatedFab,
+            ri.variantId,
+            operationalLocationId,
+            Number(ri.quantity || 0)
+          );
+        });
+        saveFabricToFirestore(updatedFab).catch(() => {});
+        return updatedFab;
+      })
+    );
+
+    // 2. Log ReturnExchangeRecord for audit & history consistency
+    const returnRecord: ReturnExchangeRecord = {
+      id: returnRecordId,
+      returnNumber,
+      originalSaleId: origSale?.id || data.originalSaleId,
+      originalInvoiceNumber: origSale?.invoiceNumber || data.originalInvoiceNumber || 'MANUAL',
+      isManualReturn: Boolean(data.isManualReturn || !origSale),
+      date: dateStr,
+      type: 'deferred_voucher',
+      customerId: newVoucher.customerId,
+      customerName: newVoucher.customerName,
+      customerPhone: newVoucher.customerPhone,
+      returnedItems: data.returnedItems.map((ri) => ({
+        fabricId: ri.fabricId,
+        fabricName: ri.fabricName,
+        fabricCode: ri.fabricCode,
+        quantity: ri.quantity,
+        unitPrice: ri.unitPrice,
+        refundAmount: ri.refundSubtotal,
+        reason: data.reason || 'Deferred Credit Voucher',
+        variantId: ri.variantId,
+        variantColor: ri.variantColor,
+        variantSize: ri.variantSize,
+      })),
+      totalRefundValue: totalCreditAmount,
+      differenceAmount: 0,
+      settlementMethod: 'return_voucher',
+      returnVoucherId: voucherId,
+      returnVoucherNumber: voucherNumber,
+      notes: data.notes || `Deferred Return Credit Voucher #${voucherNumber} issued (goods restocked at ${operationalLocation.name})`,
+      processedBy: data.processedBy,
+      locationId: operationalLocationId,
+      originLocationId: origSale?.locationId || operationalLocationId,
+      originLocationName: originSaleLoc?.name || operationalLocation.name,
+      isCrossBranchReturn,
+      restockedLocationId: operationalLocationId,
+      restockedLocationName: operationalLocation.name,
+      interBranchSettlementStatus: isCrossBranchReturn ? 'pending' : undefined,
+    };
+
+    if (isCrossBranchReturn && origSale) {
+      const ibsEntry: InterBranchSettlementEntry = {
+        id: `ibs_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        date: dateStr,
+        type: 'cross_branch_return',
+        invoiceNumber: origSale.invoiceNumber,
+        returnNumber: voucherNumber,
+        customerName: newVoucher.customerName,
+        customerPhone: newVoucher.customerPhone,
+        originLocationId: origSale.locationId,
+        originLocationName: originSaleLoc?.name || 'Origin Branch',
+        returningLocationId: operationalLocationId,
+        returningLocationName: operationalLocation.name,
+        itemSummary: data.returnedItems.map((ri) => `${ri.fabricName} (${ri.quantity}${ri.unit || 'm'})`).join(', '),
+        amount: totalCreditAmount,
+        status: 'pending',
+        notes: `Cross-branch return voucher #${voucherNumber} issued at ${operationalLocation.name} for bill #${origSale.invoiceNumber} (${originSaleLoc?.name || 'Origin Branch'}). Goods restocked into ${operationalLocation.name}.`,
+      };
+      setInterBranchSettlements((prev) => [ibsEntry, ...prev]);
+      saveInterBranchSettlementToFirestore(ibsEntry).catch(() => {});
+    }
+
+    // 3. Update original sale tracking log & returnStatus if bill-linked
+    const currSym = effectiveStoreSettings.currencySymbol || 'Rs';
+    if (origSale) {
+      setSales((prev) =>
+        prev.map((sale) => {
+          if (sale.id !== origSale.id && sale.invoiceNumber !== origSale.invoiceNumber) return sale;
+          const postStatus = computeSaleReturnStatus({
+            sale,
+            allSales: prev,
+            returns: [returnRecord, ...returns],
+            returnVouchers: [newVoucher, ...returnVouchersRef.current],
+            locations,
+          });
+          const nextReturnStatus: SaleTransaction['returnStatus'] =
+            postStatus.isBillFullyReturned ? 'fully_returned' : 'partial_return';
+          const updatedSale: SaleTransaction = {
+            ...sale,
+            returnStatus: nextReturnStatus,
+            trackingLogs: [
+              ...(sale.trackingLogs || []),
+              {
+                timestamp: dateStr,
+                note: `Deferred Return Credit Voucher issued (${voucherNumber}): ${currSym}${totalCreditAmount.toFixed(2)} for ${data.returnedItems.map((r) => `${r.quantity}${r.unit || 'm'} ${r.fabricName}`).join(', ')}`,
+                operator: data.processedBy,
+              },
+            ],
+          };
+          saveSaleToFirestore(updatedSale).catch(() => {});
+          return updatedSale;
+        })
+      );
+    }
+
+    setReturns((prev) => [returnRecord, ...prev]);
+    saveReturnToFirestore(returnRecord).catch(() => {});
+
+    const nextVouchers = [newVoucher, ...returnVouchersRef.current];
+    returnVouchersRef.current = nextVouchers;
+    setReturnVouchers(nextVouchers);
+    saveReturnVoucherToFirestore(newVoucher).catch(() => {});
+
+    addActivityLog({
+      actionType: 'product_returned',
+      summary: `Return Credit Voucher Issued: ${voucherNumber}`,
+      details: `${newVoucher.customerName} • Value: ${currSym}${totalCreditAmount.toFixed(2)} • Restocked at ${operationalLocation.name} • Usable at any branch`,
+      referenceId: voucherNumber,
+    });
+
+    return newVoucher;
+  };
+
+  const findReturnVoucherByCode = (barcodeOrVoucherNumber: string): ReturnVoucher | undefined => {
+    const normalized = String(barcodeOrVoucherNumber || '')
+      .trim()
+      .replace(/^#/, '')
+      .replace(/\s+/g, '')
+      .toUpperCase();
+    if (!normalized) return undefined;
+    return returnVouchersRef.current.find(
+      (v) =>
+        (v.voucherNumber && v.voucherNumber.toUpperCase() === normalized) ||
+        (v.barcode && v.barcode.toUpperCase() === normalized) ||
+        v.id.toUpperCase() === normalized
+    );
+  };
+
+  const redeemReturnVoucher = (params: {
+    voucherId: string;
+    redeemAmount: number;
+    invoiceNumber: string;
+    saleId?: string;
+    cashierName: string;
+  }): ReturnVoucher | null => {
+    const existing = returnVouchersRef.current.find((v) => v.id === params.voucherId);
+    if (!existing || existing.status === 'voided' || existing.status === 'expired' || existing.remainingBalance <= 0) {
+      return null;
+    }
+
+    const redeemAmount = parseFloat(Math.min(existing.remainingBalance, Math.max(0, params.redeemAmount)).toFixed(2));
+    if (redeemAmount <= 0) return null;
+
+    const now = new Date();
+    const dateStr = `${now.toISOString().slice(0, 10)} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    const isCrossBranch = Boolean(existing.originLocationId && existing.originLocationId !== operationalLocationId);
+    const nextRemaining = parseFloat(Math.max(0, existing.remainingBalance - redeemAmount).toFixed(2));
+    const nextStatus: ReturnVoucher['status'] = nextRemaining <= 0.01 ? 'redeemed' : 'partially_redeemed';
+
+    const redemption: ReturnVoucherRedemption = {
+      id: `rvr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      date: dateStr,
+      invoiceNumber: params.invoiceNumber,
+      saleId: params.saleId,
+      redeemedAmount: redeemAmount,
+      redeemedAtLocationId: operationalLocationId,
+      redeemedAtLocationName: operationalLocation.name,
+      cashierName: params.cashierName,
+      isCrossBranch,
+    };
+
+    const updatedVoucher: ReturnVoucher = {
+      ...existing,
+      remainingBalance: nextRemaining <= 0.01 ? 0 : nextRemaining,
+      status: nextStatus,
+      redemptions: [...(existing.redemptions || []), redemption],
+    };
+
+    const nextList = returnVouchersRef.current.map((v) => (v.id === existing.id ? updatedVoucher : v));
+    returnVouchersRef.current = nextList;
+    setReturnVouchers(nextList);
+    saveReturnVoucherToFirestore(updatedVoucher).catch(() => {});
+
+    if (isCrossBranch) {
+      const currSym = effectiveStoreSettings.currencySymbol || 'Rs';
+      const ibsEntry: InterBranchSettlementEntry = {
+        id: `ibs_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        date: dateStr,
+        type: 'cross_branch_return',
+        invoiceNumber: params.invoiceNumber,
+        returnNumber: existing.voucherNumber,
+        customerName: existing.customerName,
+        customerPhone: existing.customerPhone,
+        originLocationId: existing.originLocationId,
+        originLocationName: existing.originLocationName,
+        returningLocationId: operationalLocationId,
+        returningLocationName: operationalLocation.name,
+        itemSummary: `Return Voucher #${existing.voucherNumber} Redeemed at ${operationalLocation.name}`,
+        amount: redeemAmount,
+        status: 'pending',
+        notes: `Customer redeemed ${currSym}${redeemAmount.toFixed(2)} of Return Voucher #${existing.voucherNumber} (issued at ${existing.originLocationName}) on Bill #${params.invoiceNumber} at ${operationalLocation.name}. ${existing.originLocationName} owes ${operationalLocation.name} ${currSym}${redeemAmount.toFixed(2)}.`,
+      };
+      setInterBranchSettlements((prev) => [ibsEntry, ...prev]);
+      saveInterBranchSettlementToFirestore(ibsEntry).catch(() => {});
+    }
+
+    const currSym = effectiveStoreSettings.currencySymbol || 'Rs';
+    addActivityLog({
+      actionType: 'sale_completed',
+      summary: `Return Voucher Redeemed: ${existing.voucherNumber}`,
+      details: `Applied ${currSym}${redeemAmount.toFixed(2)} on Bill #${params.invoiceNumber} at ${operationalLocation.name}${isCrossBranch ? ` (Cross-Branch from ${existing.originLocationName})` : ''} • Remaining: ${currSym}${updatedVoucher.remainingBalance.toFixed(2)}`,
+      referenceId: existing.voucherNumber,
+    });
+
+    return updatedVoucher;
+  };
+
+  const voidReturnVoucher = (voucherId: string, reason?: string) => {
+    const existing = returnVouchersRef.current.find((v) => v.id === voucherId);
+    if (!existing) return;
+    const updated: ReturnVoucher = {
+      ...existing,
+      status: 'voided',
+      notes: reason ? `${existing.notes ? existing.notes + ' | ' : ''}Voided: ${reason}` : existing.notes,
+    };
+    const nextList = returnVouchersRef.current.map((v) => (v.id === voucherId ? updated : v));
+    returnVouchersRef.current = nextList;
+    setReturnVouchers(nextList);
+    saveReturnVoucherToFirestore(updated).catch(() => {});
+    addActivityLog({
+      actionType: 'product_returned',
+      summary: `Return Voucher Voided: ${existing.voucherNumber}`,
+      details: reason || `Voucher voided by ${currentUser.name}`,
+      referenceId: existing.voucherNumber,
+      isDeletedAction: true,
+    });
   };
 
   const addInterBranchSettlement = (
@@ -6732,7 +7245,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     creditDueDate?: string;
     customerCreditLimit?: number;
     customerOutstandingBalance?: number;
+    appliedReturnVouchers?: Array<{
+      voucherId: string;
+      voucherNumber: string;
+      redeemedAmount: number;
+      originLocationId: string;
+      originLocationName: string;
+    }>;
+    returnVoucherCreditUsed?: number;
   }): SaleTransaction => {
+    // Anti-double-return defense-in-depth for POS cart return lines tied to a bill
+    const inlineReturnGroups = new Map<string, typeof saleData.items>();
+    saleData.items.forEach((it) => {
+      if (!it.isReturn) return;
+      const srcInv = (it.returnSourceInvoice || saleData.returnedInvoiceRef || '').trim().replace(/^#/, '').toUpperCase();
+      if (!srcInv || srcInv.startsWith('MANUAL')) return;
+      const list = inlineReturnGroups.get(srcInv) || [];
+      list.push(it);
+      inlineReturnGroups.set(srcInv, list);
+    });
+    for (const [srcInv, retLines] of inlineReturnGroups.entries()) {
+      const matchedOrig = sales.find(
+        (s) => (s.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase() === srcInv
+      );
+      if (matchedOrig) {
+        const check = validateBillReturnQuantities({
+          sale: matchedOrig,
+          requestedItems: retLines.map((rl) => ({
+            fabricId: rl.fabric?.id || '',
+            fabricCode: rl.fabric?.code || '',
+            fabricName: rl.fabric?.name || '',
+            variantId: rl.selectedVariantId,
+            quantity: Number(rl.quantity || 0),
+          })),
+          allSales: sales,
+          returns,
+          returnVouchers: returnVouchersRef.current,
+          locations,
+        });
+        if (!check.valid) {
+          throw new Error(check.error || `Duplicate return blocked for Bill #${matchedOrig.invoiceNumber}.`);
+        }
+      }
+    }
+
     // Generate standard receipt number formatted as "branchcodeyymmddxxx" (e.g. MFS261110001)
     const now = new Date();
     const invoiceNumber = generateStandardInvoiceNumber(operationalLocation, sales, storeSettings, now);
@@ -6821,30 +7377,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       creditDueDate: saleData.creditDueDate,
       customerCreditLimit: saleData.customerCreditLimit,
       customerOutstandingBalance: saleData.customerOutstandingBalance,
+      appliedReturnVouchers: saleData.appliedReturnVouchers,
+      returnVoucherCreditUsed: saleData.returnVoucherCreditUsed,
     };
 
-    // 1. Update inventory at current location (deduct sold items, restore returned items)
+    // 1. Update inventory at current location (variant-aware: deduct sold items, restore returned items)
     const deltasByFabricId: Record<string, number> = {};
+    const itemsWithVariant = new Set<string>();
     saleData.items.forEach((item) => {
       const fabId = item.fabric?.id;
       if (!fabId) return;
       const delta = item.isReturn ? Number(item.quantity || 0) : -Number(item.quantity || 0);
       deltasByFabricId[fabId] = parseFloat(((deltasByFabricId[fabId] || 0) + delta).toFixed(2));
+      if (item.selectedVariantId) {
+        itemsWithVariant.add(fabId);
+      }
     });
 
     const fallbackFabricsById: Record<string, FabricItem> = {};
+    const variantUpdatedFabrics: FabricItem[] = [];
     fabricsRef.current.forEach((fab) => {
       const netDelta = deltasByFabricId[fab.id];
       if (netDelta !== undefined && netDelta !== 0) {
-        const currentStock = Number(fab.stockByLocation?.[operationalLocationId] || 0) || 0;
-        const updatedStock = Math.max(0, currentStock + netDelta);
-        fallbackFabricsById[fab.id] = {
-          ...fab,
-          stockByLocation: {
-            ...(fab.stockByLocation || {}),
-            [operationalLocationId]: parseFloat(updatedStock.toFixed(2)),
-          },
-        };
+        let updatedFab = fab;
+        const matchedItems = saleData.items.filter((it) => it.fabric?.id === fab.id);
+        matchedItems.forEach((it) => {
+          const itemDelta = it.isReturn ? Number(it.quantity || 0) : -Number(it.quantity || 0);
+          updatedFab = applyVariantStockDelta(updatedFab, it.selectedVariantId, operationalLocationId, itemDelta);
+        });
+        fallbackFabricsById[fab.id] = updatedFab;
+        if (itemsWithVariant.has(fab.id) || fab.allowSingleBarcodeMultiVariant) {
+          variantUpdatedFabrics.push(updatedFab);
+        }
       }
     });
 
@@ -6853,24 +7417,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         prev.map((fab) => {
           const netDelta = deltasByFabricId[fab.id];
           if (netDelta === undefined || netDelta === 0) return fab;
-          const currentStock = Number(fab.stockByLocation?.[operationalLocationId] || 0) || 0;
-          const updatedStock = Math.max(0, currentStock + netDelta);
-          return {
-            ...fab,
-            stockByLocation: {
-              ...(fab.stockByLocation || {}),
-              [operationalLocationId]: parseFloat(updatedStock.toFixed(2)),
-            },
-          };
+          let updatedFab = fab;
+          saleData.items
+            .filter((it) => it.fabric?.id === fab.id)
+            .forEach((it) => {
+              const itemDelta = it.isReturn ? Number(it.quantity || 0) : -Number(it.quantity || 0);
+              updatedFab = applyVariantStockDelta(updatedFab, it.selectedVariantId, operationalLocationId, itemDelta);
+            });
+          return updatedFab;
         })
       );
 
-      // Sync live fabric inventory atomically to Cloud Firestore via runTransaction
-      applyAtomicFabricStockDeltasToFirestore(
-        deltasByFabricId,
-        operationalLocationId,
-        fallbackFabricsById
-      ).catch((e) => console.warn('Firestore atomic fabric stock sync on completeSale:', e));
+      // Sync variant arrays + rolled stock directly for multi-variant products, and atomic delta for standard items
+      if (variantUpdatedFabrics.length > 0) {
+        variantUpdatedFabrics.forEach((vf) => {
+          saveFabricToFirestore(vf).catch((e) => console.warn('Firestore variant fabric sync on completeSale:', e));
+        });
+      }
+      const nonVariantDeltas: Record<string, number> = {};
+      Object.entries(deltasByFabricId).forEach(([id, delta]) => {
+        if (!itemsWithVariant.has(id)) {
+          nonVariantDeltas[id] = delta;
+        }
+      });
+      if (Object.keys(nonVariantDeltas).length > 0) {
+        applyAtomicFabricStockDeltasToFirestore(
+          nonVariantDeltas,
+          operationalLocationId,
+          fallbackFabricsById
+        ).catch((e) => console.warn('Firestore atomic fabric stock sync on completeSale:', e));
+      }
+    }
+
+    // 1a-rv. Redeem any Deferred Return Credit Vouchers applied to this bill
+    if (saleData.appliedReturnVouchers && saleData.appliedReturnVouchers.length > 0) {
+      saleData.appliedReturnVouchers.forEach((rv) => {
+        redeemReturnVoucher({
+          voucherId: rv.voucherId,
+          redeemAmount: rv.redeemedAmount,
+          invoiceNumber,
+          saleId: newSale.id,
+          cashierName,
+        });
+      });
     }
 
     // 1b. If any returned item is a cross-branch return, automatically create Inter-Branch Settlement entries
@@ -7064,7 +7653,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       false
     );
 
-    setSales((prev) => [newSale, ...prev]);
+    const referencedInvoicesUpper = new Set<string>(inlineReturnGroups.keys());
+    setSales((prev) => {
+      const nextExisting =
+        referencedInvoicesUpper.size === 0
+          ? prev
+          : prev.map((orig) => {
+              const invUpper = (orig.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase();
+              if (!referencedInvoicesUpper.has(invUpper)) return orig;
+              const postStatus = computeSaleReturnStatus({
+                sale: orig,
+                allSales: [newSale, ...prev],
+                returns,
+                returnVouchers: returnVouchersRef.current,
+                locations,
+              });
+              const updatedOrig: SaleTransaction = {
+                ...orig,
+                returnStatus: postStatus.isBillFullyReturned ? 'fully_returned' : 'partial_return',
+              };
+              saveSaleToFirestore(updatedOrig).catch(() => {});
+              return updatedOrig;
+            });
+      return [newSale, ...nextExisting];
+    });
     if (!isOnline) {
       enqueueOfflineAction({
         actionType: 'sale',
@@ -9401,6 +10013,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'textile_vendor_returns',
       'textile_bank_accounts',
       'textile_returns',
+      'textile_return_vouchers',
       'textile_interbranch_settlements',
       'textile_shifts',
       'textile_current_shift_id',
@@ -9489,6 +10102,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setStockTransfers([]);
     setInterBranchSettlements([]);
     setReturns([]);
+    setReturnVouchers([]);
     setBranchChats([]);
     setStorefrontSessions([]);
     setFloatDiscrepancyAlerts([]);
@@ -9610,6 +10224,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addManualSale,
         returns: visibleReturns,
         processReturnOrExchange,
+        returnVouchers,
+        issueReturnVoucher,
+        findReturnVoucherByCode,
+        redeemReturnVoucher,
+        voidReturnVoucher,
         interBranchSettlements: visibleInterBranchSettlements,
         addInterBranchSettlement,
         settleInterBranchEntry,

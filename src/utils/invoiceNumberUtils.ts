@@ -1,4 +1,4 @@
-import { Location, StoreSettings, SaleTransaction } from '../types';
+import { Location, StoreSettings, SaleTransaction, ReturnVoucher } from '../types';
 
 /**
  * Extracts a clean uppercase alphanumeric branch code without punctuation.
@@ -80,3 +80,93 @@ export function generateStandardInvoiceNumber(
 
   return candidateNumber;
 }
+
+/**
+ * Generates the next deferred return credit voucher number following:
+ * "<BRANCHCODE>RV<YY><MM><DD><XXX>"
+ * E.g., "MFSRV261117001"
+ */
+export function generateReturnVoucherNumber(
+  location: Location | undefined | null,
+  existingVouchers: ReturnVoucher[] = [],
+  storeSettings?: StoreSettings,
+  customDate: Date = new Date()
+): string {
+  const yy = String(customDate.getFullYear()).slice(-2);
+  const mm = String(customDate.getMonth() + 1).padStart(2, '0');
+  const dd = String(customDate.getDate()).padStart(2, '0');
+
+  const branchCode = extractCleanBranchCode(location, storeSettings?.invoicePrefix || 'MFS');
+  const dayPrefix = `${branchCode}RV${yy}${mm}${dd}`;
+
+  const matching = existingVouchers.filter(
+    (v) => v.voucherNumber && v.voucherNumber.toUpperCase().startsWith(dayPrefix)
+  );
+
+  let serial = matching.length + 1;
+  let candidate = `${dayPrefix}${String(serial).padStart(3, '0')}`;
+
+  while (
+    existingVouchers.some(
+      (v) =>
+        (v.voucherNumber && v.voucherNumber.toUpperCase() === candidate.toUpperCase()) ||
+        (v.barcode && v.barcode.toUpperCase() === candidate.toUpperCase())
+    )
+  ) {
+    serial++;
+    candidate = `${dayPrefix}${String(serial).padStart(3, '0')}`;
+  }
+
+  return candidate;
+}
+
+export interface ParsedReturnVoucherNumber {
+  valid: boolean;
+  normalized: string;
+  branchCode: string;
+  yymmdd: string;
+  serial: string;
+  matchedLocation?: Location;
+}
+
+/**
+ * Parses and recognizes a Return Credit Voucher barcode (<BRANCH>RV<YY><MM><DD><XXX>).
+ */
+export function parseReturnVoucherNumber(
+  rawInput: string,
+  locations: Location[] = []
+): ParsedReturnVoucherNumber {
+  const cleaned = String(rawInput || '')
+    .trim()
+    .replace(/^#/, '')
+    .replace(/\s+/g, '')
+    .toUpperCase();
+
+  const match = cleaned.match(/^([A-Z0-9]{2,12})RV(\d{2})(\d{2})(\d{2})(\d{3,})$/);
+  if (!match) {
+    return {
+      valid: false,
+      normalized: cleaned,
+      branchCode: '',
+      yymmdd: '',
+      serial: '',
+    };
+  }
+
+  const branchCode = match[1];
+  const yymmdd = `${match[2]}${match[3]}${match[4]}`;
+  const serial = match[5];
+  const matchedLocation = locations.find(
+    (loc) => extractCleanBranchCode(loc) === branchCode
+  );
+
+  return {
+    valid: true,
+    normalized: cleaned,
+    branchCode,
+    yymmdd,
+    serial,
+    matchedLocation,
+  };
+}
+

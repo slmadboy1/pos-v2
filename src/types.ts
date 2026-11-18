@@ -43,7 +43,8 @@ export interface BranchCustomSettings {
   branchWelcomeMessage?: string;
   branchThankYouMessage?: string;
   branchReturnPolicyNote?: string;
-  branchPaperSize?: 'thermal_80mm' | 'thermal_58mm' | 'a4_standard';
+  branchPaperSize?: 'thermal_80mm' | 'thermal_58mm' | 'a4_standard' | 'a5_landscape';
+  branchDocumentPaperSettings?: Partial<Record<DocumentPaperSectionKey, DocumentSectionPaperConfig>>;
   branchFontWeight?: ReceiptFontWeightLevel;
   branchBaseFontSizePx?: number;
   branchTableFontSizePx?: number;
@@ -67,6 +68,22 @@ export interface BranchCustomSettings {
   posAnnouncement?: string;
   allowCrossBranchReturns?: boolean;
   autoRestockReturnedGoods?: boolean;
+}
+
+export type ReceiptPaperSizeOption = 'thermal_80mm' | 'thermal_58mm' | 'a4_standard' | 'a5_landscape';
+
+export type DocumentPaperSectionKey =
+  | 'posReceipt'
+  | 'returnVoucher'
+  | 'ledgers'
+  | 'reports'
+  | 'operations';
+
+export interface DocumentSectionPaperConfig {
+  paperSize: ReceiptPaperSizeOption | 'inherit';
+  orientation?: 'auto' | 'portrait' | 'landscape';
+  showStoreHeader?: boolean;
+  compactMode?: boolean;
 }
 
 export interface InterBranchSettlementEntry {
@@ -145,11 +162,27 @@ export interface FabricItem {
   // Same Barcode Multi-Price Options & Variants
   allowSameBarcodeMultiPrice?: boolean;
   barcodePriceVariants?: BarcodePriceVariant[];
+  // Optional Single Barcode Multi-Variant (Colors & Sizes)
+  allowSingleBarcodeMultiVariant?: boolean;
+  size?: string;
+  variants?: ProductVariant[];
   minStockAlert?: number;
   // Textile Master Lot & Wastage Tracking
   dyeLotNumber?: string; // Dye lot / Thaan bundle ID for color batch consistency
   parentRollId?: string; // Master bundle ID when roll is split from a master lot
   wastageMetersTotal?: number; // Accumulated cutting wastage and shrinkage write-offs
+}
+
+export interface ProductVariant {
+  id: string;
+  color: string;
+  colorHex?: string;
+  size: string;
+  sku?: string;
+  retailPrice?: number;
+  costPrice?: number;
+  wholesalePrice?: number;
+  stockByLocation: Record<string, number>;
 }
 
 export interface BarcodePriceVariant {
@@ -209,6 +242,9 @@ export interface CartItem {
   taxCategoryId?: string;
   rollNumber?: string;
   selectedPriceVariantLabel?: string;
+  selectedVariantId?: string;
+  selectedVariantColor?: string;
+  selectedVariantSize?: string;
   isReturn?: boolean; // When true: item is being returned from a bill/customer, value is deducted from receipt!
   returnSourceInvoice?: string; // Original invoice/bill number
   returnReason?: string; // Reason for returning goods
@@ -295,6 +331,15 @@ export interface SaleTransaction {
   managerApprovalBy?: string;
   managerApprovalReason?: string;
   linkedTailoringOrderId?: string;
+  // Applied deferred return credit vouchers settled at POS checkout
+  appliedReturnVouchers?: {
+    voucherId: string;
+    voucherNumber: string;
+    redeemedAmount: number;
+    originLocationId: string;
+    originLocationName: string;
+  }[];
+  returnVoucherCreditUsed?: number;
 }
 
 export interface ReturnExchangeRecord {
@@ -307,8 +352,10 @@ export interface ReturnExchangeRecord {
   customerId?: string;
   customerName: string;
   customerPhone?: string;
-  type: 'cash_refund' | 'exchange' | 'credit_adjustment';
+  type: 'cash_refund' | 'exchange' | 'credit_adjustment' | 'deferred_voucher';
   creditAdjustedAmount?: number;
+  returnVoucherId?: string;
+  returnVoucherNumber?: string;
   returnedItems: {
     fabricId: string;
     fabricName: string;
@@ -316,12 +363,15 @@ export interface ReturnExchangeRecord {
     quantity: number; // meters returned
     unitPrice: number;
     refundAmount: number;
+    variantId?: string;
+    variantColor?: string;
+    variantSize?: string;
   }[];
   totalRefundValue: number;
   exchangeItems?: CartItem[];
   exchangeItemsTotal?: number;
   differenceAmount: number; // >0: customer paid additional; <0: store refunded difference
-  settlementMethod: 'cash' | 'card' | 'store_credit' | 'upi' | 'even_exchange';
+  settlementMethod: 'cash' | 'card' | 'store_credit' | 'upi' | 'even_exchange' | 'return_voucher';
   notes?: string;
   processedBy: string;
   originLocationId?: string; // Origin branch where customer bought
@@ -486,9 +536,12 @@ export interface SupplierPaymentReminder {
   supplierId: string;
   supplierName: string;
   amount: number;
-  dueDate: string;
-  reminderType: 'one_time' | 'recurring';
+  dueDate?: string;
+  nextDueDate?: string;
+  specificDate?: string;
+  reminderType: 'one_time' | 'recurring' | 'specific_date' | 'recurrent';
   recurrencePattern?: 'monthly' | 'weekly' | 'biweekly' | 'custom_days';
+  recurringFrequency?: 'monthly' | 'weekly' | 'biweekly' | 'custom_days' | 'quarterly';
   recurringDay?: number; // e.g. 5 for 5th of each month
   invoiceOrPoRef?: string;
   status: 'active' | 'completed' | 'dismissed';
@@ -740,6 +793,7 @@ export interface StoreSettings {
   transferPrefix: string;
   wholesalePrefix: string;
   receiptPaperSize: 'thermal_80mm' | 'thermal_58mm' | 'a4_standard' | 'a5_landscape';
+  documentPaperSettings?: Partial<Record<DocumentPaperSectionKey, DocumentSectionPaperConfig>>;
   showTaxBreakupOnReceipt: boolean;
   termsAndConditions: string;
 
@@ -2019,6 +2073,62 @@ export interface StorefrontVisitorSession {
   searchQueries: string[];
   offersFilterUsed: boolean;
 }
+
+// -------------------------------------------------------------
+// Deferred Return Credit Vouchers (Scannable Cross-Branch Barcode)
+// -------------------------------------------------------------
+export interface ReturnVoucherItem {
+  fabricId: string;
+  fabricName: string;
+  fabricCode: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  refundSubtotal: number;
+  variantId?: string;
+  variantColor?: string;
+  variantSize?: string;
+}
+
+export interface ReturnVoucherRedemption {
+  id: string;
+  date: string;
+  invoiceNumber: string;
+  saleId?: string;
+  redeemedAmount: number;
+  redeemedAtLocationId: string;
+  redeemedAtLocationName: string;
+  cashierName: string;
+  isCrossBranch: boolean;
+}
+
+export interface ReturnVoucher {
+  id: string;
+  voucherNumber: string; // Pattern: <BRANCHCODE>RV<YY><MM><DD><XXX> e.g. MFSRV261117001
+  barcode: string;
+  originLocationId: string;
+  originLocationName: string;
+  originBranchCode: string;
+  originalSaleId?: string;
+  originalInvoiceNumber?: string;
+  isManualReturn?: boolean;
+  customerId?: string;
+  customerName: string;
+  customerPhone?: string;
+  reason?: string;
+  notes?: string;
+  returnedItems: ReturnVoucherItem[];
+  totalCreditAmount: number;
+  remainingBalance: number;
+  status: 'active' | 'partially_redeemed' | 'redeemed' | 'voided' | 'expired';
+  issuedAt: string;
+  issuedDate: string;
+  issuedBy: string;
+  expiresAt?: string;
+  returnRecordId?: string;
+  redemptions: ReturnVoucherRedemption[];
+}
+
 
 
 

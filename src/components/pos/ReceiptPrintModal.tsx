@@ -389,6 +389,11 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
                   <div key={idx} className="flex justify-between items-start text-[10px] py-0.5 border-b border-dashed border-slate-200 gap-1 text-black">
                     <div className="w-1/2 break-words pr-1">
                       <div className="font-bold text-black">{it.fabric?.name || 'Item'}</div>
+                      {(it.selectedVariantColor || it.selectedVariantSize) && (
+                        <div className="text-[8.5px] text-slate-700 font-semibold">
+                          {[it.selectedVariantColor, it.selectedVariantSize].filter(Boolean).join(' • ')}
+                        </div>
+                      )}
                       {(disc > 0 || addl > 0) && (
                         <div className="text-[9px] text-black font-semibold">
                           (Disc: -{currency}{(disc + addl).toFixed(2)})
@@ -469,6 +474,21 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({
                     : `${currency}${data.grandTotal.toFixed(2)}`}
                 </span>
               </div>
+
+              {(data.returnVoucherCreditUsed ?? 0) > 0 && (
+                <div className="p-1 mt-1 bg-white text-black rounded border border-dashed border-black text-[9.5px]">
+                  <div className="flex justify-between font-bold">
+                    <span>Return Voucher Credit:</span>
+                    <span>-{currency}{(data.returnVoucherCreditUsed ?? 0).toFixed(2)}</span>
+                  </div>
+                  {(data.appliedReturnVouchers || []).map((rv) => (
+                    <div key={rv.voucherId} className="flex justify-between text-[8.5px] text-slate-700 font-mono">
+                      <span>#{rv.voucherNumber} ({rv.originLocationName})</span>
+                      <span>-{currency}{rv.redeemedAmount.toFixed(2)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {data.totalPaidAmount !== undefined && data.totalPaidAmount > 0 && (
                 <div className="flex justify-between text-black pt-0.5 font-medium">

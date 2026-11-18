@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
-import { Location, BranchCustomSettings, ReceiptFontWeightLevel, ReceiptPartKey } from '../../types';
+import { Location, BranchCustomSettings, ReceiptFontWeightLevel, ReceiptPartKey, DocumentSectionPaperConfig } from '../../types';
+import { DOCUMENT_PAPER_SECTIONS } from '../../utils/documentPaperUtils';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
   MapPin,
@@ -458,6 +459,7 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                         <option value="thermal_80mm">80mm Thermal (Standard POS Roll)</option>
                         <option value="thermal_58mm">58mm Thermal (Compact Mobile / Desk)</option>
                         <option value="a4_standard">A4 Laser / Desktop Invoice</option>
+                        <option value="a5_landscape">A5 Half Sheet</option>
                       </select>
                     </div>
 
@@ -475,6 +477,45 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                         <option value="bold">Bold (700) [Recommended]</option>
                         <option value="extra_bold">Extra Bold (900 - High Contrast)</option>
                       </select>
+                    </div>
+                  </div>
+
+                  {/* Branch Document Section Paper Overrides (RV, Ledgers, Reports, Debit Notes) */}
+                  <div className="pt-2 border-t border-slate-100 space-y-2">
+                    <span className="text-[11px] font-bold text-slate-700 block">
+                      Branch Document Section Paper Overrides (RV, Ledgers, Reports, Operations)
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {DOCUMENT_PAPER_SECTIONS.map((sec) => {
+                        const cur = bSettings.branchDocumentPaperSettings?.[sec.key] || { paperSize: 'inherit' as const };
+                        return (
+                          <div key={sec.key} className="p-2 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-800 truncate">
+                              <span className="font-mono text-[10px] font-bold text-indigo-700 mr-1">[{sec.shortCode}]</span>
+                              {sec.title}
+                            </span>
+                            <select
+                              value={cur.paperSize}
+                              onChange={(e) => {
+                                const val = e.target.value as DocumentSectionPaperConfig['paperSize'];
+                                handleUpdateBranchSettings({
+                                  branchDocumentPaperSettings: {
+                                    ...(bSettings.branchDocumentPaperSettings || {}),
+                                    [sec.key]: { ...cur, paperSize: val },
+                                  },
+                                });
+                              }}
+                              className="px-2 py-1 border border-slate-300 rounded text-[11px] font-semibold bg-white text-slate-900 shrink-0"
+                            >
+                              <option value="inherit">Inherit Global</option>
+                              <option value="thermal_80mm">Thermal 80mm</option>
+                              <option value="thermal_58mm">Thermal 58mm</option>
+                              <option value="a4_standard">A4 Sheet</option>
+                              <option value="a5_landscape">A5 Half</option>
+                            </select>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
 

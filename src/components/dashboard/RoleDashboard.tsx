@@ -39,7 +39,14 @@ import {
   Sliders,
   Calendar,
   Lock,
+  Bell,
+  ArrowUpRight,
 } from 'lucide-react';
+import {
+  computeDashboardOperationalAlerts,
+  DashboardAlertCategory,
+  DashboardOperationalAlert,
+} from '../../utils/dashboardAlertsUtils';
 
 interface RoleDashboardProps {
   onNavigate: (tab: ActiveTab) => void;
@@ -74,6 +81,11 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     storefrontSessions,
     clearStorefrontAnalytics,
     getRegisterBalance,
+    navigateTo,
+    customers = [],
+    customerCreditAccounts = [],
+    supplierPaymentReminders = [],
+    cheques = [],
   } = useApp();
 
   const currency = getCurrencySymbol(storeSettings);
@@ -122,6 +134,8 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     setResolutionNotes('');
   };
 
+  const [alertCategoryFilter, setAlertCategoryFilter] = React.useState<'all' | DashboardAlertCategory>('all');
+
   // Per-user overrides & role permissions check
   const isTabAllowedForUser = (tab: ActiveTab): boolean => {
     if (tab === 'dashboard') return true;
@@ -142,6 +156,58 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     }
     setDeniedBanner(null);
     onNavigate(tab);
+  };
+
+  const alertsSummary = useMemo(() => {
+    return computeDashboardOperationalAlerts({
+      fabrics,
+      sales,
+      locations,
+      operationalLocationId: currentLocation?.id || activeUser.assignedLocationId || 'all',
+      isGlobalLocation,
+      suppliers,
+      supplierPaymentReminders,
+      customers,
+      customerCreditAccounts,
+      cheques,
+      currencySymbol: currency,
+    });
+  }, [
+    fabrics,
+    sales,
+    locations,
+    currentLocation?.id,
+    activeUser.assignedLocationId,
+    isGlobalLocation,
+    suppliers,
+    supplierPaymentReminders,
+    customers,
+    customerCreditAccounts,
+    cheques,
+    currency,
+  ]);
+
+  const permittedAlerts = useMemo(
+    () => alertsSummary.allAlerts.filter((a) => isTabAllowedForUser(a.navTab)),
+    [alertsSummary.allAlerts, activeUser.allowedModules, userRole]
+  );
+
+  const visibleOperationalAlerts = useMemo(() => {
+    if (alertCategoryFilter === 'all') return permittedAlerts;
+    return permittedAlerts.filter((a) => a.category === alertCategoryFilter);
+  }, [permittedAlerts, alertCategoryFilter]);
+
+  const handleAlertNavigate = (alert: DashboardOperationalAlert) => {
+    if (!isTabAllowedForUser(alert.navTab)) {
+      setDeniedBanner(`Access Restricted: The module "${alert.navTab.toUpperCase()}" is not permitted for your profile.`);
+      return;
+    }
+    setDeniedBanner(null);
+    navigateTo(alert.navTab, {
+      subTab: alert.navSubTab,
+      filter: alert.navFilter,
+      id: alert.navId,
+    });
   };
 
   // Compute Today's Date String
@@ -753,6 +819,125 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
             <span className="text-emerald-600 font-bold">100% Synced</span>
           </div>
         </div>
+      </div>
+
+      {/* OPERATIONAL ALERT CENTER (Click any alert to open its origin module pre-filtered) */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xs overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
+              <Bell className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Operational Alert Center
+                </h3>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  · {permittedAlerts.length} active
+                  {alertsSummary.criticalCount > 0 ? ` · ${alertsSummary.criticalCount} critical` : ''}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Click any alert to jump directly to its origin record with filters applied.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {(
+              [
+                { id: 'all', label: 'All Alerts', count: permittedAlerts.length },
+                { id: 'fast_moving_low_stock', label: 'Fast-Moving Low Stock', count: permittedAlerts.filter((a) => a.category === 'fast_moving_low_stock').length },
+                { id: 'vendor_payment_due', label: 'Vendor Payments / Recurring', count: permittedAlerts.filter((a) => a.category === 'vendor_payment_due').length },
+                { id: 'customer_overdue', label: 'Overdue Customers', count: permittedAlerts.filter((a) => a.category === 'customer_overdue').length },
+                { id: 'cheque_received', label: 'Cheques We Have', count: permittedAlerts.filter((a) => a.category === 'cheque_received').length },
+                { id: 'cheque_issued', label: 'Cheques We Gave', count: permittedAlerts.filter((a) => a.category === 'cheque_issued').length },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setAlertCategoryFilter(tab.id)}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer font-mono tabular-nums ${
+                  alertCategoryFilter === tab.id
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                {tab.label} ({tab.count})
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {visibleOperationalAlerts.length === 0 ? (
+          <div className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            <CheckCircle2 className="w-6 h-6 text-emerald-600 mx-auto mb-1.5" />
+            All monitored stock, vendor dues, customer receivables, and cheque maturities are clear for this view.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[340px] overflow-y-auto">
+            {visibleOperationalAlerts.slice(0, 25).map((alert) => {
+              const categoryLabel =
+                alert.category === 'fast_moving_low_stock'
+                  ? 'INVENTORY'
+                  : alert.category === 'vendor_payment_due'
+                  ? 'VENDOR DUE'
+                  : alert.category === 'customer_overdue'
+                  ? 'RECEIVABLE'
+                  : alert.category === 'cheque_received'
+                  ? 'CHEQUE IN'
+                  : 'CHEQUE OUT';
+
+              const severityClass =
+                alert.severity === 'critical'
+                  ? 'text-red-700 dark:text-red-400'
+                  : alert.severity === 'warning'
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : 'text-indigo-700 dark:text-indigo-400';
+
+              return (
+                <button
+                  key={alert.id}
+                  type="button"
+                  onClick={() => handleAlertNavigate(alert)}
+                  className="w-full text-left px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2 cursor-pointer group"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider">
+                      <span className={severityClass}>{alert.severity}</span>
+                      <span className="text-slate-300 dark:text-slate-600">·</span>
+                      <span className="text-slate-500 dark:text-slate-400">{categoryLabel}</span>
+                      {alert.metricSecondary && (
+                        <>
+                          <span className="text-slate-300 dark:text-slate-600">·</span>
+                          <span className="text-slate-600 dark:text-slate-300 font-mono tabular-nums">{alert.metricSecondary}</span>
+                        </>
+                      )}
+                    </div>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white truncate group-hover:text-indigo-600 dark:group-hover:text-indigo-400">
+                      {alert.title}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {alert.subtitle}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 shrink-0 sm:text-right">
+                    <span className={`text-sm font-bold font-mono tabular-nums ${severityClass}`}>
+                      {alert.metricPrimary}
+                    </span>
+                    <span className="text-xs font-semibold text-slate-500 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 inline-flex items-center gap-1">
+                      Open
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* ROLE SPECIFIC DASHBOARD WORKSPACE */}
