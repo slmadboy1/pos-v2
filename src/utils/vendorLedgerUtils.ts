@@ -216,7 +216,7 @@ export interface VendorLedgerStatement {
 
 function getTxSignedDelta(tx: SupplierTransaction): number {
   const amt = Math.max(0, Number(tx.amount || 0));
-  if (tx.type === 'purchase_bill') return amt;
+  if (tx.type === 'purchase_bill' || tx.type === 'cheque_bounce_reversal') return amt;
   return -amt; // 'payment_made' or 'debit_note' reduces payable
 }
 
@@ -275,16 +275,20 @@ export function computeVendorLedgerStatement(
     const amt = Math.max(0, Number(tx.amount || 0));
     const isBill = tx.type === 'purchase_bill';
     const isReturn = tx.type === 'debit_note';
+    const isBounceReversal = tx.type === 'cheque_bounce_reversal';
     runningBalance = Number((runningBalance + getTxSignedDelta(tx)).toFixed(2));
 
     if (isBill) periodPurchases = Number((periodPurchases + amt).toFixed(2));
     else if (isReturn) periodReturns = Number((periodReturns + amt).toFixed(2));
+    else if (isBounceReversal) periodPayments = Math.max(0, Number((periodPayments - amt).toFixed(2)));
     else periodPayments = Number((periodPayments + amt).toFixed(2));
 
     const typeLabel = isBill
       ? 'Purchase Bill'
       : isReturn
       ? 'Debit Note / RTV'
+      : isBounceReversal
+      ? 'Cheque Bounced (+Payable)'
       : 'Payment Settled';
 
     const paymentMethodLabel = tx.paymentMethod
@@ -300,6 +304,8 @@ export function computeVendorLedgerStatement(
         ? `Bill Ref: ${tx.referenceNumber || tx.id}`
         : isReturn
         ? `Return Ref: ${tx.referenceNumber || tx.id}`
+        : isBounceReversal
+        ? `Bounced Cheque Reversal Ref: ${tx.referenceNumber || tx.id}`
         : `Payment Ref: ${tx.referenceNumber || tx.id}`);
 
     return {
@@ -310,8 +316,8 @@ export function computeVendorLedgerStatement(
       typeLabel,
       paymentMethodLabel,
       particulars: briefParticulars,
-      purchaseAmount: isBill ? amt : 0,
-      creditOrPaidAmount: isBill ? 0 : amt,
+      purchaseAmount: isBill || isBounceReversal ? amt : 0,
+      creditOrPaidAmount: isBill || isBounceReversal ? 0 : amt,
       runningBalance,
     };
   });

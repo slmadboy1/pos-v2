@@ -80,6 +80,7 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
     whatsAppNotifications,
     isDummyAdminActive,
     checkPermission,
+    checkModuleFeature,
   } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -298,18 +299,22 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
       : []),
 
     // 4. Intelligence, Tools & Settings
-    {
-      key: 'bill_tracking',
-      label: 'Bill Tracking',
-      category: 'admin',
-      icon: <FileText className="w-4 h-4 text-sky-400" />,
-      requiredPerm: 'canManageBillTracking',
-      isAction: true,
-      onClick: () => {
-        onOpenBillTracking();
-        onClose();
-      },
-    },
+    ...(isPosEnabled
+      ? [
+          {
+            key: 'bill_tracking',
+            label: 'Bill Tracking',
+            category: 'admin' as const,
+            icon: <FileText className="w-4 h-4 text-sky-400" />,
+            requiredPerm: 'canManageBillTracking' as const,
+            isAction: true,
+            onClick: () => {
+              onOpenBillTracking();
+              onClose();
+            },
+          },
+        ]
+      : []),
     ...(isActivityLogsEnabled
       ? [
           {
@@ -503,8 +508,22 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
             filteredNavItems.map((item) => {
               const isActive = item.tab && activeTab === item.tab;
               const isModuleAllowed = !item.tab || item.tab === 'dashboard' || !Array.isArray(currentUser.allowedModules) || currentUser.allowedModules.includes(item.tab);
-              const billTrackingOverrideOk = item.key !== 'bill_tracking' || currentUser.customFeatureOverrides?.['pos:bill_tracking'] !== false;
-              const hasAccess = isModuleAllowed && billTrackingOverrideOk && (item.requiredPerm ? checkPermission(item.requiredPerm) : true);
+              const billTrackingOverrideOk = item.key !== 'bill_tracking' || checkModuleFeature('pos', 'bill_tracking');
+              const activityLogsOk =
+                item.key !== 'activity_logs' ||
+                checkPermission('canViewAuditLogs') ||
+                checkModuleFeature('settings', 'activity_logs_view');
+              const settingsOk =
+                item.tab !== 'settings' ||
+                checkPermission('canManageSettings') ||
+                checkModuleFeature('settings', 'toggle_feature_modules') ||
+                checkModuleFeature('settings', 'rbac_staff') ||
+                (Array.isArray(currentUser.allowedSettingsTabs) && currentUser.allowedSettingsTabs.length > 0);
+              const hasAccess =
+                isModuleAllowed &&
+                billTrackingOverrideOk &&
+                activityLogsOk &&
+                (item.tab === 'settings' ? settingsOk : item.requiredPerm ? checkPermission(item.requiredPerm) : true);
 
               return (
                 <button

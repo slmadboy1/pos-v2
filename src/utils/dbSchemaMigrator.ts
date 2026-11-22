@@ -17,6 +17,7 @@ import {
   DayClosingZReport,
   Location,
 } from '../types';
+import { normalizeProductDateInput } from './productInventoryUtils';
 
 export const CURRENT_DATABASE_SCHEMA_VERSION = '2.4.0';
 
@@ -106,6 +107,8 @@ export function sanitizeFabricItem(raw: any, locations: Location[] = []): Fabric
     sourceType: raw.sourceType || 'supplier',
     supplierId: raw.supplierId,
     supplierName: raw.supplierName,
+    mfdDate: normalizeProductDateInput(raw.mfdDate),
+    expiryDate: normalizeProductDateInput(raw.expiryDate),
   };
 }
 

@@ -54,6 +54,12 @@ import { Location, StoreSettings, ReceiptPartKey, ReceiptFontWeightLevel, Receip
 import { DEFAULT_WEB_CUSTOMIZER, INITIAL_STORE_SETTINGS } from '../../data/initialData';
 import { DOCUMENT_PAPER_SECTIONS, resolveDocumentPaperProfile } from '../../utils/documentPaperUtils';
 import { WORLD_CURRENCIES } from '../../data/currencies';
+import {
+  buildEmergencyBackupFilename,
+  getSuperuserWipeAuthMode,
+  verifySuperuserWipeCredentials,
+  WIPE_CONFIRMATION_PHRASE,
+} from '../../utils/wipeSecurityUtils';
 import { LogosBrandingTab } from './LogosBrandingTab';
 import { CategoriesMastersTab } from './CategoriesMastersTab';
 import { AccessControlTab } from './AccessControlTab';
@@ -200,6 +206,7 @@ export const SettingsManager: React.FC = () => {
     currentUser,
     staffUsers,
     checkPermission,
+    checkModuleFeature,
     isDummyAdminActive,
     navigationTarget,
     clearNavigationTarget,
@@ -234,25 +241,45 @@ export const SettingsManager: React.FC = () => {
       return false;
     }
 
-    // 2. If user has explicit allowedSettingsTabs configured, enforce it strictly (including empty array [])
+    // 2. Non-destructive complete hiding for disabled Feature Modules (feature_modules itself is NEVER hidden)
+    const fm = storeSettings.featureModules;
+    if (fm && tab !== 'feature_modules') {
+      if (tab === 'bulk_images' && fm.enableBulkImages === false) return false;
+      if (tab === 'loyalty' && fm.enableLoyaltyProgram === false) return false;
+      if (tab === 'barcodes' && fm.enableBarcodes === false) return false;
+      if (tab === 'whatsapp' && fm.enableWhatsapp === false) return false;
+      if (tab === 'web_customizer' && fm.enableStorefront === false) return false;
+    }
+
+    // 3. If user has explicit allowedSettingsTabs configured, enforce it strictly (including empty array [])
     if (Array.isArray(currentUser.allowedSettingsTabs)) {
       return currentUser.allowedSettingsTabs.includes(tab);
     }
 
-    // 3. True Super admin or Dummy Admin acting as Super Admin can access all permitted tabs
+    // 4. True Super admin or Dummy Admin acting as Super Admin can access all permitted tabs
     if (isTrueSuperAdmin || isDummyAdmin) {
       return true;
     }
 
-    // 4. Sensitive tabs restricted from general non-super-admin staff:
-    if (tab === 'dummy_admin' || tab === 'database_migration') {
-      return false;
-    }
-    if (tab === 'backup') {
-      return checkPermission('canExportOrResetDb');
+    // 5. Granular RBAC Settings Tab matrix key (`settings:tab_<key>`)
+    const hasGranularTabAccess = checkModuleFeature('settings', `tab_${tab}`);
+    if (tab === 'feature_modules' && (hasGranularTabAccess || checkModuleFeature('settings', 'toggle_feature_modules'))) {
+      return true;
     }
 
-    // 5. Granular permission checks for specialized settings tabs when a non-super-admin has Settings access
+    // Sensitive tabs restricted from general non-super-admin staff unless explicitly granted
+    if (tab === 'dummy_admin' || tab === 'database_migration') {
+      return hasGranularTabAccess;
+    }
+    if (tab === 'backup') {
+      return hasGranularTabAccess || checkPermission('canExportOrResetDb');
+    }
+
+    if (hasGranularTabAccess) {
+      return true;
+    }
+
+    // 6. Legacy fallback permission checks for specialized settings tabs
     if (tab === 'access_control') return checkPermission('canManageStaffAndRoles');
     if (tab === 'locations' || tab === 'inter_branch_clearing') return checkPermission('canManageLocations');
     if (tab === 'categories') return checkPermission('canManageMasterCatalogs');
@@ -630,7 +657,7 @@ export const SettingsManager: React.FC = () => {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     triggerSuccess('Complete system backup JSON generated and downloaded.');
   };
 
@@ -680,6 +707,24 @@ export const SettingsManager: React.FC = () => {
   const [wipeSecurityError, setWipeSecurityError] = useState<string | null>(null);
   const [isWipingData, setIsWipingData] = useState(false);
 
+  const [wipeDangerZoneError, setWipeDangerZoneError] = useState<string | null>(null);
+
+  const getLocalStorageStaffUsers = () => {
+    try {
+      const raw = localStorage.getItem('textile_staff_users');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const wipeAuthMode = getSuperuserWipeAuthMode(
+    currentUser,
+    staffUsers,
+    getLocalStorageStaffUsers()
+  );
+
   // Mandatory Pre-Wipe Backup Download
   const handleDownloadEmergencyBackup = (): boolean => {
     try {
@@ -688,14 +733,13 @@ export const SettingsManager: React.FC = () => {
       const blob = new Blob([jsonStr], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      const fileName = `RoyalFabrics_EMERGENCY_PRE_WIPE_BACKUP_${timestamp}.json`;
+      const fileName = buildEmergencyBackupFilename();
       a.href = url;
       a.download = fileName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setHasDownloadedEmergencyBackup(true);
       setEmergencyBackupFilename(fileName);
       setWipeSecurityError(null);
@@ -711,12 +755,16 @@ export const SettingsManager: React.FC = () => {
 
   const handleOpenWipeSecurityModal = () => {
     if (!isTrueSuperAdmin) {
+      const deniedMsg =
+        'Access Denied: Only the primary Super Admin account can perform a full operational data wipe.';
+      setWipeDangerZoneError(deniedMsg);
       setBackupStatus({
         type: 'error',
-        message: 'Access Denied: Only the primary Super Admin account can perform a full operational data wipe.',
+        message: deniedMsg,
       });
       return;
     }
+    setWipeDangerZoneError(null);
     setWipeSecurityError(null);
     setSuperuserPasswordInput('');
     setShowSuperuserPassword(false);
@@ -736,33 +784,24 @@ export const SettingsManager: React.FC = () => {
       return;
     }
 
-    // 1. Mandatory Superuser Password Check
-    const trimmedPass = superuserPasswordInput.trim();
-    if (!trimmedPass) {
-      setWipeSecurityError('Superuser / Administrator password is required.');
-      return;
-    }
+    // 1. Mandatory Superuser Credential Verification
+    const credentialResult = verifySuperuserWipeCredentials({
+      enteredCredential: superuserPasswordInput,
+      currentUser,
+      staffUsers,
+      localStorageStaffUsers: getLocalStorageStaffUsers(),
+    });
 
-    const isMatch =
-      (currentUser.password && !currentUser.password.startsWith('[SECURED_') && currentUser.password === trimmedPass) ||
-      (currentUser.pin && !currentUser.pin.startsWith('[SECURED_PIN_') && currentUser.pin === trimmedPass) ||
-      staffUsers.some(
-        (u) =>
-          u.role === 'super_admin' &&
-          !u.isDummyAdmin &&
-          ((u.password && !u.password.startsWith('[SECURED_') && u.password === trimmedPass) ||
-            (u.pin && !u.pin.startsWith('[SECURED_PIN_') && u.pin === trimmedPass))
+    if (!credentialResult.authorized) {
+      setWipeSecurityError(
+        credentialResult.error || 'Authentication failed: Incorrect superuser password. Access denied.'
       );
-
-    if (!isMatch) {
-      setWipeSecurityError('Authentication failed: Incorrect superuser password. Access denied.');
       return;
     }
 
     // 2. Strict Confirmation Phrase Check
-    const expectedPhrase = 'WIPE ALL OPERATIONAL DATA';
-    if (securityPhraseInput.trim().toUpperCase() !== expectedPhrase) {
-      setWipeSecurityError(`Confirmation phrase mismatch. You must type "${expectedPhrase}" exactly.`);
+    if (securityPhraseInput.trim().toUpperCase() !== WIPE_CONFIRMATION_PHRASE) {
+      setWipeSecurityError(`Confirmation phrase mismatch. You must type "${WIPE_CONFIRMATION_PHRASE}" exactly.`);
       return;
     }
 
@@ -785,18 +824,18 @@ export const SettingsManager: React.FC = () => {
     setIsWipingData(true);
     try {
       const result = await wipeAllDataExceptSettings();
-      setFormSettings({ ...storeSettings });
       if (!result.success && result.errors.length > 0) {
         const previewErr = result.errors.slice(0, 2).join(' | ');
-        setWipeSecurityError(
-          `Local & IndexedDB data wiped (${result.deletedCount} cloud records removed), but ${result.errors.length} cloud collection(s) failed: ${previewErr}`
-        );
+        const partialMsg = `Partial wipe: local & IndexedDB caches wiped (${result.deletedCount} cloud records removed), but ${result.errors.length} cloud collection(s) failed: ${previewErr}`;
+        setWipeSecurityError(partialMsg);
+        setWipeDangerZoneError(partialMsg);
         setBackupStatus({
           type: 'error',
-          message: `Partial wipe: local storage cleared and ${result.deletedCount} cloud docs deleted, but ${result.errors.length} Firestore error(s) occurred (${previewErr}).`,
+          message: partialMsg,
         });
       } else {
         setShowWipeSecurityModal(false);
+        setWipeDangerZoneError(null);
         const msg = `HIGH SECURITY PROTOCOL COMPLETE: Mandatory backup downloaded, local & IndexedDB caches wiped, and ${result.deletedCount} cloud record(s) removed. Store settings, branding, and branch locations preserved.`;
         setBackupStatus({ type: 'success', message: msg });
         triggerSuccess(msg);
@@ -804,6 +843,7 @@ export const SettingsManager: React.FC = () => {
     } catch (err: any) {
       const errMsg = err?.message || 'Unknown error during wipe';
       setWipeSecurityError(`Wipe failed: ${errMsg}`);
+      setWipeDangerZoneError(`Wipe failed: ${errMsg}`);
       setBackupStatus({ type: 'error', message: `Wipe failed: ${errMsg}` });
     } finally {
       setIsWipingData(false);
@@ -882,10 +922,10 @@ export const SettingsManager: React.FC = () => {
       id: 'pos_rules',
       group: 'pos_sales',
       title: 'POS Terminal & Heading',
-      subtitle: 'Heading, Announcement, Tax, Scanner',
+      subtitle: 'Heading, Announcement, Tax, Alerts',
       icon: Store,
       isVisible: canAccessSettingsTab('pos_rules'),
-      keywords: 'pos rules heading terminal counter marquee tax inclusive price floor scanner barcode discount round off',
+      keywords: 'pos rules operational alerts expiry lookahead cheque threshold database terminal counter marquee tax inclusive price floor scanner barcode discount round off',
     },
     {
       id: 'pos_terminals',
@@ -4233,6 +4273,230 @@ export const SettingsManager: React.FC = () => {
                 </div>
               </div>
 
+              {/* System Alert Database & Lookahead Threshold Rules */}
+              <div className="pt-3 border-t border-slate-200 space-y-3">
+                <div>
+                  <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wide">
+                    System Alert Database &amp; Threshold Rules
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Control how security, cash float, and operational risk alerts are persisted to the database and surfaced in Dashboard &amp; Analyse &rarr; Alerts DB.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formSettings.alertSettings?.persistOperationalAlertsToDb ?? true}
+                        onChange={(e) =>
+                          setFormSettings((prev) => ({
+                            ...prev,
+                            alertSettings: {
+                              vendorDueLookaheadDays: prev.alertSettings?.vendorDueLookaheadDays ?? 10,
+                              chequeMaturityLookaheadDays: prev.alertSettings?.chequeMaturityLookaheadDays ?? 14,
+                              customerLongDueDays: prev.alertSettings?.customerLongDueDays ?? 25,
+                              expiryLookaheadDays: prev.alertSettings?.expiryLookaheadDays ?? 30,
+                              blockExpiredPosSale: prev.alertSettings?.blockExpiredPosSale ?? false,
+                              autoResolveClearedStockAlerts: prev.alertSettings?.autoResolveClearedStockAlerts ?? false,
+                              persistOperationalAlertsToDb: e.target.checked,
+                            },
+                          }))
+                        }
+                        className="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"
+                      />
+                      <div>
+                        <span className="font-semibold text-slate-900 block text-xs">
+                          Persist Operational Alerts to Database
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          Automatically sync low-stock, expiry, vendor dues, receivables &amp; cheque alerts into /systemAlerts
+                        </span>
+                      </div>
+                    </label>
+                  </div>
+
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formSettings.alertSettings?.autoResolveClearedStockAlerts ?? false}
+                        onChange={(e) =>
+                          setFormSettings((prev) => ({
+                            ...prev,
+                            alertSettings: {
+                              persistOperationalAlertsToDb: prev.alertSettings?.persistOperationalAlertsToDb ?? true,
+                              vendorDueLookaheadDays: prev.alertSettings?.vendorDueLookaheadDays ?? 10,
+                              chequeMaturityLookaheadDays: prev.alertSettings?.chequeMaturityLookaheadDays ?? 14,
+                              customerLongDueDays: prev.alertSettings?.customerLongDueDays ?? 25,
+                              expiryLookaheadDays: prev.alertSettings?.expiryLookaheadDays ?? 30,
+                              blockExpiredPosSale: prev.alertSettings?.blockExpiredPosSale ?? false,
+                              autoResolveClearedStockAlerts: e.target.checked,
+                            },
+                          }))
+                        }
+                        className="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"
+                      />
+                      <div>
+                        <span className="font-semibold text-slate-900 block text-xs">
+                          Auto-Resolve Cleared Operational Alerts
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          Automatically mark active operational DB alerts resolved once stock, expiry, dues, or cheques clear
+                        </span>
+                      </div>
+                    </label>
+                  </div>
+
+                  <div className="p-3 bg-rose-50/50 rounded-lg border border-rose-200">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formSettings.alertSettings?.blockExpiredPosSale ?? false}
+                        onChange={(e) =>
+                          setFormSettings((prev) => ({
+                            ...prev,
+                            alertSettings: {
+                              persistOperationalAlertsToDb: prev.alertSettings?.persistOperationalAlertsToDb ?? true,
+                              vendorDueLookaheadDays: prev.alertSettings?.vendorDueLookaheadDays ?? 10,
+                              chequeMaturityLookaheadDays: prev.alertSettings?.chequeMaturityLookaheadDays ?? 14,
+                              customerLongDueDays: prev.alertSettings?.customerLongDueDays ?? 25,
+                              expiryLookaheadDays: prev.alertSettings?.expiryLookaheadDays ?? 30,
+                              autoResolveClearedStockAlerts: prev.alertSettings?.autoResolveClearedStockAlerts ?? false,
+                              blockExpiredPosSale: e.target.checked,
+                            },
+                          }))
+                        }
+                        className="w-4 h-4 text-rose-600 rounded border-slate-300 focus:ring-rose-500"
+                      />
+                      <div>
+                        <span className="font-semibold text-slate-900 block text-xs">
+                          Block Expired Products in POS Checkout
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          Prevent cashiers from billing expired shelf-life items (when disabled, shows warning only)
+                        </span>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">
+                      Product Expiry Lookahead (Days)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={formSettings.alertSettings?.expiryLookaheadDays ?? 30}
+                      onChange={(e) => {
+                        const val = Math.max(1, Math.min(365, Math.floor(Number(e.target.value) || 30)));
+                        setFormSettings((prev) => ({
+                          ...prev,
+                          alertSettings: {
+                            persistOperationalAlertsToDb: prev.alertSettings?.persistOperationalAlertsToDb ?? true,
+                            vendorDueLookaheadDays: prev.alertSettings?.vendorDueLookaheadDays ?? 10,
+                            chequeMaturityLookaheadDays: prev.alertSettings?.chequeMaturityLookaheadDays ?? 14,
+                            customerLongDueDays: prev.alertSettings?.customerLongDueDays ?? 25,
+                            expiryLookaheadDays: val,
+                            blockExpiredPosSale: prev.alertSettings?.blockExpiredPosSale ?? false,
+                            autoResolveClearedStockAlerts: prev.alertSettings?.autoResolveClearedStockAlerts ?? false,
+                          },
+                        }));
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">
+                      Vendor Due Lookahead (Days)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={90}
+                      value={formSettings.alertSettings?.vendorDueLookaheadDays ?? 10}
+                      onChange={(e) => {
+                        const val = Math.max(1, Math.min(90, Math.floor(Number(e.target.value) || 10)));
+                        setFormSettings((prev) => ({
+                          ...prev,
+                          alertSettings: {
+                            persistOperationalAlertsToDb: prev.alertSettings?.persistOperationalAlertsToDb ?? true,
+                            vendorDueLookaheadDays: val,
+                            chequeMaturityLookaheadDays: prev.alertSettings?.chequeMaturityLookaheadDays ?? 14,
+                            customerLongDueDays: prev.alertSettings?.customerLongDueDays ?? 25,
+                            expiryLookaheadDays: prev.alertSettings?.expiryLookaheadDays ?? 30,
+                            blockExpiredPosSale: prev.alertSettings?.blockExpiredPosSale ?? false,
+                            autoResolveClearedStockAlerts: prev.alertSettings?.autoResolveClearedStockAlerts ?? false,
+                          },
+                        }));
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">
+                      Cheque Maturity Lookahead (Days)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={90}
+                      value={formSettings.alertSettings?.chequeMaturityLookaheadDays ?? 14}
+                      onChange={(e) => {
+                        const val = Math.max(1, Math.min(90, Math.floor(Number(e.target.value) || 14)));
+                        setFormSettings((prev) => ({
+                          ...prev,
+                          alertSettings: {
+                            persistOperationalAlertsToDb: prev.alertSettings?.persistOperationalAlertsToDb ?? true,
+                            vendorDueLookaheadDays: prev.alertSettings?.vendorDueLookaheadDays ?? 10,
+                            chequeMaturityLookaheadDays: val,
+                            customerLongDueDays: prev.alertSettings?.customerLongDueDays ?? 25,
+                            expiryLookaheadDays: prev.alertSettings?.expiryLookaheadDays ?? 30,
+                            blockExpiredPosSale: prev.alertSettings?.blockExpiredPosSale ?? false,
+                            autoResolveClearedStockAlerts: prev.alertSettings?.autoResolveClearedStockAlerts ?? false,
+                          },
+                        }));
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">
+                      Customer Long-Due Aging (Days)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={180}
+                      value={formSettings.alertSettings?.customerLongDueDays ?? 25}
+                      onChange={(e) => {
+                        const val = Math.max(1, Math.min(180, Math.floor(Number(e.target.value) || 25)));
+                        setFormSettings((prev) => ({
+                          ...prev,
+                          alertSettings: {
+                            persistOperationalAlertsToDb: prev.alertSettings?.persistOperationalAlertsToDb ?? true,
+                            vendorDueLookaheadDays: prev.alertSettings?.vendorDueLookaheadDays ?? 10,
+                            chequeMaturityLookaheadDays: prev.alertSettings?.chequeMaturityLookaheadDays ?? 14,
+                            customerLongDueDays: val,
+                            expiryLookaheadDays: prev.alertSettings?.expiryLookaheadDays ?? 30,
+                            blockExpiredPosSale: prev.alertSettings?.blockExpiredPosSale ?? false,
+                            autoResolveClearedStockAlerts: prev.alertSettings?.autoResolveClearedStockAlerts ?? false,
+                          },
+                        }));
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
               <div className="pt-3 border-t border-slate-200 flex justify-end">
                 <button
                   onClick={() => handleSaveSettings()}
@@ -4468,7 +4732,7 @@ export const SettingsManager: React.FC = () => {
                     <span>Download Full System Backup</span>
                   </div>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    Creates an encrypted JSON snapshot containing your entire catalog, branch stocks, customer loyalty records, supplier transactions, and store preferences.
+                    Creates a complete JSON snapshot containing your entire catalog, branch stocks, customer loyalty records, supplier transactions, persisted system alerts &amp; risk audit history, and store preferences.
                   </p>
                   <button
                     onClick={handleDownloadBackup}
@@ -4518,7 +4782,7 @@ export const SettingsManager: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-xs text-rose-800/90 leading-relaxed">
-                  Permanently wipe all operational and sample data (fabrics inventory, POS sales, customer credit ledgers, cash register logs, purchase orders, transfers, and chats) across every tab and from the cloud database. Your business settings, branding logos, tax rules, and branch locations are preserved.
+                  Permanently wipe all operational and sample data (fabrics inventory, POS sales, customer credit ledgers, cash register logs, system alerts, purchase orders, transfers, and chats) across every tab and from the cloud database. Your business settings, branding logos, tax rules, and branch locations are preserved.
                 </p>
                 <div className="pt-1 flex flex-wrap items-center gap-3">
                   <button
@@ -4536,6 +4800,21 @@ export const SettingsManager: React.FC = () => {
                     <span>Automatic system backup downloaded before wipe</span>
                   </span>
                 </div>
+                {wipeDangerZoneError && (
+                  <div className="p-2.5 rounded-lg border border-rose-300 bg-rose-100/90 text-rose-900 text-xs flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>{wipeDangerZoneError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setWipeDangerZoneError(null)}
+                      className="text-xs font-semibold text-rose-700 hover:text-rose-900 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -4909,29 +5188,38 @@ export const SettingsManager: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <label className="font-extrabold text-slate-900 flex items-center gap-1.5 text-xs">
                     <KeyRound className="w-4 h-4 text-amber-600" />
-                    <span>Requirement 2: Superuser Password Verification *</span>
+                    <span>
+                      Requirement 2: Superuser Password Verification{' '}
+                      {wipeAuthMode === 'session_unconfigured' ? '(Optional)' : '*'}
+                    </span>
                   </label>
                   <span className="text-[10px] text-slate-500 font-semibold">
                     Superuser: {currentUser.name} ({currentUser.role})
                   </span>
                 </div>
-                <div className="relative">
-                  <input
-                    type={showSuperuserPassword ? 'text' : 'password'}
-                    value={superuserPasswordInput}
-                    onChange={(e) => setSuperuserPasswordInput(e.target.value)}
-                    placeholder="Enter superuser password"
-                    className="w-full pl-3 pr-9 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none"
-                    autoComplete="current-password"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowSuperuserPassword(!showSuperuserPassword)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                  >
-                    {showSuperuserPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
+                {wipeAuthMode === 'session_unconfigured' ? (
+                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 leading-relaxed">
+                    No superuser password or PIN is currently configured on this account. Your active Super Admin session and the exact security confirmation phrase below will authorize this wipe.
+                  </p>
+                ) : (
+                  <div className="relative">
+                    <input
+                      type={showSuperuserPassword ? 'text' : 'password'}
+                      value={superuserPasswordInput}
+                      onChange={(e) => setSuperuserPasswordInput(e.target.value)}
+                      placeholder="Enter superuser password"
+                      className="w-full pl-3 pr-9 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none"
+                      autoComplete="current-password"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSuperuserPassword(!showSuperuserPassword)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      {showSuperuserPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Requirement 3: Exact Confirmation Phrase */}
@@ -4939,14 +5227,14 @@ export const SettingsManager: React.FC = () => {
                 <label className="font-extrabold text-slate-900 block text-xs">
                   <span>Requirement 3: Type Security Phrase *</span>
                   <span className="font-normal text-slate-500 block text-[11px] mt-0.5">
-                    To prevent accidental clicks, type <span className="font-mono font-black text-rose-700 bg-rose-100 px-1.5 py-0.5 rounded select-all">WIPE ALL OPERATIONAL DATA</span> exactly below:
+                    To prevent accidental clicks, type <span className="font-mono font-black text-rose-700 bg-rose-100 px-1.5 py-0.5 rounded select-all">{WIPE_CONFIRMATION_PHRASE}</span> exactly below:
                   </span>
                 </label>
                 <input
                   type="text"
                   value={securityPhraseInput}
                   onChange={(e) => setSecurityPhraseInput(e.target.value)}
-                  placeholder="WIPE ALL OPERATIONAL DATA"
+                  placeholder={WIPE_CONFIRMATION_PHRASE}
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono font-bold text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none uppercase"
                 />
               </div>
@@ -5004,8 +5292,8 @@ export const SettingsManager: React.FC = () => {
                 onClick={handleExecuteAuthorizedWipe}
                 disabled={
                   isWipingData ||
-                  !superuserPasswordInput.trim() ||
-                  securityPhraseInput.trim().toUpperCase() !== 'WIPE ALL OPERATIONAL DATA' ||
+                  (wipeAuthMode !== 'session_unconfigured' && !superuserPasswordInput.trim()) ||
+                  securityPhraseInput.trim().toUpperCase() !== WIPE_CONFIRMATION_PHRASE ||
                   !ackPurgeCheckbox ||
                   !ackSettingsPreserved
                 }

@@ -52,6 +52,7 @@ import { ActivityLogsModal } from './activity/ActivityLogsModal';
 import { NavbarKpiBar } from './navbar/NavbarKpiBar';
 import { MobileNavDrawer } from './navbar/MobileNavDrawer';
 import { OfflineStatusIndicator } from './common/OfflineStatusIndicator';
+import { SETTINGS_TAB_CATALOG } from '../data/moduleFeatures';
 
 export type { ActiveTab };
 
@@ -96,6 +97,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
     switchUser,
     logout,
     checkPermission,
+    checkModuleFeature,
     isDummyAdminActive,
     dummyPendingApprovals = [],
     approveDummyChange,
@@ -188,11 +190,21 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
   const cartItemCount = cart.reduce((sum, item) => sum + item.quantity, 0);
   const unreadAlerts = whatsAppNotifications.length;
 
+  const hasAnySettingsSubTab =
+    checkPermission('canManageSettings') ||
+    checkModuleFeature('settings', 'toggle_feature_modules') ||
+    checkModuleFeature('settings', 'rbac_staff') ||
+    (Array.isArray(currentUser.allowedSettingsTabs) && currentUser.allowedSettingsTabs.length > 0) ||
+    SETTINGS_TAB_CATALOG.some((t) => checkModuleFeature('settings', `tab_${t.key}`));
+
   // Check if a tab is permitted for the active user based on allowedModules and role permissions
   const isTabPermitted = (tab: ActiveTab): boolean => {
     if (tab === 'dashboard') return true;
     if (Array.isArray(currentUser.allowedModules)) {
       if (!currentUser.allowedModules.includes(tab)) return false;
+    }
+    if (tab === 'settings') {
+      return hasAnySettingsSubTab;
     }
     const requiredPerm = TAB_PERMISSIONS_MAP[tab];
     if (requiredPerm) {
@@ -210,12 +222,19 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
       }
     }
 
-    const requiredPerm = TAB_PERMISSIONS_MAP[tab];
-    if (requiredPerm) {
-      const hasAccess = checkPermission(requiredPerm);
-      if (!hasAccess) {
+    if (tab === 'settings') {
+      if (!hasAnySettingsSubTab) {
         setDeniedTabMeta({ tab, label });
         return;
+      }
+    } else {
+      const requiredPerm = TAB_PERMISSIONS_MAP[tab];
+      if (requiredPerm) {
+        const hasAccess = checkPermission(requiredPerm);
+        if (!hasAccess) {
+          setDeniedTabMeta({ tab, label });
+          return;
+        }
       }
     }
     if (tab !== activeTab) {
@@ -225,8 +244,10 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
 
   const canOpenBillTracking =
     checkPermission('canManageBillTracking') &&
-    currentUser.customFeatureOverrides?.['pos:bill_tracking'] !== false;
-  const canOpenAuditLogs = checkPermission('canViewAuditLogs');
+    checkModuleFeature('pos', 'bill_tracking');
+  const canOpenAuditLogs =
+    checkPermission('canViewAuditLogs') ||
+    checkModuleFeature('settings', 'activity_logs_view');
 
   const handleOpenBillTracking = () => {
     if (!canOpenBillTracking) {
@@ -594,15 +615,17 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
             )}
 
             {/* Navbar Direct Access: Bill Tracking */}
-            <button
-              onClick={handleOpenBillTracking}
-              className="px-2.5 py-1.5 rounded-md font-semibold tracking-tight text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap text-sky-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-              title="Search bills by branchcodeyymmddxxx, add custom notes, view audit timeline"
-            >
-              <FileText className="w-3.5 h-3.5 text-sky-400" />
-              <span>BILL TRACKING</span>
-              {!canOpenBillTracking && <Lock className="w-2.5 h-2.5 text-amber-300 ml-0.5 opacity-80" />}
-            </button>
+            {isPosEnabled && (
+              <button
+                onClick={handleOpenBillTracking}
+                className="px-2.5 py-1.5 rounded-md font-semibold tracking-tight text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap text-sky-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+                title="Search bills by branchcodeyymmddxxx, add custom notes, view audit timeline"
+              >
+                <FileText className="w-3.5 h-3.5 text-sky-400" />
+                <span>BILL TRACKING</span>
+                {!canOpenBillTracking && <Lock className="w-2.5 h-2.5 text-amber-300 ml-0.5 opacity-80" />}
+              </button>
+            )}
 
             {/* Navbar Direct Access: Activity Logs */}
             {isActivityLogsEnabled && (
@@ -682,7 +705,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
 
           {/* Mobile Quick Action Indicators (Visible on < md) */}
           <div className="flex items-center gap-1.5 md:hidden">
-            {cartItemCount > 0 && (
+            {isPosEnabled && cartItemCount > 0 && (
               <button
                 type="button"
                 onClick={() => handleTabClick('pos', 'POS Terminal')}
@@ -694,7 +717,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
               </button>
             )}
 
-            {unreadAlerts > 0 && (
+            {isWhatsappEnabled && unreadAlerts > 0 && (
               <button
                 type="button"
                 onClick={() => handleTabClick('whatsapp', 'WhatsApp')}
@@ -989,47 +1012,66 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
       >
         <button
           type="button"
-          onClick={() => handleTabClick('pos', 'POS Terminal')}
+          onClick={() => handleTabClick('dashboard', 'Role Dashboard')}
           className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
-            activeTab === 'pos'
+            activeTab === 'dashboard'
               ? 'bg-indigo-600 text-white font-bold shadow-xs'
               : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
           }`}
         >
-          <Store className="w-3.5 h-3.5 text-emerald-400" />
-          <span>POS</span>
-          {cartItemCount > 0 && (
-            <span className="px-1 py-0.2 bg-white text-slate-900 rounded font-mono font-bold text-[9px]">
-              {cartItemCount}
-            </span>
-          )}
+          <LayoutDashboard className="w-3.5 h-3.5 text-indigo-400" />
+          <span>Dashboard</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => handleTabClick('inventory', 'Inventory')}
-          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
-            activeTab === 'inventory'
-              ? 'bg-indigo-600 text-white font-bold shadow-xs'
-              : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5 text-indigo-400" />
-          <span>Stock</span>
-        </button>
+        {isPosEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('pos', 'POS Terminal')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'pos'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <Store className="w-3.5 h-3.5 text-emerald-400" />
+            <span>POS</span>
+            {cartItemCount > 0 && (
+              <span className="px-1 py-0.2 bg-white text-slate-900 rounded font-mono font-bold text-[9px]">
+                {cartItemCount}
+              </span>
+            )}
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => handleTabClick('barcodes', 'Barcode Tag Center')}
-          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
-            activeTab === 'barcodes'
-              ? 'bg-indigo-600 text-white font-bold shadow-xs'
-              : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
-          }`}
-        >
-          <Barcode className="w-3.5 h-3.5 text-amber-400" />
-          <span>Barcodes</span>
-        </button>
+        {isInventoryEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('inventory', 'Inventory')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'inventory'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 text-indigo-400" />
+            <span>Stock</span>
+          </button>
+        )}
+
+        {isBarcodesEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('barcodes', 'Barcode Tag Center')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'barcodes'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <Barcode className="w-3.5 h-3.5 text-amber-400" />
+            <span>Barcodes</span>
+          </button>
+        )}
 
         {isRemnantsEnabled && (
           <button
@@ -1061,6 +1103,21 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
           </button>
         )}
 
+        {isTransfersEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('transfers', 'Stock Transfers')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'transfers'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <Truck className="w-3.5 h-3.5 text-teal-400" />
+            <span>Transfers</span>
+          </button>
+        )}
+
         {isDayClosingEnabled && (
           <button
             type="button"
@@ -1076,18 +1133,20 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={() => handleTabClick('accounting', 'Accounting & Ledgers')}
-          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
-            activeTab === 'accounting'
-              ? 'bg-indigo-600 text-white font-bold shadow-xs'
-              : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
-          }`}
-        >
-          <Banknote className="w-3.5 h-3.5 text-emerald-400" />
-          <span>Ledgers</span>
-        </button>
+        {isAccountingEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('accounting', 'Accounting & Ledgers')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'accounting'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <Banknote className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Ledgers</span>
+          </button>
+        )}
 
         {isCreditEnabled && (
           <button
@@ -1104,67 +1163,77 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={handleOpenBillTracking}
-          className="px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors bg-slate-900 text-sky-300 hover:text-white border border-slate-800 cursor-pointer"
-        >
-          <FileText className="w-3.5 h-3.5 text-sky-400" />
-          <span>Bills</span>
-          {!canOpenBillTracking && <Lock className="w-2.5 h-2.5 text-amber-300 opacity-80" />}
-        </button>
+        {isPosEnabled && (
+          <button
+            type="button"
+            onClick={handleOpenBillTracking}
+            className="px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors bg-slate-900 text-sky-300 hover:text-white border border-slate-800 cursor-pointer"
+          >
+            <FileText className="w-3.5 h-3.5 text-sky-400" />
+            <span>Bills</span>
+            {!canOpenBillTracking && <Lock className="w-2.5 h-2.5 text-amber-300 opacity-80" />}
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => handleTabClick('vendors', 'Vendor Management')}
-          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
-            activeTab === 'vendors'
-              ? 'bg-indigo-600 text-white font-bold shadow-xs'
-              : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
-          }`}
-        >
-          <Building2 className="w-3.5 h-3.5 text-sky-400" />
-          <span>Vendors</span>
-        </button>
+        {isVendorsEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('vendors', 'Vendor Management')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'vendors'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <Building2 className="w-3.5 h-3.5 text-sky-400" />
+            <span>Vendors</span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => handleTabClick('wholesale', 'Wholesale & SCM')}
-          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
-            activeTab === 'wholesale'
-              ? 'bg-indigo-600 text-white font-bold shadow-xs'
-              : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
-          }`}
-        >
-          <Truck className="w-3.5 h-3.5 text-blue-400" />
-          <span>Wholesale</span>
-        </button>
+        {isWholesaleEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('wholesale', 'Wholesale & SCM')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'wholesale'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <Truck className="w-3.5 h-3.5 text-blue-400" />
+            <span>Wholesale</span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => handleTabClick('reports', 'Reports & Analytics')}
-          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
-            activeTab === 'reports'
-              ? 'bg-indigo-600 text-white font-bold shadow-xs'
-              : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
-          }`}
-        >
-          <BarChart3 className="w-3.5 h-3.5 text-indigo-400" />
-          <span>Reports</span>
-        </button>
+        {isReportsEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('reports', 'Reports & Analytics')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'reports'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5 text-indigo-400" />
+            <span>Reports</span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => handleTabClick('analyse', 'Enterprise Analysis')}
-          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
-            activeTab === 'analyse'
-              ? 'bg-indigo-600 text-white font-bold shadow-xs'
-              : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
-          }`}
-        >
-          <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
-          <span>Analyse</span>
-        </button>
+        {isAnalyseEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('analyse', 'Enterprise Analysis')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+              activeTab === 'analyse'
+                ? 'bg-indigo-600 text-white font-bold shadow-xs'
+                : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'
+            }`}
+          >
+            <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
+            <span>Analyse</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -1259,63 +1328,71 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-950/95 backdrop-blur-md border-t border-slate-800/90 px-1 py-1 flex items-center justify-around shadow-2xl"
       >
         {/* 1. POS Terminal */}
-        <button
-          type="button"
-          onClick={() => handleTabClick('pos', 'POS Terminal')}
-          className={`flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer relative ${
-            activeTab === 'pos'
-              ? 'text-indigo-400 font-bold'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          <div className="relative">
-            <Store className={`w-5 h-5 ${activeTab === 'pos' ? 'text-indigo-400 scale-105' : ''}`} />
-            {cartItemCount > 0 && (
-              <span className="absolute -top-1 -right-2 px-1 min-w-[15px] h-3.5 bg-indigo-600 text-white text-[9px] font-bold rounded-full flex items-center justify-center border border-slate-900">
-                {cartItemCount}
-              </span>
-            )}
-          </div>
-          <span className="text-[10px] mt-0.5 tracking-tight font-medium">POS</span>
-        </button>
+        {isPosEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('pos', 'POS Terminal')}
+            className={`flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer relative ${
+              activeTab === 'pos'
+                ? 'text-indigo-400 font-bold'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <div className="relative">
+              <Store className={`w-5 h-5 ${activeTab === 'pos' ? 'text-indigo-400 scale-105' : ''}`} />
+              {cartItemCount > 0 && (
+                <span className="absolute -top-1 -right-2 px-1 min-w-[15px] h-3.5 bg-indigo-600 text-white text-[9px] font-bold rounded-full flex items-center justify-center border border-slate-900">
+                  {cartItemCount}
+                </span>
+              )}
+            </div>
+            <span className="text-[10px] mt-0.5 tracking-tight font-medium">POS</span>
+          </button>
+        )}
 
         {/* 2. Inventory */}
-        <button
-          type="button"
-          onClick={() => handleTabClick('inventory', 'Inventory')}
-          className={`flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer ${
-            activeTab === 'inventory'
-              ? 'text-indigo-400 font-bold'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          <Layers className={`w-5 h-5 ${activeTab === 'inventory' ? 'text-indigo-400 scale-105' : ''}`} />
-          <span className="text-[10px] mt-0.5 tracking-tight font-medium">Stock</span>
-        </button>
+        {isInventoryEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('inventory', 'Inventory')}
+            className={`flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer ${
+              activeTab === 'inventory'
+                ? 'text-indigo-400 font-bold'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Layers className={`w-5 h-5 ${activeTab === 'inventory' ? 'text-indigo-400 scale-105' : ''}`} />
+            <span className="text-[10px] mt-0.5 tracking-tight font-medium">Stock</span>
+          </button>
+        )}
 
         {/* 3. Bill Tracking */}
-        <button
-          type="button"
-          onClick={handleOpenBillTracking}
-          className="flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer text-slate-400 hover:text-slate-200"
-        >
-          <FileText className="w-5 h-5 text-sky-400" />
-          <span className="text-[10px] mt-0.5 tracking-tight font-medium">Bills</span>
-        </button>
+        {isPosEnabled && (
+          <button
+            type="button"
+            onClick={handleOpenBillTracking}
+            className="flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer text-slate-400 hover:text-slate-200"
+          >
+            <FileText className="w-5 h-5 text-sky-400" />
+            <span className="text-[10px] mt-0.5 tracking-tight font-medium">Bills</span>
+          </button>
+        )}
 
         {/* 4. Day Closing */}
-        <button
-          type="button"
-          onClick={() => handleTabClick('day_closing', 'Day Closing')}
-          className={`flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer ${
-            activeTab === 'day_closing'
-              ? 'text-indigo-400 font-bold'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          <FileSpreadsheet className={`w-5 h-5 ${activeTab === 'day_closing' ? 'text-indigo-400 scale-105' : ''}`} />
-          <span className="text-[10px] mt-0.5 tracking-tight font-medium">Day Close</span>
-        </button>
+        {isDayClosingEnabled && (
+          <button
+            type="button"
+            onClick={() => handleTabClick('day_closing', 'Day Closing')}
+            className={`flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all cursor-pointer ${
+              activeTab === 'day_closing'
+                ? 'text-indigo-400 font-bold'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <FileSpreadsheet className={`w-5 h-5 ${activeTab === 'day_closing' ? 'text-indigo-400 scale-105' : ''}`} />
+            <span className="text-[10px] mt-0.5 tracking-tight font-medium">Day Close</span>
+          </button>
+        )}
 
         {/* 5. More / Menu Drawer */}
         <button

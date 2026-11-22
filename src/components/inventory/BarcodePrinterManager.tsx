@@ -37,7 +37,11 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
   initialFabricId,
   onBackToInventory,
 }) => {
-  const { fabrics, storeSettings, currentLocation } = useApp();
+  const { fabrics, storeSettings, currentLocation, checkModuleFeature } = useApp();
+
+  const canPrintTags = checkModuleFeature('barcodes', 'print_tags');
+  const canSeePriceCipher = checkModuleFeature('barcodes', 'price_cipher');
+  const canEditBarcodeTemplate = checkModuleFeature('barcodes', 'edit_template');
 
   // Search & Filter
   const [searchQuery, setSearchQuery] = useState('');
@@ -95,6 +99,7 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
       storeSettings.barcodeCipher?.enabled ??
       true
   );
+  const [showMfdExp, setShowMfdExp] = useState(true);
 
   // Pre-Print Adjuster Dialog state
   const [showPrePrintModal, setShowPrePrintModal] = useState(false);
@@ -192,7 +197,8 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
     showHsnCode,
     showStoreName,
     showBarcodeNumber,
-    showPriceCipher,
+    showPriceCipher: canSeePriceCipher && showPriceCipher,
+    showMfdExp,
     columnsCount: storeSettings.industrialBarcodeSettings?.columnsCount || 1,
     borderStyle: storeSettings.industrialBarcodeSettings?.borderStyle || 'none',
     customWidthMm: storeSettings.industrialBarcodeSettings?.customWidthMm || 50,
@@ -241,39 +247,43 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            id="btn-setup-barcode-layout"
-            onClick={() => {
-              setPrePrintInitialTab('sides');
-              setShowPrePrintModal(true);
-            }}
-            className="px-3.5 py-2.5 font-bold rounded-lg text-xs sm:text-sm flex items-center gap-1.5 shadow-xs transition-all border bg-white hover:bg-slate-50 text-slate-800 border-slate-300 cursor-pointer"
-            title="Setup layout: what thing which side at what size kind"
-          >
-            <Sliders className="w-4 h-4 text-indigo-600" />
-            <span className="hidden sm:inline">Setup Layout & Sides</span>
-            <span className="sm:hidden">Layout</span>
-          </button>
+          {canEditBarcodeTemplate && (
+            <button
+              type="button"
+              id="btn-setup-barcode-layout"
+              onClick={() => {
+                setPrePrintInitialTab('sides');
+                setShowPrePrintModal(true);
+              }}
+              className="px-3.5 py-2.5 font-bold rounded-lg text-xs sm:text-sm flex items-center gap-1.5 shadow-xs transition-all border bg-white hover:bg-slate-50 text-slate-800 border-slate-300 cursor-pointer"
+              title="Setup layout: what thing which side at what size kind"
+            >
+              <Sliders className="w-4 h-4 text-indigo-600" />
+              <span className="hidden sm:inline">Setup Layout & Sides</span>
+              <span className="sm:hidden">Layout</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            id="btn-adjust-and-print-stickers"
-            onClick={() => {
-              setPrePrintInitialTab('sides');
-              setShowPrePrintModal(true);
-            }}
-            disabled={totalLabelCount === 0}
-            className={`px-4 py-2.5 font-black rounded-lg text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all border ${
-              totalLabelCount > 0
-                ? 'bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white border-emerald-500 shadow-emerald-700/20 ring-2 ring-emerald-400/25 cursor-pointer'
-                : 'bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed'
-            }`}
-            title="Adjust sticker count, layout, and preview before printing"
-          >
-            <Printer className="w-4 h-4 text-emerald-100" />
-            <span>ADJUST & PREVIEW ({totalLabelCount} STICKERS)</span>
-          </button>
+          {canPrintTags && (
+            <button
+              type="button"
+              id="btn-adjust-and-print-stickers"
+              onClick={() => {
+                setPrePrintInitialTab('sides');
+                setShowPrePrintModal(true);
+              }}
+              disabled={totalLabelCount === 0}
+              className={`px-4 py-2.5 font-black rounded-lg text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all border ${
+                totalLabelCount > 0
+                  ? 'bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white border-emerald-500 shadow-emerald-700/20 ring-2 ring-emerald-400/25 cursor-pointer'
+                  : 'bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed'
+              }`}
+              title="Adjust sticker count, layout, and preview before printing"
+            >
+              <Printer className="w-4 h-4 text-emerald-100" />
+              <span>ADJUST & PREVIEW ({totalLabelCount} STICKERS)</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -526,20 +536,22 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
                 Include on Label:
               </div>
               <div className="grid grid-cols-2 gap-1.5 text-xs">
-                <label className="flex items-center gap-1.5 text-slate-700 cursor-pointer col-span-2 bg-amber-50/80 p-1.5 rounded border border-amber-200">
-                  <input
-                    type="checkbox"
-                    checked={showPriceCipher}
-                    onChange={(e) => setShowPriceCipher(e.target.checked)}
-                    className="rounded text-amber-600 focus:ring-0"
-                  />
-                  <span className="font-bold text-amber-900 flex items-center justify-between w-full pr-1">
-                    <span>Secret Cost Code (Cipher)</span>
-                    <span className="text-[9px] font-mono bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded font-extrabold">
-                      {storeSettings.barcodeCipher?.presetWord || 'ACTIVE'}
+                {canSeePriceCipher && (
+                  <label className="flex items-center gap-1.5 text-slate-700 cursor-pointer col-span-2 bg-amber-50/80 p-1.5 rounded border border-amber-200">
+                    <input
+                      type="checkbox"
+                      checked={showPriceCipher}
+                      onChange={(e) => setShowPriceCipher(e.target.checked)}
+                      className="rounded text-amber-600 focus:ring-0"
+                    />
+                    <span className="font-bold text-amber-900 flex items-center justify-between w-full pr-1">
+                      <span>Secret Cost Code (Cipher)</span>
+                      <span className="text-[9px] font-mono bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded font-extrabold">
+                        {storeSettings.barcodeCipher?.presetWord || 'ACTIVE'}
+                      </span>
                     </span>
-                  </span>
-                </label>
+                  </label>
+                )}
 
                 <label className="flex items-center gap-1.5 text-slate-700 cursor-pointer">
                   <input
@@ -595,6 +607,15 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
                   />
                   <span>Barcode Human Text</span>
                 </label>
+                <label className="flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showMfdExp}
+                    onChange={(e) => setShowMfdExp(e.target.checked)}
+                    className="rounded text-indigo-600 focus:ring-0"
+                  />
+                  <span>MFD / EXP Dates</span>
+                </label>
               </div>
             </div>
           </div>
@@ -644,7 +665,7 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
 
                       <div className="flex items-center justify-between text-[9px] font-semibold text-slate-700">
                         <span className="font-mono font-bold">[{sampleFabric.code}]</span>
-                        {showPriceCipher && (
+                        {canSeePriceCipher && showPriceCipher && (
                           <span
                             className="font-mono font-black text-[9px] bg-slate-900 text-amber-300 px-1 rounded tracking-wider shadow-xs"
                             title="Encoded Cost Code (Price Cipher)"
@@ -655,6 +676,13 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
                         {showCategory && <span>{sampleFabric.category}</span>}
                         {showWidth && sampleFabric.widthInches && <span>{sampleFabric.widthInches}" W</span>}
                       </div>
+
+                      {showMfdExp && (sampleFabric.mfdDate || sampleFabric.expiryDate) && (
+                        <div className="flex items-center justify-between text-[8px] font-mono text-slate-800 mt-0.5">
+                          <span>{sampleFabric.mfdDate ? `MFD:${sampleFabric.mfdDate}` : ''}</span>
+                          <span className="font-bold">{sampleFabric.expiryDate ? `EXP:${sampleFabric.expiryDate}` : ''}</span>
+                        </div>
+                      )}
 
                       <div className="flex items-center justify-between border-t border-slate-900 pt-1 mt-0.5 text-[10px]">
                         {showRollBatch ? (

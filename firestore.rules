@@ -136,7 +136,7 @@ service cloud.firestore {
     // =========================================================================
     // - Public read for storefront browsing
     // - Operational staff can create and update stock
-    // - Deleting catalog items requires Manager or Super Admin
+    // - Deleting catalog items requires Manager Tier or Inventory Manager
     match /fabrics/{fabricId} {
       allow read: if true;
       allow create, update: if isStaff()
@@ -144,7 +144,7 @@ service cloud.firestore {
                             && request.resource.data.name.size() > 0
                             && request.resource.data.name.size() <= 200
                             && isValidPrice(request.resource.data.retailPrice);
-      allow delete: if isManager();
+      allow delete: if isManager() || getTerminalRole() == 'inventory_manager';
     }
 
     // =========================================================================
@@ -164,7 +164,7 @@ service cloud.firestore {
       allow update: if isStaff()
                     && isValidPrice(request.resource.data.grandTotal)
                     && hasValidVoidAudit(request.resource.data);
-      allow delete: if isSuperAdmin() && hasValidVoidAudit(resource.data);
+      allow delete: if isSuperAdmin();
     }
 
     // =========================================================================
@@ -213,7 +213,7 @@ service cloud.firestore {
                     && request.resource.data.type in ['cash_in', 'cash_out']
                     && isValidBranch(request.resource.data.locationId);
       allow update: if isManager() && hasValidVoidAudit(request.resource.data);
-      allow delete: if isSuperAdmin() && hasValidVoidAudit(resource.data);
+      allow delete: if isSuperAdmin();
     }
 
     // =========================================================================
@@ -354,7 +354,7 @@ service cloud.firestore {
                             && request.resource.data.poNumber is string
                             && request.resource.data.poNumber.size() > 0
                             && request.resource.data.poNumber.size() <= 80;
-      allow delete: if isSuperAdmin();
+      allow delete: if isManager();
     }
 
     match /goodsReceivedNotes/{id} {
@@ -425,7 +425,7 @@ service cloud.firestore {
                             && request.resource.data.supplierId.size() > 0
                             && request.resource.data.supplierId.size() <= 128
                             && isValidPrice(request.resource.data.amount);
-      allow delete: if isSuperAdmin();
+      allow delete: if isManager();
     }
 
     // =========================================================================
@@ -494,7 +494,73 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 18. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
+    // 18. UNIFIED SYSTEM ALERTS & RISK AUDIT DATABASE
+    // =========================================================================
+    function isValidSystemAlert(data, alertId) {
+      return data.id == alertId
+        && data.sourceType in ['security', 'float_discrepancy', 'operational']
+        && data.category is string
+        && data.category.size() > 0
+        && data.category.size() <= 60
+        && data.severity in ['critical', 'warning', 'upcoming', 'info']
+        && data.status in ['active', 'resolved', 'cleared']
+        && data.title is string
+        && data.title.size() > 0
+        && data.title.size() <= 200
+        && data.summary is string
+        && data.summary.size() <= 500
+        && (!('details' in data) || data.details == null || (data.details is string && data.details.size() <= 1500))
+        && (!('resolutionNotes' in data) || data.resolutionNotes == null || (data.resolutionNotes is string && data.resolutionNotes.size() <= 600))
+        && isValidBranch(data.locationId);
+    }
+
+    match /systemAlerts/{alertId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+                    && isValidDocId(alertId)
+                    && isValidSystemAlert(request.resource.data, alertId);
+      allow update: if isStaff()
+                    && isValidDocId(alertId)
+                    && isValidSystemAlert(request.resource.data, alertId)
+                    && request.resource.data.id == resource.data.id
+                    && request.resource.data.sourceType == resource.data.sourceType
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'category',
+                      'status',
+                      'severity',
+                      'title',
+                      'summary',
+                      'details',
+                      'locationId',
+                      'locationName',
+                      'operatorId',
+                      'operatorName',
+                      'referenceId',
+                      'sourceRecordId',
+                      'metricPrimary',
+                      'metricSecondary',
+                      'daysDelta',
+                      'urgencyScore',
+                      'navTab',
+                      'navSubTab',
+                      'navFilter',
+                      'navId',
+                      'signature',
+                      'createdAt',
+                      'timestamp',
+                      'updatedAt',
+                      'resolvedAt',
+                      'resolvedBy',
+                      'resolutionNotes',
+                      'clearedAt',
+                      'clearedBy',
+                      'metadata'
+                    ]);
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 19. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
     // =========================================================================
     match /{document=**} {
       allow read, write: if false;

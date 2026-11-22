@@ -71,8 +71,11 @@ export const StockTransferManager: React.FC = () => {
     fabrics,
     storeSettings,
     currentUser,
+    checkModuleFeature,
   } = useApp();
 
+  const canCreateStn = checkModuleFeature('transfers', 'create_stn');
+  const canPrintGatepass = checkModuleFeature('transfers', 'print_gatepass');
   const currency = getCurrencySymbol(storeSettings);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -335,15 +338,17 @@ export const StockTransferManager: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            onClick={() => setIsNewTransferOpen(true)}
-            className="flex items-center justify-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold text-sm transition-all shadow-sm w-full sm:w-auto min-h-[44px]"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Create Transfer Dispatch</span>
-          </button>
-        </div>
+        {canCreateStn && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              onClick={() => setIsNewTransferOpen(true)}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold text-sm transition-all shadow-sm w-full sm:w-auto min-h-[44px]"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Create Transfer Dispatch</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {actionSuccess && (
@@ -630,13 +635,15 @@ export const StockTransferManager: React.FC = () => {
                     </button>
 
                     {/* Print Gate Pass */}
-                    <button
-                      onClick={() => setSelectedStnForPrint(stn)}
-                      className="px-3 py-2 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 min-h-[40px]"
-                    >
-                      <Printer className="w-3.5 h-3.5 text-slate-500" />
-                      <span>Delivery Gate Pass</span>
-                    </button>
+                    {canPrintGatepass && (
+                      <button
+                        onClick={() => setSelectedStnForPrint(stn)}
+                        className="px-3 py-2 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 min-h-[40px]"
+                      >
+                        <Printer className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Delivery Gate Pass</span>
+                      </button>
+                    )}
 
                     {/* Progressive Stage Actions */}
                     {!isConfirmed && (

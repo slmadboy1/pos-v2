@@ -65,8 +65,25 @@ import {
   CreditCard,
   Globe,
   Activity,
+  ShieldAlert,
+  CheckCircle2,
+  Trash2,
+  RefreshCw,
+  Database,
+  Eye,
 } from 'lucide-react';
 import { escapeHtml, sanitizeCsvField } from '../../utils/securityUtils';
+import {
+  filterAndSummarizeSystemAlerts,
+  getAlertCategoryLabel,
+} from '../../utils/dashboardAlertsUtils';
+import { generateSystemAlertsStatementHtml } from '../../utils/printDocumentGenerators';
+import {
+  SystemAlertRecord,
+  SystemAlertSeverity,
+  SystemAlertSourceType,
+  SystemAlertStatus,
+} from '../../types';
 
 type AnalysisViewId =
   | 'pnl'
@@ -74,6 +91,7 @@ type AnalysisViewId =
   | 'web_visitors'
   | 'products'
   | 'inventory_alerts'
+  | 'alerts'
   | 'customers'
   | 'vendors'
   | 'staff'
@@ -105,8 +123,28 @@ export const AnalyseDashboard: React.FC = () => {
     branchChats,
     shifts,
     floatDiscrepancyAlerts,
+    systemAlerts,
+    resolveSystemAlert,
+    reopenSystemAlert,
+    deleteSystemAlert,
+    bulkUpdateSystemAlertsStatus,
+    purgeResolvedAndClearedAlerts,
+    syncAlertsToDatabaseNow,
+    navigationTarget,
+    navigateTo,
+    clearNavigationTarget,
+    currentUser,
+    checkPermission,
+    checkModuleFeature,
   } = useApp();
 
+  const canExportBi = checkModuleFeature('analyse', 'export_bi');
+  const canViewAlerts = checkModuleFeature('analyse', 'view_alerts');
+  const canResolveAlerts =
+    checkModuleFeature('dashboard', 'resolve_alerts') ||
+    currentUser?.role === 'super_admin' ||
+    currentUser?.role === 'branch_admin' ||
+    currentUser?.role === 'store_manager';
   const currency = getCurrencySymbol(storeSettings);
 
   const formatNum = (val: unknown, decimals = 2): string => {
@@ -148,11 +186,44 @@ export const AnalyseDashboard: React.FC = () => {
   const [webEntryModeFilter, setWebEntryModeFilter] = useState<'all' | 'landing_page' | 'embedded_tab'>('all');
   const [includeStaffPreviews, setIncludeStaffPreviews] = useState(false);
 
+  // System Alerts DB sub-filters & actions
+  const [alertSourceFilter, setAlertSourceFilter] = useState<'all' | SystemAlertSourceType>('all');
+  const [alertCategoryFilter, setAlertCategoryFilter] = useState<string>('all');
+  const [alertSeverityFilter, setAlertSeverityFilter] = useState<'all' | SystemAlertSeverity>('all');
+  const [alertStatusFilter, setAlertStatusFilter] = useState<'all' | SystemAlertStatus>('all');
+  const [resolvingAlertId, setResolvingAlertId] = useState<string | null>(null);
+  const [alertResolutionNote, setAlertResolutionNote] = useState('');
+  const [isSyncingAlertsDb, setIsSyncingAlertsDb] = useState(false);
+
   const [printNotice, setPrintNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedLocation(isGlobalLocation ? 'all' : currentLocation.id);
   }, [isGlobalLocation, currentLocation.id]);
+
+  useEffect(() => {
+    if (navigationTarget && navigationTarget.tab === 'analyse') {
+      if (navigationTarget.subTab === 'alerts' && canViewAlerts) {
+        setActiveAnalysisView('alerts');
+        if (
+          navigationTarget.filter === 'security' ||
+          navigationTarget.filter === 'float_discrepancy' ||
+          navigationTarget.filter === 'operational'
+        ) {
+          setAlertSourceFilter(navigationTarget.filter);
+        } else if (navigationTarget.filter) {
+          setSearchFilter(navigationTarget.filter);
+        }
+      }
+      clearNavigationTarget();
+    }
+  }, [navigationTarget, canViewAlerts, clearNavigationTarget]);
+
+  useEffect(() => {
+    if (!canViewAlerts && activeAnalysisView === 'alerts') {
+      setActiveAnalysisView('pnl');
+    }
+  }, [canViewAlerts, activeAnalysisView]);
 
   const availableCategories = useMemo(() => {
     const set = new Set<string>(
@@ -230,6 +301,10 @@ export const AnalyseDashboard: React.FC = () => {
     setWebDeviceFilter('all');
     setWebEntryModeFilter('all');
     setIncludeStaffPreviews(false);
+    setAlertSourceFilter('all');
+    setAlertCategoryFilter('all');
+    setAlertSeverityFilter('all');
+    setAlertStatusFilter('all');
   };
 
   // Helper to check fabric-level catalog filters
@@ -1041,11 +1116,143 @@ export const AnalyseDashboard: React.FC = () => {
     ]
   );
 
+  // 14. Persisted System Alerts & Risk Audit DB Report
+  const alertsAudit = useMemo(() => {
+    const staffObj = selectedStaff !== 'all' ? staffUsers.find((u) => u.id === selectedStaff) : undefined;
+    return filterAndSummarizeSystemAlerts(systemAlerts || [], {
+      sourceType: alertSourceFilter,
+      category: alertCategoryFilter,
+      severity: alertSeverityFilter,
+      status: alertStatusFilter,
+      locationId: selectedLocation,
+      staffId: selectedStaff,
+      staffName: staffObj?.name,
+      startDate: datePreset !== 'all' ? dateBounds.start : null,
+      endDate: datePreset !== 'all' ? dateBounds.end : null,
+      timeOfDay: timePeriod,
+      searchQuery: searchFilter,
+    });
+  }, [
+    systemAlerts,
+    alertSourceFilter,
+    alertCategoryFilter,
+    alertSeverityFilter,
+    alertStatusFilter,
+    selectedLocation,
+    selectedStaff,
+    staffUsers,
+    datePreset,
+    dateBounds,
+    timePeriod,
+    searchFilter,
+  ]);
+
+  const alertsPrintSummary = useMemo(() => {
+    const rows = alertsAudit.rows;
+    return {
+      total: rows.length,
+      active: rows.filter((r) => r.status === 'active').length,
+      resolved: rows.filter((r) => r.status === 'resolved').length,
+      cleared: rows.filter((r) => r.status === 'cleared').length,
+      criticalActive: rows.filter((r) => r.status === 'active' && r.severity === 'critical').length,
+      securityActive: rows.filter((r) => r.status === 'active' && r.sourceType === 'security').length,
+      floatActive: rows.filter((r) => r.status === 'active' && r.sourceType === 'float_discrepancy').length,
+      operationalActive: rows.filter((r) => r.status === 'active' && r.sourceType === 'operational').length,
+    };
+  }, [alertsAudit.rows]);
+
+  const handleAlertSyncNow = async () => {
+    setIsSyncingAlertsDb(true);
+    try {
+      const res = await syncAlertsToDatabaseNow();
+      setPrintNotice(
+        res.upsertedCount > 0
+          ? `Synced ${res.upsertedCount} alert update(s) to database (${res.totalCount} total).`
+          : `Database alerts up to date (${res.totalCount} records).`
+      );
+      setTimeout(() => setPrintNotice(null), 3000);
+    } finally {
+      setIsSyncingAlertsDb(false);
+    }
+  };
+
+  const handleConfirmAlertResolve = (alertId: string) => {
+    resolveSystemAlert(
+      alertId,
+      alertResolutionNote.trim() || `Verified & resolved by ${currentUser?.name || 'Manager'} via Analytics Audit`
+    );
+    setResolvingAlertId(null);
+    setAlertResolutionNote('');
+    setPrintNotice('Alert marked Resolved in database.');
+    setTimeout(() => setPrintNotice(null), 2600);
+  };
+
+  const handleInspectAlertOrigin = (alert: SystemAlertRecord) => {
+    if (!alert.navTab) return;
+    navigateTo(alert.navTab, {
+      subTab: alert.navSubTab,
+      filter: alert.navFilter,
+      id: alert.navId,
+    });
+  };
+
   // CSV Export
   const handleExportCSV = () => {
     let csvContent = '';
 
-    if (activeAnalysisView === 'web_visitors') {
+    if (activeAnalysisView === 'alerts') {
+      const lines: string[] = [
+        'SYSTEM ALERTS & RISK AUDIT DB EXPORT',
+        `Generated,${sanitizeCsvField(new Date().toLocaleString())}`,
+        `Date Period,${sanitizeCsvField(dateBounds.label)}`,
+        `Total Filtered,${alertsAudit.filteredCount}`,
+        `Active,${alertsPrintSummary.active}`,
+        `Resolved,${alertsPrintSummary.resolved}`,
+        `Cleared,${alertsPrintSummary.cleared}`,
+        '',
+        [
+          'Alert ID',
+          'Timestamp',
+          'Source Type',
+          'Category',
+          'Severity',
+          'Status',
+          'Title',
+          'Summary',
+          'Branch',
+          'Operator',
+          'Metric',
+          'Reference ID',
+          'Resolved / Cleared By',
+          'Resolution Notes',
+        ]
+          .map(sanitizeCsvField)
+          .join(','),
+      ];
+      alertsAudit.rows.forEach((a) => {
+        lines.push(
+          [
+            a.id,
+            a.timestamp || a.createdAt,
+            a.sourceType,
+            getAlertCategoryLabel(a.category),
+            a.severity,
+            a.status,
+            a.title,
+            a.summary,
+            a.locationName || a.locationId,
+            a.operatorName || 'System',
+            a.metricPrimary || '',
+            a.referenceId || '',
+            a.resolvedBy || a.clearedBy || '',
+            a.resolutionNotes || '',
+          ]
+            .map(sanitizeCsvField)
+            .join(',')
+        );
+      });
+      csvContent = lines.join('\n');
+    } else if (activeAnalysisView === 'web_visitors') {
       csvContent = buildWebsiteAnalyticsCsv(webAnalyticsReport);
     } else if (activeAnalysisView === 'peak_time') {
       const lines: string[] = [
@@ -1201,6 +1408,14 @@ export const AnalyseDashboard: React.FC = () => {
         filterSummary,
       });
       printHtmlDocument(html, 'Vendor_Sales_Analytics');
+    } else if (activeAnalysisView === 'alerts') {
+      const html = generateSystemAlertsStatementHtml({
+        rows: alertsAudit.rows,
+        summary: alertsPrintSummary,
+        settings: storeSettings,
+        filterSummary: `${filterSummary} | Source: ${alertSourceFilter} | Severity: ${alertSeverityFilter} | Status: ${alertStatusFilter}`,
+      });
+      printHtmlDocument(html, 'System_Alerts_Risk_Audit_DB');
     } else if (activeAnalysisView === 'staff') {
       const html = generateStaffSalesStatementHtml({
         rows: staffPerformance.allStaff,
@@ -1309,20 +1524,24 @@ export const AnalyseDashboard: React.FC = () => {
               </span>
             )}
           </button>
-          <button
-            onClick={handleExportCSV}
-            className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5 text-indigo-600" />
-            <span>Export CSV</span>
-          </button>
-          <button
-            onClick={handlePrintReport}
-            className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs whitespace-nowrap cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print Report</span>
-          </button>
+          {canExportBi && (
+            <>
+              <button
+                onClick={handleExportCSV}
+                className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Export CSV</span>
+              </button>
+              <button
+                onClick={handlePrintReport}
+                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs whitespace-nowrap cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Report</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -1628,6 +1847,16 @@ export const AnalyseDashboard: React.FC = () => {
           { id: 'vendors', label: 'Vendor Retail & Sell-Through', icon: <Building2 className="w-4 h-4" /> },
           { id: 'staff', label: 'Staff Productivity & Margins', icon: <Award className="w-4 h-4" /> },
           { id: 'operations', label: 'All Operations Pulse', icon: <Activity className="w-4 h-4" /> },
+          ...(canViewAlerts
+            ? [
+                {
+                  id: 'alerts',
+                  label: 'Alerts & Risk Audit DB',
+                  icon: <ShieldAlert className="w-4 h-4 text-rose-600" />,
+                  badge: alertsAudit.activeCount > 0 ? alertsAudit.activeCount : undefined,
+                },
+              ]
+            : []),
         ].map((tab) => {
           const isActive = activeAnalysisView === tab.id;
           return (
@@ -1657,8 +1886,408 @@ export const AnalyseDashboard: React.FC = () => {
       </div>
 
       {/* =====================================================================
-          NEW ANALYTICS VIEWS: PEAK TIME, WEB VISITORS & OPERATIONS PULSE
+          NEW ANALYTICS VIEWS: PEAK TIME, WEB VISITORS, OPERATIONS PULSE & ALERTS DB
          ===================================================================== */}
+      {activeAnalysisView === 'alerts' && canViewAlerts && (
+        <div className="space-y-5">
+          {/* Alerts KPI Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-500 uppercase">
+                <span>Total DB Alerts (Scoped)</span>
+                <Database className="w-4 h-4 text-indigo-600" />
+              </div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-slate-900">
+                {alertsAudit.filteredCount}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {alertsAudit.totalInDb} stored in alert DB · Sec {alertsAudit.bySource.security} · Float {alertsAudit.bySource.float_discrepancy} · Ops {alertsAudit.bySource.operational}
+              </div>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-500 uppercase">
+                <span>Active Unresolved</span>
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+              </div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-amber-700">
+                {alertsPrintSummary.active}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Sec: {alertsPrintSummary.securityActive} · Float: {alertsPrintSummary.floatActive} · Ops: {alertsPrintSummary.operationalActive}
+              </div>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-500 uppercase">
+                <span>Critical Active Risks</span>
+                <ShieldAlert className="w-4 h-4 text-rose-600" />
+              </div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-rose-700">
+                {alertsPrintSummary.criticalActive}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                False returns, below-cost &amp; critical dues
+              </div>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-500 uppercase">
+                <span>Resolved &amp; Cleared</span>
+                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              </div>
+              <div className="mt-1.5 text-2xl font-black font-mono tabular-nums text-emerald-700">
+                {alertsPrintSummary.resolved + alertsPrintSummary.cleared}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {alertsPrintSummary.resolved} resolved · {alertsPrintSummary.cleared} cleared
+              </div>
+            </div>
+          </div>
+
+          {/* Alerts Filter & Database Actions Bar */}
+          <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Persistent System Alerts &amp; Risk Audit Log
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Cross-branch history of Security Anomalies, Cash Float Discrepancies &amp; Operational Risk Alerts synchronized to DB.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={handleAlertSyncNow}
+                  disabled={isSyncingAlertsDb}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold border border-indigo-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingAlertsDb ? 'animate-spin' : ''}`} />
+                  <span>{isSyncingAlertsDb ? 'Syncing DB...' : 'Sync DB Alerts Now'}</span>
+                </button>
+                {canResolveAlerts && alertsPrintSummary.active > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const activeIds = alertsAudit.rows.filter((r) => r.status === 'active').map((r) => r.id);
+                      bulkUpdateSystemAlertsStatus(
+                        activeIds,
+                        'resolved',
+                        `Bulk resolved in Analytics Audit by ${currentUser?.name || 'Manager'}`
+                      );
+                      setPrintNotice(`Marked ${activeIds.length} alert(s) as resolved.`);
+                      setTimeout(() => setPrintNotice(null), 2600);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Bulk Resolve Filtered ({alertsPrintSummary.active})</span>
+                  </button>
+                )}
+                {(checkPermission('canManageSettings') || currentUser?.role === 'super_admin') &&
+                  alertsAudit.resolvedCount + alertsAudit.clearedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const removed = await purgeResolvedAndClearedAlerts();
+                        setPrintNotice(`Purged ${removed} resolved/cleared alert record(s) from database.`);
+                        setTimeout(() => setPrintNotice(null), 2800);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold border border-rose-200 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Purge Resolved/Cleared</span>
+                    </button>
+                  )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                  Alert Source Domain
+                </label>
+                <select
+                  value={alertSourceFilter}
+                  onChange={(e) => setAlertSourceFilter(e.target.value as any)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-semibold"
+                >
+                  <option value="all">All Sources ({alertsAudit.totalInDb})</option>
+                  <option value="security">Security &amp; Fraud ({alertsAudit.bySource.security})</option>
+                  <option value="float_discrepancy">Cash Drawer Float ({alertsAudit.bySource.float_discrepancy})</option>
+                  <option value="operational">Operational Risks ({alertsAudit.bySource.operational})</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                  Category
+                </label>
+                <select
+                  value={alertCategoryFilter}
+                  onChange={(e) => setAlertCategoryFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium"
+                >
+                  <option value="all">All Categories</option>
+                  {alertsAudit.availableCategories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {getAlertCategoryLabel(cat)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                  Severity Level
+                </label>
+                <select
+                  value={alertSeverityFilter}
+                  onChange={(e) => setAlertSeverityFilter(e.target.value as any)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium"
+                >
+                  <option value="all">All Severities</option>
+                  <option value="critical">Critical</option>
+                  <option value="warning">Warning</option>
+                  <option value="upcoming">Upcoming</option>
+                  <option value="info">Info</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                  Resolution Status
+                </label>
+                <select
+                  value={alertStatusFilter}
+                  onChange={(e) => setAlertStatusFilter(e.target.value as any)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-medium"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="active">Active ({alertsAudit.activeCount})</option>
+                  <option value="resolved">Resolved ({alertsAudit.resolvedCount})</option>
+                  <option value="cleared">Cleared ({alertsAudit.clearedCount})</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Alerts Ledger Table */}
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+            {alertsAudit.rows.length === 0 ? (
+              <div className="py-12 px-4 text-center space-y-2">
+                <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
+                <div className="text-sm font-bold text-slate-800">
+                  No persisted alerts match your active filters
+                </div>
+                <p className="text-xs text-slate-500">
+                  Adjust filters or click &ldquo;Sync DB Alerts Now&rdquo; to backfill current operational &amp; security records.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase">
+                    <tr>
+                      <th className="py-3 px-4">Timestamp</th>
+                      <th className="py-3 px-4">Source &amp; Category</th>
+                      <th className="py-3 px-4">Severity / Status</th>
+                      <th className="py-3 px-4">Alert Summary</th>
+                      <th className="py-3 px-4">Branch &amp; Operator</th>
+                      <th className="py-3 px-4 text-right">Metric</th>
+                      <th className="py-3 px-4">Resolution Audit</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {alertsAudit.rows.map((alert) => {
+                      const sevColor =
+                        alert.severity === 'critical'
+                          ? 'text-rose-700 bg-rose-50 border-rose-200'
+                          : alert.severity === 'warning'
+                          ? 'text-amber-700 bg-amber-50 border-amber-200'
+                          : 'text-indigo-700 bg-indigo-50 border-indigo-200';
+                      const statusColor =
+                        alert.status === 'active'
+                          ? 'text-rose-800 bg-rose-100'
+                          : alert.status === 'resolved'
+                          ? 'text-emerald-800 bg-emerald-100'
+                          : 'text-slate-700 bg-slate-200';
+
+                      return (
+                        <React.Fragment key={alert.id}>
+                          <tr className="hover:bg-slate-50/80 align-top">
+                            <td className="py-3 px-4 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                              {new Date(alert.timestamp || alert.createdAt).toLocaleString()}
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="font-bold text-slate-900 uppercase text-[10px] tracking-wider">
+                                {alert.sourceType.replace('_', ' ')}
+                              </div>
+                              <div className="text-[11px] text-slate-600">
+                                {getAlertCategoryLabel(alert.category)}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 space-y-1">
+                              <span className={`inline-block px-1.5 py-0.5 rounded border text-[10px] font-bold uppercase ${sevColor}`}>
+                                {alert.severity}
+                              </span>
+                              <div>
+                                <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${statusColor}`}>
+                                  {alert.status}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 max-w-md">
+                              <div className="font-bold text-slate-900">{alert.title}</div>
+                              <div className="text-[11px] text-slate-600 mt-0.5">{alert.summary}</div>
+                              {alert.referenceId && (
+                                <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                                  Ref: {alert.referenceId}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="font-semibold text-slate-800">
+                                {alert.locationName || alert.locationId}
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                {alert.operatorName || 'System'}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                              {alert.metricPrimary || '-'}
+                              {alert.metricSecondary && (
+                                <div className="text-[10px] font-normal text-slate-500">
+                                  {alert.metricSecondary}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 max-w-xs">
+                              {alert.status === 'active' ? (
+                                <span className="text-[11px] text-slate-400">Pending audit</span>
+                              ) : (
+                                <div className="space-y-0.5 text-[11px]">
+                                  <div className="font-semibold text-slate-800">
+                                    By: {alert.resolvedBy || alert.clearedBy || 'Manager'}
+                                  </div>
+                                  {(alert.resolvedAt || alert.clearedAt) && (
+                                    <div className="text-[10px] font-mono text-slate-500">
+                                      {new Date(alert.resolvedAt || alert.clearedAt || '').toLocaleString()}
+                                    </div>
+                                  )}
+                                  {alert.resolutionNotes && (
+                                    <div className="text-[11px] text-slate-600 italic">
+                                      {alert.resolutionNotes}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1 justify-end">
+                                {alert.navTab && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInspectAlertOrigin(alert)}
+                                    title="Inspect origin module"
+                                    className="px-2 py-1 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-[11px] border border-indigo-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    <span>Inspect</span>
+                                  </button>
+                                )}
+                                {canResolveAlerts && alert.status === 'active' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setResolvingAlertId(alert.id);
+                                      setAlertResolutionNote('');
+                                    }}
+                                    className="px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-[11px] border border-emerald-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>Resolve</span>
+                                  </button>
+                                )}
+                                {canResolveAlerts && alert.status !== 'active' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => reopenSystemAlert(alert.id)}
+                                    className="px-2 py-1 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-[11px] border border-amber-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Reopen</span>
+                                  </button>
+                                )}
+                                {canResolveAlerts && alert.status === 'active' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteSystemAlert(alert.id)}
+                                    title="Clear from Dashboard (retained in Analysis Alerts DB)"
+                                    className="px-2 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px] border border-rose-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Clear</span>
+                                  </button>
+                                )}
+                                {currentUser?.role === 'super_admin' && alert.status !== 'active' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteSystemAlert(alert.id)}
+                                    title="Permanently delete this archived alert from DB"
+                                    className="px-2 py-1 rounded bg-slate-100 hover:bg-rose-100 text-slate-600 hover:text-rose-700 font-bold text-[11px] border border-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Remove</span>
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                          {resolvingAlertId === alert.id && (
+                            <tr className="bg-emerald-50/50">
+                              <td colSpan={8} className="px-4 py-2.5">
+                                <div className="flex flex-wrap items-center gap-2 text-xs">
+                                  <span className="font-bold text-emerald-900">Resolution Note:</span>
+                                  <input
+                                    type="text"
+                                    value={alertResolutionNote}
+                                    onChange={(e) => setAlertResolutionNote(e.target.value)}
+                                    placeholder="Optional audit note (e.g. Stock verified, vendor paid, drawer balanced)..."
+                                    className="flex-1 min-w-[220px] px-3 py-1.5 bg-white border border-emerald-300 rounded-lg text-slate-900 focus:outline-none focus:border-emerald-600"
+                                    autoFocus
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setResolvingAlertId(null)}
+                                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 font-semibold cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConfirmAlertResolve(alert.id)}
+                                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                                  >
+                                    Confirm Resolve
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {activeAnalysisView === 'peak_time' && (
         <PeakTimeAnalyticsPanel peakReport={peakTimeReport} currency={currency} />
       )}

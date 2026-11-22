@@ -6,8 +6,12 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
 import { encodePriceToCipher } from '../../utils/printBarcodes';
 import { formatUnitQuantity, getUnitNoun } from '../../utils/unitUtils';
-import { getFabricBranchStock, getVariantBranchStock } from '../../utils/productInventoryUtils';
-import { validateBillReturnQuantities } from '../../utils/returnPriceUtils';
+import { getFabricBranchStock, getProductExpiryStatus, getVariantBranchStock } from '../../utils/productInventoryUtils';
+import {
+  validateBillReturnQuantities,
+  validateManualReturnEligibility,
+  detectBelowCostCartLines,
+} from '../../utils/returnPriceUtils';
 import { generateReturnVoucherSlipHtml } from '../../utils/printDocumentGenerators';
 import {
   executePrintReceipt,
@@ -99,6 +103,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     locations,
     setCurrentLocationId,
     fabrics,
+    allFabrics,
     cart,
     addToCart,
     updateCartItemQty,
@@ -123,9 +128,16 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     returns,
     allReturns,
     returnVouchers,
+    vendorReturns,
+    inwardPurchaseOrders,
+    goodsReceivedNotes,
+    purchaseOrders,
+    supplierTransactions,
     currentShift,
     customerCreditAccounts,
     currentUser,
+    currentUserId,
+    addActivityLog,
     checkPermission,
     checkModuleFeature,
     navigationTarget,
@@ -245,6 +257,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   // Modals for Shifts, Returns, Bill Tracking & Activity Logs
   const [showShiftModal, setShowShiftModal] = useState(false);
   const [showBillTrackingModal, setShowBillTrackingModal] = useState(false);
+  const [billTrackingInitialSearch, setBillTrackingInitialSearch] = useState<string | undefined>(undefined);
   const [showActivityLogsModal, setShowActivityLogsModal] = useState(false);
   const [returnPrefillInvoice, setReturnPrefillInvoice] = useState<string | undefined>(undefined);
   const [customBillNotes, setCustomBillNotes] = useState('');
@@ -253,7 +266,9 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   // Handle incoming deep link navigation target (e.g. from Product Audit Modal)
   React.useEffect(() => {
     if (navigationTarget?.tab === 'pos') {
-      if (navigationTarget.billNumber) {
+      const targetBill = (navigationTarget.billNumber || navigationTarget.filter || '').trim();
+      if (targetBill) {
+        setBillTrackingInitialSearch(targetBill);
         setShowBillTrackingModal(true);
       }
       clearNavigationTarget();
@@ -498,6 +513,30 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
         'warning'
       );
       return;
+    }
+
+    // Shelf-life / expiry check (for packaged retail e.g. diapers, baby care)
+    const expInfo = getProductExpiryStatus(
+      fabric.expiryDate,
+      storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+    );
+    if (expInfo.status === 'expired') {
+      if (storeSettings.alertSettings?.blockExpiredPosSale) {
+        triggerPrintToast(
+          `Blocked: ${fabric.name} expired (${expInfo.normalizedExpiry}). Sale of expired stock is disabled in Settings.`,
+          'warning'
+        );
+        return;
+      }
+      triggerPrintToast(
+        `Warning: ${fabric.name} expired on ${expInfo.normalizedExpiry}. Verify batch before selling.`,
+        'warning'
+      );
+    } else if (expInfo.status === 'expiring_soon' && expInfo.daysRemaining !== null) {
+      triggerPrintToast(
+        `Near Expiry: ${fabric.name} expires in ${expInfo.daysRemaining}d (${expInfo.normalizedExpiry}).`,
+        'warning'
+      );
     }
 
     // Provide instant staff feedback with price and confidential price code (cipher)
@@ -825,6 +864,16 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   const totalAmount = Math.max(0, netPayable);
   const refundDue = netBeforeVouchers < 0 ? Math.abs(netBeforeVouchers) : 0;
 
+  const belowCostCartViolations = useMemo(
+    () =>
+      detectBelowCostCartLines(
+        cartWithAllocations,
+        allFabrics && allFabrics.length > 0 ? allFabrics : fabrics,
+        additionalDiscountAmount
+      ),
+    [cartWithAllocations, allFabrics, fabrics, additionalDiscountAmount]
+  );
+
   // Loyalty Points Rule: ONLY cash purchases add loyalty points (0 pts for credit, non-cash, or refunds)
   const isCashLoyaltyEligible =
     paymentMethod === 'cash' && refundDue <= 0 && totalAmount > 0;
@@ -1054,6 +1103,60 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       }
     }
 
+    // Anti-fraud check for manual returns (no bill) across all branches' purchase bills, sales & stock
+    const manualCartLines = cartWithAllocations.filter(
+      (ci) =>
+        ci.isReturn &&
+        !ci.isReturnVoucherRedemption &&
+        (!ci.returnSourceInvoice || ci.returnSourceInvoice.trim().toUpperCase().startsWith('MANUAL'))
+    );
+    for (const mLine of manualCartLines) {
+      const mQty = Math.abs(Number(mLine.quantity || 0));
+      const mCheck = validateManualReturnEligibility({
+        fabric: mLine.fabric,
+        requestedQuantity: mQty,
+        fabrics: allFabrics && allFabrics.length > 0 ? allFabrics : fabrics,
+        sales: crossBranchSales,
+        returns: crossBranchReturns,
+        returnVouchers,
+        vendorReturns,
+        inwardPurchaseOrders,
+        goodsReceivedNotes,
+        purchaseOrders,
+        supplierTransactions,
+        pendingCartItems: cartWithAllocations.filter((x) => x !== mLine),
+        locations,
+      });
+      if (!mCheck.valid) {
+        const msg =
+          mCheck.error || `Manual return blocked for "${mLine.fabric?.name}".`;
+        addActivityLog({
+          actionType: 'false_return_attempt',
+          summary: `Blocked POS manual return: ${mLine.fabric?.name} (${mQty})`.slice(0, 190),
+          details: msg,
+          referenceId: mLine.fabric?.barcode || mLine.fabric?.code || mLine.fabric?.id,
+          operatorId: currentUserId || 'staff',
+          operatorName: currentUser?.name || 'Cashier',
+          locationId: currentLocation.id,
+          severity: 'critical',
+          alertCategory: 'false_return',
+          metadata: {
+            fabricId: mLine.fabric?.id,
+            fabricCode: mLine.fabric?.code,
+            barcode: mLine.fabric?.barcode,
+            requestedQty: mQty,
+            totalSoldQty: mCheck.stats.totalSoldQty,
+            effectiveTotalArrivedQty: mCheck.stats.effectiveTotalArrivedQty,
+            currentTotalStock: mCheck.stats.currentTotalStock,
+            anomalyReason: mCheck.anomalyReason,
+            source: 'pos_checkout',
+          },
+        });
+        triggerPrintToast(msg, 'warning');
+        return;
+      }
+    }
+
     const isRefundTransaction = refundDue > 0;
     const shouldAdjustCreditBalance =
       isRefundTransaction &&
@@ -1255,6 +1358,52 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       if (!check.valid) {
         triggerPrintToast(check.error || 'Duplicate return blocked for this invoice.', 'warning');
         return;
+      }
+    } else {
+      for (const mLine of returnItemsInCart) {
+        const mQty = Math.abs(Number(mLine.quantity || 0));
+        const mCheck = validateManualReturnEligibility({
+          fabric: mLine.fabric,
+          requestedQuantity: mQty,
+          fabrics: allFabrics && allFabrics.length > 0 ? allFabrics : fabrics,
+          sales: crossBranchSales,
+          returns: crossBranchReturns,
+          returnVouchers,
+          vendorReturns,
+          inwardPurchaseOrders,
+          goodsReceivedNotes,
+          purchaseOrders,
+          supplierTransactions,
+          pendingCartItems: cartWithAllocations.filter((x) => x !== mLine),
+          locations,
+        });
+        if (!mCheck.valid) {
+          const msg = mCheck.error || `Manual return voucher blocked for "${mLine.fabric?.name}".`;
+          addActivityLog({
+            actionType: 'false_return_attempt',
+            summary: `Blocked POS voucher return: ${mLine.fabric?.name} (${mQty})`.slice(0, 190),
+            details: msg,
+            referenceId: mLine.fabric?.barcode || mLine.fabric?.code || mLine.fabric?.id,
+            operatorId: currentUserId || 'staff',
+            operatorName: currentUser?.name || 'Cashier',
+            locationId: currentLocation.id,
+            severity: 'critical',
+            alertCategory: 'false_return',
+            metadata: {
+              fabricId: mLine.fabric?.id,
+              fabricCode: mLine.fabric?.code,
+              barcode: mLine.fabric?.barcode,
+              requestedQty: mQty,
+              totalSoldQty: mCheck.stats.totalSoldQty,
+              effectiveTotalArrivedQty: mCheck.stats.effectiveTotalArrivedQty,
+              currentTotalStock: mCheck.stats.currentTotalStock,
+              anomalyReason: mCheck.anomalyReason,
+              source: 'pos_voucher_cart',
+            },
+          });
+          triggerPrintToast(msg, 'warning');
+          return;
+        }
       }
     }
 
@@ -1757,7 +1906,9 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
           )}
 
           {/* POS to Web Offers & Top Notice Controller */}
-          {(currentUser.role === 'super_admin' || currentUser.role === 'branch_admin' || checkPermission('canSetWebOffersFromPos')) && (
+          {storeSettings.featureModules?.enableStorefront !== false &&
+            checkModuleFeature('pos', 'web_offers') &&
+            (currentUser.role === 'super_admin' || currentUser.role === 'branch_admin' || checkPermission('canSetWebOffersFromPos')) && (
             <button
               type="button"
               onClick={() => setShowWebOffersModal(true)}
@@ -1770,6 +1921,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
           )}
 
           {/* Website-to-Branch-Cashier Live Chat Button */}
+          {storeSettings.featureModules?.enableStorefront !== false &&
+            checkModuleFeature('pos', 'branch_chat') && (
           <button
             type="button"
             onClick={() => setShowCashierChatModal(true)}
@@ -1798,6 +1951,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               )
             )}
           </button>
+          )}
 
           {checkModuleFeature('pos', 'hold_bills') && (
             <button
@@ -2144,6 +2298,30 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                               : 'Out'}
                           </span>
                         </div>
+                        {fabric.expiryDate && (() => {
+                          const cardExp = getProductExpiryStatus(
+                            fabric.expiryDate,
+                            storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+                          );
+                          const expBadgeCls =
+                            cardExp.status === 'expired'
+                              ? 'bg-rose-100 text-rose-800 border-rose-300'
+                              : cardExp.status === 'expiring_soon'
+                              ? 'bg-amber-100 text-amber-900 border-amber-300'
+                              : 'bg-slate-100 text-slate-600 border-slate-200';
+                          return (
+                            <div className="pt-0.5">
+                              <span className={`inline-block px-1.5 py-0.2 rounded border text-[9px] font-mono font-bold ${expBadgeCls}`}>
+                                EXP: {fabric.expiryDate}
+                                {cardExp.status === 'expired'
+                                  ? ' · EXPIRED'
+                                  : cardExp.status === 'expiring_soon' && cardExp.daysRemaining !== null
+                                  ? ` · ${cardExp.daysRemaining}d`
+                                  : ''}
+                              </span>
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between">
@@ -2293,6 +2471,39 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                             </div>
                           )}
 
+                          {/* Shelf-life / Expiry warning indicator on Cart Item Row */}
+                          {!isReturn && item.fabric.expiryDate && (() => {
+                            const lineExp = getProductExpiryStatus(
+                              item.fabric.expiryDate,
+                              storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+                            );
+                            if (lineExp.status === 'expired') {
+                              return (
+                                <div className="mt-1">
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-black bg-rose-100 text-rose-900 border border-rose-300 font-mono">
+                                    <AlertTriangle className="w-2.5 h-2.5 text-rose-600" />
+                                    EXPIRED (EXP: {item.fabric.expiryDate})
+                                  </span>
+                                </div>
+                              );
+                            }
+                            if (lineExp.status === 'expiring_soon') {
+                              return (
+                                <div className="mt-1">
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-950 border border-amber-300 font-mono">
+                                    <AlertTriangle className="w-2.5 h-2.5 text-amber-700" />
+                                    EXPIRING IN {lineExp.daysRemaining}d ({item.fabric.expiryDate})
+                                  </span>
+                                </div>
+                              );
+                            }
+                            return (
+                              <div className="mt-0.5 text-[10px] font-mono text-slate-500">
+                                {item.fabric.mfdDate ? `MFD: ${item.fabric.mfdDate} · ` : ''}EXP: {item.fabric.expiryDate}
+                              </div>
+                            );
+                          })()}
+
                           {/* Low Stock Indicator on Cart Item Row (only for sales) */}
                           {!isReturn && (() => {
                             const bStock = getFabricBranchStock(item.fabric, currentLocation.id);
@@ -2376,6 +2587,45 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                     return;
                                   }
                                 }
+                              } else if (isReturn && !item.isReturnVoucherRedemption) {
+                                const mCheck = validateManualReturnEligibility({
+                                  fabric: item.fabric,
+                                  requestedQuantity: finalQty,
+                                  fabrics: allFabrics && allFabrics.length > 0 ? allFabrics : fabrics,
+                                  sales: crossBranchSales,
+                                  returns: crossBranchReturns,
+                                  returnVouchers,
+                                  vendorReturns,
+                                  inwardPurchaseOrders,
+                                  goodsReceivedNotes,
+                                  purchaseOrders,
+                                  supplierTransactions,
+                                  pendingCartItems: cartWithAllocations.filter((_, cIdx) => cIdx !== index),
+                                  locations,
+                                });
+                                if (!mCheck.valid) {
+                                  addActivityLog({
+                                    actionType: 'false_return_attempt',
+                                    summary: `Blocked manual return qty increase: ${item.fabric?.name} (${finalQty})`.slice(0, 190),
+                                    details: mCheck.error,
+                                    referenceId: item.fabric?.barcode || item.fabric?.code || item.fabric?.id,
+                                    operatorId: currentUserId || 'staff',
+                                    operatorName: currentUser?.name || 'Cashier',
+                                    locationId: currentLocation.id,
+                                    severity: 'critical',
+                                    alertCategory: 'false_return',
+                                    metadata: {
+                                      fabricId: item.fabric?.id,
+                                      fabricCode: item.fabric?.code,
+                                      barcode: item.fabric?.barcode,
+                                      requestedQty: finalQty,
+                                      anomalyReason: mCheck.anomalyReason,
+                                      source: 'pos_qty_stepper',
+                                    },
+                                  });
+                                  triggerPrintToast(mCheck.error || 'Cannot exceed verified sales/arrival quantity.', 'warning');
+                                  return;
+                                }
                               }
                               updateCartItemQty(index, finalQty);
                             };
@@ -2416,6 +2666,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                             <span className="text-[10px] font-bold text-rose-700 bg-rose-100 px-2 py-1 rounded border border-rose-200 inline-block">
                               Returns Deducted
                             </span>
+                          ) : !checkModuleFeature('pos', 'discounts') ? (
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {lineDiscount > 0 ? `-Rs ${lineDiscount.toFixed(2)}` : 'No Disc'}
+                            </div>
                           ) : (
                             <>
                               <div className="inline-flex items-center border border-slate-300 rounded-lg bg-white overflow-hidden shadow-2xs focus-within:ring-2 focus-within:ring-emerald-500/20 focus-within:border-emerald-500">
@@ -2490,6 +2744,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                         <td className="py-3 px-4 text-right font-mono font-bold">
                           {isReturn ? (
                             <span className="text-rose-700 font-black">-Rs {lineTotal.toFixed(2)}</span>
+                          ) : !checkModuleFeature('pos', 'discounts') ? (
+                            <span className="font-mono font-bold text-slate-900 text-xs">
+                              {currency} {Number(Math.max(0, lineGross - lineDiscount)).toFixed(2)}
+                            </span>
                           ) : (
                             <div className="inline-flex flex-col items-end">
                               <div className="inline-flex items-center border border-slate-300 rounded-lg bg-slate-50 focus-within:bg-white focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 px-1.5 py-0.5">
@@ -2564,6 +2822,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
           </div>
 
           {/* Bottom Left Floating Green Plus Button */}
+          {checkModuleFeature('pos', 'non_inventory_item') && (
           <div className="p-4 flex items-center justify-between">
             <button
               onClick={() => {
@@ -2579,6 +2838,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               <span className="hidden sm:inline-block font-medium">Quick-add item not in inventory</span>
             </div>
           </div>
+          )}
         </div>
       )}
     </div>
@@ -2634,6 +2894,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               </div>
 
               {/* Customer Loyalty Bar */}
+              {storeSettings.featureModules?.enableLoyaltyProgram !== false && (
               <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
@@ -2736,6 +2997,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                   </div>
                 )}
               </div>
+              )}
             </div>
           </div>
 
@@ -2857,6 +3119,45 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                   return;
                                 }
                               }
+                            } else if (isReturn && !item.isReturnVoucherRedemption) {
+                              const mCheck = validateManualReturnEligibility({
+                                fabric: item.fabric,
+                                requestedQuantity: finalQty,
+                                fabrics: allFabrics && allFabrics.length > 0 ? allFabrics : fabrics,
+                                sales: crossBranchSales,
+                                returns: crossBranchReturns,
+                                returnVouchers,
+                                vendorReturns,
+                                inwardPurchaseOrders,
+                                goodsReceivedNotes,
+                                purchaseOrders,
+                                supplierTransactions,
+                                pendingCartItems: cartWithAllocations.filter((_, cIdx) => cIdx !== index),
+                                locations,
+                              });
+                              if (!mCheck.valid) {
+                                addActivityLog({
+                                  actionType: 'false_return_attempt',
+                                  summary: `Blocked manual return qty increase: ${item.fabric?.name} (${finalQty})`.slice(0, 190),
+                                  details: mCheck.error,
+                                  referenceId: item.fabric?.barcode || item.fabric?.code || item.fabric?.id,
+                                  operatorId: currentUserId || 'staff',
+                                  operatorName: currentUser?.name || 'Cashier',
+                                  locationId: currentLocation.id,
+                                  severity: 'critical',
+                                  alertCategory: 'false_return',
+                                  metadata: {
+                                    fabricId: item.fabric?.id,
+                                    fabricCode: item.fabric?.code,
+                                    barcode: item.fabric?.barcode,
+                                    requestedQty: finalQty,
+                                    anomalyReason: mCheck.anomalyReason,
+                                    source: 'pos_sidebar_stepper',
+                                  },
+                                });
+                                triggerPrintToast(mCheck.error || 'Cannot exceed verified sales/arrival quantity.', 'warning');
+                                return;
+                              }
                             }
                             updateCartItemQty(index, finalQty);
                           };
@@ -2893,6 +3194,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                         {isReturn ? (
                           <span className="font-mono font-bold text-xs min-w-[70px] text-right text-rose-600">
                             -{currency} {lineTotal.toFixed(2)}
+                          </span>
+                        ) : !checkModuleFeature('pos', 'price_override') ? (
+                          <span className="font-mono font-bold text-xs min-w-[70px] text-right text-slate-900">
+                            {currency} {Math.max(0, lineGross - lineDiscount).toFixed(2)}
                           </span>
                         ) : (
                           <div className="inline-flex items-center border border-slate-200 hover:border-indigo-400 focus-within:border-indigo-600 rounded-lg bg-slate-50 focus-within:bg-white px-1 py-0.5">
@@ -3039,24 +3344,41 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 </div>
               ))}
 
-              {!showVoucherCodeEntry ? (
-                <button
-                  type="button"
-                  onClick={() => setShowVoucherCodeEntry(true)}
-                  className="w-full py-1.5 px-2.5 rounded-xl border border-dashed border-amber-400 bg-amber-50/40 hover:bg-amber-50 text-amber-900 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <Barcode className="w-3.5 h-3.5 text-amber-700" />
-                  <span>Scan / Enter Return Credit Voucher</span>
-                </button>
-              ) : (
-                <div className="flex items-center gap-1.5 p-1.5 rounded-xl border border-amber-300 bg-amber-50/50">
-                  <input
-                    type="text"
-                    value={voucherCodeInput}
-                    onChange={(e) => setVoucherCodeInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
+              {checkModuleFeature('pos', 'redeem_rv') && (
+                !showVoucherCodeEntry ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowVoucherCodeEntry(true)}
+                    className="w-full py-1.5 px-2.5 rounded-xl border border-dashed border-amber-400 bg-amber-50/40 hover:bg-amber-50 text-amber-900 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Barcode className="w-3.5 h-3.5 text-amber-700" />
+                    <span>Scan / Enter Return Credit Voucher</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5 p-1.5 rounded-xl border border-amber-300 bg-amber-50/50">
+                    <input
+                      type="text"
+                      value={voucherCodeInput}
+                      onChange={(e) => setVoucherCodeInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const found = findReturnVoucherByCode(voucherCodeInput);
+                          if (found) {
+                            openScannedVoucherModal(found);
+                            setVoucherCodeInput('');
+                            setShowVoucherCodeEntry(false);
+                          } else {
+                            triggerPrintToast('No return voucher matched that barcode.', 'warning');
+                          }
+                        }
+                      }}
+                      placeholder="Scan or enter voucher # (e.g. BR1RV...)"
+                      className="flex-1 px-2 py-1 text-xs font-mono bg-white border border-amber-200 rounded-lg focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
                         const found = findReturnVoucherByCode(voucherCodeInput);
                         if (found) {
                           openScannedVoucherModal(found);
@@ -3065,38 +3387,23 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                         } else {
                           triggerPrintToast('No return voucher matched that barcode.', 'warning');
                         }
-                      }
-                    }}
-                    placeholder="Scan or enter voucher # (e.g. BR1RV...)"
-                    className="flex-1 px-2 py-1 text-xs font-mono bg-white border border-amber-200 rounded-lg focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const found = findReturnVoucherByCode(voucherCodeInput);
-                      if (found) {
-                        openScannedVoucherModal(found);
-                        setVoucherCodeInput('');
+                      }}
+                      className="px-2.5 py-1 bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold rounded-lg cursor-pointer"
+                    >
+                      Find
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
                         setShowVoucherCodeEntry(false);
-                      } else {
-                        triggerPrintToast('No return voucher matched that barcode.', 'warning');
-                      }
-                    }}
-                    className="px-2.5 py-1 bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold rounded-lg cursor-pointer"
-                  >
-                    Find
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowVoucherCodeEntry(false);
-                      setVoucherCodeInput('');
-                    }}
-                    className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                        setVoucherCodeInput('');
+                      }}
+                      className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )
               )}
             </div>
 
@@ -3672,6 +3979,20 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* Non-blocking Below-Cost Sale Alert Banner (logged to Staff Activity & Manager Dashboard on sale) */}
+            {belowCostCartViolations.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs space-y-1">
+                <div className="font-bold flex items-center gap-1.5 text-amber-900">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>Below-Cost Pricing Warning ({belowCostCartViolations.length} item{belowCostCartViolations.length > 1 ? 's' : ''})</span>
+                </div>
+                <p className="text-[11px] text-amber-800">
+                  Net selling price is below cost on{' '}
+                  <strong>{belowCostCartViolations.map((v) => v.fabricName).join(', ')}</strong>. Proceeding will log an audit alert for Manager / Super Admin review.
+                </p>
               </div>
             )}
 
@@ -5006,7 +5327,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       {/* BILL TRACKING & AUDIT MODAL */}
       <BillTrackingModal
         isOpen={showBillTrackingModal}
-        onClose={() => setShowBillTrackingModal(false)}
+        onClose={() => {
+          setShowBillTrackingModal(false);
+          setBillTrackingInitialSearch(undefined);
+        }}
+        initialSearchQuery={billTrackingInitialSearch}
         onInitiateReturn={(inv) => {
           setReturnPrefillInvoice(inv);
           setShowReturnProductModal(true);

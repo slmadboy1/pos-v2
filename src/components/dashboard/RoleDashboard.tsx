@@ -41,12 +41,17 @@ import {
   Lock,
   Bell,
   ArrowUpRight,
+  Trash2,
+  RotateCcw,
 } from 'lucide-react';
 import {
   computeDashboardOperationalAlerts,
+  computeSecurityAnomalyAlerts,
   DashboardAlertCategory,
   DashboardOperationalAlert,
+  DashboardSecurityAlert,
 } from '../../utils/dashboardAlertsUtils';
+import { SETTINGS_TAB_CATALOG } from '../../data/moduleFeatures';
 
 interface RoleDashboardProps {
   onNavigate: (tab: ActiveTab) => void;
@@ -74,10 +79,24 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     activityLogs,
     storeSettings,
     checkPermission,
+    checkModuleFeature,
     isDummyAdminActive,
     currentShift,
     floatDiscrepancyAlerts,
     resolveFloatDiscrepancyAlert,
+    deleteFloatDiscrepancyAlert,
+    resolveAllFloatDiscrepancyAlerts,
+    clearAllFloatDiscrepancyAlerts,
+    acknowledgeSecurityAlert,
+    acknowledgeAllSecurityAlerts,
+    resolveSecurityAlert,
+    deleteSecurityAlert,
+    clearAllSecurityAlerts,
+    resolveOperationalAlert,
+    deleteOperationalAlert,
+    resolveAllOperationalAlerts,
+    clearAllOperationalAlerts,
+    restoreOperationalAlerts,
     storefrontSessions,
     clearStorefrontAnalytics,
     getRegisterBalance,
@@ -116,17 +135,69 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
   const [resolutionNotes, setResolutionNotes] = React.useState<string>('');
   const [showAuditModal, setShowAuditModal] = React.useState<boolean>(false);
 
-  // Float Discrepancy Alerts for Super Admin, Branch Admin, and Store Manager
+  // Dashboard RBAC Controls (granular per role / per feature matrix)
+  const canViewSalesKpi = checkModuleFeature('dashboard', 'view_sales_kpi');
+  const canViewInventoryKpi = checkModuleFeature('dashboard', 'view_inventory_kpi') && isInventoryEnabled;
+  const canViewOpsKpi = checkModuleFeature('dashboard', 'view_ops_kpi');
+  const canViewTransfersKpi = checkModuleFeature('dashboard', 'view_transfers_kpi') && isTransfersEnabled;
+
+  const canAlertStock = checkModuleFeature('dashboard', 'alerts_stock') && isInventoryEnabled;
+  const canAlertExpiry = (checkModuleFeature('dashboard', 'alerts_expiry') || canAlertStock) && isInventoryEnabled;
+  const canAlertVendors = checkModuleFeature('dashboard', 'alerts_vendors') && isVendorsEnabled;
+  const canAlertCustomers = checkModuleFeature('dashboard', 'alerts_customers') && isCreditEnabled;
+  const canAlertCheques = checkModuleFeature('dashboard', 'alerts_cheques') && isAccountingEnabled;
+  const canAlertFloat = checkModuleFeature('dashboard', 'alerts_float');
+  const canAlertSecurity = checkModuleFeature('dashboard', 'alerts_security');
+  const canResolveAlerts = checkModuleFeature('dashboard', 'resolve_alerts');
+
+  const canViewWebsiteAnalytics = checkModuleFeature('dashboard', 'website_analytics') && isStorefrontEnabled;
+  const canViewQuickActions = checkModuleFeature('dashboard', 'quick_actions');
+  const canViewRoleWorkspace = checkModuleFeature('dashboard', 'role_workspace');
+
+  // Float Discrepancy Alerts for authorized managers / admins
   const activeFloatAlerts = useMemo(() => {
-    if (!floatDiscrepancyAlerts || floatDiscrepancyAlerts.length === 0) return [];
-    const unresolved = floatDiscrepancyAlerts.filter((a) => !a.resolved);
+    if (!canAlertFloat || !floatDiscrepancyAlerts || floatDiscrepancyAlerts.length === 0) return [];
+    const suppressedFloatIds = new Set<string>([
+      ...(storeSettings.resolvedFloatAlertIds || []),
+      ...(storeSettings.clearedFloatAlertIds || []),
+    ]);
+    const unresolved = floatDiscrepancyAlerts.filter(
+      (a) => !a.resolved && !a.dismissed && !suppressedFloatIds.has(a.id)
+    );
     if (isGlobalLocation) return unresolved;
-    if (userRole === 'super_admin' || userRole === 'branch_admin' || userRole === 'store_manager') {
+    if (userRole === 'super_admin' || userRole === 'branch_admin' || userRole === 'store_manager' || canAlertFloat) {
       const userBranch = currentLocation?.id || activeUser.assignedLocationId;
       return unresolved.filter((a) => a.locationId === userBranch || userBranch === 'all');
     }
     return [];
-  }, [floatDiscrepancyAlerts, isGlobalLocation, userRole, activeUser.assignedLocationId, currentLocation]);
+  }, [
+    canAlertFloat,
+    floatDiscrepancyAlerts,
+    storeSettings.resolvedFloatAlertIds,
+    storeSettings.clearedFloatAlertIds,
+    isGlobalLocation,
+    userRole,
+    activeUser.assignedLocationId,
+    currentLocation,
+  ]);
+
+  // Security & Integrity Anomaly Alerts (False Returns & Below-Cost Pricing/Sales)
+  const securityAlerts = useMemo(() => {
+    if (!canAlertSecurity) return [];
+    return computeSecurityAnomalyAlerts({
+      activityLogs: activityLogs || [],
+      acknowledgedIds: storeSettings.acknowledgedSecurityAlertIds || [],
+      operationalLocationId: currentLocation?.id || activeUser.assignedLocationId || 'all',
+      isGlobalLocation,
+    });
+  }, [
+    canAlertSecurity,
+    activityLogs,
+    storeSettings.acknowledgedSecurityAlertIds,
+    currentLocation?.id,
+    activeUser.assignedLocationId,
+    isGlobalLocation,
+  ]);
 
   const handleResolveAlert = (alertId: string) => {
     resolveFloatDiscrepancyAlert(alertId, resolutionNotes.trim() || `Verified & audited by ${activeUser.name}`);
@@ -136,11 +207,21 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
 
   const [alertCategoryFilter, setAlertCategoryFilter] = React.useState<'all' | DashboardAlertCategory>('all');
 
+  const hasAnySettingsSubTab =
+    checkPermission('canManageSettings') ||
+    checkModuleFeature('settings', 'toggle_feature_modules') ||
+    checkModuleFeature('settings', 'rbac_staff') ||
+    (Array.isArray(activeUser.allowedSettingsTabs) && activeUser.allowedSettingsTabs.length > 0) ||
+    SETTINGS_TAB_CATALOG.some((t) => checkModuleFeature('settings', `tab_${t.key}`));
+
   // Per-user overrides & role permissions check
   const isTabAllowedForUser = (tab: ActiveTab): boolean => {
     if (tab === 'dashboard') return true;
     if (Array.isArray(activeUser.allowedModules)) {
-      return activeUser.allowedModules.includes(tab);
+      if (!activeUser.allowedModules.includes(tab)) return false;
+    }
+    if (tab === 'settings') {
+      return hasAnySettingsSubTab;
     }
     const requiredPerm = TAB_PERMISSIONS_MAP[tab];
     if (requiredPerm) {
@@ -158,7 +239,11 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     onNavigate(tab);
   };
 
+  const canViewAnalyseAlerts =
+    isAnalyseEnabled && isTabAllowedForUser('analyse') && checkModuleFeature('analyse', 'view_alerts');
+
   const alertsSummary = useMemo(() => {
+    const cfg = storeSettings.alertSettings;
     return computeDashboardOperationalAlerts({
       fabrics,
       sales,
@@ -171,6 +256,15 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       customerCreditAccounts,
       cheques,
       currencySymbol: currency,
+      resolvedIds: storeSettings.resolvedOperationalAlertIds || [],
+      clearedIds: storeSettings.clearedOperationalAlertIds || [],
+      options: {
+        lowStockFallbackThreshold: storeSettings.defaultLowStockThreshold,
+        expiryLookaheadDays: cfg?.expiryLookaheadDays,
+        vendorDueLookaheadDays: cfg?.vendorDueLookaheadDays,
+        chequeMaturityLookaheadDays: cfg?.chequeMaturityLookaheadDays,
+        customerLongDueDays: cfg?.customerLongDueDays,
+      },
     });
   }, [
     fabrics,
@@ -185,11 +279,48 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     customerCreditAccounts,
     cheques,
     currency,
+    storeSettings.resolvedOperationalAlertIds,
+    storeSettings.clearedOperationalAlertIds,
+    storeSettings.defaultLowStockThreshold,
+    storeSettings.alertSettings,
   ]);
 
+  const isAlertCategoryPermitted = (cat: DashboardAlertCategory): boolean => {
+    switch (cat) {
+      case 'fast_moving_low_stock':
+        return canAlertStock;
+      case 'product_expiry':
+        return canAlertExpiry;
+      case 'vendor_payment_due':
+        return canAlertVendors;
+      case 'customer_overdue':
+        return canAlertCustomers;
+      case 'cheque_received':
+      case 'cheque_issued':
+        return canAlertCheques;
+      default:
+        return true;
+    }
+  };
+
+  const hasAnyOperationalAlertPermission =
+    canAlertStock || canAlertExpiry || canAlertVendors || canAlertCustomers || canAlertCheques;
+
   const permittedAlerts = useMemo(
-    () => alertsSummary.allAlerts.filter((a) => isTabAllowedForUser(a.navTab)),
-    [alertsSummary.allAlerts, activeUser.allowedModules, userRole]
+    () =>
+      alertsSummary.allAlerts.filter(
+        (a) => isAlertCategoryPermitted(a.category) && isTabAllowedForUser(a.navTab)
+      ),
+    [
+      alertsSummary.allAlerts,
+      activeUser.allowedModules,
+      userRole,
+      canAlertStock,
+      canAlertExpiry,
+      canAlertVendors,
+      canAlertCustomers,
+      canAlertCheques,
+    ]
   );
 
   const visibleOperationalAlerts = useMemo(() => {
@@ -205,6 +336,18 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     setDeniedBanner(null);
     navigateTo(alert.navTab, {
       subTab: alert.navSubTab,
+      filter: alert.navFilter,
+      id: alert.navId,
+    });
+  };
+
+  const handleSecurityAlertNavigate = (alert: DashboardSecurityAlert) => {
+    if (!isTabAllowedForUser(alert.navTab)) {
+      setDeniedBanner(`Access Restricted: The module "${alert.navTab.toUpperCase()}" is not permitted for your profile.`);
+      return;
+    }
+    setDeniedBanner(null);
+    navigateTo(alert.navTab, {
       filter: alert.navFilter,
       id: alert.navId,
     });
@@ -432,8 +575,160 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
         </div>
       )}
 
-      {/* POS Cash Drawer Float Discrepancy Alerts for Super Admin & Store Manager */}
-      {activeFloatAlerts.length > 0 && (
+      {/* SECURITY & FRAUD ANOMALY ALERTS (False Returns & Below-Cost Pricing/Sales) */}
+      {canAlertSecurity && securityAlerts.length > 0 && (
+        <div className="bg-red-50/95 dark:bg-red-950/40 border-2 border-red-300 dark:border-red-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3 animate-in fade-in">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-red-200 dark:border-red-800/80 pb-3">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 bg-red-600 text-white rounded-xl shadow-xs">
+                <ShieldAlert className="w-5 h-5 animate-pulse" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm sm:text-base font-black text-red-950 dark:text-red-100 uppercase tracking-tight">
+                    Security & Pricing Integrity Alerts ({securityAlerts.length})
+                  </h3>
+                  <span className="text-[10px] font-bold uppercase tracking-wider bg-red-200 dark:bg-red-900 text-red-900 dark:text-red-200 px-2 py-0.5 rounded-full">
+                    Immediate Review
+                  </span>
+                </div>
+                <p className="text-xs text-red-700 dark:text-red-300 mt-0.5">
+                  Triggered by blocked false/excess return attempts, fraud scans, manual stock quantity adjustments (+/-), below-cost POS checkout overrides, or pricing below cost.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+              {canViewAnalyseAlerts && (
+                <button
+                  type="button"
+                  onClick={() => navigateTo('analyse', { subTab: 'alerts', filter: 'security' })}
+                  className="px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 text-xs font-bold rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <BarChart3 className="w-3.5 h-3.5" />
+                  <span>Alert DB &amp; History</span>
+                </button>
+              )}
+              {isActivityLogsEnabled && (checkPermission('canViewAuditLogs') || checkModuleFeature('settings', 'activity_logs_view')) && (
+                <button
+                  type="button"
+                  onClick={() => setShowAuditModal(true)}
+                  className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-red-800 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-900/40 text-xs font-bold rounded-lg transition-colors cursor-pointer"
+                >
+                  Inspect Full Logs
+                </button>
+              )}
+              {canResolveAlerts && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => acknowledgeAllSecurityAlerts(securityAlerts.map((a) => a.id))}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Resolve All</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => clearAllSecurityAlerts(securityAlerts.map((a) => a.id))}
+                    className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear All</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-2.5 max-h-[320px] overflow-y-auto pr-1">
+            {securityAlerts.map((alert) => {
+              const badgeLabel =
+                alert.actionType === 'false_return_attempt'
+                  ? 'FALSE RETURN BLOCKED'
+                  : alert.actionType === 'fraud_scan_detected'
+                  ? 'FRAUD SCAN DETECTED'
+                  : alert.actionType === 'manual_stock_adjusted'
+                  ? alert.metadata?.direction === 'increase'
+                    ? 'STOCK INCREASED (+/-)'
+                    : alert.metadata?.direction === 'decrease'
+                    ? 'STOCK DECREASED (+/-)'
+                    : 'STOCK ADJUSTED'
+                  : alert.actionType === 'below_cost_sale'
+                  ? 'BELOW-COST SALE'
+                  : 'PRICED BELOW COST';
+
+              return (
+                <div
+                  key={alert.id}
+                  className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900 rounded-xl p-3 sm:p-3.5 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider">
+                      <span className="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-900/70 text-red-800 dark:text-red-200">
+                        {badgeLabel}
+                      </span>
+                      <span className="text-slate-400">•</span>
+                      <span className="text-slate-600 dark:text-slate-300">
+                        Staff: <strong className="text-slate-900 dark:text-white">{alert.operatorName}</strong>
+                      </span>
+                      <span className="text-slate-400">•</span>
+                      <span className="text-slate-500 font-mono">
+                        {new Date(alert.timestamp).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                      {alert.summary}
+                    </div>
+                    {alert.details && (
+                      <div className="text-xs text-slate-600 dark:text-slate-400">
+                        {alert.details}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {isTabAllowedForUser(alert.navTab) && (
+                      <button
+                        type="button"
+                        onClick={() => handleSecurityAlertNavigate(alert)}
+                        className="px-2.5 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 border border-indigo-200 dark:border-indigo-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>Inspect Origin</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {canResolveAlerts && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => resolveSecurityAlert(alert.id)}
+                          title="Mark this security alert as resolved"
+                          className="px-2.5 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 border border-emerald-200 dark:border-emerald-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Resolved</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteSecurityAlert(alert.id)}
+                          title="Clear from Dashboard (retained in Analysis Alerts DB)"
+                          className="px-2.5 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 border border-rose-200 dark:border-rose-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Clear</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* POS Cash Drawer Float Discrepancy Alerts */}
+      {canAlertFloat && activeFloatAlerts.length > 0 && (
         <div className="bg-rose-50/90 dark:bg-rose-950/40 border-2 border-rose-300 dark:border-rose-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4 animate-in fade-in">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-rose-200 dark:border-rose-800/80 pb-3">
             <div className="flex items-center gap-2.5">
@@ -454,13 +749,48 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
                 </p>
               </div>
             </div>
-            <button
-              onClick={() => handleNavigate('pos')}
-              className="self-start sm:self-center px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 shadow-2xs cursor-pointer"
-            >
-              <Store className="w-3.5 h-3.5" />
-              <span>Go to POS</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+              {canViewAnalyseAlerts && (
+                <button
+                  type="button"
+                  onClick={() => navigateTo('analyse', { subTab: 'alerts' })}
+                  className="px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 text-xs font-bold rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <BarChart3 className="w-3.5 h-3.5" />
+                  <span>Alert DB &amp; History</span>
+                </button>
+              )}
+              {canResolveAlerts && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => resolveAllFloatDiscrepancyAlerts(activeFloatAlerts.map((a) => a.id))}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1 shadow-2xs cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Resolve All</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => clearAllFloatDiscrepancyAlerts(activeFloatAlerts.map((a) => a.id))}
+                    title="Clear from Dashboard (retained in Analysis Alerts DB)"
+                    className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-700 text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/40 text-xs font-bold rounded-lg transition-colors flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear All</span>
+                  </button>
+                </>
+              )}
+              {isPosEnabled && isTabAllowedForUser('pos') && (
+                <button
+                  onClick={() => handleNavigate('pos')}
+                  className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                >
+                  <Store className="w-3.5 h-3.5" />
+                  <span>Go to POS</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="space-y-3">
@@ -512,7 +842,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
                   </div>
                 </div>
 
-                {resolvingAlertId === alert.id ? (
+                {canResolveAlerts && resolvingAlertId === alert.id ? (
                   <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2 animate-in fade-in duration-100">
                     <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
                       Audit Verification Notes (Recorded in System Activity Log):
@@ -546,20 +876,46 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
                     </div>
                   </div>
                 ) : (
-                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                     <span className="text-[11px] text-rose-800 dark:text-rose-300">
                       Physical drawer verification required to ensure leftover cash was safely accounted for.
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setResolvingAlertId(alert.id);
-                        setResolutionNotes(`Leftover ${currency} ${alert.previousShiftClosingFloat.toFixed(2)} verified and deposited by ${activeUser.name}`);
-                      }}
-                      className="px-3 py-1 text-xs font-bold text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-300 dark:border-rose-700 rounded-lg transition-colors cursor-pointer"
-                    >
-                      Audit & Resolve
-                    </button>
+                    {canResolveAlerts && (
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResolvingAlertId(alert.id);
+                            setResolutionNotes(`Leftover ${currency} ${alert.previousShiftClosingFloat.toFixed(2)} verified and deposited by ${activeUser.name}`);
+                          }}
+                          className="px-2.5 py-1 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg transition-colors cursor-pointer"
+                        >
+                          Audit Note
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            resolveFloatDiscrepancyAlert(
+                              alert.id,
+                              `Leftover ${currency} ${(alert.previousShiftClosingFloat || 0).toFixed(2)} verified & resolved by ${activeUser.name}`
+                            )
+                          }
+                          className="px-2.5 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 border border-emerald-200 dark:border-emerald-800 rounded-lg inline-flex items-center gap-1 transition-colors cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Resolved</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteFloatDiscrepancyAlert(alert.id)}
+                          title="Clear from Dashboard (retained in Analysis Alerts DB)"
+                          className="px-2.5 py-1 text-xs font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 border border-rose-200 dark:border-rose-800 rounded-lg inline-flex items-center gap-1 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Clear</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -605,223 +961,236 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
           </div>
 
           {/* Quick Primary Actions tailored to role & actual module permissions */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            {isPosEnabled && isTabAllowedForUser('pos') && (
-              <button
-                id="role-dashboard-btn-pos"
-                onClick={() => handleNavigate('pos')}
-                className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
-              >
-                <Store className="w-4 h-4" />
-                <span>Open POS Terminal</span>
-                {cart.length > 0 && (
-                  <span className="px-1.5 py-0.2 bg-white text-indigo-700 rounded-full font-mono text-[10px] font-black">
-                    {cart.reduce((s, i) => s + i.quantity, 0)}
-                  </span>
-                )}
-              </button>
-            )}
+          {canViewQuickActions && (
+            <div className="flex flex-wrap items-center gap-2.5">
+              {isPosEnabled && isTabAllowedForUser('pos') && (
+                <button
+                  id="role-dashboard-btn-pos"
+                  onClick={() => handleNavigate('pos')}
+                  className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+                >
+                  <Store className="w-4 h-4" />
+                  <span>Open POS Terminal</span>
+                  {cart.length > 0 && (
+                    <span className="px-1.5 py-0.2 bg-white text-indigo-700 rounded-full font-mono text-[10px] font-black">
+                      {cart.reduce((s, i) => s + i.quantity, 0)}
+                    </span>
+                  )}
+                </button>
+              )}
 
-            {isInventoryEnabled && isTabAllowedForUser('inventory') && (
-              <button
-                onClick={() => handleNavigate('inventory')}
-                className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
-              >
-                <Layers className="w-4 h-4 text-emerald-400" />
-                <span>Inventory Rolls</span>
-              </button>
-            )}
+              {isInventoryEnabled && isTabAllowedForUser('inventory') && (
+                <button
+                  onClick={() => handleNavigate('inventory')}
+                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+                >
+                  <Layers className="w-4 h-4 text-emerald-400" />
+                  <span>Inventory Rolls</span>
+                </button>
+              )}
 
-            {isTailoringEnabled && userRole === 'tailor_master' && isTabAllowedForUser('tailoring') && (
-              <button
-                onClick={() => handleNavigate('tailoring')}
-                className="px-4 py-2.5 bg-orange-600 hover:bg-orange-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
-              >
-                <Scissors className="w-4 h-4 text-white" />
-                <span>Stitching Queue ({activeTailoringJobs.length})</span>
-              </button>
-            )}
+              {isTailoringEnabled && userRole === 'tailor_master' && isTabAllowedForUser('tailoring') && (
+                <button
+                  onClick={() => handleNavigate('tailoring')}
+                  className="px-4 py-2.5 bg-orange-600 hover:bg-orange-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+                >
+                  <Scissors className="w-4 h-4 text-white" />
+                  <span>Stitching Queue ({activeTailoringJobs.length})</span>
+                </button>
+              )}
 
-            {isWholesaleEnabled && userRole === 'wholesale_manager' && isTabAllowedForUser('wholesale') && (
-              <button
-                onClick={() => handleNavigate('wholesale')}
-                className="px-4 py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
-              >
-                <Truck className="w-4 h-4 text-white" />
-                <span>Wholesale Orders ({(wholesaleOrders || []).length})</span>
-              </button>
-            )}
+              {isWholesaleEnabled && userRole === 'wholesale_manager' && isTabAllowedForUser('wholesale') && (
+                <button
+                  onClick={() => handleNavigate('wholesale')}
+                  className="px-4 py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+                >
+                  <Truck className="w-4 h-4 text-white" />
+                  <span>Wholesale Orders ({(wholesaleOrders || []).length})</span>
+                </button>
+              )}
 
-            {isAccountingEnabled && userRole === 'accountant' && isTabAllowedForUser('accounting') && (
-              <button
-                onClick={() => handleNavigate('accounting')}
-                className="px-4 py-2.5 bg-cyan-700 hover:bg-cyan-800 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
-              >
-                <FileSpreadsheet className="w-4 h-4 text-white" />
-                <span>Ledgers & Day Cash</span>
-              </button>
-            )}
+              {isAccountingEnabled && userRole === 'accountant' && isTabAllowedForUser('accounting') && (
+                <button
+                  onClick={() => handleNavigate('accounting')}
+                  className="px-4 py-2.5 bg-cyan-700 hover:bg-cyan-800 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-white" />
+                  <span>Ledgers & Day Cash</span>
+                </button>
+              )}
 
-            {isActivityLogsEnabled && checkPermission('canViewAuditLogs') && userRole === 'auditor' && (
-              <button
-                onClick={() => setShowAuditModal(true)}
-                className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
-              >
-                <ShieldAlert className="w-4 h-4 text-white" />
-                <span>Audit Logs ({(activityLogs || []).length})</span>
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* KPI Cards Row (Role-Tailored) */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
-        {/* Card 1: Role-Appropriate Primary Metric */}
-        {userRole === 'tailor_master' || userRole === 'cutting_master' ? (
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
-              <span>{userRole === 'tailor_master' ? 'Workshop Queue' : 'Low Bolt Ends'}</span>
-              <div className="p-1.5 bg-orange-50 dark:bg-orange-950/60 text-orange-600 dark:text-orange-400 rounded-lg">
-                <Scissors className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
-              {userRole === 'tailor_master' ? activeTailoringJobs.length : lowStockFabrics.length}
-            </div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 font-medium">
-              <Clock className="w-3.5 h-3.5 text-amber-500" />
-              <span>
-                {userRole === 'tailor_master' ? 'Pending cutting / stitching jobs' : 'Rolls under 10m remaining'}
-              </span>
-            </div>
-          </div>
-        ) : (
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
-              <span>{userRole === 'cashier' ? 'My Net Sales Today' : "Today's Net Sales"}</span>
-              <div className="p-1.5 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 rounded-lg">
-                <DollarSign className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
-              {currency}
-              {(userRole === 'cashier' ? myRevenueToday : todayRevenue).toLocaleString(undefined, {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              })}
-            </div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 font-medium">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-              <span>
-                {userRole === 'cashier' ? mySalesToday.length : todaySales.length} Invoices (net of returns)
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* Card 2: Fabric Inventory Health */}
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
-            <span>Fabric Inventory</span>
-            <div className="p-1.5 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 rounded-lg">
-              <Layers className="w-4 h-4" />
-            </div>
-          </div>
-          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
-            {fabrics.length}{' '}
-            <span className="text-xs font-normal text-slate-500">Designs</span>
-          </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between font-medium">
-            <span className={lowStockFabrics.length > 0 ? 'text-amber-600 font-bold' : ''}>
-              {lowStockFabrics.length} Low Stock
-            </span>
-            <span className={outOfStockFabrics.length > 0 ? 'text-rose-600 font-bold' : ''}>
-              {outOfStockFabrics.length} Depleted
-            </span>
-          </div>
-        </div>
-
-        {/* Card 3: Role Specific Operational Focus */}
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
-            <span>
-              {userRole === 'tailor_master'
-                ? 'Stitching Jobs'
-                : userRole === 'cutting_master'
-                ? 'Active Remnants'
-                : userRole === 'inventory_manager'
-                ? 'Low Stock Alerts'
-                : userRole === 'wholesale_manager'
-                ? 'Wholesale Orders'
-                : userRole === 'accountant'
-                ? 'Cash Register'
-                : 'Branch Staff'}
-            </span>
-            <div className="p-1.5 bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 rounded-lg">
-              {userRole === 'tailor_master' ? (
-                <Scissors className="w-4 h-4" />
-              ) : userRole === 'cutting_master' ? (
-                <Scissors className="w-4 h-4 text-pink-500" />
-              ) : userRole === 'inventory_manager' ? (
-                <Package className="w-4 h-4 text-amber-500" />
-              ) : userRole === 'wholesale_manager' ? (
-                <Truck className="w-4 h-4 text-teal-500" />
-              ) : userRole === 'accountant' ? (
-                <Receipt className="w-4 h-4" />
-              ) : (
-                <Users className="w-4 h-4" />
+              {isActivityLogsEnabled && (checkPermission('canViewAuditLogs') || checkModuleFeature('settings', 'activity_logs_view')) && userRole === 'auditor' && (
+                <button
+                  onClick={() => setShowAuditModal(true)}
+                  className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+                >
+                  <ShieldAlert className="w-4 h-4 text-white" />
+                  <span>Audit Logs ({(activityLogs || []).length})</span>
+                </button>
               )}
             </div>
-          </div>
-          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
-            {userRole === 'tailor_master'
-              ? activeTailoringJobs.length
-              : userRole === 'cutting_master'
-              ? activeRemnants.length
-              : userRole === 'inventory_manager'
-              ? lowStockFabrics.length
-              : userRole === 'wholesale_manager'
-              ? (wholesaleOrders || []).length
-              : userRole === 'accountant'
-              ? `${currency}${getRegisterBalance(isGlobalLocation ? 'all' : currentLocation.id).toFixed(0)}`
-              : staffOnDuty.length}
-          </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-            {userRole === 'tailor_master'
-              ? 'Garments in progress'
-              : userRole === 'cutting_master'
-              ? 'Cut pieces for clearance'
-              : userRole === 'inventory_manager'
-              ? 'Fabrics needing reorder'
-              : userRole === 'wholesale_manager'
-              ? 'Active B2B consignments'
-              : userRole === 'accountant'
-              ? 'Current drawer balance'
-              : 'Active colleagues on duty'}
-          </div>
-        </div>
-
-        {/* Card 4: Transfers & Inward / Day Status */}
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
-            <span>{isTransfersEnabled ? 'Inter-Branch STN' : 'System Modules'}</span>
-            <div className="p-1.5 bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 rounded-lg">
-              <Truck className="w-4 h-4" />
-            </div>
-          </div>
-          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
-            {pendingTransfers.length}{' '}
-            <span className="text-xs font-normal text-slate-500">In-Transit</span>
-          </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium flex items-center justify-between">
-            <span>{locations.length} Locations</span>
-            <span className="text-emerald-600 font-bold">100% Synced</span>
-          </div>
+          )}
         </div>
       </div>
 
+      {/* KPI Cards Row (Role- & Dashboard-RBAC-Tailored) */}
+      {(canViewSalesKpi || canViewInventoryKpi || canViewOpsKpi || canViewTransfersKpi) && (
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+          {/* Card 1: Sales / Tailor KPI */}
+          {canViewSalesKpi && (
+            userRole === 'tailor_master' || userRole === 'cutting_master' ? (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+                  <span>{userRole === 'tailor_master' ? 'Workshop Queue' : 'Low Bolt Ends'}</span>
+                  <div className="p-1.5 bg-orange-50 dark:bg-orange-950/60 text-orange-600 dark:text-orange-400 rounded-lg">
+                    <Scissors className="w-4 h-4" />
+                  </div>
+                </div>
+                <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+                  {userRole === 'tailor_master' ? activeTailoringJobs.length : lowStockFabrics.length}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 font-medium">
+                  <Clock className="w-3.5 h-3.5 text-amber-500" />
+                  <span>
+                    {userRole === 'tailor_master' ? 'Pending cutting / stitching jobs' : 'Rolls under 10m remaining'}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+                  <span>{userRole === 'cashier' ? 'My Net Sales Today' : "Today's Net Sales"}</span>
+                  <div className="p-1.5 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 rounded-lg">
+                    <DollarSign className="w-4 h-4" />
+                  </div>
+                </div>
+                <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+                  {currency}
+                  {(userRole === 'cashier' ? myRevenueToday : todayRevenue).toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                  <span>
+                    {userRole === 'cashier' ? mySalesToday.length : todaySales.length} Invoices (net of returns)
+                  </span>
+                </div>
+              </div>
+            )
+          )}
+
+          {/* Card 2: Fabric Inventory Health */}
+          {canViewInventoryKpi && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+                <span>Fabric Inventory</span>
+                <div className="p-1.5 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 rounded-lg">
+                  <Layers className="w-4 h-4" />
+                </div>
+              </div>
+              <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+                {fabrics.length}{' '}
+                <span className="text-xs font-normal text-slate-500">Designs</span>
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between font-medium">
+                <span className={lowStockFabrics.length > 0 ? 'text-amber-600 font-bold' : ''}>
+                  {lowStockFabrics.length} Low Stock
+                </span>
+                <span className={outOfStockFabrics.length > 0 ? 'text-rose-600 font-bold' : ''}>
+                  {outOfStockFabrics.length} Depleted
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Card 3: Role Specific Operational Focus */}
+          {canViewOpsKpi && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+                <span>
+                  {userRole === 'tailor_master'
+                    ? 'Stitching Jobs'
+                    : userRole === 'cutting_master'
+                    ? 'Active Remnants'
+                    : userRole === 'inventory_manager'
+                    ? 'Low Stock Alerts'
+                    : userRole === 'wholesale_manager'
+                    ? 'Wholesale Orders'
+                    : userRole === 'accountant'
+                    ? 'Cash Register'
+                    : 'Branch Staff'}
+                </span>
+                <div className="p-1.5 bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 rounded-lg">
+                  {userRole === 'tailor_master' ? (
+                    <Scissors className="w-4 h-4" />
+                  ) : userRole === 'cutting_master' ? (
+                    <Scissors className="w-4 h-4 text-pink-500" />
+                  ) : userRole === 'inventory_manager' ? (
+                    <Package className="w-4 h-4 text-amber-500" />
+                  ) : userRole === 'wholesale_manager' ? (
+                    <Truck className="w-4 h-4 text-teal-500" />
+                  ) : userRole === 'accountant' ? (
+                    <Receipt className="w-4 h-4" />
+                  ) : (
+                    <Users className="w-4 h-4" />
+                  )}
+                </div>
+              </div>
+              <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+                {userRole === 'tailor_master'
+                  ? activeTailoringJobs.length
+                  : userRole === 'cutting_master'
+                  ? activeRemnants.length
+                  : userRole === 'inventory_manager'
+                  ? lowStockFabrics.length
+                  : userRole === 'wholesale_manager'
+                  ? (wholesaleOrders || []).length
+                  : userRole === 'accountant'
+                  ? `${currency}${getRegisterBalance(isGlobalLocation ? 'all' : currentLocation.id).toFixed(0)}`
+                  : staffOnDuty.length}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                {userRole === 'tailor_master'
+                  ? 'Garments in progress'
+                  : userRole === 'cutting_master'
+                  ? 'Cut pieces for clearance'
+                  : userRole === 'inventory_manager'
+                  ? 'Fabrics needing reorder'
+                  : userRole === 'wholesale_manager'
+                  ? 'Active B2B consignments'
+                  : userRole === 'accountant'
+                  ? 'Current drawer balance'
+                  : 'Active colleagues on duty'}
+              </div>
+            </div>
+          )}
+
+          {/* Card 4: Transfers & Inward / Day Status */}
+          {canViewTransfersKpi && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl shadow-xs space-y-2">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold">
+                <span>Inter-Branch STN</span>
+                <div className="p-1.5 bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 rounded-lg">
+                  <Truck className="w-4 h-4" />
+                </div>
+              </div>
+              <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white font-mono">
+                {pendingTransfers.length}{' '}
+                <span className="text-xs font-normal text-slate-500">In-Transit</span>
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium flex items-center justify-between">
+                <span>{locations.length} Locations</span>
+                <span className="text-emerald-600 font-bold">100% Synced</span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* OPERATIONAL ALERT CENTER (Click any alert to open its origin module pre-filtered) */}
+      {hasAnyOperationalAlertPermission && (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xs overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -835,7 +1204,9 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
                 </h3>
                 <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                   · {permittedAlerts.length} active
-                  {alertsSummary.criticalCount > 0 ? ` · ${alertsSummary.criticalCount} critical` : ''}
+                  {permittedAlerts.filter((a) => a.severity === 'critical').length > 0
+                    ? ` · ${permittedAlerts.filter((a) => a.severity === 'critical').length} critical`
+                    : ''}
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -844,17 +1215,20 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs">
             {(
               [
-                { id: 'all', label: 'All Alerts', count: permittedAlerts.length },
-                { id: 'fast_moving_low_stock', label: 'Fast-Moving Low Stock', count: permittedAlerts.filter((a) => a.category === 'fast_moving_low_stock').length },
-                { id: 'vendor_payment_due', label: 'Vendor Payments / Recurring', count: permittedAlerts.filter((a) => a.category === 'vendor_payment_due').length },
-                { id: 'customer_overdue', label: 'Overdue Customers', count: permittedAlerts.filter((a) => a.category === 'customer_overdue').length },
-                { id: 'cheque_received', label: 'Cheques We Have', count: permittedAlerts.filter((a) => a.category === 'cheque_received').length },
-                { id: 'cheque_issued', label: 'Cheques We Gave', count: permittedAlerts.filter((a) => a.category === 'cheque_issued').length },
-              ] as const
-            ).map((tab) => (
+                { id: 'all' as const, label: 'All Alerts', count: permittedAlerts.length, visible: true },
+                { id: 'fast_moving_low_stock' as const, label: 'Fast-Moving Low Stock', count: permittedAlerts.filter((a) => a.category === 'fast_moving_low_stock').length, visible: canAlertStock },
+                { id: 'product_expiry' as const, label: 'Product Expiry', count: permittedAlerts.filter((a) => a.category === 'product_expiry').length, visible: canAlertExpiry },
+                { id: 'vendor_payment_due' as const, label: 'Vendor Payments / Recurring', count: permittedAlerts.filter((a) => a.category === 'vendor_payment_due').length, visible: canAlertVendors },
+                { id: 'customer_overdue' as const, label: 'Overdue Customers', count: permittedAlerts.filter((a) => a.category === 'customer_overdue').length, visible: canAlertCustomers },
+                { id: 'cheque_received' as const, label: 'Cheques We Have', count: permittedAlerts.filter((a) => a.category === 'cheque_received').length, visible: canAlertCheques },
+                { id: 'cheque_issued' as const, label: 'Cheques We Gave', count: permittedAlerts.filter((a) => a.category === 'cheque_issued').length, visible: canAlertCheques },
+              ]
+            )
+              .filter((tab) => tab.visible)
+              .map((tab) => (
               <button
                 key={tab.id}
                 type="button"
@@ -868,13 +1242,70 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
                 {tab.label} ({tab.count})
               </button>
             ))}
+
+            {canResolveAlerts && visibleOperationalAlerts.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => resolveAllOperationalAlerts(visibleOperationalAlerts.map((a) => a.id), visibleOperationalAlerts)}
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Resolve All</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => clearAllOperationalAlerts(visibleOperationalAlerts.map((a) => a.id), visibleOperationalAlerts)}
+                  title="Clear from Dashboard (retained in Analysis Alerts DB)"
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Clear All</span>
+                </button>
+              </>
+            )}
+
+            {canViewAnalyseAlerts && (
+              <button
+                type="button"
+                onClick={() => navigateTo('analyse', { subTab: 'alerts' })}
+                className="px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-xs font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                <span>Alert History &amp; DB Filters</span>
+              </button>
+            )}
+
+            {canResolveAlerts && (alertsSummary.hiddenCount || 0) > 0 && (
+              <button
+                type="button"
+                onClick={restoreOperationalAlerts}
+                title="Restore resolved or cleared operational alerts"
+                className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Restore ({alertsSummary.hiddenCount})</span>
+              </button>
+            )}
           </div>
         </div>
 
         {visibleOperationalAlerts.length === 0 ? (
-          <div className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+          <div className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400 space-y-2">
             <CheckCircle2 className="w-6 h-6 text-emerald-600 mx-auto mb-1.5" />
-            All monitored stock, vendor dues, customer receivables, and cheque maturities are clear for this view.
+            <div>
+              All monitored stock, vendor dues, customer receivables, and cheque maturities are clear for this view.
+            </div>
+            {canResolveAlerts && (alertsSummary.hiddenCount || 0) > 0 && (
+              <button
+                type="button"
+                onClick={restoreOperationalAlerts}
+                className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Restore {alertsSummary.hiddenCount} resolved / cleared alert(s)</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[340px] overflow-y-auto">
@@ -882,6 +1313,8 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
               const categoryLabel =
                 alert.category === 'fast_moving_low_stock'
                   ? 'INVENTORY'
+                  : alert.category === 'product_expiry'
+                  ? 'EXPIRY'
                   : alert.category === 'vendor_payment_due'
                   ? 'VENDOR DUE'
                   : alert.category === 'customer_overdue'
@@ -898,13 +1331,15 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
                   : 'text-indigo-700 dark:text-indigo-400';
 
               return (
-                <button
+                <div
                   key={alert.id}
-                  type="button"
-                  onClick={() => handleAlertNavigate(alert)}
-                  className="w-full text-left px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2 cursor-pointer group"
+                  className="px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 group"
                 >
-                  <div className="min-w-0 space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => handleAlertNavigate(alert)}
+                    className="min-w-0 flex-1 text-left space-y-0.5 cursor-pointer"
+                  >
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider">
                       <span className={severityClass}>{alert.severity}</span>
                       <span className="text-slate-300 dark:text-slate-600">·</span>
@@ -922,28 +1357,55 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
                     <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
                       {alert.subtitle}
                     </div>
-                  </div>
+                  </button>
 
-                  <div className="flex items-center gap-3 shrink-0 sm:text-right">
-                    <span className={`text-sm font-bold font-mono tabular-nums ${severityClass}`}>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 sm:justify-end">
+                    <span className={`text-sm font-bold font-mono tabular-nums mr-1 ${severityClass}`}>
                       {alert.metricPrimary}
                     </span>
-                    <span className="text-xs font-semibold text-slate-500 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 inline-flex items-center gap-1">
-                      Open
+                    <button
+                      type="button"
+                      onClick={() => handleAlertNavigate(alert)}
+                      className="px-2 py-1 text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 border border-indigo-200 dark:border-indigo-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>Open</span>
                       <ArrowUpRight className="w-3.5 h-3.5" />
-                    </span>
+                    </button>
+                    {canResolveAlerts && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => resolveOperationalAlert(alert.id, alert.title, alert)}
+                          title="Mark this alert as resolved"
+                          className="px-2 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 border border-emerald-200 dark:border-emerald-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Resolved</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteOperationalAlert(alert.id, alert.title, alert)}
+                          title="Clear from Dashboard (retained in Analysis Alerts DB)"
+                          className="px-2 py-1 text-xs font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 border border-rose-200 dark:border-rose-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Clear</span>
+                        </button>
+                      </>
+                    )}
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
         )}
       </div>
+      )}
 
       {/* ROLE SPECIFIC DASHBOARD WORKSPACE */}
 
       {/* 1. CASHIER SPECIFIC WORKSPACE */}
-      {userRole === 'cashier' && (
+      {canViewRoleWorkspace && userRole === 'cashier' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
@@ -1089,7 +1551,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       )}
 
       {/* 2. ACCOUNTANT SPECIFIC WORKSPACE */}
-      {userRole === 'accountant' && (
+      {canViewRoleWorkspace && userRole === 'accountant' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
             <h3 className="font-bold text-slate-900 dark:text-white text-sm">
@@ -1182,7 +1644,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       )}
 
       {/* 3. TAILOR MASTER SPECIFIC WORKSPACE */}
-      {userRole === 'tailor_master' && (
+      {canViewRoleWorkspace && userRole === 'tailor_master' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
             <div>
@@ -1235,7 +1697,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       )}
 
       {/* 4. CUTTING MASTER SPECIFIC WORKSPACE */}
-      {userRole === 'cutting_master' && (
+      {canViewRoleWorkspace && userRole === 'cutting_master' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
             <div>
@@ -1276,24 +1738,26 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
                 Rolls under 10 meters needing clearance tag
               </p>
             </div>
-            <div className="p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl space-y-1">
-              <span className="text-xs font-bold text-slate-700 dark:text-slate-300">Barcode Tag Station</span>
-              <div className="text-2xl font-black text-slate-900 dark:text-white font-mono">
-                Code128
+            {isBarcodesEnabled && (
+              <div className="p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl space-y-1">
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-300">Barcode Tag Station</span>
+                <div className="text-2xl font-black text-slate-900 dark:text-white font-mono">
+                  Code128
+                </div>
+                <button
+                  onClick={() => handleNavigate('barcodes')}
+                  className="text-xs text-indigo-600 font-bold hover:underline"
+                >
+                  Print Bolt Hangtags →
+                </button>
               </div>
-              <button
-                onClick={() => handleNavigate('barcodes')}
-                className="text-xs text-indigo-600 font-bold hover:underline"
-              >
-                Print Bolt Hangtags →
-              </button>
-            </div>
+            )}
           </div>
         </div>
       )}
 
       {/* 5. AUDITOR COMPLIANCE WORKSPACE */}
-      {userRole === 'auditor' && (
+      {canViewRoleWorkspace && userRole === 'auditor' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
@@ -1393,7 +1857,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       )}
 
       {/* 6. WHOLESALE MANAGER WORKSPACE */}
-      {userRole === 'wholesale_manager' && (
+      {canViewRoleWorkspace && userRole === 'wholesale_manager' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
             <div>
@@ -1442,7 +1906,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       )}
 
       {/* 7. INVENTORY MANAGER WORKSPACE */}
-      {userRole === 'inventory_manager' && (
+      {canViewRoleWorkspace && userRole === 'inventory_manager' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
             <div>
@@ -1483,14 +1947,15 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       )}
 
       {/* WEBSITE VISITOR & PRODUCT ACTIVITY ANALYTICS */}
-      {isStorefrontEnabled &&
+      {canViewWebsiteAnalytics &&
         (userRole === 'super_admin' ||
           userRole === 'branch_admin' ||
           userRole === 'store_manager' ||
           userRole === 'auditor' ||
           userRole === 'accountant' ||
           checkPermission('canAccessStorefront') ||
-          checkPermission('canViewReports')) && (
+          checkPermission('canViewReports') ||
+          checkModuleFeature('dashboard', 'website_analytics')) && (
           <WebsiteAnalyticsSection
             sessions={storefrontSessions || []}
             fabrics={fabrics}
@@ -1501,7 +1966,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
           />
         )}
 
-      {/* 8. GENERAL MODULE ACCESS GRID FOR ALL ROLES */}
+      {/* 8. GENERAL MODULE ACCESS GRID FOR ALL ROLES (Toggled-off modules completely hidden) */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
         <div className="flex items-center justify-between">
           <div>
@@ -1509,7 +1974,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
               Operational Modules & Feature Directory
             </h3>
             <p className="text-xs text-slate-500">
-              Live status based on system feature toggles and your role permissions
+              Active system modules permitted for your profile
             </p>
           </div>
           <span className="text-[11px] font-mono text-slate-400">
@@ -1534,32 +1999,26 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
             { tab: 'reports' as ActiveTab, label: 'Sales Reports', sub: 'Tax & GST', enabled: isReportsEnabled, icon: BarChart3, color: 'text-indigo-500' },
             { tab: 'analyse' as ActiveTab, label: 'Enterprise BI', sub: 'Deep Analytics', enabled: isAnalyseEnabled, icon: TrendingUp, color: 'text-amber-500' },
             { tab: 'storefront' as ActiveTab, label: 'Web Storefront', sub: 'Public Catalog', enabled: isStorefrontEnabled, icon: Globe, color: 'text-cyan-600' },
-            { tab: 'settings' as ActiveTab, label: 'Settings', sub: 'Modules & Roles', enabled: true, icon: Settings, color: 'text-purple-600' },
-          ].map((mod) => {
+            { tab: 'settings' as ActiveTab, label: 'Settings', sub: 'Modules & Roles', enabled: isTabAllowedForUser('settings'), icon: Settings, color: 'text-purple-600' },
+          ]
+            .filter((mod) => mod.enabled)
+            .map((mod) => {
             const IconComp = mod.icon;
             const rolePermitted = isTabAllowedForUser(mod.tab);
-            const clickable = mod.enabled;
 
             return (
               <button
                 key={mod.tab}
-                disabled={!clickable}
                 onClick={() => handleNavigate(mod.tab)}
                 className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between h-28 ${
-                  !mod.enabled
-                    ? 'bg-slate-100 dark:bg-slate-800/30 opacity-55 border-slate-200 dark:border-slate-800 cursor-not-allowed'
-                    : rolePermitted
+                  rolePermitted
                     ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-indigo-50/50 hover:border-indigo-300 border-slate-200 dark:border-slate-700 cursor-pointer'
                     : 'bg-slate-50/60 dark:bg-slate-800/30 opacity-75 border-slate-200 dark:border-slate-800 hover:border-amber-300 cursor-pointer'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1">
-                  <IconComp className={`w-4 h-4 ${mod.enabled && rolePermitted ? mod.color : 'text-slate-400'}`} />
-                  {!mod.enabled ? (
-                    <span className="text-[9px] px-1.5 py-0.2 rounded font-bold uppercase bg-slate-200 text-slate-600">
-                      DISABLED
-                    </span>
-                  ) : !rolePermitted ? (
+                  <IconComp className={`w-4 h-4 ${rolePermitted ? mod.color : 'text-slate-400'}`} />
+                  {!rolePermitted ? (
                     <span className="text-[9px] px-1.5 py-0.2 rounded font-bold uppercase bg-amber-100 text-amber-800 inline-flex items-center gap-0.5">
                       <Lock className="w-2.5 h-2.5" />
                       <span>LOCKED</span>

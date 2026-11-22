@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useCallback, Suspense } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Navbar, ActiveTab, TAB_PERMISSIONS_MAP } from './components/Navbar';
 import { PosTerminal } from './components/pos/PosTerminal';
@@ -7,48 +7,49 @@ import { WhatsAppCenter } from './components/notifications/WhatsAppCenter';
 import { LoginScreen } from './components/auth/LoginScreen';
 import { RoleDashboard } from './components/dashboard/RoleDashboard';
 import { ModuleErrorBoundary } from './components/common/ModuleErrorBoundary';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 
-// Code-split secondary ERP modules so POS & Storefront load fast
-const InventoryManager = lazy(() =>
+// Code-split secondary ERP modules so POS & Storefront load fast (with dynamic-import retry recovery)
+const InventoryManager = lazyWithRetry(() =>
   import('./components/inventory/InventoryManager').then((m) => ({ default: m.InventoryManager }))
 );
-const VendorManager = lazy(() =>
+const VendorManager = lazyWithRetry(() =>
   import('./components/vendors/VendorManager').then((m) => ({ default: m.VendorManager }))
 );
-const AccountingDashboard = lazy(() =>
+const AccountingDashboard = lazyWithRetry(() =>
   import('./components/accounting/AccountingDashboard').then((m) => ({ default: m.AccountingDashboard }))
 );
-const WholesaleManager = lazy(() =>
+const WholesaleManager = lazyWithRetry(() =>
   import('./components/wholesale/WholesaleManager').then((m) => ({ default: m.WholesaleManager }))
 );
-const SalesReports = lazy(() =>
+const SalesReports = lazyWithRetry(() =>
   import('./components/reports/SalesReports').then((m) => ({ default: m.SalesReports }))
 );
-const AnalyseDashboard = lazy(() =>
+const AnalyseDashboard = lazyWithRetry(() =>
   import('./components/analyse/AnalyseDashboard').then((m) => ({ default: m.AnalyseDashboard }))
 );
-const SettingsManager = lazy(() =>
+const SettingsManager = lazyWithRetry(() =>
   import('./components/settings/SettingsManager').then((m) => ({ default: m.SettingsManager }))
 );
-const BarcodePrinterManager = lazy(() =>
+const BarcodePrinterManager = lazyWithRetry(() =>
   import('./components/inventory/BarcodePrinterManager').then((m) => ({ default: m.BarcodePrinterManager }))
 );
-const FabricRemnantsManager = lazy(() =>
+const FabricRemnantsManager = lazyWithRetry(() =>
   import('./components/remnants/FabricRemnantsManager').then((m) => ({ default: m.FabricRemnantsManager }))
 );
-const CustomerCreditLedger = lazy(() =>
+const CustomerCreditLedger = lazyWithRetry(() =>
   import('./components/credit/CustomerCreditLedger').then((m) => ({ default: m.CustomerCreditLedger }))
 );
-const InwardPOManager = lazy(() =>
+const InwardPOManager = lazyWithRetry(() =>
   import('./components/inward/InwardPOManager').then((m) => ({ default: m.InwardPOManager }))
 );
-const TailoringManager = lazy(() =>
+const TailoringManager = lazyWithRetry(() =>
   import('./components/tailoring/TailoringManager').then((m) => ({ default: m.TailoringManager }))
 );
-const DayClosingManager = lazy(() =>
+const DayClosingManager = lazyWithRetry(() =>
   import('./components/closing/DayClosingManager').then((m) => ({ default: m.DayClosingManager }))
 );
-const StockTransferManager = lazy(() =>
+const StockTransferManager = lazyWithRetry(() =>
   import('./components/transfers/StockTransferManager').then((m) => ({ default: m.StockTransferManager }))
 );
 
@@ -153,8 +154,10 @@ interface MainAppContentProps {
   onNavigateToWebsite?: () => void;
 }
 
+import { SETTINGS_TAB_CATALOG } from './data/moduleFeatures';
+
 function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
-  const { storeSettings, activeTab, setActiveTab, currentUser, checkPermission } = useApp();
+  const { storeSettings, activeTab, setActiveTab, currentUser, checkPermission, checkModuleFeature } = useApp();
   const [showWhatsAppCenter, setShowWhatsAppCenter] = useState(false);
   const [selectedBarcodeFabricId, setSelectedBarcodeFabricId] = useState<string | undefined>(undefined);
 
@@ -165,11 +168,24 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
     } catch {}
   }, []);
 
+  const hasSettingsAccess =
+    checkPermission('canManageSettings') ||
+    checkModuleFeature('settings', 'toggle_feature_modules') ||
+    checkModuleFeature('settings', 'rbac_staff') ||
+    (Array.isArray(currentUser.allowedSettingsTabs) && currentUser.allowedSettingsTabs.length > 0) ||
+    SETTINGS_TAB_CATALOG.some((t) => checkModuleFeature('settings', `tab_${t.key}`));
+
   // Auto fallback to role dashboard if activeTab is not permitted for current user
   React.useEffect(() => {
     if (activeTab === 'dashboard') return;
     if (Array.isArray(currentUser.allowedModules) && !currentUser.allowedModules.includes(activeTab)) {
       if (activeTab !== 'dashboard') {
+        setActiveTab('dashboard');
+      }
+      return;
+    }
+    if (activeTab === 'settings') {
+      if (!hasSettingsAccess) {
         setActiveTab('dashboard');
       }
       return;
@@ -180,11 +196,14 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
         setActiveTab('dashboard');
       }
     }
-  }, [activeTab, currentUser.id, currentUser.role, currentUser.allowedModules, currentUser.customPermissions]);
+  }, [activeTab, currentUser.id, currentUser.role, currentUser.allowedModules, currentUser.customPermissions, hasSettingsAccess]);
 
   // Fallback to enabled tab if user was on a tab that was subsequently disabled in Feature Modules settings
   React.useEffect(() => {
     const modules = storeSettings.featureModules;
+    if (modules?.enableWhatsapp === false && showWhatsAppCenter) {
+      setShowWhatsAppCenter(false);
+    }
     if (!modules || activeTab === 'settings') return;
 
     const checkTabOff = (tab: ActiveTab): boolean => {
@@ -209,17 +228,25 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
       }
     };
 
+    const isPermitted = (tab: ActiveTab): boolean => {
+      if (tab === 'dashboard') return true;
+      if (tab === 'settings') return hasSettingsAccess;
+      const req = TAB_PERMISSIONS_MAP[tab];
+      return !req || checkPermission(req);
+    };
+
     if (checkTabOff(activeTab)) {
-      const candidateTabs: ActiveTab[] = ['pos', 'inventory', 'accounting', 'reports', 'settings'];
-      const target = candidateTabs.find((t) => t === 'settings' || !checkTabOff(t)) || 'settings';
+      const candidateTabs: ActiveTab[] = ['dashboard', 'pos', 'inventory', 'accounting', 'reports', 'settings'];
+      const target = candidateTabs.find((t) => !checkTabOff(t) && isPermitted(t)) || 'dashboard';
       if (target !== activeTab) {
         setActiveTab(target);
       }
     }
-  }, [activeTab, storeSettings.featureModules]);
+  }, [activeTab, storeSettings.featureModules, showWhatsAppCenter, hasSettingsAccess]);
 
   const handleTabChange = (tab: ActiveTab) => {
     if (tab === 'whatsapp') {
+      if (storeSettings.featureModules?.enableWhatsapp === false) return;
       setShowWhatsAppCenter(true);
     } else if (tab !== activeTab) {
       setActiveTab(tab);

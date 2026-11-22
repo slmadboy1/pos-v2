@@ -32,41 +32,40 @@ import {
 } from 'lucide-react';
 import { UserRole, RolePermissions, StaffUser, StoreSettings, ActiveTab } from '../../types';
 import { DEFAULT_ROLE_PERMISSIONS } from '../../data/initialData';
-import { MODULE_FEATURE_GROUPS, DEFAULT_ROLE_MODULE_FEATURES, getModuleFeatures } from '../../data/moduleFeatures';
+import {
+  MODULE_FEATURE_GROUPS,
+  DEFAULT_ROLE_MODULE_FEATURES,
+  getModuleFeatures,
+  SETTINGS_TAB_CATALOG,
+} from '../../data/moduleFeatures';
 
 export const AVAILABLE_USER_MODULES: { tab: ActiveTab; label: string; desc: string }[] = [
-  { tab: 'pos', label: 'POS Terminal', desc: 'Retail invoice checkout and billing' },
-  { tab: 'inventory', label: 'Inventory Rolls', desc: 'Fabric catalog, cut meters & pricing' },
+  { tab: 'dashboard', label: 'Role Dashboard & Alerts', desc: 'KPI cards, alerts center, security anomalies & widgets' },
+  { tab: 'pos', label: 'POS Terminal', desc: 'Retail invoice checkout, returns and billing' },
+  { tab: 'inventory', label: 'Inventory Rolls', desc: 'Fabric catalog, multi-variants, cut meters & pricing' },
   { tab: 'barcodes', label: 'Barcode Tags', desc: 'Code128 barcode hang-tag printer' },
   { tab: 'remnants', label: 'Remnants Clearance', desc: 'Bolt end clearance & discounts' },
   { tab: 'tailoring', label: 'Tailoring & Alterations', desc: 'Measurement cards & stitching queue' },
   { tab: 'transfers', label: 'Branch Transfers', desc: 'Inter-branch stock transfer notes (STN)' },
-  { tab: 'vendors', label: 'Vendors & Mills', desc: 'Supplier database & invoices' },
+  { tab: 'vendors', label: 'Vendors & Mills', desc: 'Supplier database, purchase bills & invoices' },
   { tab: 'purchase_orders', label: 'Inward PO / GRN', desc: 'Inward shipment inspection' },
-  { tab: 'accounting', label: 'Accounting Ledgers', desc: 'Cash register, banking & journal' },
+  { tab: 'accounting', label: 'Accounting Ledgers', desc: 'Cash register, banking & cheque journal' },
   { tab: 'credit_ledger', label: 'Customer Credit', desc: 'Customer dues & aging ledger' },
   { tab: 'day_closing', label: 'Day Closing & Z-Report', desc: 'Cash drawer count & shift sign-off' },
   { tab: 'wholesale', label: 'Wholesale & B2B', desc: 'Bulk buyer orders & tier margins' },
   { tab: 'reports', label: 'Sales Reports', desc: 'Sales summaries & GST analytics' },
   { tab: 'analyse', label: 'Enterprise BI', desc: 'Deep business intelligence' },
   { tab: 'storefront', label: 'Web Storefront', desc: 'Customer catalog lookbook' },
+  { tab: 'whatsapp', label: 'WhatsApp Center', desc: 'Automated CRM & dispatch stream' },
 ];
 
-export const AVAILABLE_SETTINGS_TABS: { key: string; label: string; desc: string }[] = [
-  { key: 'company', label: 'Store Profile', desc: 'Business name, address, GSTIN' },
-  { key: 'feature_modules', label: 'Feature Modules', desc: 'System toggles and configurations' },
-  { key: 'bulk_images', label: 'Bulk Image Upload', desc: 'Auto-tag images to barcodes' },
-  { key: 'loyalty', label: 'Customer Loyalty', desc: 'Points and rewards' },
-  { key: 'logos', label: 'Brand Logos', desc: 'Receipt and dashboard branding' },
-  { key: 'categories', label: 'Master Catalogs', desc: 'Categories, weaves, colors' },
-  { key: 'printers', label: 'Hardware Printers', desc: 'Thermal receipt & barcode printers' },
-  { key: 'barcodes', label: 'Barcode Cipher', desc: 'Secret cost price cipher' },
-  { key: 'locations', label: 'Branch Locations', desc: 'Showrooms and warehouses' },
-  { key: 'invoice', label: 'Invoicing & Receipts', desc: 'Paper size, numbering prefixes' },
-  { key: 'pos_rules', label: 'POS Terminal Rules', desc: 'Terminal headings & announcements' },
-  { key: 'whatsapp', label: 'WhatsApp Automation', desc: 'E-bills and dispatches' },
-  { key: 'banks', label: 'Bank Accounts', desc: 'Current and overdraft accounts' },
-];
+export const AVAILABLE_SETTINGS_TABS: { key: string; label: string; desc: string; category?: string }[] =
+  SETTINGS_TAB_CATALOG.map((t) => ({
+    key: t.key,
+    label: t.label,
+    desc: t.desc,
+    category: t.category,
+  }));
 
 interface AccessControlTabProps {
   formSettings: StoreSettings;
@@ -363,6 +362,8 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
     toggleStaffUserStatus,
     locations,
     isDummyAdminActive,
+    checkPermission,
+    checkModuleFeature,
   } = useApp();
 
   const [selectedRoleFilter, setSelectedRoleFilter] = useState<'all' | UserRole>('all');
@@ -370,8 +371,9 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   const [matrixViewRole, setMatrixViewRole] = useState<'all' | UserRole>('all');
   const [permSearch, setPermSearch] = useState('');
   const [matrixMode, setMatrixMode] = useState<'module_features' | 'high_level'>('module_features');
-  const [selectedModuleCategory, setSelectedModuleCategory] = useState<ActiveTab | 'all'>('pos');
-  const [expandedUserModule, setExpandedUserModule] = useState<ActiveTab | null>('pos');
+  const [selectedModuleCategory, setSelectedModuleCategory] = useState<ActiveTab | 'all'>('dashboard');
+  const [actionScopeFilter, setActionScopeFilter] = useState<'all' | 'view' | 'action' | 'admin'>('all');
+  const [expandedUserModule, setExpandedUserModule] = useState<ActiveTab | null>('dashboard');
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [showAddUserModal, setShowAddUserModal] = useState(false);
   const [editingUser, setEditingUser] = useState<StaffUser | null>(null);
@@ -380,10 +382,15 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   const [modalError, setModalError] = useState<string | null>(null);
   const [userPermSearch, setUserPermSearch] = useState('');
 
-  // Manager restrictions & Superadmin detection
+  // Manager restrictions & Superadmin / RBAC Admin detection
   const isTrueSuperAdmin =
     currentUser.role === 'super_admin' && !currentUser.isDummyAdmin && !isDummyAdminActive && !currentUser.isStaged;
   const isSuperAdmin = currentUser.role === 'super_admin' || isDummyAdminActive;
+  const canEditRbacMatrix =
+    isSuperAdmin ||
+    checkPermission('canManageStaffAndRoles') ||
+    checkModuleFeature('settings', 'rbac_staff') ||
+    checkModuleFeature('settings', 'tab_access_control');
   const isManagerRestricted = !isSuperAdmin && (currentUser.role === 'store_manager' || currentUser.role === 'branch_admin');
   const managerLocationId = currentUser.assignedLocationId || locations[0]?.id || 'loc_main';
   const visiblePermissionDefinitions = isTrueSuperAdmin
@@ -455,8 +462,8 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
 
   // Toggle permission in local formSettings
   const handleTogglePermission = (role: UserRole, permKey: keyof RolePermissions) => {
-    if (!isSuperAdmin) {
-      triggerSuccess('Only Super Admin can modify the Role Access Control Matrix.');
+    if (!canEditRbacMatrix) {
+      triggerSuccess('Only Super Admin or authorized RBAC Admins can modify the Role Access Control Matrix.');
       return;
     }
 
@@ -482,7 +489,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   };
 
   const handleSetAllForRole = (role: UserRole, grant: boolean) => {
-    if (!isSuperAdmin) return;
+    if (!canEditRbacMatrix) return;
     const current = formSettings.rolePermissions?.[role] || DEFAULT_ROLE_PERMISSIONS[role];
     const updated: any = { ...current };
     visiblePermissionDefinitions.forEach((p) => {
@@ -502,7 +509,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   };
 
   const handleResetToDefaults = () => {
-    if (!isSuperAdmin) return;
+    if (!canEditRbacMatrix) return;
     setFormSettings({
       ...formSettings,
       rolePermissions: DEFAULT_ROLE_PERMISSIONS,
@@ -512,13 +519,15 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   };
 
   const handleToggleRoleModuleFeature = (role: UserRole, featureKey: string) => {
-    if (!isSuperAdmin) {
-      triggerSuccess('Only Super Admin can modify the Role Feature Matrix.');
+    if (!canEditRbacMatrix) {
+      triggerSuccess('Only Super Admin or authorized RBAC Admins can modify the Role Feature Matrix.');
       return;
     }
 
     const currentRoleFeatures = formSettings.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {};
-    const isCurrentlyActive = currentRoleFeatures[featureKey] !== undefined ? currentRoleFeatures[featureKey] : true;
+    const fallbackDefault = DEFAULT_ROLE_MODULE_FEATURES[role]?.[featureKey] ?? false;
+    const isCurrentlyActive =
+      currentRoleFeatures[featureKey] !== undefined ? Boolean(currentRoleFeatures[featureKey]) : fallbackDefault;
 
     const updated = {
       ...currentRoleFeatures,
@@ -535,7 +544,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   };
 
   const handleSetAllModuleFeaturesForRole = (role: UserRole, moduleId: ActiveTab, grant: boolean) => {
-    if (!isSuperAdmin) return;
+    if (!canEditRbacMatrix) return;
     const currentRoleFeatures = { ...(formSettings.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {}) };
     const featuresForMod = MODULE_FEATURE_GROUPS.find((g) => g.moduleId === moduleId)?.features || [];
     featuresForMod.forEach((f) => {
@@ -922,7 +931,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
             {/* Module Filter Pills */}
             <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center gap-1.5 overflow-x-auto scrollbar-thin">
               <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mr-1 shrink-0">
-                Module:
+                Tab:
               </span>
               <button
                 type="button"
@@ -933,11 +942,14 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                     : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
                 }`}
               >
-                All Modules ({MODULE_FEATURE_GROUPS.reduce((acc, g) => acc + g.features.length, 0)})
+                All Tabs ({MODULE_FEATURE_GROUPS.reduce((acc, g) => acc + g.features.length, 0)})
               </button>
               {MODULE_FEATURE_GROUPS.map((group) => {
                 const isSelected = selectedModuleCategory === group.moduleId;
-                const shortLabel = group.moduleName.split('&')[0].split('(')[0].trim();
+                const shortLabel =
+                  group.moduleId === 'dashboard'
+                    ? 'Dashboard Controls'
+                    : group.moduleName.split('&')[0].split('(')[0].trim();
                 return (
                   <button
                     key={group.moduleId}
@@ -945,7 +957,11 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                     onClick={() => setSelectedModuleCategory(group.moduleId)}
                     className={`px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 transition-all cursor-pointer flex items-center gap-1.5 ${
                       isSelected
-                        ? 'bg-indigo-600 text-white shadow-xs'
+                        ? group.moduleId === 'dashboard'
+                          ? 'bg-indigo-700 text-white shadow-xs'
+                          : 'bg-indigo-600 text-white shadow-xs'
+                        : group.moduleId === 'dashboard'
+                        ? 'bg-indigo-50 text-indigo-800 hover:bg-indigo-100 border border-indigo-300'
                         : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
                     }`}
                   >
@@ -962,13 +978,46 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
               })}
             </div>
 
+            {/* Action Scope Filter Bar (View vs Action vs Admin) */}
+            <div className="px-3 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mr-1">
+                  Capability Scope:
+                </span>
+                {(
+                  [
+                    { id: 'all', label: 'All Capabilities' },
+                    { id: 'view', label: 'View / Read Only' },
+                    { id: 'action', label: 'Do / Operational Actions' },
+                    { id: 'admin', label: 'High-Risk / Admin Controls' },
+                  ] as const
+                ).map((scope) => (
+                  <button
+                    key={scope.id}
+                    type="button"
+                    onClick={() => setActionScopeFilter(scope.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                      actionScopeFilter === scope.id
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {scope.label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Includes Dashboard KPIs/Alerts &amp; all {SETTINGS_TAB_CATALOG.length} Settings Sub-Tabs
+              </span>
+            </div>
+
             {/* Sub-Feature Table */}
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="bg-slate-100/90 text-slate-700 font-bold border-b border-slate-200">
                     <th className="p-3.5 min-w-[280px]">
-                      Module & Sub-Feature Capability
+                      Tab &amp; Granular Action / View Capability
                     </th>
                     {ALL_SYSTEM_ROLES.filter((r) => matrixViewRole === 'all' || r.role === matrixViewRole).map((r) => (
                       <th key={r.role} className="p-3 text-center min-w-[105px]">
@@ -1008,22 +1057,36 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                     ? MODULE_FEATURE_GROUPS.flatMap((g) => g.features)
                     : MODULE_FEATURE_GROUPS.find((g) => g.moduleId === selectedModuleCategory)?.features || []
                   )
-                    .filter(
-                      (f) =>
-                        !permSearch.trim() ||
-                        f.label.toLowerCase().includes(permSearch.toLowerCase()) ||
-                        f.description.toLowerCase().includes(permSearch.toLowerCase()) ||
-                        f.category.toLowerCase().includes(permSearch.toLowerCase()) ||
-                        f.key.toLowerCase().includes(permSearch.toLowerCase())
-                    )
+                    .filter((f) => {
+                      const kind = f.actionKind || 'action';
+                      if (actionScopeFilter !== 'all' && kind !== actionScopeFilter) return false;
+                      if (!permSearch.trim()) return true;
+                      const q = permSearch.toLowerCase();
+                      return (
+                        f.label.toLowerCase().includes(q) ||
+                        f.description.toLowerCase().includes(q) ||
+                        f.category.toLowerCase().includes(q) ||
+                        f.key.toLowerCase().includes(q)
+                      );
+                    })
                     .map((feat) => {
                       const modPrefix = feat.key.split(':')[0].toUpperCase();
+                      const kind = feat.actionKind || 'action';
+                      const kindBadgeClass =
+                        kind === 'admin'
+                          ? 'bg-rose-100 text-rose-800 border-rose-200'
+                          : kind === 'view'
+                          ? 'bg-sky-100 text-sky-800 border-sky-200'
+                          : 'bg-emerald-100 text-emerald-800 border-emerald-200';
                       return (
                         <tr key={feat.key} className="hover:bg-slate-50 transition-colors">
                           <td className="p-3">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
                                 {modPrefix}
+                              </span>
+                              <span className={`font-mono text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase ${kindBadgeClass}`}>
+                                {kind}
                               </span>
                               <div className="font-bold text-slate-900 text-xs">{feat.label}</div>
                             </div>
@@ -1052,7 +1115,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                                   <input
                                     type="checkbox"
                                     checked={isAllowed}
-                                    disabled={r.role === 'super_admin'}
+                                    disabled={r.role === 'super_admin' || !canEditRbacMatrix}
                                     onChange={() => handleToggleRoleModuleFeature(r.role, feat.key)}
                                     className="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500 cursor-pointer disabled:opacity-50"
                                   />

@@ -6,7 +6,14 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
 import { requestPrintPreview } from '../../utils/printReceipt';
 import { generateInventoryStockSheetHtml } from '../../utils/printDocumentGenerators';
-import { getFabricBranchStock, getFabricTotalStock, recomputeFabricStockFromVariants } from '../../utils/productInventoryUtils';
+import {
+  getFabricBranchStock,
+  getFabricTotalStock,
+  getProductExpiryStatus,
+  normalizeProductDateInput,
+  recomputeFabricStockFromVariants,
+} from '../../utils/productInventoryUtils';
+import { detectBelowCostProductPricing, FraudScanReport } from '../../utils/returnPriceUtils';
 import {
   UnitConverterModal,
   BoltSettlementModal,
@@ -57,6 +64,8 @@ import {
   Check,
   Edit,
   Image as ImageIcon,
+  ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react';
 import { EditFabricModal } from './EditFabricModal';
 import { ProductImageUploader } from './ProductImageUploader';
@@ -106,9 +115,16 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     getRegisterBalance,
     navigationTarget,
     clearNavigationTarget,
+    runInventoryFraudScan,
+    navigateTo,
   } = useApp();
 
   const currencySymbol = getCurrencySymbol(storeSettings);
+  const canSeeCostPrice =
+    currentUser?.role === 'super_admin' ||
+    Boolean(storeSettings?.showCostPriceToCashiers) ||
+    checkPermission('canViewCostPrices') ||
+    checkModuleFeature('inventory', 'view_cost');
 
   const [activeSubTab, setActiveSubTab] = useState<'matrix' | 'transfers' | 'bulk_csv'>('matrix');
 
@@ -122,6 +138,23 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const [showUnitConverter, setShowUnitConverter] = useState(false);
   const [settlementFabric, setSettlementFabric] = useState<FabricItem | null>(null);
   const [interBranchFabric, setInterBranchFabric] = useState<FabricItem | null>(null);
+  const [fraudScanReport, setFraudScanReport] = useState<FraudScanReport | null>(null);
+  const [showFraudScanModal, setShowFraudScanModal] = useState(false);
+
+  const handleRunFraudScan = () => {
+    const report = runInventoryFraudScan();
+    setFraudScanReport(report);
+    setShowFraudScanModal(true);
+    if (report.flaggedCount > 0) {
+      showInventoryToast(
+        `🚨 Fraud Scan: ${report.flaggedCount} suspicious return / stock anomaly flagged & alerted on Dashboard!`
+      );
+    } else {
+      showInventoryToast(
+        `✓ Fraud Scan clean: All ${report.scannedProductsCount} products passed return & arrival checks.`
+      );
+    }
+  };
 
   const handleSettlementComplete = (fabricId: string, meters: number, reason: string, costValue: number) => {
     const target = fabrics.find((f) => f.id === fabricId);
@@ -169,7 +202,19 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   };
 
   const handleSaveEditedFabric = (updated: FabricItem) => {
+    const existing = fabrics.find((f) => f.id === updated.id);
     updateFabric(updated.id, updated);
+    if (existing) {
+      const prevTotal = getFabricTotalStock(existing);
+      const nextTotal = getFabricTotalStock(updated);
+      const diff = Number((nextTotal - prevTotal).toFixed(2));
+      if (Math.abs(diff) > 0.0001) {
+        const unitLabel = updated.unit === 'pieces' ? 'pcs' : 'm';
+        showInventoryToast(
+          `${updated.name}: Stock ${diff > 0 ? 'increased' : 'decreased'} (${diff > 0 ? '+' : ''}${diff}${unitLabel}) — Dashboard alert dispatched.`
+        );
+      }
+    }
     setShowEditModal(false);
     setEditingFabric(null);
   };
@@ -181,6 +226,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const handleQuickStockAdjust = (fabric: FabricItem, locationId: string, delta: number) => {
     const currentVal = Number(fabric.stockByLocation[locationId] || 0);
     const newVal = Math.max(0, parseFloat((currentVal + delta).toFixed(2)));
+    const actualDelta = Number((newVal - currentVal).toFixed(2));
     const updatedStock = {
       ...fabric.stockByLocation,
       [locationId]: newVal,
@@ -188,10 +234,18 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     updateFabric(fabric.id, {
       stockByLocation: updatedStock,
     });
+    if (Math.abs(actualDelta) > 0.0001) {
+      const unitLabel = fabric.unit === 'pieces' ? 'pcs' : 'm';
+      showInventoryToast(
+        `${fabric.name}: Stock ${actualDelta > 0 ? 'increased' : 'decreased'} (${actualDelta > 0 ? '+' : ''}${actualDelta}${unitLabel}) — Dashboard alert dispatched.`
+      );
+    }
   };
 
   const handleSaveInlineStock = (fabric: FabricItem, locationId: string, value: number) => {
+    const currentVal = Number(fabric.stockByLocation[locationId] || 0);
     const newVal = Math.max(0, parseFloat(Number(value || 0).toFixed(2)));
+    const actualDelta = Number((newVal - currentVal).toFixed(2));
     const updatedStock = {
       ...fabric.stockByLocation,
       [locationId]: newVal,
@@ -199,6 +253,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     updateFabric(fabric.id, {
       stockByLocation: updatedStock,
     });
+    if (Math.abs(actualDelta) > 0.0001) {
+      const unitLabel = fabric.unit === 'pieces' ? 'pcs' : 'm';
+      showInventoryToast(
+        `${fabric.name}: Stock ${actualDelta > 0 ? 'increased' : 'decreased'} (${actualDelta > 0 ? '+' : ''}${actualDelta}${unitLabel}) — Dashboard alert dispatched.`
+      );
+    }
     setEditingStockCell(null);
   };
 
@@ -311,6 +371,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     paymentMethod: 'cash' | 'bank_transfer' | 'cheque';
     loomNumber: string;
     sourcingNotes: string;
+    mfdDate: string;
+    expiryDate: string;
   }>({
     code: '',
     barcode: '',
@@ -345,6 +407,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     paymentMethod: 'bank_transfer',
     loomNumber: '',
     sourcingNotes: '',
+    mfdDate: '',
+    expiryDate: '',
   });
 
   const [variantDraft, setVariantDraft] = useState<{
@@ -530,7 +594,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             (fabric.weave && fabric.weave.toLowerCase().includes(q)) ||
             (fabric.supplierName && fabric.supplierName.toLowerCase().includes(q)) ||
             (fabric.purchaseBillRef && fabric.purchaseBillRef.toLowerCase().includes(q)) ||
-            (fabric.loomNumber && fabric.loomNumber.toLowerCase().includes(q));
+            (fabric.loomNumber && fabric.loomNumber.toLowerCase().includes(q)) ||
+            (fabric.mfdDate && fabric.mfdDate.toLowerCase().includes(q)) ||
+            (fabric.expiryDate && fabric.expiryDate.toLowerCase().includes(q));
           if (!matches) return false;
         }
 
@@ -584,11 +650,25 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
           return false;
         }
 
-        // 9. Stock Status Filter
+        // 9. Stock & Expiry Status Filter
         if (stockStatusFilter === 'in_stock' && locStock <= 0) return false;
         if (stockStatusFilter === 'low_stock' && (locStock <= 0 || locStock >= 25)) return false;
         if (stockStatusFilter === 'out_of_stock' && locStock > 0) return false;
         if (stockStatusFilter === 'surplus' && locStock < 200) return false;
+        if (stockStatusFilter === 'expiring_soon') {
+          const expStatus = getProductExpiryStatus(
+            fabric.expiryDate,
+            storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+          ).status;
+          if (expStatus !== 'expiring_soon' && expStatus !== 'expired') return false;
+        }
+        if (stockStatusFilter === 'expired') {
+          const expStatus = getProductExpiryStatus(
+            fabric.expiryDate,
+            storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+          ).status;
+          if (expStatus !== 'expired') return false;
+        }
 
         return true;
       })
@@ -914,6 +994,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       gsm: newFabric.gsm,
       rollId: newFabric.rollId,
       batchNumber: newFabric.batchNumber,
+      mfdDate: normalizeProductDateInput(newFabric.mfdDate),
+      expiryDate: normalizeProductDateInput(newFabric.expiryDate),
       unit: newFabric.unit,
       stockByLocation: effectiveStockByLocation,
       costPrice: newFabric.costPrice,
@@ -965,6 +1047,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       setAddFabricError('Product Name is required to add a product.');
       return;
     }
+    const normMfd = normalizeProductDateInput(newFabric.mfdDate);
+    const normExp = normalizeProductDateInput(newFabric.expiryDate);
+    if (normMfd && normExp && normExp < normMfd) {
+      setAddFabricError('Expiry Date (EXP) cannot be earlier than Manufacture Date (MFD).');
+      return;
+    }
 
     const { payload, supplierBilling, totalUnits, totalCost, finalBarcode } = buildCurrentFabricPayload();
 
@@ -994,6 +1082,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       stock: {},
       rollId: prev.productType === 'ready_made' ? `LOT-${Date.now().toString().slice(-4)}` : `R-${Date.now().toString().slice(-4)}`,
       batchNumber: `BT-${Date.now().toString().slice(-4)}`,
+      mfdDate: '',
+      expiryDate: '',
     }));
   };
 
@@ -1040,6 +1130,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       paymentMethod: target.supplierBilling?.paymentMethod || 'bank_transfer',
       loomNumber: f.loomNumber || '',
       sourcingNotes: target.supplierBilling?.notes || '',
+      mfdDate: f.mfdDate || '',
+      expiryDate: f.expiryDate || '',
     }));
     setStagedProducts((prev) => prev.filter((p) => p.id !== stagedId));
   };
@@ -1087,6 +1179,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     setAddFabricError(null);
     const itemsToCommit: StagedProductItem[] = [...stagedProducts];
     if (newFabric.name.trim()) {
+      const normMfd = normalizeProductDateInput(newFabric.mfdDate);
+      const normExp = normalizeProductDateInput(newFabric.expiryDate);
+      if (normMfd && normExp && normExp < normMfd) {
+        setAddFabricError('Expiry Date (EXP) cannot be earlier than Manufacture Date (MFD).');
+        return;
+      }
       const { payload, supplierBilling, totalUnits, totalCost } = buildCurrentFabricPayload();
       itemsToCommit.push({
         id: `staged_final_${Date.now()}`,
@@ -1113,6 +1211,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       stock: {},
       purchaseBillRef: '',
       sourcingNotes: '',
+      mfdDate: '',
+      expiryDate: '',
     }));
   };
 
@@ -1171,7 +1271,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             <span>Print Stock Sheet</span>
           </button>
 
-          {onOpenBarcodePrinter && (
+          {onOpenBarcodePrinter &&
+            storeSettings.featureModules?.enableBarcodes !== false &&
+            checkModuleFeature('barcodes', 'print_tags') && (
             <button
               onClick={() => onOpenBarcodePrinter()}
               className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold rounded-md text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
@@ -1182,7 +1284,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             </button>
           )}
 
-          {checkModuleFeature('inventory', 'export_inventory') && (
+          {(checkModuleFeature('inventory', 'bulk_csv') || checkModuleFeature('inventory', 'export_inventory')) && (
             <button
               onClick={() => setActiveSubTab('bulk_csv')}
               className={`px-2.5 py-1.5 font-bold rounded-md text-xs flex items-center gap-1.5 shadow-xs transition-colors ${
@@ -1199,6 +1301,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             </button>
           )}
 
+          {checkModuleFeature('inventory', 'unit_converter') && (
           <button
             type="button"
             onClick={() => setShowUnitConverter(true)}
@@ -1208,7 +1311,10 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             <Calculator className="w-3.5 h-3.5 text-purple-700" />
             <span>Unit Converter</span>
           </button>
+          )}
 
+          {storeSettings.featureModules?.enableBulkImages !== false &&
+            checkModuleFeature('inventory', 'bulk_images') && (
           <button
             type="button"
             onClick={() => setShowBulkImageModal(true)}
@@ -1218,7 +1324,22 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             <ImageIcon className="w-3.5 h-3.5 text-emerald-700" />
             <span>Bulk Images</span>
           </button>
+          )}
 
+          {checkModuleFeature('inventory', 'fraud_scan') && (
+          <button
+            type="button"
+            onClick={handleRunFraudScan}
+            className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-900 border border-rose-300 font-bold rounded-md text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            title="Scan every product for false returns, duplicate bill refunds, and arrival vs stock anomalies (alerts Dashboard immediately)"
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-rose-600" />
+            <span>Fraud / False Return Scan</span>
+          </button>
+          )}
+
+          {storeSettings.featureModules?.enableStockTransfers !== false &&
+            checkModuleFeature('transfers', 'initiate') && (
           <button
             onClick={() => setShowTransferModal(true)}
             className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-900 text-white font-semibold rounded-md text-xs flex items-center gap-1 shadow-xs transition-colors"
@@ -1226,6 +1347,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             <ArrowRightLeft className="w-3.5 h-3.5 text-indigo-400" />
             <span>Transfer</span>
           </button>
+          )}
 
           {checkModuleFeature('inventory', 'add_rolls') && (
             <button
@@ -1261,6 +1383,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
           )}
         </div>
 
+        {canSeeCostPrice && (
         <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-xs">
           <div className="flex items-center justify-between text-slate-500 text-[10px] font-bold uppercase tracking-wider">
             <span>{isFiltered ? 'Filtered Cost Value' : 'Cost Valuation'}</span>
@@ -1280,6 +1403,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             </div>
           )}
         </div>
+        )}
 
         <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-xs">
           <div className="flex items-center justify-between text-slate-500 text-[10px] font-bold uppercase tracking-wider">
@@ -1558,9 +1682,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                   >
                     <option value="All">All Stock Levels</option>
                     <option value="in_stock">In Stock (&gt;0m)</option>
-                    <option value="low_stock">⚠️ Low Stock (&lt;25m)</option>
-                    <option value="out_of_stock">❌ Out of Stock (0m)</option>
-                    <option value="surplus">📦 Surplus Stock (&gt;200m)</option>
+                    <option value="low_stock">Low Stock (&lt;25m)</option>
+                    <option value="out_of_stock">Out of Stock (0m)</option>
+                    <option value="surplus">Surplus Stock (&gt;200m)</option>
+                    <option value="expiring_soon">Expiring Soon / Expired ({storeSettings.alertSettings?.expiryLookaheadDays ?? 30}d)</option>
+                    <option value="expired">Expired Products Only</option>
                   </select>
                   <ChevronDown className="w-3 h-3 text-slate-400 absolute right-2 top-2.5 pointer-events-none" />
                 </div>
@@ -2147,7 +2273,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                 <span>Roll: <strong className="text-slate-700 font-mono">{fabric.rollId}</strong></span>
                                 <span>•</span>
                                 <span>Lot: <strong className="text-slate-700 font-mono">{fabric.batchNumber}</strong></span>
-                                {onOpenBarcodePrinter && (
+                                  {onOpenBarcodePrinter && (
                                   <button
                                     onClick={() => onOpenBarcodePrinter(fabric.id)}
                                     title="Print Barcode Sticker for this item"
@@ -2158,6 +2284,39 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                   </button>
                                 )}
                               </div>
+                              {(fabric.mfdDate || fabric.expiryDate) && (() => {
+                                const expInfo = getProductExpiryStatus(
+                                  fabric.expiryDate,
+                                  storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+                                );
+                                const badgeClass =
+                                  expInfo.status === 'expired'
+                                    ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                    : expInfo.status === 'expiring_soon'
+                                    ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                    : 'bg-slate-100 text-slate-700 border-slate-200';
+                                return (
+                                  <div className="flex flex-wrap items-center gap-1 mt-1 text-[9.5px] font-mono">
+                                    {fabric.mfdDate && (
+                                      <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                        MFD: {fabric.mfdDate}
+                                      </span>
+                                    )}
+                                    {fabric.expiryDate && (
+                                      <span className={`px-1.5 py-0.2 rounded border font-bold ${badgeClass}`}>
+                                        EXP: {fabric.expiryDate}
+                                        {expInfo.status === 'expired' && expInfo.daysRemaining !== null
+                                          ? expInfo.daysRemaining === 0
+                                            ? ' · EXP TODAY'
+                                            : ` · EXPIRED (${Math.abs(expInfo.daysRemaining)}d)`
+                                          : expInfo.status === 'expiring_soon' && expInfo.daysRemaining !== null
+                                          ? ` · ${expInfo.daysRemaining}d left`
+                                          : ''}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </div>
                           </div>
                         </td>
@@ -2279,7 +2438,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                         {/* Rates */}
                         <td className="py-2 px-2.5 text-[11px]">
                           <div className="space-y-0.5 font-mono">
-                            <div className="text-slate-500">C: <strong className="text-slate-700">{currencySymbol}{Number(fabric.costPrice || 0).toFixed(2)}</strong></div>
+                            {canSeeCostPrice && (
+                              <div className="text-slate-500">C: <strong className="text-slate-700">{currencySymbol}{Number(fabric.costPrice || 0).toFixed(2)}</strong></div>
+                            )}
                             <div className="text-slate-500">W: <strong className="text-slate-700">{currencySymbol}{Number(fabric.wholesalePrice || 0).toFixed(2)}</strong></div>
                             <div className="text-slate-900 font-bold">R: {currencySymbol}{Number(fabric.retailPrice || 0).toFixed(2)}</div>
                             {((fabric.discountValue !== undefined && fabric.discountValue > 0) || Boolean(fabric.isOfferItem && fabric.offerDiscountPercent)) && (
@@ -2361,35 +2522,37 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                     </span>
 
                                     {/* Quick Adjustment Controls */}
-                                    <div className="flex items-center opacity-0 group-hover:opacity-100 transition-opacity gap-0.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleQuickStockAdjust(fabric, loc.id, -1)}
-                                        className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-rose-100 hover:text-rose-700 text-slate-700 text-[10px] font-bold cursor-pointer"
-                                        title={fabric.unit === 'pieces' ? `Subtract 1 pc from ${loc.code}` : `Subtract 1m from ${loc.code}`}
-                                      >
-                                        -
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleQuickStockAdjust(fabric, loc.id, 1)}
-                                        className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-emerald-100 hover:text-emerald-700 text-slate-700 text-[10px] font-bold cursor-pointer"
-                                        title={fabric.unit === 'pieces' ? `Add 1 pc to ${loc.code}` : `Add 1m to ${loc.code}`}
-                                      >
-                                        +
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setEditingStockCell({ fabricId: fabric.id, locationId: loc.id });
-                                          setInlineStockValue(stock.toString());
-                                        }}
-                                        className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-indigo-100 hover:text-indigo-700 text-slate-700 text-[9px] cursor-pointer"
-                                        title="Directly edit stock meterage"
-                                      >
-                                        <Edit className="w-2.5 h-2.5" />
-                                      </button>
-                                    </div>
+                                    {checkModuleFeature('inventory', 'edit_stock') && (
+                                      <div className="flex items-center opacity-0 group-hover:opacity-100 transition-opacity gap-0.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleQuickStockAdjust(fabric, loc.id, -1)}
+                                          className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-rose-100 hover:text-rose-700 text-slate-700 text-[10px] font-bold cursor-pointer"
+                                          title={fabric.unit === 'pieces' ? `Subtract 1 pc from ${loc.code}` : `Subtract 1m from ${loc.code}`}
+                                        >
+                                          -
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleQuickStockAdjust(fabric, loc.id, 1)}
+                                          className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-emerald-100 hover:text-emerald-700 text-slate-700 text-[10px] font-bold cursor-pointer"
+                                          title={fabric.unit === 'pieces' ? `Add 1 pc to ${loc.code}` : `Add 1m to ${loc.code}`}
+                                        >
+                                          +
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingStockCell({ fabricId: fabric.id, locationId: loc.id });
+                                            setInlineStockValue(stock.toString());
+                                          }}
+                                          className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-indigo-100 hover:text-indigo-700 text-slate-700 text-[9px] cursor-pointer"
+                                          title="Directly edit stock meterage"
+                                        >
+                                          <Edit className="w-2.5 h-2.5" />
+                                        </button>
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
                               )}
@@ -2402,9 +2565,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                           <span className="font-extrabold font-mono text-xs sm:text-sm text-slate-900">
                             {fabric.unit === 'pieces' ? `${Math.round(totalQty)} pcs` : `${totalQty.toFixed(1)}m`}
                           </span>
-                          <span className="text-[10px] text-slate-400 block font-mono">
-                            {currencySymbol}{(totalQty * (fabric.costPrice || 0)).toFixed(0)} cost
-                          </span>
+                          {canSeeCostPrice && (
+                            <span className="text-[10px] text-slate-400 block font-mono">
+                              {currencySymbol}{(totalQty * (fabric.costPrice || 0)).toFixed(0)} cost
+                            </span>
+                          )}
                         </td>
 
                         {/* Product Actions */}
@@ -3277,6 +3442,74 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                 </div>
               </div>
 
+              {/* Optional Shelf-Life Dates (MFD / EXP for packaged retail e.g. diapers, baby care) */}
+              <div className="p-2.5 bg-amber-50/40 rounded-lg border border-amber-200/80 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[11px] font-bold text-slate-800">
+                      Manufacture &amp; Expiry Dates <span className="text-slate-500 font-normal">(Optional — Diapers, Care Packs &amp; Shelf-Life Items)</span>
+                    </span>
+                  </div>
+                  {newFabric.expiryDate && (() => {
+                    const expPreview = getProductExpiryStatus(
+                      newFabric.expiryDate,
+                      storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+                    );
+                    if (expPreview.status === 'expired') {
+                      return (
+                        <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-bold font-mono">
+                          EXPIRED ({expPreview.daysRemaining === 0 ? 'Today' : `${Math.abs(expPreview.daysRemaining || 0)}d ago`})
+                        </span>
+                      );
+                    }
+                    if (expPreview.status === 'expiring_soon') {
+                      return (
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold font-mono">
+                          Expiring in {expPreview.daysRemaining}d
+                        </span>
+                      );
+                    }
+                    if (expPreview.status === 'fresh') {
+                      return (
+                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold font-mono">
+                          Fresh ({expPreview.daysRemaining}d left)
+                        </span>
+                      );
+                    }
+                    return null;
+                  })()}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                      Manufacture Date (MFD)
+                    </label>
+                    <input
+                      type="date"
+                      value={newFabric.mfdDate}
+                      onChange={(e) => setNewFabric({ ...newFabric, mfdDate: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                      Expiry / Best-Before Date (EXP)
+                    </label>
+                    <input
+                      type="date"
+                      value={newFabric.expiryDate}
+                      onChange={(e) => setNewFabric({ ...newFabric, expiryDate: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                </div>
+                {newFabric.mfdDate && newFabric.expiryDate && newFabric.expiryDate < newFabric.mfdDate && (
+                  <p className="text-[10.5px] font-semibold text-rose-700">
+                    Warning: Expiry Date is earlier than Manufacture Date (MFD).
+                  </p>
+                )}
+              </div>
+
               {/* Optional Single-Barcode Multi-Variant (Colors & Sizes) Configuration */}
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3754,6 +3987,30 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                 </div>
               </div>
 
+              {(() => {
+                const belowCostWarnings = detectBelowCostProductPricing({
+                  name: newFabric.name || 'New Product',
+                  costPrice: newFabric.costPrice,
+                  wholesalePrice: newFabric.wholesalePrice,
+                  retailPrice: newFabric.retailPrice,
+                  variants: newFabric.variants,
+                });
+                if (belowCostWarnings.length === 0) return null;
+                return (
+                  <div className="p-2.5 bg-amber-50 border border-amber-300 rounded-lg text-amber-950 text-[11px] flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold">Below-Cost Pricing Warning:</span>{' '}
+                      <span>
+                        {belowCostWarnings
+                          .map((w) => `${w.priceType.replace('_', ' ')} (${currencySymbol}${w.attemptedPrice.toFixed(2)} < cost ${currencySymbol}${w.costPrice.toFixed(2)})`)
+                          .join(', ')}. Saving will log an alert to Staff Activity &amp; Manager Dashboard.
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* DYNAMIC STOCK ALLOCATION ACROSS LOCATIONS (NO HARDCODED VALUES) */}
               <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4025,6 +4282,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                   <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[9.5px]">
                                     {f.productType === 'ready_made' ? 'Ready-Made' : 'Fabric'} • {f.unit}
                                   </span>
+                                  {(f.mfdDate || f.expiryDate) && (
+                                    <span className="block text-[9px] font-mono text-slate-500 mt-0.5">
+                                      {f.mfdDate ? `MFD ${f.mfdDate}` : ''}{f.mfdDate && f.expiryDate ? ' · ' : ''}{f.expiryDate ? `EXP ${f.expiryDate}` : ''}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="py-1.5 px-2 text-slate-600">
                                   {f.color || '-'}{f.size ? ` · ${f.size}` : ''}
@@ -4245,6 +4507,241 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             setShowTransferModal(true);
           }}
         />
+      )}
+
+      {/* Full-Catalog False Return & Fraud Detection Scan Modal */}
+      {showFraudScanModal && fraudScanReport && (
+        <div className="fixed inset-0 bg-slate-900/65 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            {/* Header */}
+            <div
+              className={`px-6 py-4 border-b flex items-center justify-between ${
+                fraudScanReport.flaggedCount > 0
+                  ? 'bg-rose-50 border-rose-200'
+                  : 'bg-emerald-50 border-emerald-200'
+              }`}
+            >
+              <div className="flex items-center gap-3">
+                <div
+                  className={`p-2.5 rounded-xl text-white shadow-xs ${
+                    fraudScanReport.flaggedCount > 0 ? 'bg-rose-600' : 'bg-emerald-600'
+                  }`}
+                >
+                  {fraudScanReport.flaggedCount > 0 ? (
+                    <ShieldAlert className="w-5 h-5" />
+                  ) : (
+                    <ShieldCheck className="w-5 h-5" />
+                  )}
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900 uppercase tracking-tight">
+                    Inventory False Return &amp; Fraud Detection Report
+                  </h3>
+                  <p className="text-xs text-slate-600">
+                    Scanned all <strong>{fraudScanReport.scannedProductsCount}</strong> products at{' '}
+                    {new Date(fraudScanReport.scannedAt).toLocaleTimeString()} • Checked sales caps, multi-bill arrivals &amp; duplicate invoice returns.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFraudScanModal(false)}
+                className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-white/70 rounded-lg cursor-pointer"
+                aria-label="Close fraud scan report"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="p-6 overflow-y-auto space-y-4">
+              {/* Summary Metrics */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <div className="text-[11px] font-bold uppercase text-slate-500">Products Scanned</div>
+                  <div className="text-2xl font-black text-slate-900 mt-0.5">
+                    {fraudScanReport.scannedProductsCount}
+                  </div>
+                </div>
+                <div
+                  className={`border rounded-xl p-3 ${
+                    fraudScanReport.flaggedCount > 0
+                      ? 'bg-rose-50 border-rose-300'
+                      : 'bg-emerald-50 border-emerald-200'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold uppercase text-slate-600">
+                    Fraud / Anomalies Detected
+                  </div>
+                  <div
+                    className={`text-2xl font-black mt-0.5 ${
+                      fraudScanReport.flaggedCount > 0 ? 'text-rose-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    {fraudScanReport.flaggedCount}
+                  </div>
+                </div>
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                  <div className="text-[11px] font-bold uppercase text-emerald-700">Verified Clean</div>
+                  <div className="text-2xl font-black text-emerald-800 mt-0.5">
+                    {Math.max(0, fraudScanReport.scannedProductsCount - fraudScanReport.flaggedCount)}
+                  </div>
+                </div>
+              </div>
+
+              {fraudScanReport.flaggedCount === 0 ? (
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-6 text-center space-y-2">
+                  <ShieldCheck className="w-10 h-10 text-emerald-600 mx-auto" />
+                  <h4 className="text-sm font-black text-emerald-950">
+                    All {fraudScanReport.scannedProductsCount} Products Verified Clean
+                  </h4>
+                  <p className="text-xs text-emerald-800 max-w-xl mx-auto">
+                    No unbacked returns without sales, excess return quantities, duplicate bill refunds, or arrived-vs-stock discrepancies were found across the catalog.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="bg-rose-100/80 border border-rose-300 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-start gap-2 text-xs text-rose-950">
+                      <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                      <div>
+                        <strong>Immediate Dashboard Alert Dispatched:</strong> All{' '}
+                        <strong>{fraudScanReport.flaggedCount}</strong> detected anomalies have been pushed to{' '}
+                        <strong>Security &amp; Pricing Integrity Alerts</strong> on the Manager &amp; Super Admin Dashboard and recorded in Staff Activity Audit Logs.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFraudScanModal(false);
+                        navigateTo('dashboard');
+                      }}
+                      className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold rounded-lg shrink-0 cursor-pointer"
+                    >
+                      Open Dashboard Alerts
+                    </button>
+                  </div>
+
+                  <div className="space-y-3">
+                    {fraudScanReport.findings.map((finding) => {
+                      const matchedFab = fabrics.find((f) => f.id === finding.fabricId);
+                      return (
+                        <div
+                          key={finding.id}
+                          className="border-2 border-rose-200 bg-white rounded-xl p-4 shadow-xs space-y-3"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-black text-slate-900">
+                                  {finding.fabricName}
+                                </span>
+                                <span className="text-[11px] font-mono bg-slate-100 text-slate-700 px-2 py-0.5 rounded border border-slate-200">
+                                  {finding.fabricCode}
+                                  {finding.barcode ? ` • ${finding.barcode}` : ''}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                {finding.reasonLabels.map((lbl, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="text-[11px] font-bold bg-rose-100 text-rose-900 border border-rose-300 px-2 py-0.5 rounded"
+                                  >
+                                    {lbl}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                            {matchedFab && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowFraudScanModal(false);
+                                  setAuditFabric(matchedFab);
+                                }}
+                                className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg shrink-0 flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Inspect Product Audit</span>
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                            <div className="bg-slate-50 border border-slate-200 rounded-lg p-2">
+                              <div className="text-[10px] uppercase font-bold text-slate-500">
+                                {finding.hasPurchaseHistory ? 'Net Arrived (Bills/PO)' : 'Estimated Baseline'}
+                              </div>
+                              <div className="font-mono font-bold text-slate-900">
+                                {finding.totalArrivedQty}
+                              </div>
+                            </div>
+                            <div className="bg-slate-50 border border-slate-200 rounded-lg p-2">
+                              <div className="text-[10px] uppercase font-bold text-slate-500">Total Sold</div>
+                              <div className="font-mono font-bold text-slate-900">
+                                {finding.totalSoldQty}
+                              </div>
+                            </div>
+                            <div className="bg-rose-50 border border-rose-200 rounded-lg p-2">
+                              <div className="text-[10px] uppercase font-bold text-rose-700">Total Returned</div>
+                              <div className="font-mono font-bold text-rose-800">
+                                {finding.totalReturnedQty}
+                              </div>
+                            </div>
+                            <div className="bg-slate-50 border border-slate-200 rounded-lg p-2">
+                              <div className="text-[10px] uppercase font-bold text-slate-500">Current Stock</div>
+                              <div className="font-mono font-bold text-slate-900">
+                                {finding.currentStock}
+                              </div>
+                            </div>
+                          </div>
+
+                          {(finding.lastReturnBy || finding.duplicateBills.length > 0) && (
+                            <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                              {finding.lastReturnBy && (
+                                <span>
+                                  Latest return processed by <strong>{finding.lastReturnBy}</strong>
+                                  {finding.lastCustomerName ? ` (Customer: ${finding.lastCustomerName})` : ''}
+                                </span>
+                              )}
+                              {finding.duplicateBills.length > 0 && (
+                                <span className="font-mono text-rose-700 font-semibold">
+                                  Over-returned invoice(s):{' '}
+                                  {finding.duplicateBills
+                                    .map((b) => `#${b.invoiceNumber} (${b.returnedQty}/${b.purchasedQty})`)
+                                    .join(', ')}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={handleRunFraudScan}
+                className="px-3.5 py-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-xs font-bold rounded-lg flex items-center gap-1.5 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Re-Scan All Products</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowFraudScanModal(false)}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg cursor-pointer"
+              >
+                Close Report
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

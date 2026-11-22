@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw, Home } from 'lucide-react';
+import { clearDynamicImportReloadFlag, isDynamicImportError } from '../../utils/lazyWithRetry';
 
 interface ModuleErrorBoundaryProps {
   moduleName: string;
@@ -57,6 +58,11 @@ export class ModuleErrorBoundary extends BaseComponent {
   }
 
   handleReset = (): void => {
+    if (isDynamicImportError(this.state.errorMessage) && typeof window !== 'undefined') {
+      clearDynamicImportReloadFlag();
+      window.location.reload();
+      return;
+    }
     this.setState({ hasError: false, errorMessage: '', showDetails: false });
   };
 

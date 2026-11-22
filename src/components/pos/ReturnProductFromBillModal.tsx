@@ -7,6 +7,7 @@ import {
   computeSaleReturnStatus,
   parseBranchInvoiceNumber,
   validateBillReturnQuantities,
+  validateManualReturnEligibility,
 } from '../../utils/returnPriceUtils';
 import { generateReturnVoucherSlipHtml } from '../../utils/printDocumentGenerators';
 import { printHtmlDocument } from '../../utils/printReceipt';
@@ -59,6 +60,11 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
     returns,
     allReturns,
     returnVouchers,
+    vendorReturns,
+    inwardPurchaseOrders,
+    goodsReceivedNotes,
+    purchaseOrders,
+    supplierTransactions,
     cart,
     fabrics,
     allFabrics,
@@ -71,6 +77,8 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
     operationalLocation,
     issueReturnVoucher,
     currentUser,
+    currentUserId,
+    addActivityLog,
   } = useApp();
 
   const activeBranch = operationalLocation || currentLocation;
@@ -521,6 +529,7 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
 
   // Manual (No Bill) Return: Add searched product with shopkeeper-verified unit price straight onto POS receipt
   const handleTakeManualProductToReceipt = (fabric: FabricItem) => {
+    setActionError(null);
     const qty = Math.max(0.25, Number(manualCustomQtys[fabric.id] ?? 1));
     const unitRate = Math.max(
       0,
@@ -528,6 +537,54 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
     );
     const reason =
       manualCustomReasons[fabric.id] || 'Manual Return (Lost Bill / Price Verified)';
+
+    const validation = validateManualReturnEligibility({
+      fabric,
+      requestedQuantity: qty,
+      fabrics: searchableFabrics,
+      sales: crossBranchSales,
+      returns: crossBranchReturns,
+      returnVouchers,
+      vendorReturns,
+      inwardPurchaseOrders,
+      goodsReceivedNotes,
+      purchaseOrders,
+      supplierTransactions,
+      pendingCartItems: cart,
+      locations,
+    });
+
+    if (!validation.valid) {
+      const msg =
+        validation.error ||
+        `Blocked false manual return for "${fabric.name}" (${qty} requested).`;
+      setActionError(msg);
+      addActivityLog({
+        actionType: 'false_return_attempt',
+        summary: `Blocked manual return: ${fabric.name} (${qty} ${fabric.unit || 'u'})`.slice(0, 190),
+        details: msg,
+        referenceId: fabric.barcode || fabric.code || fabric.id,
+        operatorId: currentUserId || 'staff',
+        operatorName: currentUser?.name || 'Cashier',
+        locationId: activeBranch.id,
+        severity: 'critical',
+        alertCategory: 'false_return',
+        metadata: {
+          fabricId: fabric.id,
+          fabricCode: fabric.code,
+          barcode: fabric.barcode,
+          requestedQty: qty,
+          totalSoldQty: validation.stats.totalSoldQty,
+          effectiveTotalArrivedQty: validation.stats.effectiveTotalArrivedQty,
+          currentTotalStock: validation.stats.currentTotalStock,
+          totalAlreadyReturnedQty: validation.stats.totalAlreadyReturnedQty,
+          anomalyReason: validation.anomalyReason,
+          source: 'manual_return_receipt',
+        },
+      });
+      return;
+    }
+
     const manualRef = `MANUAL-${Date.now().toString().slice(-6)}`;
     const deductedAmount = Number((qty * unitRate).toFixed(2));
 
@@ -665,6 +722,53 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
     const subtotal = Number((qty * unitRate).toFixed(2));
     if (subtotal <= 0) return;
 
+    const validation = validateManualReturnEligibility({
+      fabric,
+      requestedQuantity: qty,
+      fabrics: searchableFabrics,
+      sales: crossBranchSales,
+      returns: crossBranchReturns,
+      returnVouchers,
+      vendorReturns,
+      inwardPurchaseOrders,
+      goodsReceivedNotes,
+      purchaseOrders,
+      supplierTransactions,
+      pendingCartItems: cart,
+      locations,
+    });
+
+    if (!validation.valid) {
+      const msg =
+        validation.error ||
+        `Blocked false manual return voucher for "${fabric.name}" (${qty} requested).`;
+      setActionError(msg);
+      addActivityLog({
+        actionType: 'false_return_attempt',
+        summary: `Blocked manual voucher: ${fabric.name} (${qty} ${fabric.unit || 'u'})`.slice(0, 190),
+        details: msg,
+        referenceId: fabric.barcode || fabric.code || fabric.id,
+        operatorId: currentUserId || 'staff',
+        operatorName: currentUser?.name || 'Cashier',
+        locationId: activeBranch.id,
+        severity: 'critical',
+        alertCategory: 'false_return',
+        metadata: {
+          fabricId: fabric.id,
+          fabricCode: fabric.code,
+          barcode: fabric.barcode,
+          requestedQty: qty,
+          totalSoldQty: validation.stats.totalSoldQty,
+          effectiveTotalArrivedQty: validation.stats.effectiveTotalArrivedQty,
+          currentTotalStock: validation.stats.currentTotalStock,
+          totalAlreadyReturnedQty: validation.stats.totalAlreadyReturnedQty,
+          anomalyReason: validation.anomalyReason,
+          source: 'manual_return_voucher',
+        },
+      });
+      return;
+    }
+
     const voucher = issueReturnVoucher({
       isManualReturn: true,
       originalInvoiceNumber: 'MANUAL-NO-BILL',
@@ -687,7 +791,7 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
     });
 
     if (!voucher) {
-      setActionError('Unable to issue return voucher. Verify returned value > 0.');
+      setActionError('Unable to issue return voucher. Verify return eligibility and value > 0.');
       return;
     }
 
@@ -989,6 +1093,13 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
           {/* TAB 2: MANUAL RETURN (NO BILL — SEARCH BY BARCODE / PRODUCT NAME) */}
           {!issuedVoucher && lookupMode === 'manual' && (
             <div className="space-y-3">
+              {actionError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 text-xs font-bold flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{actionError}</span>
+                </div>
+              )}
+
               {/* Optional Lost-Bill Customer Finder (Loyalty + Vendors) */}
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between">
@@ -1079,7 +1190,7 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
               {/* Product Results List */}
               {manualMatchedProducts.length === 0 ? (
                 <div className="p-6 text-center border-2 border-dashed border-slate-200 rounded-2xl text-xs text-slate-500">
-                  No products matched "{manualProductQuery}". Try barcode, SKU, or product name.
+                  No products matched &quot;{manualProductQuery}&quot;. Try barcode, SKU, or product name.
                 </div>
               ) : (
                 <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
@@ -1089,20 +1200,70 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
                     const reason =
                       manualCustomReasons[fab.id] ?? 'Manual Return (Lost Bill / Price Verified)';
                     const deductedTotal = Number((qty * price).toFixed(2));
+                    const eligibility = validateManualReturnEligibility({
+                      fabric: fab,
+                      requestedQuantity: qty,
+                      fabrics: searchableFabrics,
+                      sales: crossBranchSales,
+                      returns: crossBranchReturns,
+                      returnVouchers,
+                      vendorReturns,
+                      inwardPurchaseOrders,
+                      goodsReceivedNotes,
+                      purchaseOrders,
+                      supplierTransactions,
+                      pendingCartItems: cart,
+                      locations,
+                    });
+                    const st = eligibility.stats;
 
                     return (
                       <div
                         key={fab.id}
-                        className="p-3 bg-white rounded-xl border border-slate-200 hover:border-emerald-400 space-y-2 transition-all shadow-2xs"
+                        className={`p-3 rounded-xl border space-y-2 transition-all shadow-2xs ${
+                          eligibility.valid
+                            ? 'bg-white border-slate-200 hover:border-emerald-400'
+                            : 'bg-rose-50/40 border-rose-200'
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="text-sm font-bold text-slate-900 truncate">{fab.name}</div>
+                            <div className="text-sm font-bold text-slate-900 truncate flex items-center gap-1.5">
+                              <span>{fab.name}</span>
+                              {!eligibility.valid && (
+                                <span className="px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-bold uppercase shrink-0">
+                                  {st.totalSoldQty <= 0 ? 'Unsold / Blocked' : 'Limit Exceeded'}
+                                </span>
+                              )}
+                            </div>
                             <div className="text-[11px] text-slate-500 font-mono flex flex-wrap items-center gap-1.5">
                               <span>{fab.code}</span>
                               {fab.barcode && <span>• Barcode: {fab.barcode}</span>}
                               {fab.color && <span>• {fab.color}</span>}
                               <span>• Catalog: {currency} {(fab.retailPrice ?? 0).toFixed(2)}</span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                Arrived: <strong>{st.effectiveTotalArrivedQty}</strong>
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                                Sold: <strong>{st.totalSoldQty}</strong>
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                Returned: <strong>{st.totalAlreadyReturnedQty}</strong>
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                Stock: <strong>{st.currentTotalStock}</strong>
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded border font-bold ${
+                                  st.maxAllowedManualReturnQty > 0
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-rose-100 text-rose-800 border-rose-300'
+                                }`}
+                              >
+                                Max Returnable: {st.maxAllowedManualReturnQty}
+                              </span>
                             </div>
                           </div>
                           <div className="text-right shrink-0">
@@ -1112,6 +1273,13 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
                             <span className="text-[10px] text-slate-400">deduction</span>
                           </div>
                         </div>
+
+                        {!eligibility.valid && (
+                          <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-800 font-semibold flex items-start gap-1.5">
+                            <Lock className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                            <span>{eligibility.error}</span>
+                          </div>
+                        )}
 
                         <div className="pt-2 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
                           <div className="sm:col-span-3">
@@ -1123,12 +1291,13 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
                               step="0.25"
                               min="0.25"
                               value={qty}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                setActionError(null);
                                 setManualCustomQtys((prev) => ({
                                   ...prev,
                                   [fab.id]: Math.max(0.25, parseFloat(e.target.value) || 0.25),
-                                }))
-                              }
+                                }));
+                              }}
                               className="w-full px-2 py-1 text-xs font-mono font-bold border border-slate-300 rounded-lg bg-white text-center"
                             />
                           </div>
@@ -1179,10 +1348,14 @@ export const ReturnProductFromBillModal: React.FC<ReturnProductFromBillModalProp
                             <button
                               type="button"
                               onClick={() => handleTakeManualProductToReceipt(fab)}
-                              className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1 shadow-xs cursor-pointer"
+                              className={`w-full py-1.5 px-2.5 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1 shadow-xs cursor-pointer ${
+                                eligibility.valid
+                                  ? 'bg-emerald-600 hover:bg-emerald-700'
+                                  : 'bg-rose-600 hover:bg-rose-700'
+                              }`}
                             >
                               <ArrowDownLeft className="w-3.5 h-3.5" />
-                              <span>Add Return</span>
+                              <span>{eligibility.valid ? 'Add Return' : 'Verify & Add'}</span>
                             </button>
                             <button
                               type="button"

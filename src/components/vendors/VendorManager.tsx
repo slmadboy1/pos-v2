@@ -37,6 +37,7 @@ import {
   Download,
   FileCheck,
   ShieldCheck,
+  ArrowRightLeft,
 } from 'lucide-react';
 import { VendorReturnModal } from './VendorReturnModal';
 import { executePrintDebitNote, executePrintVendorLedger } from '../../utils/printReceipt';
@@ -57,6 +58,10 @@ import {
   supplierToFormState,
   formStateToSupplierUpdates,
 } from '../../utils/vendorProfileUtils';
+import {
+  computePartyPendingChequeTotals,
+  isChequeAvailableForThirdPartyEndorsement,
+} from '../../utils/chequeAccountingUtils';
 
 export const VendorManager: React.FC = () => {
   const {
@@ -89,8 +94,15 @@ export const VendorManager: React.FC = () => {
     purchaseOrders = [],
     goodsReceivedNotes = [],
     fabrics = [],
+    cheques = [],
     currentUser,
+    checkModuleFeature,
   } = useApp();
+
+  const canManageVendors = checkModuleFeature('vendors', 'manage_vendors');
+  const canVendorPayments = checkModuleFeature('vendors', 'vendor_payments');
+  const canDebitNotes = checkModuleFeature('vendors', 'debit_notes');
+  const canDeleteVendor = checkModuleFeature('vendors', 'delete_vendor');
 
   const activeBranch = operationalLocation || currentLocation;
   const currency = getCurrencySymbol(storeSettings);
@@ -102,25 +114,30 @@ export const VendorManager: React.FC = () => {
   // Handle incoming deep link navigation target
   React.useEffect(() => {
     if (navigationTarget?.tab === 'vendors') {
+      const targetToken = navigationTarget.billNumber || navigationTarget.filter || '';
       if (navigationTarget.subTab === 'returns') {
         setActiveTab('returns');
-        if (navigationTarget.billNumber || navigationTarget.filter) {
-          setSearchQuery(navigationTarget.billNumber || navigationTarget.filter || '');
+        setRtvStatusFilter('All');
+        if (targetToken) {
+          setRtvSearchQuery(targetToken);
         }
       } else if (navigationTarget.subTab === 'ledger') {
         setActiveTab('ledger');
-        if (navigationTarget.filter) {
-          setSearchQuery(navigationTarget.filter);
+        setLedgerTypeFilter('all');
+        setLedgerPage(1);
+        if (targetToken) {
+          setLedgerSearchQuery(targetToken);
         }
       } else if (navigationTarget.subTab === 'reminders') {
         setActiveTab('reminders');
         setReminderFilterStatus('active');
         setReminderFilterType('all');
-        setReminderSearch(navigationTarget.filter || '');
+        setReminderSearch(targetToken);
       } else {
         setActiveTab('suppliers');
-        if (navigationTarget.filter) {
-          setSearchQuery(navigationTarget.filter);
+        setCategoryFilter('All');
+        if (targetToken) {
+          setSearchQuery(targetToken);
         }
       }
       clearNavigationTarget();
@@ -197,7 +214,9 @@ export const VendorManager: React.FC = () => {
   const [vendorToast, setVendorToast] = useState<string | null>(null);
 
   // Bill-wise Ledger Filtering & Click-to-Expand Product Details
-  const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'all' | 'purchase_bill' | 'payment_made' | 'debit_note'>('all');
+  const [ledgerTypeFilter, setLedgerTypeFilter] = useState<
+    'all' | 'purchase_bill' | 'payment_made' | 'debit_note' | 'cheque_bounce_reversal'
+  >('all');
   const [ledgerSearchQuery, setLedgerSearchQuery] = useState<string>('');
   const [ledgerPage, setLedgerPage] = useState<number>(1);
   const LEDGER_PAGE_SIZE = 50;
@@ -249,6 +268,22 @@ export const VendorManager: React.FC = () => {
   const [selectedBankId, setSelectedBankId] = useState<string>(bankAccounts[0]?.id || '');
   const [payRefNumber, setPayRefNumber] = useState<string>('');
   const [payNotes, setPayNotes] = useState<string>('');
+  const [payChequeSource, setPayChequeSource] = useState<'own' | 'third_party'>('own');
+  const [payChequeDueDate, setPayChequeDueDate] = useState<string>(() =>
+    new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
+  );
+  const [paySelectedThirdPartyChequeId, setPaySelectedThirdPartyChequeId] = useState<string>('');
+  const [payChequeDeductNow, setPayChequeDeductNow] = useState<boolean>(true);
+
+  const availableThirdPartyCheques = useMemo(
+    () => (cheques || []).filter(isChequeAvailableForThirdPartyEndorsement),
+    [cheques]
+  );
+
+  const partyChequeTotals = useMemo(
+    () => computePartyPendingChequeTotals(cheques || []),
+    [cheques]
+  );
 
   // New Supplier Form State
   const [newSupplier, setNewSupplier] = useState<SupplierFormState>(() =>
@@ -309,6 +344,10 @@ export const VendorManager: React.FC = () => {
     setPayMethod('bank_transfer');
     setPayRefNumber(`TXN-BNK-${Math.floor(100000 + Math.random() * 900000)}`);
     setPayNotes(`Disbursement for supplier bill clearance`);
+    setPayChequeSource('own');
+    setPayChequeDueDate(new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
+    setPaySelectedThirdPartyChequeId('');
+    setPayChequeDeductNow(true);
     setPaymentError(null);
     setShowPaymentModal(true);
   };
@@ -330,33 +369,54 @@ export const VendorManager: React.FC = () => {
     setShowPrintLedgerModal(true);
   };
 
-  // Submit payment (with cash drawer availability guard for physical cash)
+  // Submit payment (with cash drawer availability guard for physical cash & 3rd-party cheque endorsement)
   const handleExecutePayment = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedSupplier) return;
     setPaymentError(null);
 
-    if (payAmount <= 0) {
+    if (payMethod === 'cheque' && payChequeSource === 'third_party') {
+      if (!paySelectedThirdPartyChequeId) {
+        setPaymentError('Please select a received customer cheque to endorse to this supplier.');
+        return;
+      }
+    } else if (payAmount <= 0) {
       setPaymentError('Please enter a valid payment amount (> 0).');
       return;
     }
 
+    const selectedBank = bankAccounts.find((b) => b.id === selectedBankId);
     const res = recordSupplierPayment(
       selectedSupplier.id,
       payAmount,
       payMethod,
       payRefNumber,
       payNotes,
-      selectedBankId
+      payMethod === 'cheque' && payChequeSource === 'third_party' ? undefined : selectedBankId,
+      payMethod === 'cheque'
+        ? {
+            chequeDueDate: payChequeDueDate,
+            bankName: selectedBank?.bankName,
+            thirdPartyChequeId:
+              payChequeSource === 'third_party' ? paySelectedThirdPartyChequeId : undefined,
+            deductImmediately: payChequeDeductNow,
+          }
+        : undefined
     );
 
     if (!res.success) {
-      setPaymentError(res.error || 'Unable to process payment. Please check drawer/bank availability.');
+      setPaymentError(res.error || 'Unable to process payment. Please check drawer/bank/cheque availability.');
       return;
     }
 
     setShowPaymentModal(false);
-    showVendorToast(`Settled ${currency} ${payAmount.toFixed(2)} for "${selectedSupplier.name}"`);
+    if (payMethod === 'cheque' && !payChequeDeductNow) {
+      showVendorToast(
+        `Registered cheque #${payRefNumber || 'CHQ'} (${currency} ${payAmount.toFixed(2)}) for "${selectedSupplier.name}" — deducts when passed`
+      );
+    } else {
+      showVendorToast(`Settled ${currency} ${payAmount.toFixed(2)} for "${selectedSupplier.name}"`);
+    }
   };
 
   // Submit new supplier
@@ -536,25 +596,29 @@ export const VendorManager: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <button
-            id="btn-return-goods-rtv"
-            onClick={() => {
-              setSelectedSupplier(null);
-              setShowReturnModal(true);
-            }}
-            className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Return Goods to Vendor (RTV)</span>
-          </button>
-          <button
-            id="btn-register-vendor"
-            onClick={() => setShowAddSupplierModal(true)}
-            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Register New Vendor</span>
-          </button>
+          {canDebitNotes && (
+            <button
+              id="btn-return-goods-rtv"
+              onClick={() => {
+                setSelectedSupplier(null);
+                setShowReturnModal(true);
+              }}
+              className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Return Goods to Vendor (RTV)</span>
+            </button>
+          )}
+          {canManageVendors && (
+            <button
+              id="btn-register-vendor"
+              onClick={() => setShowAddSupplierModal(true)}
+              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Register New Vendor</span>
+            </button>
+          )}
           <button
             id="btn-add-bank-acc"
             onClick={() => setShowAddBankModal(true)}
@@ -819,31 +883,49 @@ export const VendorManager: React.FC = () => {
                         >
                           {currency} {(supplier.outstandingPayable || 0).toFixed(2)}
                         </div>
-                        {hasPayable ? (
-                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200 mt-0.5">
-                            Due
-                          </span>
-                        ) : (
-                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-emerald-50 text-emerald-700 border border-emerald-200 mt-0.5">
-                            Settled
-                          </span>
-                        )}
+                        <div className="flex flex-col items-end gap-0.5 mt-0.5">
+                          {hasPayable ? (
+                            <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200">
+                              Due
+                            </span>
+                          ) : (
+                            <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              Settled
+                            </span>
+                          )}
+                          {partyChequeTotals.supplierPendingById[supplier.id]?.totalPending > 0 && (
+                            <span
+                              className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-amber-50 text-amber-800 border border-amber-200"
+                              title={`Pending cheques: ${partyChequeTotals.supplierPendingById[supplier.id].ownCount} own, ${partyChequeTotals.supplierPendingById[supplier.id].thirdPartyCount} 3rd-party`}
+                            >
+                              Chq Pend: {currency}{' '}
+                              {partyChequeTotals.supplierPendingById[supplier.id].totalPending.toFixed(0)}
+                            </span>
+                          )}
+                          {partyChequeTotals.supplierPendingById[supplier.id]?.bouncedCount > 0 && (
+                            <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-100 text-rose-800 border border-rose-300">
+                              {partyChequeTotals.supplierPendingById[supplier.id].bouncedCount} Bounced Chq
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       <td className="py-2.5 px-3 text-right">
                         <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            id={`btn-rtv-${supplier.id}`}
-                            onClick={() => {
-                              setSelectedSupplier(supplier);
-                              setShowReturnModal(true);
-                            }}
-                            className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                            title="Return Goods & Issue Debit Note"
-                          >
-                            <RotateCcw className="w-3 h-3 text-rose-600" />
-                            <span>Return (RTV)</span>
-                          </button>
+                          {canDebitNotes && (
+                            <button
+                              id={`btn-rtv-${supplier.id}`}
+                              onClick={() => {
+                                setSelectedSupplier(supplier);
+                                setShowReturnModal(true);
+                              }}
+                              className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                              title="Return Goods & Issue Debit Note"
+                            >
+                              <RotateCcw className="w-3 h-3 text-rose-600" />
+                              <span>Return (RTV)</span>
+                            </button>
+                          )}
                           <button
                             id={`btn-ledger-${supplier.id}`}
                             onClick={() => handleOpenLedgerModal(supplier)}
@@ -863,53 +945,61 @@ export const VendorManager: React.FC = () => {
                             <Printer className="w-3 h-3 text-emerald-600" />
                             <span>Print</span>
                           </button>
-                          <button
-                            id={`btn-remind-${supplier.id}`}
-                            onClick={() => {
-                              setNewReminderData({
-                                supplierId: supplier.id,
-                                amount: supplier.outstandingPayable > 0 ? supplier.outstandingPayable : 500,
-                                reminderType: 'specific_date',
-                                specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
-                                recurringFrequency: 'monthly',
-                                nextDueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
-                                notes: `Payment for ${supplier.name}`,
-                              });
-                              setShowAddReminderModal(true);
-                            }}
-                            className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                            title="Set Payment Reminder"
-                          >
-                            <Bell className="w-3 h-3 text-amber-600" />
-                            <span>Remind</span>
-                          </button>
-                          <button
-                            id={`btn-pay-${supplier.id}`}
-                            onClick={() => handleOpenPaymentModal(supplier)}
-                            className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors"
-                            title="Disburse Payment"
-                          >
-                            <DollarSign className="w-3 h-3" />
-                            <span>Disburse Pay</span>
-                          </button>
-                          <button
-                            id={`btn-edit-supplier-${supplier.id}`}
-                            type="button"
-                            onClick={() => handleOpenEditSupplierModal(supplier)}
-                            className="p-1.5 text-indigo-600 hover:bg-indigo-50 border border-indigo-200 rounded transition-colors cursor-pointer"
-                            title="Edit Vendor / Supplier Details"
-                          >
-                            <Edit className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            id={`btn-delete-supplier-${supplier.id}`}
-                            type="button"
-                            onClick={() => setSupplierToDelete(supplier)}
-                            className="p-1.5 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded transition-colors cursor-pointer"
-                            title="Delete Vendor / Supplier"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canVendorPayments && (
+                            <button
+                              id={`btn-remind-${supplier.id}`}
+                              onClick={() => {
+                                setNewReminderData({
+                                  supplierId: supplier.id,
+                                  amount: supplier.outstandingPayable > 0 ? supplier.outstandingPayable : 500,
+                                  reminderType: 'specific_date',
+                                  specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                                  recurringFrequency: 'monthly',
+                                  nextDueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                                  notes: `Payment for ${supplier.name}`,
+                                });
+                                setShowAddReminderModal(true);
+                              }}
+                              className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                              title="Set Payment Reminder"
+                            >
+                              <Bell className="w-3 h-3 text-amber-600" />
+                              <span>Remind</span>
+                            </button>
+                          )}
+                          {canVendorPayments && (
+                            <button
+                              id={`btn-pay-${supplier.id}`}
+                              onClick={() => handleOpenPaymentModal(supplier)}
+                              className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors"
+                              title="Disburse Payment"
+                            >
+                              <DollarSign className="w-3 h-3" />
+                              <span>Disburse Pay</span>
+                            </button>
+                          )}
+                          {canManageVendors && (
+                            <button
+                              id={`btn-edit-supplier-${supplier.id}`}
+                              type="button"
+                              onClick={() => handleOpenEditSupplierModal(supplier)}
+                              className="p-1.5 text-indigo-600 hover:bg-indigo-50 border border-indigo-200 rounded transition-colors cursor-pointer"
+                              title="Edit Vendor / Supplier Details"
+                            >
+                              <Edit className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {canDeleteVendor && (
+                            <button
+                              id={`btn-delete-supplier-${supplier.id}`}
+                              type="button"
+                              onClick={() => setSupplierToDelete(supplier)}
+                              className="p-1.5 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded transition-colors cursor-pointer"
+                              title="Delete Vendor / Supplier"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -926,9 +1016,15 @@ export const VendorManager: React.FC = () => {
         const purchasesTotal = groupedLedgerEntries
           .filter((e) => e.type === 'purchase_bill')
           .reduce((s, e) => s + Number(e.amount || 0), 0);
-        const paymentsTotal = groupedLedgerEntries
-          .filter((e) => e.type === 'payment_made')
-          .reduce((s, e) => s + Number(e.amount || 0), 0);
+        const paymentsTotal = Math.max(
+          0,
+          groupedLedgerEntries
+            .filter((e) => e.type === 'payment_made')
+            .reduce((s, e) => s + Number(e.amount || 0), 0) -
+            groupedLedgerEntries
+              .filter((e) => e.type === 'cheque_bounce_reversal')
+              .reduce((s, e) => s + Number(e.amount || 0), 0)
+        );
         const returnsTotal = groupedLedgerEntries
           .filter((e) => e.type === 'debit_note')
           .reduce((s, e) => s + Number(e.amount || 0), 0);
@@ -973,6 +1069,7 @@ export const VendorManager: React.FC = () => {
                   { id: 'purchase_bill', label: 'Purchases' },
                   { id: 'payment_made', label: 'Payments' },
                   { id: 'debit_note', label: 'Returns / Debit Notes' },
+                  { id: 'cheque_bounce_reversal', label: 'Cheque Bounces' },
                 ].map((pill) => (
                   <button
                     key={pill.id}
@@ -1026,6 +1123,7 @@ export const VendorManager: React.FC = () => {
                     paginatedLedgerEntries.map((tx) => {
                       const isBill = tx.type === 'purchase_bill';
                       const isReturn = tx.type === 'debit_note';
+                      const isBounce = tx.type === 'cheque_bounce_reversal';
                       const isExpanded = !!expandedTxIds[tx.id];
                       const hasDetails = tx.resolvedLineItems.length > 0 || Boolean(tx.linkedReturn);
                       const subTotalPages = Math.max(1, Math.ceil(tx.resolvedLineItems.length / EXPANDED_ITEMS_PAGE_SIZE));
@@ -1070,9 +1168,15 @@ export const VendorManager: React.FC = () => {
                                 <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-50 text-purple-800 border border-purple-200">
                                   Return / Debit Note
                                 </span>
+                              ) : isBounce ? (
+                                <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-50 text-rose-800 border border-rose-200">
+                                  Cheque Bounced (+Payable)
+                                </span>
                               ) : (
                                 <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                  Payment Settled
+                                  {Number(tx.amount || 0) === 0 && tx.paymentMethod === 'cheque'
+                                    ? 'Cheque Pending'
+                                    : 'Payment Settled'}
                                 </span>
                               )}
                             </td>
@@ -1086,12 +1190,14 @@ export const VendorManager: React.FC = () => {
                               className={`py-2 px-3 text-right font-mono font-bold text-xs ${
                                 isBill
                                   ? 'text-slate-900'
+                                  : isBounce
+                                  ? 'text-rose-700'
                                   : isReturn
                                   ? 'text-purple-700'
                                   : 'text-emerald-600'
                               }`}
                             >
-                              {isBill
+                              {isBill || isBounce
                                 ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}`
                                 : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
                             </td>
@@ -2028,6 +2134,9 @@ export const VendorManager: React.FC = () => {
                     onClick={() => {
                       setPayMethod('cheque');
                       setPaymentError(null);
+                      if (payRefNumber.startsWith('TXN-BNK-')) {
+                        setPayRefNumber(`CHQ-${Math.floor(100000 + Math.random() * 900000)}`);
+                      }
                     }}
                     className={`py-1.5 px-2 rounded-lg font-bold text-xs border text-center transition-colors ${
                       payMethod === 'cheque'
@@ -2035,7 +2144,7 @@ export const VendorManager: React.FC = () => {
                         : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                     }`}
                   >
-                    Company Cheque
+                    Cheque Payment
                   </button>
                 </div>
               </div>
@@ -2074,15 +2183,137 @@ export const VendorManager: React.FC = () => {
                 </div>
               )}
 
+              {payMethod === 'cheque' && (
+                <div className="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/50 space-y-2.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPayChequeSource('own');
+                        setPaySelectedThirdPartyChequeId('');
+                        setPaymentError(null);
+                      }}
+                      className={`py-1.5 px-2 rounded-md text-[11px] font-bold border transition-colors ${
+                        payChequeSource === 'own'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      Company Cheque (Own)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPayChequeSource('third_party');
+                        setPaymentError(null);
+                      }}
+                      className={`py-1.5 px-2 rounded-md text-[11px] font-bold border flex items-center justify-center gap-1 transition-colors ${
+                        payChequeSource === 'third_party'
+                          ? 'bg-purple-600 text-white border-purple-600'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <ArrowRightLeft className="w-3 h-3" />
+                      <span>Customer Cheque ({availableThirdPartyCheques.length})</span>
+                    </button>
+                  </div>
+
+                  {payChequeSource === 'own' ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-slate-700 font-semibold block mb-0.5 text-[10px]">
+                          Issuing Bank Account
+                        </label>
+                        <select
+                          value={selectedBankId}
+                          onChange={(e) => setSelectedBankId(e.target.value)}
+                          className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded-md text-[11px] text-slate-900"
+                        >
+                          {bankAccounts.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.bankName} ({currency} {(b.currentBalance || 0).toFixed(0)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-slate-700 font-semibold block mb-0.5 text-[10px]">
+                          Cheque Due Date
+                        </label>
+                        <input
+                          type="date"
+                          value={payChequeDueDate}
+                          onChange={(e) => setPayChequeDueDate(e.target.value)}
+                          className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded-md text-[11px] font-mono text-slate-900"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <label className="text-purple-900 font-semibold block text-[10px]">
+                        Select Received Customer Cheque to Endorse (3rd-Party):
+                      </label>
+                      {availableThirdPartyCheques.length === 0 ? (
+                        <div className="p-2 rounded bg-white border border-purple-200 text-[11px] text-slate-500">
+                          No un-cleared received customer cheques are currently available in hand.
+                        </div>
+                      ) : (
+                        <select
+                          value={paySelectedThirdPartyChequeId}
+                          onChange={(e) => {
+                            const cid = e.target.value;
+                            setPaySelectedThirdPartyChequeId(cid);
+                            const chq = availableThirdPartyCheques.find((c) => c.id === cid);
+                            if (chq) {
+                              setPayAmount(chq.amount);
+                              setPayRefNumber(chq.chequeNumber);
+                              setPayNotes(
+                                `3rd-Party Customer Cheque #${chq.chequeNumber} from ${chq.partyName} endorsed to ${selectedSupplier.name}`
+                              );
+                            }
+                          }}
+                          className="w-full px-2 py-1.5 bg-white border border-purple-300 rounded-md text-[11px] text-slate-900 font-semibold"
+                        >
+                          <option value="">-- Choose Customer Cheque --</option>
+                          {availableThirdPartyCheques.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              #{c.chequeNumber} • {c.partyName} • {currency} {(c.amount || 0).toFixed(2)} • Due {c.dueDate}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      {paySelectedThirdPartyChequeId && (
+                        <div className="text-[10px] text-purple-800 bg-purple-100/70 px-2 py-1 rounded border border-purple-200">
+                          Transfers directly from Customer to Supplier. Zero impact on company bank accounts. If it bounces, both accounts recalculate automatically.
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <label className="flex items-start gap-1.5 text-[10.5px] text-slate-700 cursor-pointer pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={payChequeDeductNow}
+                      onChange={(e) => setPayChequeDeductNow(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-indigo-600"
+                    />
+                    <span>
+                      Deduct supplier payable immediately (provisional — auto-recalculates if cheque bounces; uncheck to deduct only when Passed/Cleared)
+                    </span>
+                  </label>
+                </div>
+              )}
+
               <div>
                 <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                  Reference / Cheque / UTR #
+                  {payMethod === 'cheque' ? 'Cheque Number #' : 'Reference / Cheque / UTR #'}
                 </label>
                 <input
                   type="text"
-                  placeholder="e.g. TXN-BNK-881920 or CHQ-09921"
+                  placeholder={payMethod === 'cheque' ? 'e.g. CHQ-09921' : 'e.g. TXN-BNK-881920 or CHQ-09921'}
                   value={payRefNumber}
                   onChange={(e) => setPayRefNumber(e.target.value)}
+                  readOnly={payMethod === 'cheque' && payChequeSource === 'third_party' && !!paySelectedThirdPartyChequeId}
                   className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-mono focus:outline-none focus:bg-white"
                 />
               </div>
@@ -2110,7 +2341,9 @@ export const VendorManager: React.FC = () => {
                   type="submit"
                   className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors"
                 >
-                  Confirm & Settle {currency} {(payAmount || 0).toFixed(2)}
+                  {payMethod === 'cheque' && !payChequeDeductNow
+                    ? `Register Cheque ${currency} ${(payAmount || 0).toFixed(2)}`
+                    : `Confirm & Settle ${currency} ${(payAmount || 0).toFixed(2)}`}
                 </button>
               </div>
             </form>
@@ -2195,6 +2428,7 @@ export const VendorManager: React.FC = () => {
                     supplierTransactionsList.map((tx) => {
                       const isBill = tx.type === 'purchase_bill';
                       const isReturn = tx.type === 'debit_note';
+                      const isBounce = tx.type === 'cheque_bounce_reversal';
                       const modalKey = `modal_${tx.id}`;
                       const isExpanded = !!expandedTxIds[modalKey];
                       const hasDetails = tx.resolvedLineItems.length > 0 || Boolean(tx.linkedReturn);
@@ -2235,10 +2469,20 @@ export const VendorManager: React.FC = () => {
                                     ? 'bg-amber-100 text-amber-800'
                                     : isReturn
                                     ? 'bg-purple-100 text-purple-800'
+                                    : isBounce
+                                    ? 'bg-rose-100 text-rose-800'
                                     : 'bg-emerald-100 text-emerald-800'
                                 }`}
                               >
-                                {isBill ? 'Purchase Bill' : isReturn ? 'Return / Debit Note' : 'Disbursed'}
+                                {isBill
+                                  ? 'Purchase Bill'
+                                  : isReturn
+                                  ? 'Return / Debit Note'
+                                  : isBounce
+                                  ? 'Cheque Bounced (+Payable)'
+                                  : Number(tx.amount || 0) === 0 && tx.paymentMethod === 'cheque'
+                                  ? 'Cheque Pending'
+                                  : 'Disbursed'}
                               </span>
                             </td>
                             <td className="py-2 px-3 text-slate-700 text-[11px]">
@@ -2246,10 +2490,18 @@ export const VendorManager: React.FC = () => {
                             </td>
                             <td
                               className={`py-2 px-3 text-right font-mono font-bold text-xs ${
-                                isBill ? 'text-slate-900' : isReturn ? 'text-purple-700' : 'text-emerald-600'
+                                isBill
+                                  ? 'text-slate-900'
+                                  : isBounce
+                                  ? 'text-rose-700'
+                                  : isReturn
+                                  ? 'text-purple-700'
+                                  : 'text-emerald-600'
                               }`}
                             >
-                              {isBill ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}` : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
+                              {isBill || isBounce
+                                ? `+ ${currency} ${(tx.amount || 0).toFixed(2)}`
+                                : `- ${currency} ${(tx.amount || 0).toFixed(2)}`}
                             </td>
                           </tr>
                           {isExpanded && hasDetails && (

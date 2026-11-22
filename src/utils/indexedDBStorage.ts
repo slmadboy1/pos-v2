@@ -491,6 +491,8 @@ export const migrateLocalStorageToIndexedDB = async (): Promise<{
     'textile_supplier_transactions',
     'textile_bank_accounts',
     'textile_returns',
+    'textile_system_alerts',
+    'textile_float_discrepancy_alerts',
   ];
 
   const migratedKeys: string[] = [];

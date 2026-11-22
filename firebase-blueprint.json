@@ -214,6 +214,45 @@
         "status": { "type": "string", "description": "active | partially_redeemed | redeemed | voided | expired" },
         "issuedAt": { "type": "string", "description": "Issued timestamp ISO" }
       }
+    },
+    "systemAlerts": {
+      "title": "SystemAlertRecord",
+      "description": "Unified persistent enterprise alert & security/operational risk audit record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Deterministic sanitized alert document ID" },
+        "sourceType": { "type": "string", "description": "security | float_discrepancy | operational" },
+        "category": { "type": "string", "description": "Alert sub-category identifier" },
+        "severity": { "type": "string", "description": "critical | warning | upcoming | info" },
+        "status": { "type": "string", "description": "active | resolved | cleared" },
+        "title": { "type": "string", "description": "Short alert headline" },
+        "summary": { "type": "string", "description": "Detailed alert summary" },
+        "details": { "type": "string", "description": "Extended audit context" },
+        "locationId": { "type": "string", "description": "Branch location ID or all" },
+        "locationName": { "type": "string", "description": "Branch display name" },
+        "operatorId": { "type": "string", "description": "Staff user ID associated with event" },
+        "operatorName": { "type": "string", "description": "Staff name associated with event" },
+        "referenceId": { "type": "string", "description": "Related SKU, shift, supplier, customer, or cheque ID" },
+        "sourceRecordId": { "type": "string", "description": "Underlying source record or operational alert ID" },
+        "metricPrimary": { "type": "string", "description": "Primary monetary or stock metric" },
+        "metricSecondary": { "type": "string", "description": "Secondary due date or velocity metric" },
+        "daysDelta": { "type": "number", "description": "Days overdue or days until due" },
+        "urgencyScore": { "type": "number", "description": "Numeric severity/urgency sort rank" },
+        "navTab": { "type": "string", "description": "Target dashboard/module tab for alert navigation" },
+        "navSubTab": { "type": "string", "description": "Target module sub-tab" },
+        "navFilter": { "type": "string", "description": "Target filter query string" },
+        "navId": { "type": "string", "description": "Target record ID" },
+        "signature": { "type": "string", "description": "Deduplication signature hash" },
+        "createdAt": { "type": "string", "description": "ISO timestamp when alert was created" },
+        "updatedAt": { "type": "string", "description": "ISO timestamp of latest status or metric update" },
+        "timestamp": { "type": "string", "description": "ISO timestamp of underlying event" },
+        "resolvedAt": { "type": "string", "description": "ISO timestamp when alert was resolved" },
+        "resolvedBy": { "type": "string", "description": "Manager/Admin name who resolved alert" },
+        "resolutionNotes": { "type": "string", "description": "Audit resolution notes" },
+        "clearedAt": { "type": "string", "description": "ISO timestamp when alert was dismissed/cleared" },
+        "clearedBy": { "type": "string", "description": "Manager/Admin name who cleared alert" },
+        "metadata": { "type": "object", "description": "Structured metadata snapshot" }
+      }
     }
   },
   "firestore": {
@@ -284,6 +323,10 @@
     "/returnVouchers/{voucherId}": {
       "schema": "returnVouchers",
       "description": "Cross-branch scannable deferred return credit vouchers"
+    },
+    "/systemAlerts/{alertId}": {
+      "schema": "systemAlerts",
+      "description": "Unified persistent security, float discrepancy, and operational alert audit database"
     }
   }
 }

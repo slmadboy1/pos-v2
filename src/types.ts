@@ -171,6 +171,9 @@ export interface FabricItem {
   dyeLotNumber?: string; // Dye lot / Thaan bundle ID for color batch consistency
   parentRollId?: string; // Master bundle ID when roll is split from a master lot
   wastageMetersTotal?: number; // Accumulated cutting wastage and shrinkage write-offs
+  // Shelf-Life / Perishable / Retail Packaged Goods Tracking (e.g. diapers, personal care)
+  mfdDate?: string; // Manufacture date (YYYY-MM-DD)
+  expiryDate?: string; // Expiry / Best-Before date (YYYY-MM-DD)
 }
 
 export interface ProductVariant {
@@ -253,6 +256,9 @@ export interface CartItem {
   isCrossBranchReturn?: boolean; // Whether returned to a different branch than where bought
   lockedUnitPriceAfterDiscount?: number; // Derived per-unit net rate when staff edits a product's line total in POS
   customLineTotal?: number; // Last explicitly entered line total
+  isReturnVoucherRedemption?: boolean;
+  appliedReturnVoucherId?: string;
+  appliedReturnVoucherNumber?: string;
 }
 
 export interface AdditionalDiscountConfig {
@@ -308,6 +314,7 @@ export interface SaleTransaction {
   counterId?: string;
   counterName?: string;
   shiftId?: string;
+  status?: string;
   returnStatus?: 'none' | 'partial_return' | 'fully_returned' | 'exchanged';
   trackingLogs?: { timestamp: string; note: string; operator: string }[];
   // Payment tendered and change
@@ -443,6 +450,9 @@ export interface FloatDiscrepancyAlert {
   resolvedBy?: string;
   resolvedAt?: string;
   resolutionNotes?: string;
+  dismissed?: boolean;
+  dismissedBy?: string;
+  dismissedAt?: string;
 }
 
 export interface ActivityLog {
@@ -489,12 +499,23 @@ export interface ActivityLog {
     | 'petty_cash_expense'
     | 'stock_edit'
     | 'stock_transfer'
+    | 'false_return_attempt'
+    | 'fraud_scan_detected'
+    | 'manual_stock_adjusted'
+    | 'below_cost_sale'
+    | 'below_cost_pricing'
+    | 'alert_resolved'
+    | 'alert_cleared'
+    | 'auto_sync'
     | string;
   summary: string;
   details?: string;
   referenceId?: string;
   isDeletedAction?: boolean; // Highlight flag for deleted / voided operations
   isEditedAction?: boolean;  // Highlight flag for edited / modified operations
+  severity?: 'info' | 'warning' | 'critical';
+  alertCategory?: 'false_return_attempt' | 'fraud_scan_detected' | 'manual_stock_adjusted' | 'below_cost_sale' | 'below_cost_pricing' | 'security' | 'system';
+  metadata?: Record<string, any>;
 }
 
 export interface DatabaseConfig {
@@ -508,6 +529,24 @@ export interface DatabaseConfig {
   connectionUri?: string;
   lastExportDate?: string;
   autoSyncIntervalMinutes?: number;
+  customSyncIntervalMinutes?: number;
+  lastAutoSyncAt?: string;
+  lastAutoSyncStatus?: string;
+}
+
+export type ChequeAccountingState =
+  | 'pending_account'
+  | 'deducted_on_clear'
+  | 'deducted_on_issue'
+  | 'pos_paid_direct'
+  | 'recalculated_on_bounce'
+  | 'none';
+
+export interface ChequeStatusHistoryEntry {
+  timestamp: string;
+  status: string;
+  actor?: string;
+  notes?: string;
 }
 
 export interface ChequeRecord {
@@ -515,6 +554,7 @@ export interface ChequeRecord {
   chequeNumber: string;
   bankName: string;
   type: 'received' | 'issued';
+  partyId?: string; // Linked Customer ID or Supplier ID
   partyName: string; // Customer or Supplier name
   partyType?: 'customer' | 'supplier' | 'weaver' | 'other';
   amount: number;
@@ -524,11 +564,32 @@ export interface ChequeRecord {
   locationId: string;
   notes?: string;
   relatedInvoiceOrPo?: string;
+  bankAccountId?: string; // Business bank account for deposit/clearing or issued disbursement
+  // Accounting Reconciliation & Audit Fields
+  accountingState?: ChequeAccountingState;
+  partyAccountDeltaApplied?: number;
+  bankBalanceApplied?: number;
+  linkedCustomerTxId?: string;
+  linkedSupplierTxId?: string;
+  clearedDate?: string;
+  bouncedDate?: string;
+  bounceReason?: string;
+  // Third-Party Cheque Endorsement (Customer cheque distributed/endorsed to a Supplier)
+  isThirdPartyEndorsed?: boolean;
+  endorsedToSupplierId?: string;
+  endorsedToSupplierName?: string;
+  endorsedDate?: string;
+  endorsedBy?: string;
+  endorsedNotes?: string;
+  endorsedAccountingState?: 'pending_account' | 'deducted_on_issue' | 'deducted_on_clear' | 'recalculated_on_bounce';
+  endorsedSupplierDeltaApplied?: number;
+  endorsedSupplierTxId?: string;
+  statusHistory?: ChequeStatusHistoryEntry[];
   // Reminder Settings
   reminderDate?: string;
   reminderEnabled?: boolean;
   reminderDaysBefore?: number;
-  clearedDate?: string;
+  reminderNotes?: string;
 }
 
 export interface SupplierPaymentReminder {
@@ -633,8 +694,13 @@ export interface PurchaseOrder {
   items: {
     fabricId: string;
     fabricName: string;
+    fabricCode?: string;
+    barcode?: string;
     quantity: number;
+    orderedQuantity?: number;
+    receivedQuantity?: number;
     costPrice: number;
+    unitCostPrice?: number;
     total: number;
   }[];
   totalAmount: number;
@@ -697,6 +763,7 @@ export interface SupplierTransactionLineItem {
   fabricId?: string;
   fabricName: string;
   fabricCode: string;
+  barcode?: string;
   quantity: number;
   unit?: string;
   unitCost: number;
@@ -709,7 +776,7 @@ export interface SupplierTransaction {
   supplierId: string;
   supplierName: string;
   date: string;
-  type: 'purchase_bill' | 'payment_made' | 'debit_note';
+  type: 'purchase_bill' | 'payment_made' | 'debit_note' | 'cheque_bounce_reversal';
   amount: number;
   paymentMethod?: 'cash' | 'bank_transfer' | 'cheque' | 'credit';
   referenceNumber?: string; // Bill # or Transaction/Cheque #
@@ -910,6 +977,18 @@ export interface StoreSettings {
   receiptOrgNameFont?: ReceiptElementFontSettings;
   receiptBranchNameFont?: ReceiptElementFontSettings;
   receiptTitleFont?: ReceiptElementFontSettings;
+
+  // Acknowledged, Resolved & Cleared Alert IDs (Security, Float & Operational Alert Centers)
+  acknowledgedSecurityAlertIds?: string[];
+  resolvedSecurityAlertIds?: string[];
+  clearedSecurityAlertIds?: string[];
+  resolvedOperationalAlertIds?: string[];
+  clearedOperationalAlertIds?: string[];
+  resolvedFloatAlertIds?: string[];
+  clearedFloatAlertIds?: string[];
+
+  // System Alert Database & Threshold Configuration
+  alertSettings?: StoreAlertSettings;
 }
 
 export interface BranchChatMessage {
@@ -1314,6 +1393,7 @@ export interface ModuleFeatureDefinition {
   label: string;
   description: string;
   category: string;
+  actionKind?: 'view' | 'action' | 'admin';
 }
 
 export interface ModuleFeatureGroup {
@@ -1696,7 +1776,10 @@ export interface CustomerCreditAccount {
 // -------------------------------------------------------------
 export interface InwardPurchaseOrderItem {
   id: string;
+  fabricId?: string;
   fabricName: string;
+  fabricCode?: string;
+  barcode?: string;
   category: string;
   color?: string;
   orderedMeters: number;
@@ -1728,13 +1811,20 @@ export interface InwardPurchaseOrder {
 export interface GoodsReceivedNoteItem {
   id: string;
   poItemId?: string;
+  fabricId?: string;
   fabricName: string;
+  fabricCode?: string;
+  barcode?: string;
   billedMeters: number;
   actualMetersReceived: number;
   shortageMeters: number;
   rejectedMeters: number;
   acceptedMeters: number;
+  orderedQuantity?: number;
+  receivedQuantity?: number;
+  acceptedQuantity?: number;
   unitCostRate: number;
+  unitCostPrice?: number;
   lineAcceptedAmount: number;
   fabricIdTarget?: string;
 }
@@ -1748,7 +1838,9 @@ export interface GoodsReceivedNote {
   supplierName: string;
   locationId: string;
   date: string;
+  receivedDate?: string;
   vendorInvoiceNumber?: string;
+  supplierInvoiceNumber?: string;
   vendorInvoiceDate?: string;
   items: GoodsReceivedNoteItem[];
   totalAcceptedAmount: number;
@@ -2128,6 +2220,75 @@ export interface ReturnVoucher {
   returnRecordId?: string;
   redemptions: ReturnVoucherRedemption[];
 }
+
+// -------------------------------------------------------------
+// Persisted System Alerts Database (Security, Float & Operational)
+// -------------------------------------------------------------
+export type SystemAlertSourceType = 'security' | 'float_discrepancy' | 'operational';
+
+export type SystemAlertSeverity = 'critical' | 'warning' | 'upcoming' | 'info';
+
+export type SystemAlertStatus = 'active' | 'resolved' | 'cleared';
+
+export type SystemAlertCategory =
+  | 'false_return_attempt'
+  | 'fraud_scan_detected'
+  | 'manual_stock_adjusted'
+  | 'below_cost_sale'
+  | 'below_cost_pricing'
+  | 'float_discrepancy'
+  | 'fast_moving_low_stock'
+  | 'product_expiry'
+  | 'vendor_payment_due'
+  | 'customer_overdue'
+  | 'cheque_received'
+  | 'cheque_issued';
+
+export interface SystemAlertRecord {
+  id: string;
+  sourceType: SystemAlertSourceType;
+  category: SystemAlertCategory | string;
+  severity: SystemAlertSeverity;
+  status: SystemAlertStatus;
+  title: string;
+  summary: string;
+  details?: string;
+  locationId: string;
+  locationName?: string;
+  operatorId?: string;
+  operatorName?: string;
+  referenceId?: string;
+  sourceRecordId?: string;
+  metricPrimary?: string;
+  metricSecondary?: string;
+  daysDelta?: number;
+  urgencyScore?: number;
+  navTab?: ActiveTab;
+  navSubTab?: string;
+  navFilter?: string;
+  navId?: string;
+  signature?: string;
+  createdAt: string;
+  updatedAt: string;
+  timestamp: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  resolutionNotes?: string;
+  clearedAt?: string;
+  clearedBy?: string;
+  metadata?: Record<string, any>;
+}
+
+export interface StoreAlertSettings {
+  persistOperationalAlertsToDb: boolean;
+  vendorDueLookaheadDays: number;
+  chequeMaturityLookaheadDays: number;
+  customerLongDueDays: number;
+  expiryLookaheadDays?: number;
+  blockExpiredPosSale?: boolean;
+  autoResolveClearedStockAlerts?: boolean;
+}
+
 
 
 

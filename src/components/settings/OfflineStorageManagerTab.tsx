@@ -40,6 +40,8 @@ export const OfflineStorageManagerTab: React.FC = () => {
     fabrics,
     customers,
     storeSettings,
+    systemAlerts,
+    floatDiscrepancyAlerts,
   } = useApp();
 
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
@@ -136,11 +138,15 @@ export const OfflineStorageManagerTab: React.FC = () => {
       salesCount: sales.length,
       fabricsCount: fabrics.length,
       customersCount: customers.length,
+      systemAlertsCount: (systemAlerts || []).length,
+      floatDiscrepancyAlertsCount: (floatDiscrepancyAlerts || []).length,
       offlineQueueCount: offlineQueue.length,
       data: {
         sales,
         fabrics,
         customers,
+        systemAlerts: systemAlerts || [],
+        floatDiscrepancyAlerts: floatDiscrepancyAlerts || [],
         offlineQueue,
         storeSettings,
       },
@@ -297,7 +303,7 @@ export const OfflineStorageManagerTab: React.FC = () => {
                 {isOnline ? 'Continuous Sync Enabled' : 'Offline Mode Protected'}
               </div>
               <div className="text-xs text-slate-500">
-                {pendingOfflineCount} transaction(s) pending queue
+                {pendingOfflineCount} transaction(s) pending queue &bull; {(systemAlerts || []).length} alert(s) cached
               </div>
             </div>
           </div>

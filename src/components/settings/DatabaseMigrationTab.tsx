@@ -44,6 +44,11 @@ import {
 import { executeDirectMySqlMigration, testMySqlConnection } from '../../lib/mysqlAdapter';
 import { pushAllLocalDataToFirestore } from '../../lib/firebase';
 import rawFirestoreRules from '../../../firestore.rules?raw';
+import {
+  AUTO_SYNC_PRESET_MINUTES,
+  isPresetSyncInterval,
+  formatSyncIntervalLabel,
+} from '../../utils/autoSyncUtils';
 
 interface DatabaseMigrationTabProps {
   onSave?: () => void;
@@ -81,8 +86,15 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     wholesaleOrders,
     purchaseOrders,
     fabricRemnants,
+    floatDiscrepancyAlerts,
+    systemAlerts,
+    syncAlertsToDatabaseNow,
+    purgeResolvedAndClearedAlerts,
     cloudDbSyncState,
     lastCloudDbSyncTime,
+    lastAutoSyncTime,
+    lastAutoSyncStatus,
+    triggerAutoSyncNow,
   } = useApp();
 
   const isSuperAdmin = currentUser.role === 'super_admin';
@@ -101,6 +113,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
 
   const [dbConfig, setDbConfig] = useState<DatabaseConfig>(initialConfig);
   const [testingConnection, setTestingConnection] = useState(false);
+  const [isTriggeringAutoSync, setIsTriggeringAutoSync] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [switchVerificationLog, setSwitchVerificationLog] = useState<string[] | null>(null);
   const [isVerifyingAllSwitches, setIsVerifyingAllSwitches] = useState(false);
@@ -133,6 +146,8 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
         wholesaleOrders,
         purchaseOrders,
         fabricRemnants,
+        floatDiscrepancyAlerts,
+        systemAlerts,
       });
 
       if (result.success) {
@@ -706,20 +721,111 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             />
           </div>
 
-          {/* Auto-Sync Interval */}
-          <div>
-            <label className="font-bold text-slate-700 block mb-1">Auto-Sync / Replication Interval</label>
+          {/* Auto-Sync Interval + Custom Minutes + Live Sync Status */}
+          <div className="space-y-2">
+            <label className="font-bold text-slate-700 block">Auto-Sync / Replication Interval</label>
             <select
-              value={dbConfig.autoSyncIntervalMinutes || 60}
-              onChange={(e) => handleInputChange('autoSyncIntervalMinutes', Number(e.target.value))}
+              value={
+                dbConfig.autoSyncIntervalMinutes === -1
+                  ? -1
+                  : dbConfig.autoSyncIntervalMinutes === 0
+                  ? 0
+                  : isPresetSyncInterval(dbConfig.autoSyncIntervalMinutes)
+                  ? dbConfig.autoSyncIntervalMinutes
+                  : -1
+              }
+              onChange={(e) => {
+                const chosen = Number(e.target.value);
+                if (chosen === -1) {
+                  setDbConfig((prev) => ({
+                    ...prev,
+                    autoSyncIntervalMinutes: -1,
+                    customSyncIntervalMinutes:
+                      prev.customSyncIntervalMinutes && prev.customSyncIntervalMinutes >= 1
+                        ? prev.customSyncIntervalMinutes
+                        : 10,
+                  }));
+                } else {
+                  setDbConfig((prev) => ({
+                    ...prev,
+                    autoSyncIntervalMinutes: chosen,
+                  }));
+                }
+              }}
               className="w-full px-3 py-2 border border-slate-300 rounded-lg text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
             >
-              <option value={15}>Every 15 Minutes</option>
-              <option value={30}>Every 30 Minutes</option>
-              <option value={60}>Every 1 Hour (Recommended)</option>
-              <option value={360}>Every 6 Hours</option>
-              <option value={1440}>Once Daily (Midnight)</option>
+              {AUTO_SYNC_PRESET_MINUTES.map((m) => (
+                <option key={m} value={m}>
+                  {m < 60
+                    ? `Every ${m} Minutes`
+                    : m === 60
+                    ? 'Every 1 Hour (Recommended)'
+                    : m < 1440
+                    ? `Every ${m / 60} Hours`
+                    : 'Once Daily (24 Hours)'}
+                </option>
+              ))}
+              <option value={0}>Disabled (Manual Sync Only)</option>
+              <option value={-1}>Custom Interval (Minutes)...</option>
             </select>
+
+            {(dbConfig.autoSyncIntervalMinutes === -1 ||
+              (typeof dbConfig.autoSyncIntervalMinutes === 'number' &&
+                dbConfig.autoSyncIntervalMinutes > 0 &&
+                !isPresetSyncInterval(dbConfig.autoSyncIntervalMinutes))) && (
+              <div className="flex items-center gap-2 pt-1">
+                <input
+                  type="number"
+                  min={1}
+                  max={10080}
+                  value={dbConfig.customSyncIntervalMinutes ?? (dbConfig.autoSyncIntervalMinutes > 0 ? dbConfig.autoSyncIntervalMinutes : 10)}
+                  onChange={(e) => {
+                    const mins = Math.max(1, Math.min(10080, Math.floor(Number(e.target.value) || 1)));
+                    setDbConfig((prev) => ({
+                      ...prev,
+                      autoSyncIntervalMinutes: -1,
+                      customSyncIntervalMinutes: mins,
+                    }));
+                  }}
+                  className="w-28 px-2.5 py-1.5 border border-indigo-300 rounded-lg font-mono text-xs text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                />
+                <span className="text-[11px] text-slate-600 font-medium">
+                  minutes (1 – 10,080 min)
+                </span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+              <div>
+                <span className="font-semibold text-slate-700">Schedule:</span>{' '}
+                <span className="font-mono text-indigo-700 font-bold">{formatSyncIntervalLabel(dbConfig)}</span>
+                {lastAutoSyncTime && (
+                  <span className="ml-2 text-slate-500">
+                    &bull; Last: {new Date(lastAutoSyncTime).toLocaleTimeString()}
+                  </span>
+                )}
+                {lastAutoSyncStatus && (
+                  <span className="block text-[10px] text-slate-500 mt-0.5">{lastAutoSyncStatus}</span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={isTriggeringAutoSync}
+                onClick={async () => {
+                  setIsTriggeringAutoSync(true);
+                  try {
+                    const res = await triggerAutoSyncNow(true);
+                    triggerSuccess(res.message);
+                  } finally {
+                    setIsTriggeringAutoSync(false);
+                  }
+                }}
+                className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold border border-indigo-200 rounded-md flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${isTriggeringAutoSync ? 'animate-spin' : ''}`} />
+                <span>{isTriggeringAutoSync ? 'Syncing...' : 'Sync Now'}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -809,7 +915,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between font-mono text-[11px] text-slate-500">
               <span>Local Records:</span>
               <span className="font-bold text-slate-800">
-                {fabrics.length} fabrics • {sales.length} sales • {customers.length} customers
+                {fabrics.length} fabrics &bull; {sales.length} sales &bull; {customers.length} customers &bull; {(systemAlerts || []).length} alerts
               </span>
             </div>
           </div>
@@ -885,6 +991,37 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
               <span className="text-[10px] font-mono px-1 py-0.2 bg-indigo-100/70 text-indigo-700 rounded border border-indigo-200/60 hidden sm:inline-block">
                 .rules file
               </span>
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await syncAlertsToDatabaseNow(true);
+                if (res.permissionDenied) {
+                  setFirestorePushStatus({
+                    success: false,
+                    message:
+                      'Cloud Firestore denied writes to /systemAlerts (Missing or insufficient permissions). Local alert database remains active; publish the updated firestore.rules below to enable cloud sync.',
+                  });
+                } else {
+                  triggerSuccess(
+                    `System Alerts DB synced: ${res.upsertedCount} local update(s), ${res.cloudSavedCount ?? 0} pushed to Cloud (${res.totalCount} total).`
+                  );
+                }
+              }}
+              className="px-3 py-1.5 bg-white hover:bg-indigo-50 text-indigo-700 font-bold border border-indigo-300 rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>Sync Alerts DB ({(systemAlerts || []).length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const removed = await purgeResolvedAndClearedAlerts();
+                triggerSuccess(`Purged ${removed} resolved/cleared alert(s) from database.`);
+              }}
+              className="px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-700 font-bold border border-rose-300 rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>Purge Old Alerts</span>
             </button>
             <button
               type="button"

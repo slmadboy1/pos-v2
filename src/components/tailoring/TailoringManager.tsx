@@ -56,7 +56,10 @@ export const TailoringManager: React.FC = () => {
     sendWhatsAppNotification,
     storeSettings,
     currentLocation,
+    checkModuleFeature,
   } = useApp();
+
+  const canBookOrder = checkModuleFeature('tailoring', 'book_order');
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState<string>('all');
@@ -180,15 +183,17 @@ export const TailoringManager: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => setIsNewOrderModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm transition-all shadow-xs"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Book Tailoring Order</span>
-          </button>
-        </div>
+        {canBookOrder && (
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => setIsNewOrderModalOpen(true)}
+              className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm transition-all shadow-xs"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Book Tailoring Order</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {actionSuccess && (

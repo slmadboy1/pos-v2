@@ -4,8 +4,56 @@ import {
   mergeAndDedupeFabrics,
   applyVariantStockDelta,
 } from '../utils/productInventoryUtils';
-import { computeSaleReturnStatus, validateBillReturnQuantities } from '../utils/returnPriceUtils';
+import {
+  computeSaleReturnStatus,
+  validateBillReturnQuantities,
+  validateManualReturnEligibility,
+  detectBelowCostCartLines,
+  detectBelowCostProductPricing,
+  BelowCostViolation,
+  scanInventoryForFraudulentReturns,
+  FraudScanReport,
+  detectManualStockAdjustment,
+} from '../utils/returnPriceUtils';
+import { resolveAutoSyncIntervalMinutes } from '../utils/autoSyncUtils';
 import { sanitizeUpdatedSupplier, propagateSupplierRename } from '../utils/vendorProfileUtils';
+import {
+  TOMBSTONES_STORAGE_KEY,
+  TombstoneState,
+  TombstoneEntity,
+  PendingCloudDeleteEntry,
+  createEmptyTombstoneState,
+  normalizeTombstoneState,
+  mergeTombstoneStates,
+  loadTombstoneStateFromStorage,
+  saveTombstoneStateToLocalStorage,
+  getDeletedIdSet,
+  markDeletedIds,
+  unmarkDeletedIds,
+  clearPendingCloudDeletes,
+  filterOutDeletedItems,
+  extractDeletedEntityIdsFromLogs,
+  reconcileCollectionWithRemote,
+} from '../utils/deletionTombstones';
+import {
+  ChequeAccountingMutationPlan,
+  computeChequeRegistrationPlan,
+  computeChequeStatusTransitionPlan,
+  computeThirdPartyEndorsementPlan,
+} from '../utils/chequeAccountingUtils';
+import {
+  buildSystemAlertFromSecurityLog,
+  buildSystemAlertFromFloatAlert,
+  buildSystemAlertFromOperationalAlert,
+  computeDashboardOperationalAlerts,
+  computeOperationalAlertSyncDiff,
+  extractResolvedAndClearedSetsFromSystemAlerts,
+  getSecuritySystemAlertId,
+  getFloatSystemAlertId,
+  getOperationalSystemAlertId,
+  SECURITY_ANOMALY_ACTION_TYPES,
+  DashboardOperationalAlert,
+} from '../utils/dashboardAlertsUtils';
 import {
   fetchFabricsFromFirestore,
   saveFabricToFirestore,
@@ -28,7 +76,15 @@ import {
   subscribeShiftsFromFirestore,
   fetchFloatDiscrepancyAlertsFromFirestore,
   saveFloatDiscrepancyAlertToFirestore,
+  deleteFloatDiscrepancyAlertFromFirestore,
   subscribeFloatDiscrepancyAlertsFromFirestore,
+  fetchSystemAlertsFromFirestore,
+  saveSystemAlertToFirestore,
+  bulkSaveSystemAlertsToFirestore,
+  isSystemAlertsPermissionBlocked,
+  deleteSystemAlertFromFirestore,
+  clearResolvedSystemAlertsFromFirestore,
+  subscribeSystemAlertsFromFirestore,
   fetchBranchChatsFromFirestore,
   saveBranchChatToFirestore,
   deleteBranchChatFromFirestore,
@@ -122,6 +178,7 @@ import {
   fetchTableFromMySql,
   syncMySqlTerminalSession,
   clearMySqlTerminalSession,
+  executeDirectMySqlMigration,
 } from '../lib/mysqlAdapter';
 import {
   Location,
@@ -182,6 +239,8 @@ import {
   ReturnVoucher,
   ReturnVoucherItem,
   ReturnVoucherRedemption,
+  SystemAlertRecord,
+  SystemAlertStatus,
 } from '../types';
 import {
   idbGet,
@@ -222,6 +281,7 @@ import {
   recalculateCartItemForQuantityChange,
 } from '../utils/posCartLineUtils';
 import { buildCustomerVendorPayloadIfMissing } from '../utils/vendorLedgerUtils';
+import { stripOperationalAlertsFromSettings } from '../utils/wipeSecurityUtils';
 import {
   INITIAL_LOCATIONS,
   INITIAL_FABRICS,
@@ -284,6 +344,10 @@ interface AppContextType {
   lastCloudDbSyncTime: string | null;
   syncSettingsWithCloud: () => Promise<boolean>;
   testCloudDbConnection: () => Promise<{ success: boolean; latencyMs: number; error?: string }>;
+  lastAutoSyncTime: string | null;
+  lastAutoSyncStatus: string | null;
+  isAutoSyncing: boolean;
+  triggerAutoSyncNow: (isManual?: boolean) => Promise<{ success: boolean; message: string }>;
 
   // RBAC & Staff Management
   isAuthenticated: boolean;
@@ -336,7 +400,7 @@ interface AppContextType {
       };
     }>
   ) => { addedCount: number; totalCost: number; totalMeters: number; error?: string };
-  updateFabric: (id: string, updates: Partial<FabricItem>) => void;
+  updateFabric: (id: string, updates: Partial<FabricItem>, options?: { skipStockAlert?: boolean }) => void;
   deleteFabric: (id: string) => void;
   bulkUpdateFabricImages: (updates: Array<{ fabricId: string; imageUrl: string }>) => Promise<number>;
 
@@ -358,7 +422,13 @@ interface AppContextType {
     paymentMethod: 'cash' | 'bank_transfer' | 'cheque',
     referenceNumber?: string,
     notes?: string,
-    bankAccountId?: string
+    bankAccountId?: string,
+    chequeOptions?: {
+      chequeDueDate?: string;
+      bankName?: string;
+      thirdPartyChequeId?: string;
+      deductImmediately?: boolean;
+    }
   ) => { success: boolean; error?: string };
 
   // Bank Accounts
@@ -373,6 +443,7 @@ interface AppContextType {
   allFabrics?: FabricItem[];
   allCashTransactions?: CashTransaction[];
   allReturns?: ReturnExchangeRecord[];
+  allReturnVouchers?: ReturnVoucher[];
   allShifts?: PosShift[];
   isDummyAdminActive: boolean;
   dummyPendingApprovals: DummyPendingApproval[];
@@ -472,10 +543,33 @@ interface AppContextType {
   getPreviousShiftForCounter: (counterName: string, locationId?: string) => PosShift | null;
   floatDiscrepancyAlerts: FloatDiscrepancyAlert[];
   resolveFloatDiscrepancyAlert: (alertId: string, resolutionNotes?: string) => void;
+  deleteFloatDiscrepancyAlert: (alertId: string) => void;
+  resolveAllFloatDiscrepancyAlerts: (alertIds?: string[]) => void;
+  clearAllFloatDiscrepancyAlerts: (alertIds?: string[]) => void;
   activityLogs: ActivityLog[];
-  addActivityLog: (log: Omit<ActivityLog, 'id' | 'timestamp' | 'operatorId' | 'operatorName' | 'locationId'> & { operatorId?: string; operatorName?: string; locationId?: string; isDeletedAction?: boolean; isEditedAction?: boolean }) => void;
+  addActivityLog: (log: Omit<ActivityLog, 'id' | 'timestamp' | 'operatorId' | 'operatorName' | 'locationId'> & { operatorId?: string; operatorName?: string; locationId?: string; isDeletedAction?: boolean; isEditedAction?: boolean; severity?: 'info' | 'warning' | 'critical'; alertCategory?: ActivityLog['alertCategory']; metadata?: Record<string, any> }) => ActivityLog;
   deleteActivityLog: (id: string, superAdminPin?: string) => { success: boolean; error?: string };
   clearAllActivityLogs: (superAdminPin?: string) => { success: boolean; error?: string };
+  acknowledgeSecurityAlert: (logId: string) => void;
+  acknowledgeAllSecurityAlerts: (logIds?: string[]) => void;
+  resolveSecurityAlert: (logId: string, notes?: string) => void;
+  deleteSecurityAlert: (logId: string) => void;
+  clearAllSecurityAlerts: (logIds?: string[]) => void;
+  resolveOperationalAlert: (alertId: string, summaryTitle?: string, alertMeta?: DashboardOperationalAlert) => void;
+  deleteOperationalAlert: (alertId: string, summaryTitle?: string, alertMeta?: DashboardOperationalAlert) => void;
+  resolveAllOperationalAlerts: (alertIds: string[], alertMetas?: DashboardOperationalAlert[]) => void;
+  clearAllOperationalAlerts: (alertIds: string[], alertMetas?: DashboardOperationalAlert[]) => void;
+  restoreOperationalAlerts: () => void;
+  runInventoryFraudScan: () => FraudScanReport;
+  systemAlerts: SystemAlertRecord[];
+  resolveSystemAlert: (alertId: string, notes?: string) => void;
+  reopenSystemAlert: (alertId: string) => void;
+  deleteSystemAlert: (alertId: string) => void;
+  bulkUpdateSystemAlertsStatus: (alertIds: string[], status: SystemAlertStatus, notes?: string) => void;
+  purgeResolvedAndClearedAlerts: () => Promise<number>;
+  syncAlertsToDatabaseNow: (
+    forceRetry?: boolean
+  ) => Promise<{ upsertedCount: number; totalCount: number; cloudSavedCount?: number; permissionDenied?: boolean }>;
 
   // Superadmin Account & Password Management
   updateStaffCredentials: (staffId: string, updates: { username?: string; password?: string; pin?: string; role?: UserRole }) => void;
@@ -580,11 +674,32 @@ interface AppContextType {
   ) => Supplier | null;
 
   cheques: ChequeRecord[];
-  addCheque: (cheque: Omit<ChequeRecord, 'id'>) => void;
-  updateChequeStatus: (id: string, status: 'pending' | 'cleared' | 'bounced' | 'deposited', notes?: string) => void;
+  addCheque: (
+    cheque: Omit<ChequeRecord, 'id'>,
+    options?: {
+      deductImmediately?: boolean;
+      isPosDirect?: boolean;
+      skipAccountingRegistration?: boolean;
+    }
+  ) => ChequeRecord;
+  updateChequeStatus: (
+    id: string,
+    status: 'pending' | 'cleared' | 'bounced' | 'deposited' | 'cancelled',
+    notes?: string,
+    bankAccountIdOverride?: string
+  ) => void;
+  endorseChequeToSupplier: (
+    chequeId: string,
+    supplierId: string,
+    options?: {
+      endorsedDate?: string;
+      notes?: string;
+      deductSupplierImmediately?: boolean;
+    }
+  ) => { success: boolean; error?: string; cheque?: ChequeRecord };
   updateCheque: (id: string, updates: Partial<ChequeRecord>) => void;
   deleteCheque: (id: string) => void;
-  updateChequeReminder: (id: string, reminderEnabled: boolean, reminderDate?: string, reminderDaysBefore?: number) => void;
+  updateChequeReminder: (id: string, reminderEnabled: boolean, reminderDate?: string, reminderDaysBefore?: number, reminderNotes?: string) => void;
 
   supplierPaymentReminders: SupplierPaymentReminder[];
   addSupplierReminder: (reminder: Omit<SupplierPaymentReminder, 'id' | 'createdAt'>) => void;
@@ -826,6 +941,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [cloudDbSyncState, setCloudDbSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error' | 'offline'>('idle');
   const [lastCloudDbSyncTime, setLastCloudDbSyncTime] = useState<string | null>(null);
+  const [lastAutoSyncTime, setLastAutoSyncTime] = useState<string | null>(null);
+  const [lastAutoSyncStatus, setLastAutoSyncStatus] = useState<string | null>(null);
+  const [isAutoSyncing, setIsAutoSyncing] = useState<boolean>(false);
 
   const [staffUsers, setStaffUsers] = useState<StaffUser[]>(() => {
     const saved = localStorage.getItem('textile_staff_users');
@@ -898,15 +1016,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     currentLocationIdRef.current = currentLocationId;
   }, [currentLocationId]);
 
+  const tombstoneStateRef = useRef<TombstoneState>(loadTombstoneStateFromStorage());
+  const persistTombstones = (next: TombstoneState) => {
+    tombstoneStateRef.current = next;
+    saveTombstoneStateToLocalStorage(next);
+    if (isIndexedDBSupported()) {
+      idbSet(STORES.KEYVAL, TOMBSTONES_STORAGE_KEY, next);
+    }
+  };
+  const markEntitiesDeleted = (
+    entity: TombstoneEntity,
+    entries: Array<{ id: string; supplierName?: string }>,
+    queueCloudDelete = true
+  ) => {
+    const next = markDeletedIds(tombstoneStateRef.current, entity, entries, queueCloudDelete);
+    persistTombstones(next);
+    return next;
+  };
+
   const [fabrics, setFabrics] = useState<FabricItem[]>(() => {
     try {
       const saved = localStorage.getItem('textile_fabrics');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          return filterOutDeletedItems(parsed, 'fabrics', tombstoneStateRef.current);
+        }
       }
     } catch {}
-    return INITIAL_FABRICS;
+    return filterOutDeletedItems(INITIAL_FABRICS, 'fabrics', tombstoneStateRef.current);
   });
   const fabricsRef = useRef<FabricItem[]>(fabrics);
   useEffect(() => {
@@ -936,6 +1074,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {}
     return INITIAL_CUSTOMERS;
   });
+  const customersRef = useRef<Customer[]>(customers);
+  customersRef.current = customers;
 
   // Website-to-Branch-Cashier Chat System with Cross-Device Cloud Sync
   const [branchChats, setBranchChats] = useState<BranchChatInquiry[]>(() => {
@@ -1039,6 +1179,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const saved = localStorage.getItem('textile_cheques');
     return saved ? JSON.parse(saved) : INITIAL_CHEQUES;
   });
+  const chequesRef = useRef<ChequeRecord[]>(cheques);
+  chequesRef.current = cheques;
 
   const [supplierPaymentReminders, setSupplierPaymentReminders] = useState<SupplierPaymentReminder[]>(() => {
     const saved = localStorage.getItem('textile_supplier_reminders');
@@ -1097,9 +1239,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [suppliers, setSuppliers] = useState<Supplier[]>(() => {
     try {
       const saved = localStorage.getItem('textile_suppliers');
-      return saved ? JSON.parse(saved) : INITIAL_SUPPLIERS;
+      const base = saved ? JSON.parse(saved) : INITIAL_SUPPLIERS;
+      return Array.isArray(base)
+        ? filterOutDeletedItems(base, 'suppliers', tombstoneStateRef.current)
+        : INITIAL_SUPPLIERS;
     } catch {
-      return INITIAL_SUPPLIERS;
+      return filterOutDeletedItems(INITIAL_SUPPLIERS, 'suppliers', tombstoneStateRef.current);
     }
   });
   const suppliersRef = useRef<Supplier[]>(suppliers);
@@ -1108,9 +1253,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [supplierTransactions, setSupplierTransactions] = useState<SupplierTransaction[]>(() => {
     try {
       const saved = localStorage.getItem('textile_supplier_transactions');
-      return saved ? JSON.parse(saved) : INITIAL_SUPPLIER_TRANSACTIONS;
+      const base = saved ? JSON.parse(saved) : INITIAL_SUPPLIER_TRANSACTIONS;
+      return Array.isArray(base)
+        ? filterOutDeletedItems(base, 'supplierTransactions', tombstoneStateRef.current)
+        : INITIAL_SUPPLIER_TRANSACTIONS;
     } catch {
-      return INITIAL_SUPPLIER_TRANSACTIONS;
+      return filterOutDeletedItems(INITIAL_SUPPLIER_TRANSACTIONS, 'supplierTransactions', tombstoneStateRef.current);
     }
   });
   const supplierTransactionsRef = useRef<SupplierTransaction[]>(supplierTransactions);
@@ -1120,6 +1268,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const saved = localStorage.getItem('textile_bank_accounts');
     return saved ? JSON.parse(saved) : INITIAL_BANK_ACCOUNTS;
   });
+  const bankAccountsRef = useRef<BankAccount[]>(bankAccounts);
+  bankAccountsRef.current = bankAccounts;
 
   // Returns & Exchanges State
   const [returns, setReturns] = useState<ReturnExchangeRecord[]>(() => {
@@ -1185,6 +1335,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {}
   }, [floatDiscrepancyAlerts]);
 
+  // Unified Persistent System Alerts Database (Security, Float Discrepancies & Operational Alerts)
+  const [systemAlerts, setSystemAlerts] = useState<SystemAlertRecord[]>(() => {
+    try {
+      const saved = localStorage.getItem('textile_system_alerts');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const systemAlertsRef = useRef<SystemAlertRecord[]>(systemAlerts);
+  systemAlertsRef.current = systemAlerts;
+
+  useEffect(() => {
+    safeLocalStorageSet('textile_system_alerts', JSON.stringify(systemAlerts));
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_system_alerts', systemAlerts);
+    }
+  }, [systemAlerts]);
+
+  // Local Alert Resolution/Clearing Ledger (persisted in both LocalStorage & IndexedDB so all roles retain cleared/resolved state reliably)
+  const [localAlertLedger, setLocalAlertLedger] = useState<{
+    acknowledgedSecurity: string[];
+    resolvedSecurity: string[];
+    clearedSecurity: string[];
+    resolvedOperational: string[];
+    clearedOperational: string[];
+    resolvedFloat: string[];
+    clearedFloat: string[];
+  }>(() => {
+    try {
+      const saved = localStorage.getItem('textile_local_alert_ledger');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          acknowledgedSecurity: Array.isArray(parsed.acknowledgedSecurity) ? parsed.acknowledgedSecurity : [],
+          resolvedSecurity: Array.isArray(parsed.resolvedSecurity) ? parsed.resolvedSecurity : [],
+          clearedSecurity: Array.isArray(parsed.clearedSecurity) ? parsed.clearedSecurity : [],
+          resolvedOperational: Array.isArray(parsed.resolvedOperational) ? parsed.resolvedOperational : [],
+          clearedOperational: Array.isArray(parsed.clearedOperational) ? parsed.clearedOperational : [],
+          resolvedFloat: Array.isArray(parsed.resolvedFloat) ? parsed.resolvedFloat : [],
+          clearedFloat: Array.isArray(parsed.clearedFloat) ? parsed.clearedFloat : [],
+        };
+      }
+    } catch {}
+    return {
+      acknowledgedSecurity: [],
+      resolvedSecurity: [],
+      clearedSecurity: [],
+      resolvedOperational: [],
+      clearedOperational: [],
+      resolvedFloat: [],
+      clearedFloat: [],
+    };
+  });
+
+  useEffect(() => {
+    safeLocalStorageSet('textile_local_alert_ledger', JSON.stringify(localAlertLedger));
+    if (isIdbHydratedRef.current) {
+      idbSet(STORES.KEYVAL, 'textile_local_alert_ledger', localAlertLedger);
+    }
+  }, [localAlertLedger]);
+
   useEffect(() => {
     try {
       localStorage.setItem('textile_shifts', JSON.stringify(shifts));
@@ -1215,6 +1427,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {}
     return INITIAL_CUSTOMER_CREDIT_ACCOUNTS;
   });
+  const customerCreditAccountsRef = useRef<CustomerCreditAccount[]>(customerCreditAccounts);
+  customerCreditAccountsRef.current = customerCreditAccounts;
 
   const [customerCreditTxs, setCustomerCreditTxs] = useState<CustomerCreditTransaction[]>(() => {
     try {
@@ -1411,8 +1625,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         idbGet<Supplier[]>(STORES.KEYVAL, 'textile_suppliers'),
         idbGet<SupplierTransaction[]>(STORES.KEYVAL, 'textile_supplier_transactions'),
         idbGet<VendorReturn[]>(STORES.KEYVAL, 'textile_vendor_returns'),
+        idbGet<SystemAlertRecord[]>(STORES.KEYVAL, 'textile_system_alerts'),
+        idbGet<any>(STORES.KEYVAL, 'textile_local_alert_ledger'),
+        idbGet<any>(STORES.KEYVAL, TOMBSTONES_STORAGE_KEY),
       ])
-        .then(([idbSales, idbFabrics, idbCustomers, idbSettings, idbLocations, idbSuppliers, idbSupplierTxs, idbVendorReturns]) => {
+        .then(([idbSales, idbFabrics, idbCustomers, idbSettings, idbLocations, idbSuppliers, idbSupplierTxs, idbVendorReturns, idbSystemAlerts, idbAlertLedger, idbTombstones]) => {
+          if (idbTombstones && typeof idbTombstones === 'object') {
+            const mergedTombstones = mergeTombstoneStates(
+              tombstoneStateRef.current,
+              normalizeTombstoneState(idbTombstones)
+            );
+            tombstoneStateRef.current = mergedTombstones;
+            saveTombstoneStateToLocalStorage(mergedTombstones);
+          }
+          const deletedFabricSet = getDeletedIdSet(tombstoneStateRef.current, 'fabrics');
+          const deletedSupplierSet = getDeletedIdSet(tombstoneStateRef.current, 'suppliers');
+          const deletedSupplierTxSet = getDeletedIdSet(tombstoneStateRef.current, 'supplierTransactions');
+
           if (idbSales && Array.isArray(idbSales) && idbSales.length > sales.length) {
             setSales(idbSales);
           }
@@ -1420,10 +1649,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setFabrics((prev) => {
               const hasLsFabrics = Boolean(localStorage.getItem('textile_fabrics'));
               if (!hasLsFabrics || idbFabrics.length >= prev.length) {
-                return mergeAndDedupeFabrics(idbFabrics, prev.length > INITIAL_FABRICS.length ? prev : []).merged;
+                return mergeAndDedupeFabrics(
+                  idbFabrics,
+                  prev.length > INITIAL_FABRICS.length ? prev : [],
+                  deletedFabricSet
+                ).merged;
               }
-              return mergeAndDedupeFabrics(prev, idbFabrics).merged;
+              return mergeAndDedupeFabrics(prev, idbFabrics, deletedFabricSet).merged;
             });
+          } else if (deletedFabricSet.size > 0) {
+            setFabrics((prev) => prev.filter((f) => f && f.id && !deletedFabricSet.has(f.id)));
           }
           if (idbCustomers && Array.isArray(idbCustomers) && idbCustomers.length > customers.length) {
             setCustomers(idbCustomers);
@@ -1431,12 +1666,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (idbSuppliers && Array.isArray(idbSuppliers) && idbSuppliers.length > 0) {
             setSuppliers((prev) => {
               const map = new Map<string, Supplier>();
-              prev.forEach((s) => map.set(s.id, s));
+              prev.forEach((s) => {
+                if (s && s.id && !deletedSupplierSet.has(s.id)) map.set(s.id, s);
+              });
               idbSuppliers.forEach((s) => {
-                if (!map.has(s.id)) map.set(s.id, s);
+                if (s && s.id && !deletedSupplierSet.has(s.id) && !map.has(s.id)) {
+                  map.set(s.id, s);
+                }
               });
               return Array.from(map.values());
             });
+          } else if (deletedSupplierSet.size > 0) {
+            setSuppliers((prev) => prev.filter((s) => s && s.id && !deletedSupplierSet.has(s.id)));
           }
           if (idbSupplierTxs && Array.isArray(idbSupplierTxs) && idbSupplierTxs.length > 0) {
             setSupplierTransactions((prev) => {
@@ -1445,22 +1686,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               const base = !hasLsTxs || idbSupplierTxs.length >= prev.length ? idbSupplierTxs : prev;
               const secondary = base === idbSupplierTxs ? prev : idbSupplierTxs;
               base.forEach((t) => {
-                if (t && t.id) map.set(t.id, t);
+                if (t && t.id && !deletedSupplierTxSet.has(t.id)) map.set(t.id, t);
               });
               secondary.forEach((t) => {
-                if (t && t.id && !map.has(t.id)) map.set(t.id, t);
+                if (t && t.id && !deletedSupplierTxSet.has(t.id) && !map.has(t.id)) map.set(t.id, t);
               });
               return Array.from(map.values());
             });
+          } else if (deletedSupplierTxSet.size > 0) {
+            setSupplierTransactions((prev) => prev.filter((t) => t && t.id && !deletedSupplierTxSet.has(t.id)));
           }
           if (idbVendorReturns && Array.isArray(idbVendorReturns) && idbVendorReturns.length > vendorReturns.length) {
             setVendorReturns(idbVendorReturns);
+          }
+          if (idbSystemAlerts && Array.isArray(idbSystemAlerts) && idbSystemAlerts.length > 0) {
+            setSystemAlerts((prev) => {
+              const map = new Map<string, SystemAlertRecord>();
+              idbSystemAlerts.forEach((a) => {
+                if (a && a.id) map.set(a.id, a);
+              });
+              prev.forEach((a) => {
+                if (!a || !a.id) return;
+                const existing = map.get(a.id);
+                if (!existing || new Date(a.updatedAt || 0).getTime() >= new Date(existing.updatedAt || 0).getTime()) {
+                  map.set(a.id, a);
+                }
+              });
+              return Array.from(map.values()).sort(
+                (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+              );
+            });
+          }
+          if (idbAlertLedger && typeof idbAlertLedger === 'object') {
+            setLocalAlertLedger((prev) => ({
+              acknowledgedSecurity: Array.from(new Set([...prev.acknowledgedSecurity, ...(Array.isArray(idbAlertLedger.acknowledgedSecurity) ? idbAlertLedger.acknowledgedSecurity : [])])).slice(0, 2000),
+              resolvedSecurity: Array.from(new Set([...prev.resolvedSecurity, ...(Array.isArray(idbAlertLedger.resolvedSecurity) ? idbAlertLedger.resolvedSecurity : [])])).slice(0, 2000),
+              clearedSecurity: Array.from(new Set([...prev.clearedSecurity, ...(Array.isArray(idbAlertLedger.clearedSecurity) ? idbAlertLedger.clearedSecurity : [])])).slice(0, 2000),
+              resolvedOperational: Array.from(new Set([...prev.resolvedOperational, ...(Array.isArray(idbAlertLedger.resolvedOperational) ? idbAlertLedger.resolvedOperational : [])])).slice(0, 2000),
+              clearedOperational: Array.from(new Set([...prev.clearedOperational, ...(Array.isArray(idbAlertLedger.clearedOperational) ? idbAlertLedger.clearedOperational : [])])).slice(0, 2000),
+              resolvedFloat: Array.from(new Set([...prev.resolvedFloat, ...(Array.isArray(idbAlertLedger.resolvedFloat) ? idbAlertLedger.resolvedFloat : [])])).slice(0, 2000),
+              clearedFloat: Array.from(new Set([...prev.clearedFloat, ...(Array.isArray(idbAlertLedger.clearedFloat) ? idbAlertLedger.clearedFloat : [])])).slice(0, 2000),
+            }));
           }
           if (idbSettings && typeof idbSettings === 'object') {
             setStoreSettings((prev) => ({
               ...INITIAL_STORE_SETTINGS,
               ...prev,
               ...idbSettings,
+              acknowledgedSecurityAlertIds: Array.from(new Set([...(prev.acknowledgedSecurityAlertIds || []), ...(idbSettings.acknowledgedSecurityAlertIds || [])])).slice(0, 2000),
+              resolvedSecurityAlertIds: Array.from(new Set([...(prev.resolvedSecurityAlertIds || []), ...(idbSettings.resolvedSecurityAlertIds || [])])).slice(0, 2000),
+              clearedSecurityAlertIds: Array.from(new Set([...(prev.clearedSecurityAlertIds || []), ...(idbSettings.clearedSecurityAlertIds || [])])).slice(0, 2000),
+              resolvedOperationalAlertIds: Array.from(new Set([...(prev.resolvedOperationalAlertIds || []), ...(idbSettings.resolvedOperationalAlertIds || [])])).slice(0, 2000),
+              clearedOperationalAlertIds: Array.from(new Set([...(prev.clearedOperationalAlertIds || []), ...(idbSettings.clearedOperationalAlertIds || [])])).slice(0, 2000),
+              resolvedFloatAlertIds: Array.from(new Set([...(prev.resolvedFloatAlertIds || []), ...(idbSettings.resolvedFloatAlertIds || [])])).slice(0, 2000),
+              clearedFloatAlertIds: Array.from(new Set([...(prev.clearedFloatAlertIds || []), ...(idbSettings.clearedFloatAlertIds || [])])).slice(0, 2000),
               webCustomizer: {
                 ...DEFAULT_WEB_CUSTOMIZER,
                 ...(INITIAL_STORE_SETTINGS.webCustomizer || {}),
@@ -1712,11 +1991,77 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Effective Store Settings: Sandbox sessions see staged changes live without permanently mutating Firestore
   const effectiveStoreSettings: StoreSettings = useMemo(() => {
+    const dbSets = extractResolvedAndClearedSetsFromSystemAlerts(systemAlerts);
+    const mergedAckSec = Array.from(
+      new Set([
+        ...(storeSettings.acknowledgedSecurityAlertIds || []),
+        ...(storeSettings.resolvedSecurityAlertIds || []),
+        ...(storeSettings.clearedSecurityAlertIds || []),
+        ...localAlertLedger.acknowledgedSecurity,
+        ...localAlertLedger.resolvedSecurity,
+        ...localAlertLedger.clearedSecurity,
+        ...dbSets.acknowledgedSecurityIds,
+      ])
+    ).slice(0, 2000);
+    const mergedResSec = Array.from(
+      new Set([
+        ...(storeSettings.resolvedSecurityAlertIds || []),
+        ...localAlertLedger.resolvedSecurity,
+        ...dbSets.resolvedSecurityIds,
+      ])
+    ).slice(0, 2000);
+    const mergedClearedSec = Array.from(
+      new Set([
+        ...(storeSettings.clearedSecurityAlertIds || []),
+        ...localAlertLedger.clearedSecurity,
+        ...dbSets.clearedSecurityIds,
+      ])
+    ).slice(0, 2000);
+    const mergedResOp = Array.from(
+      new Set([
+        ...(storeSettings.resolvedOperationalAlertIds || []),
+        ...localAlertLedger.resolvedOperational,
+        ...dbSets.resolvedOperationalIds,
+      ])
+    ).slice(0, 2000);
+    const mergedClearedOp = Array.from(
+      new Set([
+        ...(storeSettings.clearedOperationalAlertIds || []),
+        ...localAlertLedger.clearedOperational,
+        ...dbSets.clearedOperationalIds,
+      ])
+    ).slice(0, 2000);
+    const mergedResFloat = Array.from(
+      new Set([
+        ...(storeSettings.resolvedFloatAlertIds || []),
+        ...localAlertLedger.resolvedFloat,
+        ...dbSets.resolvedFloatIds,
+      ])
+    ).slice(0, 2000);
+    const mergedClearedFloat = Array.from(
+      new Set([
+        ...(storeSettings.clearedFloatAlertIds || []),
+        ...localAlertLedger.clearedFloat,
+        ...dbSets.clearedFloatIds,
+      ])
+    ).slice(0, 2000);
+
+    const baseWithAlerts: StoreSettings = {
+      ...storeSettings,
+      acknowledgedSecurityAlertIds: mergedAckSec,
+      resolvedSecurityAlertIds: mergedResSec,
+      clearedSecurityAlertIds: mergedClearedSec,
+      resolvedOperationalAlertIds: mergedResOp,
+      clearedOperationalAlertIds: mergedClearedOp,
+      resolvedFloatAlertIds: mergedResFloat,
+      clearedFloatAlertIds: mergedClearedFloat,
+    };
+
     if (!isSandboxSession || !dummyStagedSettings) {
-      return storeSettings;
+      return baseWithAlerts;
     }
     return {
-      ...storeSettings,
+      ...baseWithAlerts,
       ...dummyStagedSettings,
       webCustomizer: dummyStagedSettings.webCustomizer
         ? { ...(storeSettings.webCustomizer || DEFAULT_WEB_CUSTOMIZER), ...dummyStagedSettings.webCustomizer }
@@ -1737,7 +2082,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? { ...(storeSettings.roleModuleFeatures || {}), ...dummyStagedSettings.roleModuleFeatures }
         : storeSettings.roleModuleFeatures,
     };
-  }, [isSandboxSession, dummyStagedSettings, storeSettings]);
+  }, [isSandboxSession, dummyStagedSettings, storeSettings, localAlertLedger, systemAlerts]);
 
   // Effective Staff Users: Sandbox sessions see newly created/edited dummy users temporarily until Super Admin approves
   const effectiveStaffUsers: StaffUser[] = useMemo(() => {
@@ -2084,6 +2429,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let unsubscribeAlerts: (() => void) | null = null;
     let unsubscribeBranchChats: (() => void) | null = null;
     let unsubscribeReturnVouchers: (() => void) | null = null;
+    let unsubscribeSystemAlerts: (() => void) | null = null;
 
     const activeProvider = storeSettings.databaseConfig?.activeProvider || 'firestore';
     setActiveDatabaseProvider(activeProvider);
@@ -2137,6 +2483,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...INITIAL_STORE_SETTINGS,
           ...prev,
           ...remoteSettings,
+          acknowledgedSecurityAlertIds: Array.from(new Set([...(prev.acknowledgedSecurityAlertIds || []), ...(remoteSettings.acknowledgedSecurityAlertIds || [])])).slice(0, 2000),
+          resolvedSecurityAlertIds: Array.from(new Set([...(prev.resolvedSecurityAlertIds || []), ...(remoteSettings.resolvedSecurityAlertIds || [])])).slice(0, 2000),
+          clearedSecurityAlertIds: Array.from(new Set([...(prev.clearedSecurityAlertIds || []), ...(remoteSettings.clearedSecurityAlertIds || [])])).slice(0, 2000),
+          resolvedOperationalAlertIds: Array.from(new Set([...(prev.resolvedOperationalAlertIds || []), ...(remoteSettings.resolvedOperationalAlertIds || [])])).slice(0, 2000),
+          clearedOperationalAlertIds: Array.from(new Set([...(prev.clearedOperationalAlertIds || []), ...(remoteSettings.clearedOperationalAlertIds || [])])).slice(0, 2000),
+          resolvedFloatAlertIds: Array.from(new Set([...(prev.resolvedFloatAlertIds || []), ...(remoteSettings.resolvedFloatAlertIds || [])])).slice(0, 2000),
+          clearedFloatAlertIds: Array.from(new Set([...(prev.clearedFloatAlertIds || []), ...(remoteSettings.clearedFloatAlertIds || [])])).slice(0, 2000),
           databaseConfig: {
             ...(prev.databaseConfig || {}),
             ...(remoteSettings.databaseConfig || {}),
@@ -2225,16 +2578,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     unsubscribeAlerts = subscribeFloatDiscrepancyAlertsFromFirestore(
       (liveAlerts) => {
         if (!isMounted || !liveAlerts) return;
-        if (liveAlerts.length === 0) {
-          setFloatDiscrepancyAlerts([]);
-          localStorage.removeItem('textile_float_discrepancy_alerts');
-          return;
-        }
-        const sorted = [...liveAlerts].sort(
-          (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
-        );
-        setFloatDiscrepancyAlerts(sorted);
-        localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(sorted));
+        setFloatDiscrepancyAlerts((prev) => {
+          const prevMap = new Map<string, FloatDiscrepancyAlert>(prev.map((a) => [a.id, a]));
+          const merged: FloatDiscrepancyAlert[] = liveAlerts.map((ra) => {
+            const la = prevMap.get(ra.id);
+            if (!la) return ra;
+            const resolved = Boolean(ra.resolved || la.resolved);
+            const dismissed = Boolean(ra.dismissed || la.dismissed);
+            return {
+              ...ra,
+              ...(resolved ? { resolved: true, resolvedBy: ra.resolvedBy || la.resolvedBy, resolvedAt: ra.resolvedAt || la.resolvedAt, resolutionNotes: ra.resolutionNotes || la.resolutionNotes } : {}),
+              ...(dismissed ? { dismissed: true, resolved: true, dismissedBy: ra.dismissedBy || la.dismissedBy, dismissedAt: ra.dismissedAt || la.dismissedAt } : {}),
+            };
+          });
+          prev.forEach((la) => {
+            if (!merged.some((m) => m.id === la.id)) {
+              merged.push(la);
+            }
+          });
+          const sorted = merged.sort(
+            (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
+          );
+          localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(sorted));
+          return sorted;
+        });
       }
     );
 
@@ -2271,6 +2638,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     });
 
+    // 4c. Real-time subscription for unified /systemAlerts database
+    unsubscribeSystemAlerts = subscribeSystemAlertsFromFirestore((liveSysAlerts) => {
+      if (!isMounted || !liveSysAlerts) return;
+      setSystemAlerts((prev) => {
+        const mergedMap = new Map<string, SystemAlertRecord>();
+        liveSysAlerts.forEach((ra) => {
+          if (ra && ra.id) mergedMap.set(ra.id, ra);
+        });
+        prev.forEach((la) => {
+          if (!la || !la.id) return;
+          const existing = mergedMap.get(la.id);
+          if (!existing || new Date(la.updatedAt || 0).getTime() > new Date(existing.updatedAt || 0).getTime()) {
+            mergedMap.set(la.id, la);
+          }
+        });
+        const next = Array.from(mergedMap.values()).sort(
+          (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+        );
+        safeLocalStorageSet('textile_system_alerts', JSON.stringify(next));
+        return next;
+      });
+    });
+
     const syncFirestoreData = async () => {
       // Direct store settings fetch to guarantee instant hydration
       try {
@@ -2283,17 +2673,95 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore storeSettings initial fetch notice:', err);
       }
 
-      // 2. Sync Fabrics Catalog (non-destructive merge preserving local items + auto-backfill missing cloud docs)
+      // 1b. Flush any pending local deletions in Cloud Firestore BEFORE fetching/backfilling
+      // so locally deleted products/vendors/transactions cannot be fetched back or re-uploaded
+      try {
+        const pendingFabrics: PendingCloudDeleteEntry[] = Object.values(
+          tombstoneStateRef.current.pendingCloudDeletes.fabrics || {}
+        );
+        if (pendingFabrics.length > 0) {
+          const clearedFabricIds: string[] = [];
+          await Promise.all(
+            pendingFabrics.map(async (entry) => {
+              const ok = await deleteFabricFromFirestore(entry.id).catch(() => false);
+              if (ok) clearedFabricIds.push(entry.id);
+            })
+          );
+          if (clearedFabricIds.length > 0) {
+            persistTombstones(clearPendingCloudDeletes(tombstoneStateRef.current, 'fabrics', clearedFabricIds));
+          }
+        }
+
+        const pendingSuppliers: PendingCloudDeleteEntry[] = Object.values(
+          tombstoneStateRef.current.pendingCloudDeletes.suppliers || {}
+        );
+        if (pendingSuppliers.length > 0) {
+          const clearedSupIds: string[] = [];
+          await Promise.all(
+            pendingSuppliers.map(async (entry) => {
+              const ok = await deleteSupplierCascadeFromFirestore(entry.id, entry.supplierName).catch(() => false);
+              if (ok) clearedSupIds.push(entry.id);
+            })
+          );
+          if (clearedSupIds.length > 0) {
+            persistTombstones(clearPendingCloudDeletes(tombstoneStateRef.current, 'suppliers', clearedSupIds));
+          }
+        }
+
+        const pendingSupTxs: PendingCloudDeleteEntry[] = Object.values(
+          tombstoneStateRef.current.pendingCloudDeletes.supplierTransactions || {}
+        );
+        if (pendingSupTxs.length > 0) {
+          const clearedTxIds: string[] = [];
+          await Promise.all(
+            pendingSupTxs.map(async (entry) => {
+              const ok = await deleteSupplierTransactionFromFirestore(entry.id).catch(() => false);
+              if (ok) clearedTxIds.push(entry.id);
+            })
+          );
+          if (clearedTxIds.length > 0) {
+            persistTombstones(clearPendingCloudDeletes(tombstoneStateRef.current, 'supplierTransactions', clearedTxIds));
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore pending deletes flush notice:', err);
+      }
+
+      // 1c. Fetch Activity Logs early to honor cross-device deletions (suppliers/products deleted on other terminals)
+      let remoteDeletedFabricIdsFromLogs = new Set<string>();
+      let remoteDeletedSupplierIdsFromLogs = new Set<string>();
+      try {
+        const remoteLogs = await fetchActivityLogsFromFirestore();
+        if (isMounted && remoteLogs && remoteLogs.length > 0) {
+          setActivityLogs(remoteLogs);
+          localStorage.setItem('textile_activity_logs', JSON.stringify(remoteLogs));
+          const extracted = extractDeletedEntityIdsFromLogs(remoteLogs);
+          remoteDeletedFabricIdsFromLogs = extracted.deletedFabricIds;
+          remoteDeletedSupplierIdsFromLogs = extracted.deletedSupplierIds;
+        }
+      } catch (err) {
+        console.warn('Firestore early activityLogs sync:', err);
+      }
+
+      // 2. Sync Fabrics Catalog (tombstone-aware merge + auto-backfill truly unsynced local items)
       try {
         const remoteFabrics = await fetchFabricsFromFirestore();
         if (isMounted && remoteFabrics) {
           const sanitizedRemote = remoteFabrics.map((f: any) => sanitizeFabricItem(f, locations));
-          const { missingInRemote } = mergeAndDedupeFabrics(sanitizedRemote, fabricsRef.current);
-          if (sanitizedRemote.length > 0) {
-            setFabrics((prev) => mergeAndDedupeFabrics(sanitizedRemote, prev).merged);
-          }
-          if (missingInRemote.length > 0) {
-            bulkSaveFabricsToFirestore(missingInRemote).catch((err) =>
+          const reconciled = reconcileCollectionWithRemote({
+            entity: 'fabrics',
+            remoteItems: sanitizedRemote,
+            localItems: fabricsRef.current,
+            tombstoneState: tombstoneStateRef.current,
+            extraRemoteDeletedIds: remoteDeletedFabricIdsFromLogs,
+          });
+          persistTombstones(reconciled.nextTombstoneState);
+          const excludedFabricIds = getDeletedIdSet(reconciled.nextTombstoneState, 'fabrics');
+
+          setFabrics((prev) => mergeAndDedupeFabrics(sanitizedRemote, prev, excludedFabricIds).merged);
+
+          if (reconciled.itemsToUploadToRemote.length > 0) {
+            bulkSaveFabricsToFirestore(reconciled.itemsToUploadToRemote).catch((err) =>
               console.warn('Firestore fabrics auto-backfill:', err)
             );
           }
@@ -2318,10 +2786,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 };
               });
             });
+            const activeStaffUser =
+              remoteStaff.find((s: any) => s.id === currentUser.id) ||
+              staffUsers.find((s) => s.id === currentUser.id) ||
+              currentUser;
+            if (activeStaffUser) {
+              await syncActiveTerminalSession(activeStaffUser);
+            }
           } else if (remoteStaff && remoteStaff.length === 0) {
             const staffToSeed = staffUsers && staffUsers.length > 0 ? staffUsers : INITIAL_STAFF_USERS;
-            seedStaffUsersToFirestore(staffToSeed).catch(() => {});
+            await seedStaffUsersToFirestore(staffToSeed).catch(() => {});
             setStaffUsers(staffToSeed);
+            if (currentUser) {
+              await syncActiveTerminalSession(currentUser);
+            }
           }
         }
       } catch (err) {
@@ -2487,25 +2965,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore customers sync:', err);
       }
 
-      // 5g. Sync Suppliers from Firestore DB (non-destructive merge + backfill missing cloud suppliers)
+      // 5g. Sync Suppliers from Firestore DB (tombstone-aware merge + backfill only truly unsynced local suppliers)
       try {
         const remoteSuppliers = await fetchSuppliersFromFirestore();
         if (isMounted && remoteSuppliers) {
-          const remoteSupIds = new Set(remoteSuppliers.map((rs) => rs.id));
-          const missingLocalSups = suppliersRef.current.filter((ls) => ls && ls.id && !remoteSupIds.has(ls.id));
-          if (remoteSuppliers.length > 0) {
-            setSuppliers((prev) => {
-              const mergedMap = new Map<string, Supplier>();
-              remoteSuppliers.forEach((rs) => mergedMap.set(rs.id, rs));
-              prev.forEach((ls) => {
-                if (!mergedMap.has(ls.id)) mergedMap.set(ls.id, ls);
-              });
-              const next = Array.from(mergedMap.values());
-              safeLocalStorageSet('textile_suppliers', JSON.stringify(next));
-              return next;
+          const reconciled = reconcileCollectionWithRemote({
+            entity: 'suppliers',
+            remoteItems: remoteSuppliers,
+            localItems: suppliersRef.current,
+            tombstoneState: tombstoneStateRef.current,
+            extraRemoteDeletedIds: remoteDeletedSupplierIdsFromLogs,
+          });
+          persistTombstones(reconciled.nextTombstoneState);
+          const deletedSupplierSet = getDeletedIdSet(reconciled.nextTombstoneState, 'suppliers');
+
+          setSuppliers((prev) => {
+            const mergedMap = new Map<string, Supplier>();
+            remoteSuppliers.forEach((rs) => {
+              if (rs && rs.id && !deletedSupplierSet.has(rs.id)) mergedMap.set(rs.id, rs);
             });
-          }
-          missingLocalSups.forEach((sup) => {
+            prev.forEach((ls) => {
+              if (ls && ls.id && !deletedSupplierSet.has(ls.id) && !mergedMap.has(ls.id)) {
+                mergedMap.set(ls.id, ls);
+              }
+            });
+            const next = Array.from(mergedMap.values());
+            safeLocalStorageSet('textile_suppliers', JSON.stringify(next));
+            return next;
+          });
+
+          reconciled.itemsToUploadToRemote.forEach((sup) => {
             saveSupplierToFirestore(sup).catch((e) => console.warn('Firestore supplier backfill:', e));
           });
         }
@@ -2724,28 +3213,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore interBranchSettlements sync:', err);
       }
 
-      // 5u. Sync Supplier Transactions from Firestore DB (non-destructive merge + backfill missing cloud vouchers)
+      // 5u. Sync Supplier Transactions from Firestore DB (tombstone-aware merge + backfill only unsynced vouchers)
       try {
         const remoteSupplierTxs = await fetchSupplierTransactionsFromFirestore();
         if (isMounted && remoteSupplierTxs) {
-          const remoteIds = new Set(remoteSupplierTxs.map((t) => t.id));
-          const missingLocalTxs = supplierTransactionsRef.current.filter((t) => t && t.id && !remoteIds.has(t.id));
-          if (remoteSupplierTxs.length > 0) {
-            setSupplierTransactions((prev) => {
-              const mergedMap = new Map<string, SupplierTransaction>();
-              remoteSupplierTxs.forEach((rt) => {
-                if (rt && rt.id) mergedMap.set(rt.id, rt);
-              });
-              prev.forEach((lt) => {
-                if (lt && lt.id && !mergedMap.has(lt.id)) mergedMap.set(lt.id, lt);
-              });
-              const next = Array.from(mergedMap.values());
-              safeLocalStorageSet('textile_supplier_transactions', JSON.stringify(next));
-              return next;
+          const reconciled = reconcileCollectionWithRemote({
+            entity: 'supplierTransactions',
+            remoteItems: remoteSupplierTxs,
+            localItems: supplierTransactionsRef.current,
+            tombstoneState: tombstoneStateRef.current,
+          });
+          persistTombstones(reconciled.nextTombstoneState);
+          const deletedTxSet = getDeletedIdSet(reconciled.nextTombstoneState, 'supplierTransactions');
+          const deletedSupSet = getDeletedIdSet(reconciled.nextTombstoneState, 'suppliers');
+
+          setSupplierTransactions((prev) => {
+            const mergedMap = new Map<string, SupplierTransaction>();
+            remoteSupplierTxs.forEach((rt) => {
+              if (rt && rt.id && !deletedTxSet.has(rt.id) && !(rt.supplierId && deletedSupSet.has(rt.supplierId))) {
+                mergedMap.set(rt.id, rt);
+              }
             });
-          }
-          if (missingLocalTxs.length > 0) {
-            bulkSaveSupplierTransactionsToFirestore(missingLocalTxs).catch((e) =>
+            prev.forEach((lt) => {
+              if (
+                lt &&
+                lt.id &&
+                !deletedTxSet.has(lt.id) &&
+                !(lt.supplierId && deletedSupSet.has(lt.supplierId)) &&
+                !mergedMap.has(lt.id)
+              ) {
+                mergedMap.set(lt.id, lt);
+              }
+            });
+            const next = Array.from(mergedMap.values());
+            safeLocalStorageSet('textile_supplier_transactions', JSON.stringify(next));
+            return next;
+          });
+
+          const uploadableTxs = reconciled.itemsToUploadToRemote.filter(
+            (t) => !(t.supplierId && deletedSupSet.has(t.supplierId))
+          );
+          if (uploadableTxs.length > 0) {
+            bulkSaveSupplierTransactionsToFirestore(uploadableTxs).catch((e) =>
               console.warn('Firestore supplierTransactions auto-backfill:', e)
             );
           }
@@ -2754,17 +3263,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore supplierTransactions sync:', err);
       }
 
-      // 5v. Sync Activity Logs from Firestore DB
+      // 5v. Activity Logs already fetched in step 1c (re-sync only if needed when empty)
       try {
-        const remoteLogs = await fetchActivityLogsFromFirestore();
-        if (isMounted) {
-          if (remoteLogs && remoteLogs.length > 0) {
+        if (isMounted && activityLogs.length === 0) {
+          const remoteLogs = await fetchActivityLogsFromFirestore();
+          if (isMounted && remoteLogs && remoteLogs.length > 0) {
             setActivityLogs(remoteLogs);
             localStorage.setItem('textile_activity_logs', JSON.stringify(remoteLogs));
           }
         }
       } catch (err) {
         console.warn('Firestore activityLogs sync:', err);
+      }
+
+      // 5w. Sync Unified System Alerts from Firestore DB (+ backfill un-synced local alerts)
+      try {
+        const remoteSysAlerts = await fetchSystemAlertsFromFirestore();
+        if (isMounted && remoteSysAlerts) {
+          const remoteIds = new Set(remoteSysAlerts.map((a) => a.id));
+          const missingLocal = systemAlertsRef.current.filter((la) => la && la.id && !remoteIds.has(la.id));
+          if (remoteSysAlerts.length > 0) {
+            setSystemAlerts((prev) => {
+              const mergedMap = new Map<string, SystemAlertRecord>();
+              remoteSysAlerts.forEach((ra) => {
+                if (ra && ra.id) mergedMap.set(ra.id, ra);
+              });
+              prev.forEach((la) => {
+                if (!la || !la.id) return;
+                const existing = mergedMap.get(la.id);
+                if (!existing || new Date(la.updatedAt || 0).getTime() > new Date(existing.updatedAt || 0).getTime()) {
+                  mergedMap.set(la.id, la);
+                }
+              });
+              const next = Array.from(mergedMap.values()).sort(
+                (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+              );
+              safeLocalStorageSet('textile_system_alerts', JSON.stringify(next));
+              return next;
+            });
+          }
+          if (missingLocal.length > 0) {
+            bulkSaveSystemAlertsToFirestore(missingLocal).catch((e) =>
+              console.warn('Firestore systemAlerts auto-backfill:', e)
+            );
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore systemAlerts sync:', err);
       }
     };
 
@@ -2776,6 +3321,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (unsubscribeAlerts) unsubscribeAlerts();
       if (unsubscribeBranchChats) unsubscribeBranchChats();
       if (unsubscribeReturnVouchers) unsubscribeReturnVouchers();
+      if (unsubscribeSystemAlerts) unsubscribeSystemAlerts();
     };
   }, [currentUserId, storeSettings.databaseConfig?.activeProvider]);
 
@@ -3178,9 +3724,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return true;
     }
 
-    // 2. If the user has specific allowedModules defined (including empty []), enforce strictly
+    // 2. If the user has specific allowedModules defined (including empty []), enforce strictly for main nav tabs
+    //    (Skip 'dashboard' because dashboard is always the home screen; also allow 'settings' when user has explicit allowedSettingsTabs)
     if (Array.isArray(currentUser.allowedModules)) {
-      if (!currentUser.allowedModules.includes(module as ActiveTab)) {
+      const hasSettingsTabAccess =
+        module === 'settings' &&
+        Array.isArray(currentUser.allowedSettingsTabs) &&
+        currentUser.allowedSettingsTabs.length > 0;
+      if (module !== 'dashboard' && !hasSettingsTabAccess && !currentUser.allowedModules.includes(module as ActiveTab)) {
         return false;
       }
     }
@@ -3188,7 +3739,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // 3. High-level module permissions check using checkPermission (respects user custom overrides and role matrix)
     const rolePerms = effectiveStoreSettings.rolePermissions?.[currentUser.role] || DEFAULT_ROLE_PERMISSIONS[currentUser.role];
     if (module === 'pos' && !checkPermission('canAccessPos')) return false;
-    if (module === 'inventory' && !checkPermission('canManageInventory') && feature !== 'export_inventory') return false;
+    if (module === 'inventory' && !checkPermission('canManageInventory') && feature !== 'export_inventory' && feature !== 'view_catalog' && feature !== 'unit_converter') return false;
     if (module === 'transfers' && !checkPermission('canTransferStock')) return false;
     if (module === 'tailoring' && !checkPermission('canManageTailoring')) return false;
     if (module === 'day_closing' && !checkPermission('canAccessDayClosing')) return false;
@@ -3196,7 +3747,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (module === 'vendors' && !checkPermission('canManageVendors')) return false;
     if (module === 'wholesale' && !checkPermission('canManageWholesale')) return false;
     if (module === 'reports' && !checkPermission('canViewReports')) return false;
-    if (module === 'settings' && !checkPermission('canManageSettings')) return false;
+    if (module === 'settings') {
+      const hasAnySettingsOverride =
+        feature === 'activity_logs_view'
+          ? checkPermission('canViewAuditLogs')
+          : (Array.isArray(currentUser.allowedSettingsTabs) && currentUser.allowedSettingsTabs.length > 0) ||
+            Boolean(currentUser.customFeatureOverrides?.[`settings:${feature}`]) ||
+            Boolean(effectiveStoreSettings.roleModuleFeatures?.[currentUser.role]?.[`settings:${feature}`]);
+      if (!checkPermission('canManageSettings') && !hasAnySettingsOverride) return false;
+    }
 
     const fullKey = `${module}:${feature}`;
 
@@ -3466,6 +4025,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updated: StoreSettings = {
       ...base,
       ...updates,
+      // Always preserve alert clearing & resolution ledgers so saving unrelated Settings never revives cleared Dashboard alerts
+      acknowledgedSecurityAlertIds: Array.from(new Set([...(base.acknowledgedSecurityAlertIds || []), ...(updates.acknowledgedSecurityAlertIds || [])])).slice(0, 2000),
+      resolvedSecurityAlertIds: Array.from(new Set([...(base.resolvedSecurityAlertIds || []), ...(updates.resolvedSecurityAlertIds || [])])).slice(0, 2000),
+      clearedSecurityAlertIds: Array.from(new Set([...(base.clearedSecurityAlertIds || []), ...(updates.clearedSecurityAlertIds || [])])).slice(0, 2000),
+      resolvedOperationalAlertIds: Array.from(new Set([...(base.resolvedOperationalAlertIds || []), ...(updates.resolvedOperationalAlertIds || [])])).slice(0, 2000),
+      clearedOperationalAlertIds: Array.from(new Set([...(base.clearedOperationalAlertIds || []), ...(updates.clearedOperationalAlertIds || [])])).slice(0, 2000),
+      resolvedFloatAlertIds: Array.from(new Set([...(base.resolvedFloatAlertIds || []), ...(updates.resolvedFloatAlertIds || [])])).slice(0, 2000),
+      clearedFloatAlertIds: Array.from(new Set([...(base.clearedFloatAlertIds || []), ...(updates.clearedFloatAlertIds || [])])).slice(0, 2000),
       dashboardLogoUrl: updates.dashboardLogoUrl !== undefined ? updates.dashboardLogoUrl : base.dashboardLogoUrl,
       printerLogoUrl: updates.printerLogoUrl !== undefined ? updates.printerLogoUrl : base.printerLogoUrl,
       websiteLogoUrl: updates.websiteLogoUrl !== undefined ? updates.websiteLogoUrl : base.websiteLogoUrl,
@@ -3580,7 +4147,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const data = {
-      version: '2.5',
+      version: '2.6',
       exportedAt: new Date().toISOString(),
       storeSettings: sanitizedStoreSettings,
       locations,
@@ -3588,16 +4155,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       fabrics,
       suppliers,
       supplierTransactions,
+      supplierPaymentReminders,
+      vendorReturns,
       bankAccounts,
       sales,
+      returns,
+      returnVouchers,
       customers,
+      customerCreditAccounts,
+      customerCreditTxs,
       cheques,
       cashTransactions,
       handExchanges,
       wholesaleOrders,
       purchaseOrders,
+      inwardPurchaseOrders,
+      goodsReceivedNotes,
+      tailoringOrders,
+      dayClosingReports,
+      stockTransferNotes,
       stockTransfers,
+      interBranchSettlements,
+      fabricRemnants,
+      shifts,
+      activityLogs,
       whatsAppNotifications,
+      branchChats,
+      storefrontSessions,
+      floatDiscrepancyAlerts,
+      systemAlerts,
     };
     return JSON.stringify(data, null, 2);
   };
@@ -3628,16 +4214,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (parsed.fabrics && Array.isArray(parsed.fabrics)) setFabrics(parsed.fabrics);
       if (parsed.suppliers && Array.isArray(parsed.suppliers)) setSuppliers(parsed.suppliers);
       if (parsed.supplierTransactions && Array.isArray(parsed.supplierTransactions)) setSupplierTransactions(parsed.supplierTransactions);
+      if (parsed.supplierPaymentReminders && Array.isArray(parsed.supplierPaymentReminders)) setSupplierPaymentReminders(parsed.supplierPaymentReminders);
+      if (parsed.vendorReturns && Array.isArray(parsed.vendorReturns)) setVendorReturns(parsed.vendorReturns);
       if (parsed.bankAccounts && Array.isArray(parsed.bankAccounts)) setBankAccounts(parsed.bankAccounts);
       if (parsed.sales && Array.isArray(parsed.sales)) setSales(parsed.sales);
+      if (parsed.returns && Array.isArray(parsed.returns)) setReturns(parsed.returns);
+      if (parsed.returnVouchers && Array.isArray(parsed.returnVouchers)) setReturnVouchers(parsed.returnVouchers);
       if (parsed.customers && Array.isArray(parsed.customers)) setCustomers(parsed.customers);
+      if (parsed.customerCreditAccounts && Array.isArray(parsed.customerCreditAccounts)) setCustomerCreditAccounts(parsed.customerCreditAccounts);
+      if (parsed.customerCreditTxs && Array.isArray(parsed.customerCreditTxs)) setCustomerCreditTxs(parsed.customerCreditTxs);
       if (parsed.cheques && Array.isArray(parsed.cheques)) setCheques(parsed.cheques);
       if (parsed.cashTransactions && Array.isArray(parsed.cashTransactions)) setCashTransactions(parsed.cashTransactions);
       if (parsed.handExchanges && Array.isArray(parsed.handExchanges)) setHandExchanges(parsed.handExchanges);
       if (parsed.wholesaleOrders && Array.isArray(parsed.wholesaleOrders)) setWholesaleOrders(parsed.wholesaleOrders);
       if (parsed.purchaseOrders && Array.isArray(parsed.purchaseOrders)) setPurchaseOrders(parsed.purchaseOrders);
+      if (parsed.inwardPurchaseOrders && Array.isArray(parsed.inwardPurchaseOrders)) setInwardPurchaseOrders(parsed.inwardPurchaseOrders);
+      if (parsed.goodsReceivedNotes && Array.isArray(parsed.goodsReceivedNotes)) setGoodsReceivedNotes(parsed.goodsReceivedNotes);
+      if (parsed.tailoringOrders && Array.isArray(parsed.tailoringOrders)) setTailoringOrders(parsed.tailoringOrders);
+      if (parsed.dayClosingReports && Array.isArray(parsed.dayClosingReports)) setDayClosingReports(parsed.dayClosingReports);
+      if (parsed.stockTransferNotes && Array.isArray(parsed.stockTransferNotes)) setStockTransferNotes(parsed.stockTransferNotes);
       if (parsed.stockTransfers && Array.isArray(parsed.stockTransfers)) setStockTransfers(parsed.stockTransfers);
+      if (parsed.interBranchSettlements && Array.isArray(parsed.interBranchSettlements)) setInterBranchSettlements(parsed.interBranchSettlements);
+      if (parsed.fabricRemnants && Array.isArray(parsed.fabricRemnants)) setFabricRemnants(parsed.fabricRemnants);
+      if (parsed.shifts && Array.isArray(parsed.shifts)) setShifts(parsed.shifts);
+      if (parsed.activityLogs && Array.isArray(parsed.activityLogs)) setActivityLogs(parsed.activityLogs);
       if (parsed.whatsAppNotifications && Array.isArray(parsed.whatsAppNotifications)) setWhatsAppNotifications(parsed.whatsAppNotifications);
+      if (parsed.branchChats && Array.isArray(parsed.branchChats)) setBranchChats(parsed.branchChats);
+      if (parsed.storefrontSessions && Array.isArray(parsed.storefrontSessions)) setStorefrontSessions(parsed.storefrontSessions);
+      if (parsed.floatDiscrepancyAlerts && Array.isArray(parsed.floatDiscrepancyAlerts)) setFloatDiscrepancyAlerts(parsed.floatDiscrepancyAlerts);
+      if (parsed.systemAlerts && Array.isArray(parsed.systemAlerts)) setSystemAlerts(parsed.systemAlerts);
       return true;
     } catch (e) {
       console.error('Failed to parse and import backup data:', e);
@@ -3862,8 +4467,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return fabricItem;
     }
 
+    persistTombstones(unmarkDeletedIds(tombstoneStateRef.current, 'fabrics', [id]));
     setFabrics((prev) => [fabricItem, ...prev]);
     saveFabricToFirestore(fabricItem).catch((e) => console.warn('Firestore fabric save:', e));
+
+    // Check below-cost retail/wholesale pricing alert on creation
+    const belowCostViolations = detectBelowCostProductPricing(fabricItem);
+    if (belowCostViolations.length > 0) {
+      logBelowCostViolations(belowCostViolations, 'Product Added Below Cost in Inventory');
+    }
 
     if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
       dispatchMySqlMutation(
@@ -3901,6 +4513,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         fabricId: fabricItem.id,
         fabricName: newFabric.name,
         fabricCode: newFabric.code,
+        barcode: newFabric.barcode || '',
         quantity: totalUnits,
         unit: newFabric.unit,
         unitCost: newFabric.costPrice,
@@ -4082,6 +4695,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           fabricId: fid,
           fabricName: entry.fabric.name,
           fabricCode: entry.fabric.code,
+          barcode: entry.fabric.barcode || '',
           quantity: itemMeters,
           unit: entry.fabric.unit,
           unitCost: entry.fabric.costPrice,
@@ -4196,6 +4810,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
+    persistTombstones(
+      unmarkDeletedIds(
+        tombstoneStateRef.current,
+        'fabrics',
+        newFabricItems.map((f) => f.id)
+      )
+    );
     setFabrics((prev) => [...newFabricItems, ...prev]);
 
     if (newSupplierTxs.length > 0) {
@@ -4242,7 +4863,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  const updateFabric = (id: string, updates: Partial<FabricItem>) => {
+  const updateFabric = (id: string, updates: Partial<FabricItem>, options?: { skipStockAlert?: boolean }) => {
     const existing = visibleFabrics.find((f) => f.id === id) || fabrics.find((f) => f.id === id);
     if (isSandboxSession) {
       enqueueDummyApproval({
@@ -4291,6 +4912,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       referenceId: existing?.code || id,
       isEditedAction: true,
     });
+
+    if (existing && !options?.skipStockAlert) {
+      const stockAdj = detectManualStockAdjustment(existing, updates, locations);
+      if (stockAdj) {
+        logSecurityAnomaly({
+          actionType: 'manual_stock_adjusted',
+          severity: 'warning',
+          summary: stockAdj.summary,
+          details: stockAdj.details,
+          referenceId: existing.barcode || existing.code || existing.id,
+          metadata: {
+            fabricId: existing.id,
+            fabricCode: existing.code,
+            barcode: existing.barcode,
+            direction: stockAdj.direction,
+            netDelta: stockAdj.netDelta,
+            totalPreviousQty: stockAdj.totalPreviousQty,
+            totalNewQty: stockAdj.totalNewQty,
+            branchChanges: stockAdj.branchChanges,
+          },
+        });
+      }
+    }
+
+    const mergedCandidate: Partial<FabricItem> = { ...(existing || {}), ...updates, id };
+    const priceTouched =
+      updates.retailPrice !== undefined ||
+      updates.wholesalePrice !== undefined ||
+      updates.costPrice !== undefined ||
+      updates.variants !== undefined;
+    if (priceTouched) {
+      const belowCost = detectBelowCostProductPricing(mergedCandidate);
+      if (belowCost.length > 0) {
+        logBelowCostViolations(belowCost, 'Inventory Price Updated Below Cost');
+      }
+    }
   };
 
   const deleteFabric = (id: string) => {
@@ -4305,14 +4962,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       return;
     }
+    markEntitiesDeleted('fabrics', [{ id }], true);
     setFabrics((prev) => prev.filter((f) => f.id !== id));
-    deleteFabricFromFirestore(id).catch((e) => console.warn('Firestore fabric delete:', e));
+    deleteFabricFromFirestore(id)
+      .then((ok) => {
+        if (ok) {
+          persistTombstones(clearPendingCloudDeletes(tombstoneStateRef.current, 'fabrics', [id]));
+        }
+      })
+      .catch((e) => console.warn('Firestore fabric delete:', e));
 
     addActivityLog({
       actionType: 'inventory_deleted',
       summary: `Product "${existing?.name || id}" (${existing?.code || ''}) deleted`,
       details: `Category: ${existing?.category || 'N/A'}, Price: ${existing?.retailPrice || 0}`,
       referenceId: existing?.code || id,
+      metadata: { entityId: id },
       isDeletedAction: true,
     });
   };
@@ -4373,6 +5038,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       return newSupplier;
     }
+    persistTombstones(unmarkDeletedIds(tombstoneStateRef.current, 'suppliers', [id]));
     setSuppliers((prev) => [newSupplier, ...prev]);
     saveSupplierToFirestore(newSupplier).catch((e) => console.warn('Firestore saveSupplier:', e));
 
@@ -4381,6 +5047,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       summary: `New supplier "${newSupplier.name}" registered`,
       details: `Phone: ${newSupplier.phone || 'N/A'}, City: ${newSupplier.city || 'N/A'}`,
       referenceId: id,
+      metadata: { entityId: id },
     });
 
     return newSupplier;
@@ -4458,7 +5125,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const executeSupplierCascadeRemoval = (id: string, supplierName?: string) => {
-    const resolvedName = (supplierName || suppliers.find((s) => s.id === id)?.name || '').trim().toLowerCase();
+    const resolvedSupplierName = supplierName || suppliers.find((s) => s.id === id)?.name;
+    const resolvedName = (resolvedSupplierName || '').trim().toLowerCase();
+    const linkedTxIds = supplierTransactionsRef.current.filter((t) => t.supplierId === id).map((t) => t.id);
+
+    markEntitiesDeleted('suppliers', [{ id, supplierName: resolvedSupplierName }], true);
+    if (linkedTxIds.length > 0) {
+      markEntitiesDeleted(
+        'supplierTransactions',
+        linkedTxIds.map((txId) => ({ id: txId })),
+        true
+      );
+    }
+
     setSuppliers((prev) => prev.filter((s) => s.id !== id));
     setSupplierTransactions((prev) => prev.filter((t) => t.supplierId !== id));
     setInwardPurchaseOrders((prev) => prev.filter((p) => p.supplierId !== id));
@@ -4475,9 +5154,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         f.supplierId === id ? { ...f, supplierId: undefined, supplierName: undefined } : f
       )
     );
-    deleteSupplierCascadeFromFirestore(id, supplierName || suppliers.find((s) => s.id === id)?.name).catch((e) =>
-      console.warn('Firestore cascade supplier delete:', e)
-    );
+    deleteSupplierCascadeFromFirestore(id, resolvedSupplierName)
+      .then((ok) => {
+        if (ok) {
+          let nextState = clearPendingCloudDeletes(tombstoneStateRef.current, 'suppliers', [id]);
+          if (linkedTxIds.length > 0) {
+            nextState = clearPendingCloudDeletes(nextState, 'supplierTransactions', linkedTxIds);
+          }
+          persistTombstones(nextState);
+        }
+      })
+      .catch((e) => console.warn('Firestore cascade supplier delete:', e));
   };
 
   const deleteSupplier = (
@@ -4518,6 +5205,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       summary: `Supplier "${existing?.name || id}" and all linked account records deleted`,
       details: `${backupDetails} | Purged: ${cascadeSummary} | Prior payable: ${existing?.outstandingPayable || 0}`,
       referenceId: id,
+      metadata: { entityId: id },
       isDeletedAction: true,
     });
   };
@@ -4544,8 +5232,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const target = supplierTransactions.find((tx) => tx.id === id);
     if (!target) return;
 
+    markEntitiesDeleted('supplierTransactions', [{ id }], true);
     setSupplierTransactions((prev) => prev.filter((tx) => tx.id !== id));
-    deleteSupplierTransactionFromFirestore(id).catch((e) => console.warn('Firestore supplierTx delete:', e));
+    deleteSupplierTransactionFromFirestore(id)
+      .then((ok) => {
+        if (ok) {
+          persistTombstones(clearPendingCloudDeletes(tombstoneStateRef.current, 'supplierTransactions', [id]));
+        }
+      })
+      .catch((e) => console.warn('Firestore supplierTx delete:', e));
 
     // Reverse financial balance on supplier if applicable
     if (target.supplierId) {
@@ -4624,11 +5319,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     paymentMethod: 'cash' | 'bank_transfer' | 'cheque',
     referenceNumber?: string,
     notes?: string,
-    bankAccountId?: string
+    bankAccountId?: string,
+    chequeOptions?: {
+      chequeDueDate?: string;
+      bankName?: string;
+      thirdPartyChequeId?: string;
+      deductImmediately?: boolean;
+    }
   ): { success: boolean; error?: string } => {
-    const targetSupplier = suppliers.find((s) => s.id === supplierId);
+    const targetSupplier = suppliersRef.current.find((s) => s.id === supplierId);
     if (!targetSupplier) {
       return { success: false, error: 'Selected vendor not found.' };
+    }
+
+    // Third-party customer cheque distribution (endorse customer cheque directly to supplier)
+    if (paymentMethod === 'cheque' && chequeOptions?.thirdPartyChequeId) {
+      const res = endorseChequeToSupplier(chequeOptions.thirdPartyChequeId, supplierId, {
+        notes: notes || `Distributed to ${targetSupplier.name} against payable`,
+        deductSupplierImmediately: chequeOptions.deductImmediately ?? true,
+      });
+      if (!res.success) {
+        return { success: false, error: res.error || 'Unable to distribute selected customer cheque.' };
+      }
+      if (targetSupplier.phone && res.cheque) {
+        const curr = storeSettings.currencySymbol || 'Rs';
+        sendWhatsAppNotification(
+          targetSupplier.contactPerson || targetSupplier.name,
+          targetSupplier.phone,
+          'invoice',
+          `Dear ${targetSupplier.name}, a 3rd-party cheque #${res.cheque.chequeNumber} (${res.cheque.bankName}) for ${curr} ${res.cheque.amount.toFixed(2)} (Due: ${res.cheque.dueDate}) has been endorsed to your account. Thank you for your partnership.`,
+          res.cheque.chequeNumber,
+          false
+        );
+      }
+      return { success: true };
     }
 
     if (paymentMethod === 'cash') {
@@ -4640,40 +5364,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const refNum = referenceNumber || `PAY-REC-${Date.now().toString().slice(-6)}`;
     const now = new Date().toISOString().slice(0, 10);
+    const shouldDeductNow = paymentMethod !== 'cheque' || (chequeOptions?.deductImmediately ?? true);
+    const txId = `stx_${Date.now()}`;
 
     // 1. Record payment transaction in supplier ledger
     const payTx: SupplierTransaction = {
-      id: `stx_${Date.now()}`,
+      id: txId,
       supplierId,
       supplierName: targetSupplier.name,
       date: now,
       type: 'payment_made',
-      amount,
+      amount: shouldDeductNow ? amount : 0,
       paymentMethod,
       referenceNumber: refNum,
-      notes: notes || `Payment disbursed to ${targetSupplier.name} via ${paymentMethod}`,
+      notes:
+        notes ||
+        (paymentMethod === 'cheque' && !shouldDeductNow
+          ? `Issued Cheque #${refNum} (${amount.toFixed(2)}) to ${targetSupplier.name} — Pending Clearing`
+          : `Payment disbursed to ${targetSupplier.name} via ${paymentMethod}`),
       locationId: operationalLocationId,
     };
-    setSupplierTransactions((prev) => [payTx, ...prev]);
+    setSupplierTransactions((prev) => {
+      const next = [payTx, ...prev];
+      supplierTransactionsRef.current = next;
+      return next;
+    });
     saveSupplierTransactionToFirestore(payTx).catch((e) => console.warn('Firestore supplierPayment save:', e));
 
-    // 2. Reduce outstanding payable & increase paid amount
-    setSuppliers((prev) =>
-      prev.map((s) => {
-        if (s.id === supplierId) {
-          const updatedSup: Supplier = {
-            ...s,
-            paidAmount: Number(((s.paidAmount || 0) + amount).toFixed(2)),
-            outstandingPayable: Number(Math.max(0, (s.outstandingPayable || 0) - amount).toFixed(2)),
-          };
-          saveSupplierToFirestore(updatedSup).catch(() => {});
-          return updatedSup;
-        }
-        return s;
-      })
-    );
+    // 2. Reduce outstanding payable & increase paid amount (when immediate deduction applies)
+    if (shouldDeductNow) {
+      setSuppliers((prev) => {
+        const next = prev.map((s) => {
+          if (s.id === supplierId) {
+            const updatedSup: Supplier = {
+              ...s,
+              paidAmount: Number(((s.paidAmount || 0) + amount).toFixed(2)),
+              outstandingPayable: Number(Math.max(0, (s.outstandingPayable || 0) - amount).toFixed(2)),
+            };
+            saveSupplierToFirestore(updatedSup).catch(() => {});
+            return updatedSup;
+          }
+          return s;
+        });
+        suppliersRef.current = next;
+        return next;
+      });
+    }
 
-    // 3. Reflect in liquid funds
+    // 3. Reflect in liquid funds or cheque vault
     if (paymentMethod === 'cash') {
       addCashTransaction({
         locationId: operationalLocationId,
@@ -4687,32 +5425,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } else if (paymentMethod === 'bank_transfer') {
       if (bankAccountId) {
         updateBankAccountBalance(bankAccountId, -amount);
-      } else if (bankAccounts.length > 0) {
-        updateBankAccountBalance(bankAccounts[0].id, -amount);
+      } else if (bankAccountsRef.current.length > 0) {
+        updateBankAccountBalance(bankAccountsRef.current[0].id, -amount);
       }
     } else if (paymentMethod === 'cheque') {
-      addCheque({
-        chequeNumber: refNum,
-        bankName: targetSupplier.bankDetails?.bankName || 'Merchant Primary Bank',
-        type: 'issued',
-        partyName: targetSupplier.name,
-        partyType: 'supplier',
-        amount,
-        issueDate: now,
-        dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-        status: 'pending',
-        locationId: operationalLocationId,
-        notes: `Issued to ${targetSupplier.name}. Notes: ${notes || 'Supplier bill clearance'}`,
-      });
+      const chosenBank =
+        bankAccountsRef.current.find((b) => b.id === bankAccountId) || bankAccountsRef.current[0];
+      addCheque(
+        {
+          chequeNumber: refNum,
+          bankName: chequeOptions?.bankName || chosenBank?.bankName || targetSupplier.bankDetails?.bankName || 'Company Bank',
+          type: 'issued',
+          partyId: supplierId,
+          partyName: targetSupplier.name,
+          partyType: 'supplier',
+          bankAccountId: bankAccountId || chosenBank?.id,
+          amount,
+          issueDate: now,
+          dueDate: chequeOptions?.chequeDueDate || new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+          status: 'pending',
+          locationId: operationalLocationId,
+          notes: `Issued to ${targetSupplier.name}. Notes: ${notes || 'Supplier bill clearance'}`,
+          accountingState: shouldDeductNow ? 'deducted_on_issue' : 'pending_account',
+          partyAccountDeltaApplied: shouldDeductNow ? amount : 0,
+          bankBalanceApplied: 0,
+          linkedSupplierTxId: txId,
+        },
+        { skipAccountingRegistration: true }
+      );
     }
 
     // 4. Send supplier WhatsApp confirmation if phone is valid
     if (targetSupplier.phone) {
+      const curr = storeSettings.currencySymbol || 'Rs';
+      const nextBal = shouldDeductNow
+        ? Math.max(0, targetSupplier.outstandingPayable - amount)
+        : targetSupplier.outstandingPayable;
       sendWhatsAppNotification(
         targetSupplier.contactPerson || targetSupplier.name,
         targetSupplier.phone,
         'invoice',
-        `Dear ${targetSupplier.name}, a payment of $${amount.toFixed(2)} has been disbursed to your account via ${paymentMethod.toUpperCase()}. Voucher Ref: ${refNum}. Your updated balance payable is $${Math.max(0, targetSupplier.outstandingPayable - amount).toFixed(2)}. Thank you for your partnership.`,
+        `Dear ${targetSupplier.name}, a payment of ${curr}${amount.toFixed(2)} has been disbursed to your account via ${paymentMethod.toUpperCase()}. Voucher Ref: ${refNum}. Your updated balance payable is ${curr}${nextBal.toFixed(2)}. Thank you for your partnership.`,
         refNum,
         false
       );
@@ -4727,32 +5480,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...account,
       id: `bnk_${Date.now()}`,
     };
-    setBankAccounts((prev) => [...prev, newAcc]);
+    setBankAccounts((prev) => {
+      const next = [...prev, newAcc];
+      bankAccountsRef.current = next;
+      return next;
+    });
+    saveBankAccountToFirestore(newAcc).catch(() => {});
   };
 
   const updateBankAccount = (bankId: string, updates: Partial<BankAccount>) => {
-    setBankAccounts((prev) =>
-      prev.map((acc) => (acc.id === bankId ? { ...acc, ...updates } : acc))
-    );
+    setBankAccounts((prev) => {
+      const next = prev.map((acc) => {
+        if (acc.id !== bankId) return acc;
+        const updated = { ...acc, ...updates };
+        saveBankAccountToFirestore(updated).catch(() => {});
+        return updated;
+      });
+      bankAccountsRef.current = next;
+      return next;
+    });
   };
 
   const deleteBankAccount = (bankId: string) => {
-    setBankAccounts((prev) => prev.filter((acc) => acc.id !== bankId));
+    setBankAccounts((prev) => {
+      const next = prev.filter((acc) => acc.id !== bankId);
+      bankAccountsRef.current = next;
+      return next;
+    });
     deleteBankAccountFromFirestore(bankId).catch((e) => console.warn('Firestore bankAccount delete:', e));
   };
 
   const updateBankAccountBalance = (bankId: string, amountChange: number) => {
-    setBankAccounts((prev) =>
-      prev.map((acc) => {
+    if (!bankId || !Number.isFinite(amountChange) || amountChange === 0) return;
+    setBankAccounts((prev) => {
+      const next = prev.map((acc) => {
         if (acc.id === bankId) {
-          return {
+          const updated = {
             ...acc,
             currentBalance: Number((acc.currentBalance + amountChange).toFixed(2)),
           };
+          saveBankAccountToFirestore(updated).catch(() => {});
+          return updated;
         }
         return acc;
-      })
-    );
+      });
+      bankAccountsRef.current = next;
+      return next;
+    });
   };
 
   // Activity Logging Helper
@@ -4763,6 +5537,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       locationId?: string;
       isDeletedAction?: boolean;
       isEditedAction?: boolean;
+      severity?: 'info' | 'warning' | 'critical';
+      alertCategory?: ActivityLog['alertCategory'];
+      metadata?: Record<string, any>;
     }
   ) => {
     const now = new Date();
@@ -4782,21 +5559,1158 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           log.actionType.toLowerCase().includes(w) || log.summary.toLowerCase().includes(w)
         ));
 
+    const safeSummary = String(log.summary || '').slice(0, 190);
     const newLog: ActivityLog = {
-      id: `act_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      id: `act_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
       timestamp,
       operatorId: log.operatorId || currentUserId,
       operatorName: log.operatorName || opUser?.name || 'Active Cashier',
       locationId: log.locationId || currentLocationId,
-      actionType: log.actionType,
-      summary: log.summary,
-      details: log.details,
-      referenceId: log.referenceId,
+      actionType: String(log.actionType || 'system').slice(0, 95),
+      summary: safeSummary,
+      ...(log.details !== undefined ? { details: log.details } : {}),
+      ...(log.referenceId !== undefined ? { referenceId: log.referenceId } : {}),
       isDeletedAction,
       isEditedAction,
+      ...(log.severity !== undefined ? { severity: log.severity } : {}),
+      ...(log.alertCategory !== undefined ? { alertCategory: log.alertCategory } : {}),
+      ...(log.metadata !== undefined ? { metadata: log.metadata } : {}),
     };
     setActivityLogs((prev) => [newLog, ...prev.slice(0, 499)]);
     saveActivityLogToFirestore(newLog).catch((e) => console.warn('Firestore log save:', e));
+    return newLog;
+  };
+
+  const upsertSystemAlertRecords = (records: SystemAlertRecord[], pushToCloud = true) => {
+    if (!records || records.length === 0) return;
+    setSystemAlerts((prev) => {
+      const map = new Map<string, SystemAlertRecord>();
+      prev.forEach((a) => {
+        if (a && a.id) map.set(a.id, a);
+      });
+      records.forEach((r) => {
+        if (r && r.id) map.set(r.id, r);
+      });
+      return Array.from(map.values()).sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      );
+    });
+    if (pushToCloud) {
+      if (records.length === 1) {
+        saveSystemAlertToFirestore(records[0]).catch(() => {});
+      } else {
+        bulkSaveSystemAlertsToFirestore(records).catch(() => {});
+      }
+    }
+  };
+
+  const logSecurityAnomaly = (params: {
+    actionType:
+      | 'false_return_attempt'
+      | 'fraud_scan_detected'
+      | 'below_cost_sale'
+      | 'below_cost_pricing'
+      | 'manual_stock_adjusted';
+    severity?: 'warning' | 'critical';
+    summary: string;
+    details: string;
+    referenceId?: string;
+    metadata?: Record<string, any>;
+    operatorName?: string;
+  }) => {
+    const isDeleteFlag =
+      params.actionType === 'false_return_attempt' ||
+      params.actionType === 'fraud_scan_detected' ||
+      (params.actionType === 'manual_stock_adjusted' && params.metadata?.direction === 'decrease');
+    const createdLog = addActivityLog({
+      actionType: params.actionType,
+      alertCategory: params.actionType,
+      severity: params.severity || 'critical',
+      summary: params.summary.slice(0, 185),
+      details: params.details,
+      referenceId: params.referenceId,
+      operatorName: params.operatorName,
+      locationId: operationalLocationId,
+      metadata: params.metadata,
+      isDeletedAction: isDeleteFlag,
+      isEditedAction: !isDeleteFlag || params.actionType === 'manual_stock_adjusted',
+    });
+    const sysAlert = buildSystemAlertFromSecurityLog(
+      createdLog,
+      undefined,
+      operationalLocation?.name || createdLog.locationId
+    );
+    upsertSystemAlertRecords([sysAlert], true);
+  };
+
+  const logBelowCostViolations = (violations: BelowCostViolation[], contextLabel: string) => {
+    const currSym = storeSettingsRef.current?.currencySymbol || 'Rs';
+    violations.forEach((v) => {
+      const actionType = v.priceType === 'pos_sale' ? 'below_cost_sale' : 'below_cost_pricing';
+      const variantTxt = v.variantLabel ? ` [${v.variantLabel}]` : '';
+      logSecurityAnomaly({
+        actionType,
+        severity: 'critical',
+        summary: `Below-cost ${v.priceType === 'pos_sale' ? 'sale' : 'price'}: ${v.fabricName}${variantTxt} (${currSym}${v.attemptedPrice} < Cost ${currSym}${v.costPrice})`,
+        details: `${contextLabel} • Product: ${v.fabricName} (${v.fabricCode || v.barcode || v.fabricId}) • Qty: ${v.quantity} • Attempted Rate: ${currSym}${v.attemptedPrice.toFixed(2)} vs Cost: ${currSym}${v.costPrice.toFixed(2)} (Loss/unit: ${currSym}${v.lossPerUnit.toFixed(2)})`,
+        referenceId: v.barcode || v.fabricCode || v.fabricId,
+        metadata: {
+          fabricId: v.fabricId,
+          fabricCode: v.fabricCode,
+          barcode: v.barcode,
+          costPrice: v.costPrice,
+          attemptedPrice: v.attemptedPrice,
+          lossPerUnit: v.lossPerUnit,
+          priceType: v.priceType,
+        },
+      });
+    });
+  };
+
+  const syncSecurityAlertsDbStatus = (
+    logIds: string[],
+    status: SystemAlertStatus,
+    notes?: string
+  ) => {
+    if (!logIds || logIds.length === 0) return;
+    const actor = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const nowIso = new Date().toISOString();
+    const updates: SystemAlertRecord[] = [];
+
+    logIds.forEach((logId) => {
+      const sysId = getSecuritySystemAlertId(logId);
+      const existing = systemAlertsRef.current.find((a) => a.id === sysId);
+      let base: SystemAlertRecord | null = existing || null;
+      if (!base) {
+        const log = activityLogs.find((l) => l.id === logId);
+        if (log) {
+          const locName = locations.find((loc) => loc.id === log.locationId)?.name || log.locationId;
+          base = buildSystemAlertFromSecurityLog(log, undefined, locName);
+        }
+      }
+      if (!base) return;
+      updates.push({
+        ...base,
+        status,
+        updatedAt: nowIso,
+        ...(status === 'resolved'
+          ? {
+              resolvedAt: nowIso,
+              resolvedBy: actor.name,
+              resolutionNotes: notes || base.resolutionNotes || `Resolved by ${actor.name}`,
+            }
+          : {}),
+        ...(status === 'cleared'
+          ? {
+              clearedAt: nowIso,
+              clearedBy: actor.name,
+            }
+          : {}),
+      });
+    });
+
+    if (updates.length > 0) {
+      upsertSystemAlertRecords(updates, true);
+    }
+  };
+
+  const syncOperationalAlertsDbStatus = (
+    rawAlertIds: string[],
+    status: SystemAlertStatus,
+    summaryTitle?: string,
+    notes?: string,
+    alertMetasMap?: Map<string, DashboardOperationalAlert>
+  ) => {
+    if (!rawAlertIds || rawAlertIds.length === 0) return;
+    const actor = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const nowIso = new Date().toISOString();
+    const updates: SystemAlertRecord[] = [];
+
+    rawAlertIds.forEach((rawId) => {
+      const sysId = getOperationalSystemAlertId(rawId);
+      const existing = systemAlertsRef.current.find((a) => a.id === sysId);
+      const meta = alertMetasMap?.get(rawId);
+
+      if (existing) {
+        const enrichedFields = meta
+          ? (() => {
+              const built = buildSystemAlertFromOperationalAlert(
+                meta,
+                existing.locationId || operationalLocationId || 'all',
+                existing.locationName || operationalLocation?.name || 'All Branches',
+                existing,
+                nowIso
+              );
+              return {
+                severity: built.severity,
+                title: built.title,
+                summary: built.summary,
+                details: built.details,
+                metricPrimary: built.metricPrimary,
+                metricSecondary: built.metricSecondary,
+                daysDelta: built.daysDelta,
+                urgencyScore: built.urgencyScore,
+                signature: built.signature,
+              };
+            })()
+          : {};
+        updates.push({
+          ...existing,
+          ...enrichedFields,
+          status,
+          updatedAt: nowIso,
+          ...(status === 'resolved'
+            ? {
+                resolvedAt: nowIso,
+                resolvedBy: actor.name,
+                resolutionNotes: notes || existing.resolutionNotes || `Resolved by ${actor.name}`,
+              }
+            : {}),
+          ...(status === 'cleared'
+            ? {
+                clearedAt: nowIso,
+                clearedBy: actor.name,
+              }
+            : {}),
+        });
+      } else if (meta) {
+        const built = buildSystemAlertFromOperationalAlert(
+          meta,
+          operationalLocationId || 'all',
+          operationalLocation?.name || 'All Branches',
+          undefined,
+          nowIso
+        );
+        updates.push({
+          ...built,
+          status,
+          updatedAt: nowIso,
+          ...(status === 'resolved'
+            ? {
+                resolvedAt: nowIso,
+                resolvedBy: actor.name,
+                resolutionNotes: notes || `Resolved by ${actor.name}`,
+              }
+            : {
+                clearedAt: nowIso,
+                clearedBy: actor.name,
+              }),
+        });
+      } else {
+        const cat = rawId.startsWith('op_stock_') || rawId.startsWith('alert_fmls_')
+          ? 'fast_moving_low_stock'
+          : rawId.startsWith('alert_exp_')
+          ? 'product_expiry'
+          : rawId.startsWith('op_vendor_') || rawId.startsWith('alert_sup_')
+          ? 'vendor_payment_due'
+          : rawId.startsWith('op_cust_') || rawId.startsWith('alert_cust_')
+          ? 'customer_overdue'
+          : rawId.startsWith('op_chq_in_')
+          ? 'cheque_received'
+          : rawId.startsWith('alert_chq_')
+          ? 'cheque_received'
+          : 'cheque_issued';
+        updates.push({
+          id: sysId,
+          sourceType: 'operational',
+          category: cat as any,
+          severity: 'warning',
+          status,
+          title: (summaryTitle || rawId).slice(0, 195),
+          summary: (summaryTitle || `Operational alert ${rawId}`).slice(0, 490),
+          locationId: operationalLocationId || 'all',
+          locationName: operationalLocation?.name || 'All Branches',
+          operatorId: actor.id,
+          operatorName: actor.name,
+          referenceId: rawId,
+          sourceRecordId: rawId,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          timestamp: nowIso,
+          ...(status === 'resolved'
+            ? {
+                resolvedAt: nowIso,
+                resolvedBy: actor.name,
+                resolutionNotes: notes || `Resolved by ${actor.name}`,
+              }
+            : {
+                clearedAt: nowIso,
+                clearedBy: actor.name,
+              }),
+        });
+      }
+    });
+
+    if (updates.length > 0) {
+      upsertSystemAlertRecords(updates, true);
+    }
+  };
+
+  const acknowledgeSecurityAlert = (logId: string) => {
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      acknowledgedSecurity: Array.from(new Set([logId, ...prev.acknowledgedSecurity])).slice(0, 2000),
+      resolvedSecurity: Array.from(new Set([logId, ...prev.resolvedSecurity])).slice(0, 2000),
+    }));
+    syncSecurityAlertsDbStatus([logId], 'resolved', 'Acknowledged on Dashboard');
+    setStoreSettings((prev) => {
+      const nextAck = Array.from(new Set([logId, ...(prev.acknowledgedSecurityAlertIds || [])])).slice(0, 2000);
+      const nextRes = Array.from(new Set([logId, ...(prev.resolvedSecurityAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, acknowledgedSecurityAlertIds: nextAck, resolvedSecurityAlertIds: nextRes };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+  };
+
+  const acknowledgeAllSecurityAlerts = (logIds?: string[]) => {
+    const idsToAck =
+      logIds && logIds.length > 0
+        ? logIds
+        : activityLogs
+            .filter(
+              (l) =>
+                l.actionType === 'false_return_attempt' ||
+                l.actionType === 'fraud_scan_detected' ||
+                l.actionType === 'below_cost_sale' ||
+                l.actionType === 'below_cost_pricing' ||
+                l.actionType === 'manual_stock_adjusted'
+            )
+            .map((l) => l.id);
+    if (idsToAck.length === 0) return;
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      acknowledgedSecurity: Array.from(new Set([...idsToAck, ...prev.acknowledgedSecurity])).slice(0, 2000),
+      resolvedSecurity: Array.from(new Set([...idsToAck, ...prev.resolvedSecurity])).slice(0, 2000),
+    }));
+    syncSecurityAlertsDbStatus(idsToAck, 'resolved', 'Batch resolved on Dashboard');
+    setStoreSettings((prev) => {
+      const nextSet = Array.from(new Set([...idsToAck, ...(prev.acknowledgedSecurityAlertIds || [])])).slice(0, 2000);
+      const nextResSet = Array.from(new Set([...idsToAck, ...(prev.resolvedSecurityAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, acknowledgedSecurityAlertIds: nextSet, resolvedSecurityAlertIds: nextResSet };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+    addActivityLog({
+      actionType: 'alert_resolved',
+      summary: `Resolved ${idsToAck.length} security alert(s) on Dashboard`,
+      details: `All active security/pricing integrity alerts marked resolved.`,
+      referenceId: idsToAck[0],
+      isEditedAction: true,
+    });
+  };
+
+  const resolveSecurityAlert = (logId: string, notes?: string) => {
+    const target = activityLogs.find((l) => l.id === logId);
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      acknowledgedSecurity: Array.from(new Set([logId, ...prev.acknowledgedSecurity])).slice(0, 2000),
+      resolvedSecurity: Array.from(new Set([logId, ...prev.resolvedSecurity])).slice(0, 2000),
+    }));
+    syncSecurityAlertsDbStatus([logId], 'resolved', notes);
+    setStoreSettings((prev) => {
+      const nextAck = Array.from(new Set([logId, ...(prev.acknowledgedSecurityAlertIds || [])])).slice(0, 2000);
+      const nextRes = Array.from(new Set([logId, ...(prev.resolvedSecurityAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, acknowledgedSecurityAlertIds: nextAck, resolvedSecurityAlertIds: nextRes };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+    addActivityLog({
+      actionType: 'alert_resolved',
+      summary: `Security alert resolved: ${(target?.summary || logId).slice(0, 120)}`,
+      details: notes ? `Resolution: ${notes}` : `Alert #${logId.slice(-6)} verified & marked resolved.`,
+      referenceId: logId,
+      isEditedAction: true,
+    });
+  };
+
+  const deleteSecurityAlert = (logId: string) => {
+    const target = activityLogs.find((l) => l.id === logId);
+    // Clearing on Dashboard must NEVER delete from systemAlerts DB so it remains permanently available in Analysis.
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      acknowledgedSecurity: Array.from(new Set([logId, ...prev.acknowledgedSecurity])).slice(0, 2000),
+      clearedSecurity: Array.from(new Set([logId, ...prev.clearedSecurity])).slice(0, 2000),
+    }));
+    setStoreSettings((prev) => {
+      const nextAck = Array.from(new Set([logId, ...(prev.acknowledgedSecurityAlertIds || [])])).slice(0, 2000);
+      const nextClr = Array.from(new Set([logId, ...(prev.clearedSecurityAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, acknowledgedSecurityAlertIds: nextAck, clearedSecurityAlertIds: nextClr };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+
+    syncSecurityAlertsDbStatus([logId], 'cleared');
+    addActivityLog({
+      actionType: 'alert_cleared',
+      summary: `Security alert cleared from Dashboard: ${(target?.summary || logId).slice(0, 110)}`,
+      details: `Cleared from active Dashboard alert queue (retained in Analysis Alerts DB).`,
+      referenceId: logId,
+      isDeletedAction: true,
+    });
+  };
+
+  const clearAllSecurityAlerts = (logIds?: string[]) => {
+    const targetIds =
+      logIds && logIds.length > 0
+        ? logIds
+        : activityLogs
+            .filter(
+              (l) =>
+                l.actionType === 'false_return_attempt' ||
+                l.actionType === 'fraud_scan_detected' ||
+                l.actionType === 'below_cost_sale' ||
+                l.actionType === 'below_cost_pricing' ||
+                l.actionType === 'manual_stock_adjusted'
+            )
+            .map((l) => l.id);
+    if (targetIds.length === 0) return;
+
+    // Clearing on Dashboard marks alerts as 'cleared' in systemAlerts DB rather than deleting them,
+    // so they never reappear on Dashboard while staying queryable in Analysis.
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      acknowledgedSecurity: Array.from(new Set([...targetIds, ...prev.acknowledgedSecurity])).slice(0, 2000),
+      clearedSecurity: Array.from(new Set([...targetIds, ...prev.clearedSecurity])).slice(0, 2000),
+    }));
+    setStoreSettings((prev) => {
+      const nextAck = Array.from(new Set([...targetIds, ...(prev.acknowledgedSecurityAlertIds || [])])).slice(0, 2000);
+      const nextClr = Array.from(new Set([...targetIds, ...(prev.clearedSecurityAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, acknowledgedSecurityAlertIds: nextAck, clearedSecurityAlertIds: nextClr };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+
+    syncSecurityAlertsDbStatus(targetIds, 'cleared');
+    addActivityLog({
+      actionType: 'alert_cleared',
+      summary: `Cleared ${targetIds.length} security alert(s) from Dashboard`,
+      details: `Bulk cleared active security anomaly alerts (retained in Analysis Alerts DB).`,
+      referenceId: targetIds[0],
+      isDeletedAction: true,
+    });
+  };
+
+  const resolveOperationalAlert = (alertId: string, summaryTitle?: string, alertMeta?: DashboardOperationalAlert) => {
+    const metasMap = alertMeta ? new Map([[alertMeta.id, alertMeta]]) : undefined;
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      resolvedOperational: Array.from(new Set([alertId, ...prev.resolvedOperational])).slice(0, 2000),
+    }));
+    syncOperationalAlertsDbStatus([alertId], 'resolved', summaryTitle, undefined, metasMap);
+    setStoreSettings((prev) => {
+      const nextIds = Array.from(new Set([alertId, ...(prev.resolvedOperationalAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, resolvedOperationalAlertIds: nextIds };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+    addActivityLog({
+      actionType: 'alert_resolved',
+      summary: `Operational alert resolved: ${summaryTitle || alertMeta?.title || alertId}`.slice(0, 180),
+      details: `Marked operational Dashboard alert (${alertId}) as resolved.`,
+      referenceId: alertId,
+      isEditedAction: true,
+    });
+  };
+
+  const deleteOperationalAlert = (alertId: string, summaryTitle?: string, alertMeta?: DashboardOperationalAlert) => {
+    const metasMap = alertMeta ? new Map([[alertMeta.id, alertMeta]]) : undefined;
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      clearedOperational: Array.from(new Set([alertId, ...prev.clearedOperational])).slice(0, 2000),
+    }));
+    syncOperationalAlertsDbStatus([alertId], 'cleared', summaryTitle, undefined, metasMap);
+    setStoreSettings((prev) => {
+      const nextIds = Array.from(new Set([alertId, ...(prev.clearedOperationalAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, clearedOperationalAlertIds: nextIds };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+    addActivityLog({
+      actionType: 'alert_cleared',
+      summary: `Operational alert cleared: ${summaryTitle || alertMeta?.title || alertId}`.slice(0, 180),
+      details: `Cleared operational alert (${alertId}) from Dashboard (retained in Analysis Alerts DB).`,
+      referenceId: alertId,
+      isDeletedAction: true,
+    });
+  };
+
+  const resolveAllOperationalAlerts = (alertIds: string[], alertMetas?: DashboardOperationalAlert[]) => {
+    if (!alertIds || alertIds.length === 0) return;
+    const metasMap = alertMetas ? new Map(alertMetas.map((m) => [m.id, m])) : undefined;
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      resolvedOperational: Array.from(new Set([...alertIds, ...prev.resolvedOperational])).slice(0, 2000),
+    }));
+    syncOperationalAlertsDbStatus(alertIds, 'resolved', undefined, undefined, metasMap);
+    setStoreSettings((prev) => {
+      const nextIds = Array.from(new Set([...alertIds, ...(prev.resolvedOperationalAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, resolvedOperationalAlertIds: nextIds };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+    addActivityLog({
+      actionType: 'alert_resolved',
+      summary: `Resolved ${alertIds.length} operational Dashboard alert(s)`,
+      details: `Batch marked ${alertIds.length} active operational alerts as resolved.`,
+      referenceId: alertIds[0],
+      isEditedAction: true,
+    });
+  };
+
+  const clearAllOperationalAlerts = (alertIds: string[], alertMetas?: DashboardOperationalAlert[]) => {
+    if (!alertIds || alertIds.length === 0) return;
+    const metasMap = alertMetas ? new Map(alertMetas.map((m) => [m.id, m])) : undefined;
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      clearedOperational: Array.from(new Set([...alertIds, ...prev.clearedOperational])).slice(0, 2000),
+    }));
+    syncOperationalAlertsDbStatus(alertIds, 'cleared', undefined, undefined, metasMap);
+    setStoreSettings((prev) => {
+      const nextIds = Array.from(new Set([...alertIds, ...(prev.clearedOperationalAlertIds || [])])).slice(0, 2000);
+      const updated = { ...prev, clearedOperationalAlertIds: nextIds };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+    addActivityLog({
+      actionType: 'alert_cleared',
+      summary: `Cleared ${alertIds.length} operational Dashboard alert(s)`,
+      details: `Batch cleared operational alerts from Dashboard (retained in Analysis Alerts DB).`,
+      referenceId: alertIds[0],
+      isDeletedAction: true,
+    });
+  };
+
+  const restoreOperationalAlerts = () => {
+    const nowIso = new Date().toISOString();
+    const reopenedOps: SystemAlertRecord[] = systemAlertsRef.current
+      .filter((a) => a.sourceType === 'operational' && a.status !== 'active')
+      .map((a) => ({
+        ...a,
+        status: 'active' as const,
+        updatedAt: nowIso,
+      }));
+    if (reopenedOps.length > 0) {
+      upsertSystemAlertRecords(reopenedOps, true);
+    }
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      resolvedOperational: [],
+      clearedOperational: [],
+    }));
+    setStoreSettings((prev) => {
+      const updated = { ...prev, resolvedOperationalAlertIds: [], clearedOperationalAlertIds: [] };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+  };
+
+  // Standalone Unified Alert DB Actions (used in Analysis Tab & Settings)
+  const syncAlertsToDatabaseNow = async (
+    forceRetry = false
+  ): Promise<{ upsertedCount: number; totalCount: number; cloudSavedCount?: number; permissionDenied?: boolean }> => {
+    const nowIso = new Date().toISOString();
+    const existingById = new Map<string, SystemAlertRecord>();
+    systemAlertsRef.current.forEach((a) => {
+      if (a && a.id) existingById.set(a.id, a);
+    });
+
+    const toUpsert: SystemAlertRecord[] = [];
+    const ackSecSet = new Set(effectiveStoreSettings.acknowledgedSecurityAlertIds || []);
+    const resSecSet = new Set(effectiveStoreSettings.resolvedSecurityAlertIds || []);
+    const clrSecSet = new Set(effectiveStoreSettings.clearedSecurityAlertIds || []);
+
+    // 1. Backfill / sync security anomaly logs
+    activityLogs.forEach((log) => {
+      if (!SECURITY_ANOMALY_ACTION_TYPES.has(log.actionType)) return;
+      const sysId = getSecuritySystemAlertId(log.id);
+      if (existingById.has(sysId)) return;
+      const locName = locations.find((l) => l.id === log.locationId)?.name || log.locationId || 'All';
+      const built = buildSystemAlertFromSecurityLog(log, undefined, locName);
+      if (clrSecSet.has(log.id)) {
+        built.status = 'cleared';
+        built.clearedAt = built.clearedAt || nowIso;
+      } else if (resSecSet.has(log.id) || ackSecSet.has(log.id)) {
+        built.status = 'resolved';
+        built.resolvedAt = built.resolvedAt || nowIso;
+      }
+      toUpsert.push(built);
+    });
+
+    // 2. Backfill / sync float discrepancy alerts
+    floatDiscrepancyAlerts.forEach((fa) => {
+      const sysId = getFloatSystemAlertId(fa.id);
+      const existing = existingById.get(sysId);
+      const built = buildSystemAlertFromFloatAlert(fa);
+      if (existing && (existing.status === 'cleared' || existing.status === 'resolved') && built.status === 'active') {
+        return;
+      }
+      if (!existing || existing.status !== built.status || existing.signature !== built.signature) {
+        toUpsert.push(existing ? { ...existing, ...built, createdAt: existing.createdAt } : built);
+      }
+    });
+
+    // 3. Diff current operational alerts (unfiltered by resolved/cleared so active queue mirrors DB)
+    const alertCfg = storeSettingsRef.current?.alertSettings;
+    const rawOpSummary = computeDashboardOperationalAlerts({
+      fabrics,
+      sales,
+      locations,
+      operationalLocationId: 'all',
+      isGlobalLocation: true,
+      suppliers,
+      supplierPaymentReminders,
+      customers,
+      customerCreditAccounts,
+      cheques,
+      currencySymbol: getCurrencySymbol(storeSettingsRef.current),
+      resolvedIds: [],
+      clearedIds: [],
+      options: {
+        lowStockFallbackThreshold: storeSettingsRef.current?.defaultLowStockThreshold,
+        expiryLookaheadDays: alertCfg?.expiryLookaheadDays,
+        vendorDueLookaheadDays: alertCfg?.vendorDueLookaheadDays,
+        chequeMaturityLookaheadDays: alertCfg?.chequeMaturityLookaheadDays,
+        customerLongDueDays: alertCfg?.customerLongDueDays,
+      },
+    });
+
+    const resOpSet = new Set(effectiveStoreSettings.resolvedOperationalAlertIds || []);
+    const clrOpSet = new Set(effectiveStoreSettings.clearedOperationalAlertIds || []);
+
+    const opToUpsert = computeOperationalAlertSyncDiff({
+      operationalAlerts: rawOpSummary.allAlerts,
+      existingSystemAlerts: systemAlertsRef.current,
+      locationId: 'all',
+      locationName: 'All Branches',
+      nowIso,
+    });
+    opToUpsert.forEach((rec) => {
+      const rawId = rec.sourceRecordId || rec.referenceId || '';
+      if (rec.status === 'active' && clrOpSet.has(rawId)) {
+        rec.status = 'cleared';
+        rec.clearedAt = nowIso;
+      } else if (rec.status === 'active' && resOpSet.has(rawId)) {
+        rec.status = 'resolved';
+        rec.resolvedAt = nowIso;
+      }
+      toUpsert.push(rec);
+    });
+
+    // Optional: Auto-resolve cleared stock / expiry alerts if replenishment or shelf-life condition cleared
+    if (alertCfg?.autoResolveClearedStockAlerts) {
+      const activeStockIds = new Set(
+        rawOpSummary.allAlerts
+          .filter((a) => a.category === 'fast_moving_low_stock')
+          .map((a) => getOperationalSystemAlertId(a.id))
+      );
+      const activeExpiryIds = new Set(
+        rawOpSummary.allAlerts
+          .filter((a) => a.category === 'product_expiry')
+          .map((a) => getOperationalSystemAlertId(a.id))
+      );
+      systemAlertsRef.current.forEach((rec) => {
+        if (
+          rec.sourceType === 'operational' &&
+          rec.category === 'fast_moving_low_stock' &&
+          rec.status === 'active' &&
+          !activeStockIds.has(rec.id)
+        ) {
+          toUpsert.push({
+            ...rec,
+            status: 'resolved',
+            resolvedAt: nowIso,
+            resolvedBy: 'Auto-Sync Replenishment Check',
+            resolutionNotes: 'Auto-resolved: stock replenished above reorder threshold.',
+            updatedAt: nowIso,
+          });
+        } else if (
+          rec.sourceType === 'operational' &&
+          rec.category === 'product_expiry' &&
+          rec.status === 'active' &&
+          !activeExpiryIds.has(rec.id)
+        ) {
+          toUpsert.push({
+            ...rec,
+            status: 'resolved',
+            resolvedAt: nowIso,
+            resolvedBy: 'Auto-Sync Shelf-Life Check',
+            resolutionNotes: 'Auto-resolved: expired batch cleared or expiry date updated.',
+            updatedAt: nowIso,
+          });
+        }
+      });
+    }
+
+    if (toUpsert.length > 0) {
+      upsertSystemAlertRecords(toUpsert, false);
+    }
+    const pushList = toUpsert.length > 0 ? toUpsert : forceRetry ? systemAlertsRef.current : [];
+    let cloudSavedCount = 0;
+    if (pushList.length > 0) {
+      cloudSavedCount = await bulkSaveSystemAlertsToFirestore(pushList, forceRetry);
+    }
+
+    return {
+      upsertedCount: toUpsert.length,
+      totalCount: new Set([...systemAlertsRef.current.map((a) => a.id), ...toUpsert.map((a) => a.id)]).size,
+      cloudSavedCount,
+      permissionDenied: isSystemAlertsPermissionBlocked(),
+    };
+  };
+
+  const resolveSystemAlert = (alertId: string, notes?: string) => {
+    const target = systemAlertsRef.current.find((a) => a.id === alertId);
+    if (!target) return;
+    const actor = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const nowIso = new Date().toISOString();
+    const updatedRec: SystemAlertRecord = {
+      ...target,
+      status: 'resolved',
+      resolvedAt: nowIso,
+      resolvedBy: actor.name,
+      resolutionNotes: notes?.trim() || target.resolutionNotes || `Verified & resolved by ${actor.name}`,
+      updatedAt: nowIso,
+    };
+    upsertSystemAlertRecords([updatedRec], true);
+
+    if (target.sourceType === 'security') {
+      const rawLogId = target.sourceRecordId || (target.id.startsWith('sec_') ? target.id.slice(4) : (target.referenceId || target.id));
+      setLocalAlertLedger((prev) => ({
+        ...prev,
+        acknowledgedSecurity: Array.from(new Set([rawLogId, ...prev.acknowledgedSecurity])).slice(0, 2000),
+        resolvedSecurity: Array.from(new Set([rawLogId, ...prev.resolvedSecurity])).slice(0, 2000),
+      }));
+      setStoreSettings((prev) => {
+        const updated = {
+          ...prev,
+          acknowledgedSecurityAlertIds: Array.from(new Set([rawLogId, ...(prev.acknowledgedSecurityAlertIds || [])])).slice(0, 2000),
+          resolvedSecurityAlertIds: Array.from(new Set([rawLogId, ...(prev.resolvedSecurityAlertIds || [])])).slice(0, 2000),
+        };
+        saveStoreSettingsToFirestore(updated).catch(() => {});
+        return updated;
+      });
+    } else if (target.sourceType === 'float_discrepancy') {
+      const floatId = target.sourceRecordId || (target.id.startsWith('float_') ? target.id.slice(6) : target.referenceId);
+      if (floatId) {
+        setLocalAlertLedger((prev) => ({
+          ...prev,
+          resolvedFloat: Array.from(new Set([floatId, ...prev.resolvedFloat])).slice(0, 2000),
+        }));
+        setStoreSettings((prev) => {
+          const updated = {
+            ...prev,
+            resolvedFloatAlertIds: Array.from(new Set([floatId, ...(prev.resolvedFloatAlertIds || [])])).slice(0, 2000),
+          };
+          saveStoreSettingsToFirestore(updated).catch(() => {});
+          return updated;
+        });
+        setFloatDiscrepancyAlerts((prev) =>
+          prev.map((f) =>
+            f.id === floatId
+              ? { ...f, resolved: true, resolvedBy: actor.name, resolvedAt: nowIso, resolutionNotes: updatedRec.resolutionNotes }
+              : f
+          )
+        );
+        const floatRec = floatDiscrepancyAlerts.find((f) => f.id === floatId);
+        if (floatRec) {
+          saveFloatDiscrepancyAlertToFirestore({
+            ...floatRec,
+            resolved: true,
+            resolvedBy: actor.name,
+            resolvedAt: nowIso,
+            resolutionNotes: updatedRec.resolutionNotes,
+          }).catch(() => {});
+        }
+      }
+    } else if (target.sourceType === 'operational') {
+      const rawOpId = target.sourceRecordId || target.referenceId || target.id;
+      setLocalAlertLedger((prev) => ({
+        ...prev,
+        resolvedOperational: Array.from(new Set([rawOpId, ...prev.resolvedOperational])).slice(0, 2000),
+      }));
+      setStoreSettings((prev) => {
+        const updated = {
+          ...prev,
+          resolvedOperationalAlertIds: Array.from(new Set([rawOpId, ...(prev.resolvedOperationalAlertIds || [])])).slice(0, 2000),
+        };
+        saveStoreSettingsToFirestore(updated).catch(() => {});
+        return updated;
+      });
+    }
+
+    addActivityLog({
+      actionType: 'alert_resolved',
+      summary: `DB Alert resolved: ${target.title.slice(0, 120)}`,
+      details: updatedRec.resolutionNotes,
+      referenceId: target.id,
+      isEditedAction: true,
+    });
+  };
+
+  const reopenSystemAlert = (alertId: string) => {
+    const target = systemAlertsRef.current.find((a) => a.id === alertId);
+    if (!target) return;
+    const actor = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const nowIso = new Date().toISOString();
+    const updatedRec: SystemAlertRecord = {
+      ...target,
+      status: 'active',
+      updatedAt: nowIso,
+    };
+    delete updatedRec.resolvedAt;
+    delete updatedRec.resolvedBy;
+    delete updatedRec.clearedAt;
+    delete updatedRec.clearedBy;
+    upsertSystemAlertRecords([updatedRec], true);
+
+    if (target.sourceType === 'security') {
+      const rawLogId = target.sourceRecordId || (target.id.startsWith('sec_') ? target.id.slice(4) : (target.referenceId || target.id));
+      setLocalAlertLedger((prev) => ({
+        ...prev,
+        acknowledgedSecurity: prev.acknowledgedSecurity.filter((id) => id !== rawLogId),
+        resolvedSecurity: prev.resolvedSecurity.filter((id) => id !== rawLogId),
+        clearedSecurity: prev.clearedSecurity.filter((id) => id !== rawLogId),
+      }));
+      setStoreSettings((prev) => {
+        const updated = {
+          ...prev,
+          acknowledgedSecurityAlertIds: (prev.acknowledgedSecurityAlertIds || []).filter((id) => id !== rawLogId),
+          resolvedSecurityAlertIds: (prev.resolvedSecurityAlertIds || []).filter((id) => id !== rawLogId),
+          clearedSecurityAlertIds: (prev.clearedSecurityAlertIds || []).filter((id) => id !== rawLogId),
+        };
+        saveStoreSettingsToFirestore(updated).catch(() => {});
+        return updated;
+      });
+    } else if (target.sourceType === 'float_discrepancy') {
+      const floatId = target.sourceRecordId || (target.id.startsWith('float_') ? target.id.slice(6) : target.referenceId);
+      if (floatId) {
+        setLocalAlertLedger((prev) => ({
+          ...prev,
+          resolvedFloat: prev.resolvedFloat.filter((id) => id !== floatId),
+          clearedFloat: prev.clearedFloat.filter((id) => id !== floatId),
+        }));
+        setStoreSettings((prev) => {
+          const updated = {
+            ...prev,
+            resolvedFloatAlertIds: (prev.resolvedFloatAlertIds || []).filter((id) => id !== floatId),
+            clearedFloatAlertIds: (prev.clearedFloatAlertIds || []).filter((id) => id !== floatId),
+          };
+          saveStoreSettingsToFirestore(updated).catch(() => {});
+          return updated;
+        });
+        setFloatDiscrepancyAlerts((prev) =>
+          prev.map((f) => (f.id === floatId ? { ...f, resolved: false, dismissed: false } : f))
+        );
+        const floatRec = floatDiscrepancyAlerts.find((f) => f.id === floatId);
+        if (floatRec) {
+          saveFloatDiscrepancyAlertToFirestore({ ...floatRec, resolved: false, dismissed: false }).catch(() => {});
+        }
+      }
+    } else if (target.sourceType === 'operational') {
+      const rawOpId = target.sourceRecordId || target.referenceId || target.id;
+      setLocalAlertLedger((prev) => ({
+        ...prev,
+        resolvedOperational: prev.resolvedOperational.filter((id) => id !== rawOpId),
+        clearedOperational: prev.clearedOperational.filter((id) => id !== rawOpId),
+      }));
+      setStoreSettings((prev) => {
+        const updated = {
+          ...prev,
+          resolvedOperationalAlertIds: (prev.resolvedOperationalAlertIds || []).filter((id) => id !== rawOpId),
+          clearedOperationalAlertIds: (prev.clearedOperationalAlertIds || []).filter((id) => id !== rawOpId),
+        };
+        saveStoreSettingsToFirestore(updated).catch(() => {});
+        return updated;
+      });
+    }
+
+    addActivityLog({
+      actionType: 'alert_reopened',
+      summary: `Alert reopened by ${actor.name}: ${target.title.slice(0, 120)}`,
+      referenceId: target.id,
+      isEditedAction: true,
+    });
+  };
+
+  const deleteSystemAlert = (alertId: string) => {
+    const target = systemAlertsRef.current.find((a) => a.id === alertId);
+    if (!target) return;
+    const actor = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const isSuper = actor.role === 'super_admin' || currentUserId === 'usr_superadmin';
+    const nowIso = new Date().toISOString();
+
+    // If the alert is still active, clearing it transitions it to 'cleared' in DB & suppresses it on Dashboard,
+    // preserving it inside Analysis. Only already-cleared/resolved records are permanently removed by Super Admin.
+    if (target.status !== 'active' && isSuper) {
+      setSystemAlerts((prev) => prev.filter((a) => a.id !== alertId));
+      deleteSystemAlertFromFirestore(alertId).catch(() => {});
+      addActivityLog({
+        actionType: 'alert_cleared',
+        summary: `Permanently removed archived DB Alert: ${target.title.slice(0, 120)}`,
+        referenceId: alertId,
+        isDeletedAction: true,
+      });
+      return;
+    }
+
+    const updatedRec: SystemAlertRecord = {
+      ...target,
+      status: 'cleared',
+      clearedAt: nowIso,
+      clearedBy: actor.name,
+      updatedAt: nowIso,
+    };
+    upsertSystemAlertRecords([updatedRec], true);
+
+    if (target.sourceType === 'security') {
+      const rawLogId = target.sourceRecordId || (target.id.startsWith('sec_') ? target.id.slice(4) : (target.referenceId || target.id));
+      setLocalAlertLedger((prev) => ({
+        ...prev,
+        acknowledgedSecurity: Array.from(new Set([rawLogId, ...prev.acknowledgedSecurity])).slice(0, 2000),
+        clearedSecurity: Array.from(new Set([rawLogId, ...prev.clearedSecurity])).slice(0, 2000),
+      }));
+      setStoreSettings((prev) => {
+        const updated = {
+          ...prev,
+          acknowledgedSecurityAlertIds: Array.from(new Set([rawLogId, ...(prev.acknowledgedSecurityAlertIds || [])])).slice(0, 2000),
+          clearedSecurityAlertIds: Array.from(new Set([rawLogId, ...(prev.clearedSecurityAlertIds || [])])).slice(0, 2000),
+        };
+        saveStoreSettingsToFirestore(updated).catch(() => {});
+        return updated;
+      });
+    } else if (target.sourceType === 'float_discrepancy') {
+      const floatId = target.sourceRecordId || (target.id.startsWith('float_') ? target.id.slice(6) : target.referenceId);
+      if (floatId) {
+        setLocalAlertLedger((prev) => ({
+          ...prev,
+          clearedFloat: Array.from(new Set([floatId, ...prev.clearedFloat])).slice(0, 2000),
+        }));
+        setStoreSettings((prev) => {
+          const updated = {
+            ...prev,
+            clearedFloatAlertIds: Array.from(new Set([floatId, ...(prev.clearedFloatAlertIds || [])])).slice(0, 2000),
+          };
+          saveStoreSettingsToFirestore(updated).catch(() => {});
+          return updated;
+        });
+        setFloatDiscrepancyAlerts((prev) =>
+          prev.map((f) => (f.id === floatId ? { ...f, resolved: true, dismissed: true, dismissedBy: actor.name, dismissedAt: nowIso } : f))
+        );
+        const floatRec = floatDiscrepancyAlerts.find((f) => f.id === floatId);
+        if (floatRec) {
+          saveFloatDiscrepancyAlertToFirestore({
+            ...floatRec,
+            resolved: true,
+            dismissed: true,
+            dismissedBy: actor.name,
+            dismissedAt: nowIso,
+          }).catch(() => {});
+        }
+      }
+    } else if (target.sourceType === 'operational') {
+      const rawOpId = target.sourceRecordId || target.referenceId || target.id;
+      setLocalAlertLedger((prev) => ({
+        ...prev,
+        clearedOperational: Array.from(new Set([rawOpId, ...prev.clearedOperational])).slice(0, 2000),
+      }));
+      setStoreSettings((prev) => {
+        const updated = {
+          ...prev,
+          clearedOperationalAlertIds: Array.from(new Set([rawOpId, ...(prev.clearedOperationalAlertIds || [])])).slice(0, 2000),
+        };
+        saveStoreSettingsToFirestore(updated).catch(() => {});
+        return updated;
+      });
+    }
+
+    addActivityLog({
+      actionType: 'alert_cleared',
+      summary: `Cleared DB Alert: ${target.title.slice(0, 120)}`,
+      referenceId: alertId,
+      isDeletedAction: true,
+    });
+  };
+
+  const bulkUpdateSystemAlertsStatus = (
+    alertIds: string[],
+    status: SystemAlertStatus,
+    notes?: string
+  ) => {
+    if (!alertIds || alertIds.length === 0) return;
+    const actor = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const nowIso = new Date().toISOString();
+    const idSet = new Set(alertIds);
+    const updatedList: SystemAlertRecord[] = [];
+    const secIds: string[] = [];
+    const floatIds: string[] = [];
+    const opIds: string[] = [];
+
+    systemAlertsRef.current.forEach((a) => {
+      if (!idSet.has(a.id)) return;
+      const nextRec: SystemAlertRecord = {
+        ...a,
+        status,
+        updatedAt: nowIso,
+        ...(status === 'resolved'
+          ? {
+              resolvedAt: nowIso,
+              resolvedBy: actor.name,
+              resolutionNotes: notes || a.resolutionNotes || `Batch resolved by ${actor.name}`,
+            }
+          : status === 'cleared'
+          ? { clearedAt: nowIso, clearedBy: actor.name }
+          : {}),
+      };
+      updatedList.push(nextRec);
+      if (a.sourceType === 'security') {
+        secIds.push(a.sourceRecordId || (a.id.startsWith('sec_') ? a.id.slice(4) : (a.referenceId || a.id)));
+      } else if (a.sourceType === 'float_discrepancy') {
+        const fid = a.sourceRecordId || (a.id.startsWith('float_') ? a.id.slice(6) : a.referenceId);
+        if (fid) floatIds.push(fid);
+      } else if (a.sourceType === 'operational') {
+        opIds.push(a.sourceRecordId || a.referenceId || a.id);
+      }
+    });
+
+    if (updatedList.length > 0) {
+      upsertSystemAlertRecords(updatedList, true);
+      if (status === 'resolved' || status === 'cleared') {
+        setLocalAlertLedger((prev) => ({
+          ...prev,
+          acknowledgedSecurity: Array.from(new Set([...secIds, ...prev.acknowledgedSecurity])).slice(0, 2000),
+          resolvedSecurity: status === 'resolved' ? Array.from(new Set([...secIds, ...prev.resolvedSecurity])).slice(0, 2000) : prev.resolvedSecurity,
+          clearedSecurity: status === 'cleared' ? Array.from(new Set([...secIds, ...prev.clearedSecurity])).slice(0, 2000) : prev.clearedSecurity,
+          resolvedOperational: status === 'resolved' ? Array.from(new Set([...opIds, ...prev.resolvedOperational])).slice(0, 2000) : prev.resolvedOperational,
+          clearedOperational: status === 'cleared' ? Array.from(new Set([...opIds, ...prev.clearedOperational])).slice(0, 2000) : prev.clearedOperational,
+          resolvedFloat: status === 'resolved' ? Array.from(new Set([...floatIds, ...prev.resolvedFloat])).slice(0, 2000) : prev.resolvedFloat,
+          clearedFloat: status === 'cleared' ? Array.from(new Set([...floatIds, ...prev.clearedFloat])).slice(0, 2000) : prev.clearedFloat,
+        }));
+        setStoreSettings((prev) => {
+          const updated = {
+            ...prev,
+            acknowledgedSecurityAlertIds: Array.from(new Set([...secIds, ...(prev.acknowledgedSecurityAlertIds || [])])).slice(0, 2000),
+            resolvedSecurityAlertIds: status === 'resolved' ? Array.from(new Set([...secIds, ...(prev.resolvedSecurityAlertIds || [])])).slice(0, 2000) : prev.resolvedSecurityAlertIds,
+            clearedSecurityAlertIds: status === 'cleared' ? Array.from(new Set([...secIds, ...(prev.clearedSecurityAlertIds || [])])).slice(0, 2000) : prev.clearedSecurityAlertIds,
+            resolvedOperationalAlertIds: status === 'resolved' ? Array.from(new Set([...opIds, ...(prev.resolvedOperationalAlertIds || [])])).slice(0, 2000) : prev.resolvedOperationalAlertIds,
+            clearedOperationalAlertIds: status === 'cleared' ? Array.from(new Set([...opIds, ...(prev.clearedOperationalAlertIds || [])])).slice(0, 2000) : prev.clearedOperationalAlertIds,
+            resolvedFloatAlertIds: status === 'resolved' ? Array.from(new Set([...floatIds, ...(prev.resolvedFloatAlertIds || [])])).slice(0, 2000) : prev.resolvedFloatAlertIds,
+            clearedFloatAlertIds: status === 'cleared' ? Array.from(new Set([...floatIds, ...(prev.clearedFloatAlertIds || [])])).slice(0, 2000) : prev.clearedFloatAlertIds,
+          };
+          saveStoreSettingsToFirestore(updated).catch(() => {});
+          return updated;
+        });
+        if (floatIds.length > 0) {
+          const fidSet = new Set(floatIds);
+          setFloatDiscrepancyAlerts((prev) =>
+            prev.map((f) =>
+              fidSet.has(f.id)
+                ? {
+                    ...f,
+                    resolved: true,
+                    ...(status === 'cleared' ? { dismissed: true, dismissedBy: actor.name, dismissedAt: nowIso } : { resolvedBy: actor.name, resolvedAt: nowIso }),
+                  }
+                : f
+            )
+          );
+        }
+      }
+      addActivityLog({
+        actionType: status === 'resolved' ? 'alert_resolved' : status === 'cleared' ? 'alert_cleared' : 'alert_reopened',
+        summary: `Batch ${status} ${updatedList.length} DB alert(s) by ${actor.name}`,
+        referenceId: updatedList[0].id,
+        isEditedAction: status !== 'cleared',
+        isDeletedAction: status === 'cleared',
+      });
+    }
+  };
+
+  const purgeResolvedAndClearedAlerts = async (): Promise<number> => {
+    const targets = systemAlertsRef.current.filter((a) => a.status === 'resolved' || a.status === 'cleared');
+    if (targets.length === 0) return 0;
+    const targetIds = targets.map((a) => a.id);
+    const idSet = new Set(targetIds);
+    setSystemAlerts((prev) => prev.filter((a) => !idSet.has(a.id)));
+    await clearResolvedSystemAlertsFromFirestore(targetIds);
+    return targets.length;
+  };
+
+  // Debounced auto-backfill & operational alert DB sync
+  const lastOperationalSyncKeyRef = useRef<string>('');
+  const syncAlertsToDatabaseNowRef = useRef(syncAlertsToDatabaseNow);
+  syncAlertsToDatabaseNowRef.current = syncAlertsToDatabaseNow;
+
+  useEffect(() => {
+    if (!isIdbHydratedRef.current) return;
+    const persistOpAlerts = storeSettings.alertSettings?.persistOperationalAlertsToDb !== false;
+    const syncFingerprint = `${persistOpAlerts}|${activityLogs.length}|${floatDiscrepancyAlerts.length}|${fabrics.length}|${sales.length}|${suppliers.length}|${supplierPaymentReminders.length}|${customerCreditAccounts.length}|${cheques.length}|${JSON.stringify(storeSettings.alertSettings || {})}`;
+    if (!persistOpAlerts && activityLogs.length === 0 && floatDiscrepancyAlerts.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      if (lastOperationalSyncKeyRef.current === syncFingerprint) return;
+      lastOperationalSyncKeyRef.current = syncFingerprint;
+      if (persistOpAlerts) {
+        syncAlertsToDatabaseNowRef.current().catch(() => {});
+      }
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    activityLogs.length,
+    floatDiscrepancyAlerts.length,
+    fabrics,
+    sales.length,
+    suppliers.length,
+    supplierPaymentReminders,
+    customers.length,
+    customerCreditAccounts,
+    cheques,
+    storeSettings.alertSettings,
+    storeSettings.defaultLowStockThreshold,
+  ]);
+
+  const runInventoryFraudScan = (): FraudScanReport => {
+    const report = scanInventoryForFraudulentReturns({
+      fabrics: visibleFabrics,
+      sales,
+      returns,
+      returnVouchers,
+      vendorReturns,
+      inwardPurchaseOrders,
+      goodsReceivedNotes,
+      purchaseOrders,
+      supplierTransactions,
+      locations,
+    });
+
+    if (report.findings.length > 0) {
+      report.findings.forEach((finding) => {
+        const alreadyLoggedSameSignature = activityLogs.some(
+          (l) =>
+            l.actionType === 'fraud_scan_detected' &&
+            l.metadata?.fabricId === finding.fabricId &&
+            l.metadata?.fraudSignature === finding.fraudSignature
+        );
+        if (!alreadyLoggedSameSignature) {
+          logSecurityAnomaly({
+            actionType: 'fraud_scan_detected',
+            severity: finding.severity,
+            summary: finding.summary,
+            details: finding.details,
+            referenceId: finding.barcode || finding.fabricCode || finding.fabricId,
+            metadata: {
+              fabricId: finding.fabricId,
+              fabricCode: finding.fabricCode,
+              barcode: finding.barcode,
+              fraudSignature: finding.fraudSignature,
+              reasons: finding.reasons,
+              excessQty: finding.excessQty,
+            },
+          });
+        }
+      });
+    }
+
+    return report;
   };
 
   // Super Admin Log Deletion with Triple Confirmation Guard
@@ -4996,6 +6910,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveFloatDiscrepancyAlertToFirestore(alertObj).catch((err) => {
         console.warn('[Cloud DB] Failed to save float discrepancy alert to DB:', err);
       });
+      upsertSystemAlertRecords([buildSystemAlertFromFloatAlert(alertObj)], true);
 
       addActivityLog({
         actionType: 'shift_start',
@@ -5064,6 +6979,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const nowIso = new Date().toISOString();
     let targetAlert: FloatDiscrepancyAlert | null = null;
 
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      resolvedFloat: Array.from(new Set([alertId, ...prev.resolvedFloat])).slice(0, 2000),
+    }));
+    setStoreSettings((prev) => {
+      const updated = {
+        ...prev,
+        resolvedFloatAlertIds: Array.from(new Set([alertId, ...(prev.resolvedFloatAlertIds || [])])).slice(0, 2000),
+      };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+
     setFloatDiscrepancyAlerts((prev) => {
       const updated = prev.map((alert) => {
         if (alert.id !== alertId) return alert;
@@ -5084,13 +7012,178 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveFloatDiscrepancyAlertToFirestore(targetAlert).catch((err) => {
         console.warn('[Cloud DB] Failed to update alert in Firestore:', err);
       });
+      upsertSystemAlertRecords([buildSystemAlertFromFloatAlert(targetAlert)], true);
       addActivityLog({
-        actionType: 'shift_start',
+        actionType: 'alert_resolved',
         summary: `Float Discrepancy Alert #${alertId.slice(-6)} resolved by ${user.name}`,
         details: resolutionNotes ? `Resolution: ${resolutionNotes}` : 'Drawer float discrepancy verified.',
         referenceId: alertId,
+        isEditedAction: true,
       });
     }
+  };
+
+  const deleteFloatDiscrepancyAlert = (alertId: string) => {
+    const user = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const existing = floatDiscrepancyAlerts.find((a) => a.id === alertId);
+    const nowIso = new Date().toISOString();
+
+    // Clearing on Dashboard marks the alert dismissed/cleared rather than deleting it from DB,
+    // so it stays hidden on Dashboard forever while remaining queryable in Analysis.
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      clearedFloat: Array.from(new Set([alertId, ...prev.clearedFloat])).slice(0, 2000),
+    }));
+    setStoreSettings((prev) => {
+      const updated = {
+        ...prev,
+        clearedFloatAlertIds: Array.from(new Set([alertId, ...(prev.clearedFloatAlertIds || [])])).slice(0, 2000),
+      };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+
+    const dismissedObj: FloatDiscrepancyAlert | null = existing
+      ? {
+          ...existing,
+          resolved: true,
+          dismissed: true,
+          dismissedBy: user.name,
+          dismissedAt: nowIso,
+        }
+      : null;
+
+    if (dismissedObj) {
+      setFloatDiscrepancyAlerts((prev) => {
+        const updated = prev.map((a) => (a.id === alertId ? dismissedObj : a));
+        localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(updated));
+        return updated;
+      });
+      saveFloatDiscrepancyAlertToFirestore(dismissedObj).catch((err) => {
+        console.warn('[Cloud DB] Failed to mark float alert dismissed in Firestore:', err);
+      });
+      upsertSystemAlertRecords([buildSystemAlertFromFloatAlert(dismissedObj)], true);
+    }
+
+    addActivityLog({
+      actionType: 'alert_cleared',
+      summary: `Float Discrepancy Alert #${alertId.slice(-6)} cleared by ${user.name}`,
+      details: existing
+        ? `${existing.counterName || 'Terminal'} (${existing.locationName}) float variance alert cleared from Dashboard (retained in Analysis Alerts DB).`
+        : `Float alert #${alertId.slice(-6)} cleared from Dashboard.`,
+      referenceId: alertId,
+      isDeletedAction: true,
+    });
+  };
+
+  const resolveAllFloatDiscrepancyAlerts = (alertIds?: string[]) => {
+    const user = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const nowIso = new Date().toISOString();
+    const targetSet = alertIds && alertIds.length > 0 ? new Set(alertIds) : null;
+    const resolvedTargets: FloatDiscrepancyAlert[] = [];
+
+    setFloatDiscrepancyAlerts((prev) => {
+      const updated = prev.map((alert) => {
+        if (alert.resolved || alert.dismissed) return alert;
+        if (targetSet && !targetSet.has(alert.id)) return alert;
+        const resolvedAlert: FloatDiscrepancyAlert = {
+          ...alert,
+          resolved: true,
+          resolvedBy: user.name,
+          resolvedAt: nowIso,
+          resolutionNotes: `Batch verified & resolved by ${user.name}`,
+        };
+        resolvedTargets.push(resolvedAlert);
+        return resolvedAlert;
+      });
+      localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(updated));
+      return updated;
+    });
+
+    if (resolvedTargets.length > 0) {
+      const resolvedIds = resolvedTargets.map((a) => a.id);
+      setLocalAlertLedger((prev) => ({
+        ...prev,
+        resolvedFloat: Array.from(new Set([...resolvedIds, ...prev.resolvedFloat])).slice(0, 2000),
+      }));
+      setStoreSettings((prev) => {
+        const updated = {
+          ...prev,
+          resolvedFloatAlertIds: Array.from(new Set([...resolvedIds, ...(prev.resolvedFloatAlertIds || [])])).slice(0, 2000),
+        };
+        saveStoreSettingsToFirestore(updated).catch(() => {});
+        return updated;
+      });
+      resolvedTargets.forEach((a) => {
+        saveFloatDiscrepancyAlertToFirestore(a).catch(() => {});
+      });
+      upsertSystemAlertRecords(resolvedTargets.map((a) => buildSystemAlertFromFloatAlert(a)), true);
+      addActivityLog({
+        actionType: 'alert_resolved',
+        summary: `Resolved ${resolvedTargets.length} Cash Drawer Float Alert(s) by ${user.name}`,
+        details: `Batch resolved active terminal float discrepancy alerts.`,
+        referenceId: resolvedTargets[0].id,
+        isEditedAction: true,
+      });
+    }
+  };
+
+  const clearAllFloatDiscrepancyAlerts = (alertIds?: string[]) => {
+    const user = staffUsers.find((u) => u.id === currentUserId) || currentUser;
+    const nowIso = new Date().toISOString();
+    const targetSet = alertIds && alertIds.length > 0 ? new Set(alertIds) : null;
+    const clearedTargets = floatDiscrepancyAlerts.filter((a) =>
+      targetSet ? targetSet.has(a.id) : !a.resolved && !a.dismissed
+    );
+    if (clearedTargets.length === 0) return;
+
+    const clearedIds = clearedTargets.map((a) => a.id);
+    const clearedIdSet = new Set(clearedIds);
+    setLocalAlertLedger((prev) => ({
+      ...prev,
+      clearedFloat: Array.from(new Set([...clearedIds, ...prev.clearedFloat])).slice(0, 2000),
+    }));
+    setStoreSettings((prev) => {
+      const updated = {
+        ...prev,
+        clearedFloatAlertIds: Array.from(new Set([...clearedIds, ...(prev.clearedFloatAlertIds || [])])).slice(0, 2000),
+      };
+      saveStoreSettingsToFirestore(updated).catch(() => {});
+      return updated;
+    });
+
+    const dismissedObjs = new Map<string, FloatDiscrepancyAlert>();
+    const dismissedSysList: SystemAlertRecord[] = [];
+    clearedTargets.forEach((a) => {
+      const dismissedObj: FloatDiscrepancyAlert = {
+        ...a,
+        resolved: true,
+        dismissed: true,
+        dismissedBy: user.name,
+        dismissedAt: nowIso,
+      };
+      dismissedObjs.set(a.id, dismissedObj);
+      saveFloatDiscrepancyAlertToFirestore(dismissedObj).catch(() => {});
+      dismissedSysList.push(buildSystemAlertFromFloatAlert(dismissedObj));
+    });
+
+    setFloatDiscrepancyAlerts((prev) => {
+      const updated = prev.map((a) => (clearedIdSet.has(a.id) ? dismissedObjs.get(a.id)! : a));
+      localStorage.setItem('textile_float_discrepancy_alerts', JSON.stringify(updated));
+      return updated;
+    });
+
+    if (dismissedSysList.length > 0) {
+      upsertSystemAlertRecords(dismissedSysList, true);
+    }
+
+    addActivityLog({
+      actionType: 'alert_cleared',
+      summary: `Cleared ${clearedTargets.length} Cash Drawer Float Alert(s) by ${user.name}`,
+      details: `Batch cleared active float discrepancy alerts from Dashboard (retained in Analysis Alerts DB).`,
+      referenceId: clearedTargets[0].id,
+      isDeletedAction: true,
+    });
   };
 
   const clearAllShifts = async (): Promise<void> => {
@@ -5130,7 +7223,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         locations,
       });
       if (!returnValidation.valid) {
+        logSecurityAnomaly({
+          actionType: 'false_return_attempt',
+          severity: 'critical',
+          summary: `Blocked duplicate bill return on #${origSale.invoiceNumber}`,
+          details: returnValidation.error || `Staff attempted excess return on Invoice #${origSale.invoiceNumber}.`,
+          referenceId: origSale.invoiceNumber,
+          operatorName: data.processedBy,
+          metadata: { invoiceNumber: origSale.invoiceNumber },
+        });
         return null;
+      }
+    } else if (data.isManualReturn) {
+      for (const ri of data.returnedItems || []) {
+        const matchedFab = fabricsRef.current.find((f) => f.id === ri.fabricId);
+        if (matchedFab) {
+          const manualCheck = validateManualReturnEligibility({
+            fabric: matchedFab,
+            requestedQuantity: Number(ri.quantity || 0),
+            fabrics: fabricsRef.current,
+            sales,
+            returns,
+            returnVouchers: returnVouchersRef.current,
+            vendorReturns,
+            inwardPurchaseOrders,
+            goodsReceivedNotes,
+            purchaseOrders,
+            supplierTransactions,
+            locations,
+          });
+          if (!manualCheck.valid) {
+            logSecurityAnomaly({
+              actionType: 'false_return_attempt',
+              severity: 'critical',
+              summary: `Blocked false manual return: ${matchedFab.name} (Qty ${ri.quantity})`,
+              details: `${manualCheck.error} | Sold: ${manualCheck.stats.totalSoldQty}, Arrived: ${manualCheck.stats.effectiveTotalArrivedQty}, Stock: ${manualCheck.stats.currentTotalStock}`,
+              referenceId: matchedFab.barcode || matchedFab.code || matchedFab.id,
+              operatorName: data.processedBy,
+              metadata: {
+                fabricId: matchedFab.id,
+                fabricCode: matchedFab.code,
+                barcode: matchedFab.barcode,
+                anomalyReason: manualCheck.anomalyReason,
+              },
+            });
+            return null;
+          }
+        }
       }
     }
 
@@ -5496,7 +7635,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         locations,
       });
       if (!returnValidation.valid) {
+        logSecurityAnomaly({
+          actionType: 'false_return_attempt',
+          severity: 'critical',
+          summary: `Blocked duplicate voucher return on #${origSale.invoiceNumber}`,
+          details: returnValidation.error || `Blocked duplicate return voucher on Invoice #${origSale.invoiceNumber}.`,
+          referenceId: origSale.invoiceNumber,
+          operatorName: data.processedBy,
+          metadata: { invoiceNumber: origSale.invoiceNumber },
+        });
         return null;
+      }
+    } else if (data.isManualReturn) {
+      for (const ri of data.returnedItems || []) {
+        const matchedFab = fabricsRef.current.find((f) => f.id === ri.fabricId);
+        if (matchedFab) {
+          const manualCheck = validateManualReturnEligibility({
+            fabric: matchedFab,
+            requestedQuantity: Number(ri.quantity || 0),
+            fabrics: fabricsRef.current,
+            sales,
+            returns,
+            returnVouchers: returnVouchersRef.current,
+            vendorReturns,
+            inwardPurchaseOrders,
+            goodsReceivedNotes,
+            purchaseOrders,
+            supplierTransactions,
+            locations,
+          });
+          if (!manualCheck.valid) {
+            logSecurityAnomaly({
+              actionType: 'false_return_attempt',
+              severity: 'critical',
+              summary: `Blocked false manual return voucher: ${matchedFab.name} (Qty ${ri.quantity})`,
+              details: `${manualCheck.error} | Sold: ${manualCheck.stats.totalSoldQty}, Arrived: ${manualCheck.stats.effectiveTotalArrivedQty}, Stock: ${manualCheck.stats.currentTotalStock}`,
+              referenceId: matchedFab.barcode || matchedFab.code || matchedFab.id,
+              operatorName: data.processedBy,
+              metadata: {
+                fabricId: matchedFab.id,
+                fabricCode: matchedFab.code,
+                barcode: matchedFab.barcode,
+                anomalyReason: manualCheck.anomalyReason,
+              },
+            });
+            return null;
+          }
+        }
       }
     }
 
@@ -7011,9 +9196,79 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addActivityLog({
       actionType: 'db_config_updated',
       summary: `Database adapter parameters updated: ${updated.activeProvider.toUpperCase()}`,
-      details: `Host: ${updated.host || 'default'}:${updated.port || 3306}, Database: ${updated.databaseName} (Schema adapted safely)`,
+      details: `Host: ${updated.host || 'default'}:${updated.port || 3306}, Database: ${updated.databaseName} (Interval: ${resolveAutoSyncIntervalMinutes(updated.autoSyncIntervalMinutes, updated.customSyncIntervalMinutes)}m)`,
     });
   };
+
+  const triggerAutoSyncNow = async (isManual = false): Promise<{ success: boolean; message: string }> => {
+    if (!isOnline) {
+      const msg = 'Offline — sync paused until connectivity returns';
+      setLastAutoSyncStatus(msg);
+      return { success: false, message: msg };
+    }
+    if (isAutoSyncing) {
+      return { success: true, message: 'Sync already in progress' };
+    }
+    setIsAutoSyncing(true);
+    try {
+      const queueRes = await syncOfflineQueue();
+      const cfg = storeSettingsRef.current?.databaseConfig;
+      const provider = cfg?.activeProvider || 'firestore';
+      let providerOk = true;
+      let providerNote = '';
+
+      if (provider === 'mysql' && cfg?.host && cfg?.databaseName) {
+        const { sql } = generateDatabaseExport('mysql');
+        const res = await executeDirectMySqlMigration(sql, cfg);
+        providerOk = res.success;
+        providerNote = res.message;
+      } else {
+        providerOk = await syncSettingsWithCloud();
+        if (storeSettingsRef.current?.alertSettings?.persistOperationalAlertsToDb !== false) {
+          await syncAlertsToDatabaseNowRef.current().catch(() => {});
+        }
+        providerNote = providerOk ? 'Cloud Firestore synchronized' : 'Cloud settings sync failed';
+      }
+
+      const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const summaryMsg = `${providerNote}${queueRes.syncedCount > 0 ? ` • ${queueRes.syncedCount} queued offline item(s) synced` : ''} (${timeLabel})`;
+      setLastAutoSyncTime(timeLabel);
+      setLastAutoSyncStatus(summaryMsg);
+
+      if (isManual) {
+        addActivityLog({
+          actionType: 'auto_sync',
+          summary: `Manual database sync completed (${provider.toUpperCase()})`,
+          details: summaryMsg,
+        });
+      }
+      return { success: providerOk, message: summaryMsg };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Auto-sync encountered a network error';
+      setLastAutoSyncStatus(errMsg);
+      return { success: false, message: errMsg };
+    } finally {
+      setIsAutoSyncing(false);
+    }
+  };
+
+  const triggerAutoSyncRef = useRef(triggerAutoSyncNow);
+  triggerAutoSyncRef.current = triggerAutoSyncNow;
+
+  // Functional Auto-Sync / Replication Scheduler driven by databaseConfig interval (preset or custom minutes)
+  const effectiveAutoSyncMinutes = resolveAutoSyncIntervalMinutes(
+    storeSettings.databaseConfig?.autoSyncIntervalMinutes,
+    storeSettings.databaseConfig?.customSyncIntervalMinutes
+  );
+
+  useEffect(() => {
+    if (!isAuthenticated || !effectiveAutoSyncMinutes || effectiveAutoSyncMinutes <= 0) return;
+    const intervalMs = effectiveAutoSyncMinutes * 60 * 1000;
+    const timer = window.setInterval(() => {
+      triggerAutoSyncRef.current(false).catch(() => {});
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [isAuthenticated, effectiveAutoSyncMinutes]);
 
   const generateDatabaseExport = (provider: string = 'mysql'): { json: string; sql: string } => {
     const isPg = provider === 'postgresql';
@@ -7032,6 +9287,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalWholesale: wholesaleOrders.length,
         totalZReports: dayClosingReports.length,
         totalTransfers: stockTransferNotes.length,
+        totalSystemAlerts: systemAlerts.length,
       },
       locations,
       fabrics,
@@ -7049,6 +9305,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       dayClosingReports,
       stockTransferNotes,
       customerCreditTxs,
+      floatDiscrepancyAlerts,
+      systemAlerts,
       storeSettings,
     };
 
@@ -7210,6 +9468,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sql += `${insertVerb} stock_transfer_notes (id, stnNumber, fromLocationName, toLocationName, dispatchDate, totalMeters, status, dispatchedBy) VALUES ('${stn.id}', '${stn.stnNumber}', '${escFrom}', '${escTo}', '${stn.dispatchDate}', ${stn.totalMeters || 0}, '${stn.status}', '${escDisp}')${onConflictPg};\n`;
     });
 
+    // 13. System Alerts Audit Database
+    sql += `CREATE TABLE IF NOT EXISTS system_alerts (\n  id VARCHAR(128) PRIMARY KEY,\n  sourceType VARCHAR(32) NOT NULL,\n  category VARCHAR(64) NOT NULL,\n  severity VARCHAR(24) NOT NULL,\n  status VARCHAR(24) NOT NULL,\n  title VARCHAR(255) NOT NULL,\n  summary TEXT,\n  locationId VARCHAR(64),\n  locationName VARCHAR(128),\n  operatorName VARCHAR(128),\n  referenceId VARCHAR(128),\n  metricPrimary VARCHAR(128),\n  createdAt ${dtType},\n  updatedAt ${dtType},\n  resolvedBy VARCHAR(128),\n  resolutionNotes TEXT\n)${engineClause};\n\n`;
+
+    systemAlerts.slice(0, 500).forEach((al) => {
+      const escTitle = (al.title || '').replace(/'/g, "''");
+      const escSum = (al.summary || '').replace(/'/g, "''");
+      const escLoc = (al.locationName || '').replace(/'/g, "''");
+      const escOp = (al.operatorName || '').replace(/'/g, "''");
+      const escResBy = (al.resolvedBy || '').replace(/'/g, "''");
+      const escNotes = (al.resolutionNotes || '').replace(/'/g, "''");
+      sql += `${insertVerb} system_alerts (id, sourceType, category, severity, status, title, summary, locationId, locationName, operatorName, referenceId, metricPrimary, createdAt, updatedAt, resolvedBy, resolutionNotes) VALUES ('${al.id}', '${al.sourceType}', '${al.category}', '${al.severity}', '${al.status}', '${escTitle}', '${escSum}', '${al.locationId || 'all'}', '${escLoc}', '${escOp}', '${al.referenceId || ''}', '${(al.metricPrimary || '').replace(/'/g, "''")}', '${al.createdAt}', '${al.updatedAt}', '${escResBy}', '${escNotes}')${onConflictPg};\n`;
+    });
+
     if (!isPg && !isSqlite) {
       sql += `\nSET FOREIGN_KEY_CHECKS = 1;\n`;
     }
@@ -7254,12 +9525,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }>;
     returnVoucherCreditUsed?: number;
   }): SaleTransaction => {
-    // Anti-double-return defense-in-depth for POS cart return lines tied to a bill
+    // Anti-double-return defense-in-depth for POS cart return lines tied to a bill OR manual returns
     const inlineReturnGroups = new Map<string, typeof saleData.items>();
+    const manualReturnCartLines: typeof saleData.items = [];
     saleData.items.forEach((it) => {
-      if (!it.isReturn) return;
+      if (!it.isReturn || it.isReturnVoucherRedemption) return;
       const srcInv = (it.returnSourceInvoice || saleData.returnedInvoiceRef || '').trim().replace(/^#/, '').toUpperCase();
-      if (!srcInv || srcInv.startsWith('MANUAL')) return;
+      if (!srcInv || srcInv.startsWith('MANUAL')) {
+        manualReturnCartLines.push(it);
+        return;
+      }
       const list = inlineReturnGroups.get(srcInv) || [];
       list.push(it);
       inlineReturnGroups.set(srcInv, list);
@@ -7284,7 +9559,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           locations,
         });
         if (!check.valid) {
+          logSecurityAnomaly({
+            actionType: 'false_return_attempt',
+            severity: 'critical',
+            summary: `Blocked duplicate POS bill return on #${matchedOrig.invoiceNumber}`,
+            details: check.error || `Blocked duplicate bill return during POS checkout.`,
+            referenceId: matchedOrig.invoiceNumber,
+            metadata: { invoiceNumber: matchedOrig.invoiceNumber },
+          });
           throw new Error(check.error || `Duplicate return blocked for Bill #${matchedOrig.invoiceNumber}.`);
+        }
+      }
+    }
+
+    // Check Manual (No-Bill) POS cart return lines against barcode arrival / sold / current stock
+    for (const mLine of manualReturnCartLines) {
+      const targetFab = fabricsRef.current.find((f) => f.id === mLine.fabric?.id) || mLine.fabric;
+      if (targetFab) {
+        const manualCheck = validateManualReturnEligibility({
+          fabric: targetFab,
+          requestedQuantity: Number(mLine.quantity || 0),
+          fabrics: fabricsRef.current,
+          sales,
+          returns,
+          returnVouchers: returnVouchersRef.current,
+          vendorReturns,
+          inwardPurchaseOrders,
+          goodsReceivedNotes,
+          purchaseOrders,
+          supplierTransactions,
+          locations,
+        });
+        if (!manualCheck.valid) {
+          logSecurityAnomaly({
+            actionType: 'false_return_attempt',
+            severity: 'critical',
+            summary: `Blocked false POS manual return: ${targetFab.name} (Qty ${mLine.quantity})`,
+            details: `${manualCheck.error} | Sold: ${manualCheck.stats.totalSoldQty}, Arrived: ${manualCheck.stats.effectiveTotalArrivedQty}, Stock: ${manualCheck.stats.currentTotalStock}`,
+            referenceId: targetFab.barcode || targetFab.code || targetFab.id,
+            metadata: {
+              fabricId: targetFab.id,
+              fabricCode: targetFab.code,
+              barcode: targetFab.barcode,
+              anomalyReason: manualCheck.anomalyReason,
+            },
+          });
+          throw new Error(manualCheck.error || `False manual return blocked for "${targetFab.name}".`);
         }
       }
     }
@@ -7616,21 +9936,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     }
 
-    // 4. If cheque provided, create cheque record
+    // 4. If cheque provided, create cheque record linked to customer (recalculates on bounce)
     if (saleData.payments.cheque > 0 && saleData.payments.chequeNumber) {
-      addCheque({
-        chequeNumber: saleData.payments.chequeNumber,
-        bankName: saleData.payments.chequeBank || 'Customer Bank',
-        type: 'received',
-        partyName: saleData.customerName,
-        amount: saleData.payments.cheque,
-        issueDate: now.toISOString().slice(0, 10),
-        dueDate: saleData.payments.chequeDueDate || now.toISOString().slice(0, 10),
-        status: 'pending',
-        locationId: operationalLocationId,
-        notes: `Cheque payment received for POS invoice ${invoiceNumber}`,
-        relatedInvoiceOrPo: invoiceNumber,
-      });
+      const matchedPosCustomerId =
+        effectiveCustomerId ||
+        customersRef.current.find(
+          (c) =>
+            c.name.toLowerCase() === (saleData.customerName || '').trim().toLowerCase() ||
+            (saleData.customerPhone && c.phone === saleData.customerPhone)
+        )?.id;
+      addCheque(
+        {
+          chequeNumber: saleData.payments.chequeNumber,
+          bankName: saleData.payments.chequeBank || 'Customer Bank',
+          type: 'received',
+          partyId: matchedPosCustomerId,
+          partyType: 'customer',
+          partyName: saleData.customerName,
+          amount: saleData.payments.cheque,
+          issueDate: now.toISOString().slice(0, 10),
+          dueDate: saleData.payments.chequeDueDate || now.toISOString().slice(0, 10),
+          status: 'pending',
+          locationId: operationalLocationId,
+          notes: `Cheque payment received for POS invoice ${invoiceNumber}`,
+          relatedInvoiceOrPo: invoiceNumber,
+        },
+        { isPosDirect: true }
+      );
     }
 
     // 5. Accounting Integrity Note:
@@ -7677,6 +10009,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
       return [newSale, ...nextExisting];
     });
+
+    // Check if any item in this completed sale had effective net price strictly below cost price
+    const belowCostLines = detectBelowCostCartLines(
+      saleData.items,
+      fabricsRef.current,
+      Number(saleData.additionalDiscount?.amount || 0)
+    );
+    if (belowCostLines.length > 0) {
+      logBelowCostViolations(belowCostLines, `POS Bill #${invoiceNumber} by ${cashierName}`);
+    }
     if (!isOnline) {
       enqueueOfflineAction({
         actionType: 'sale',
@@ -7895,68 +10237,251 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Cheques
-  const addCheque = (cheque: Omit<ChequeRecord, 'id'>) => {
-    const newChq: ChequeRecord = {
-      ...cheque,
-      id: `chq_${Date.now()}`,
-    };
+  // Cheques & Account Reconciliation
+  const applyChequeAccountingPlan = (plan: ChequeAccountingMutationPlan, mode: 'create' | 'update') => {
+    const chq = plan.cheque;
+
+    // 1. Update Cheques state + storage + Firestore
     setCheques((prev) => {
-      const updated = [newChq, ...prev];
-      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      const exists = prev.some((c) => c.id === chq.id);
+      const updated =
+        mode === 'create' && !exists
+          ? [chq, ...prev]
+          : prev.map((c) => (c.id === chq.id ? chq : c));
+      chequesRef.current = updated;
+      safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
       return updated;
     });
-    saveChequeToFirestore(newChq).catch((err) =>
-      console.warn('Firestore saveCheque error:', err)
-    );
+    saveChequeToFirestore(chq).catch((err) => console.warn('Firestore saveCheque error:', err));
 
-    // Send WhatsApp notification if received
-    if (cheque.type === 'received') {
-      sendWhatsAppNotification(
-        cheque.partyName,
-        '+1 (555) 778-9901',
-        'cheque_alert',
-        `🏦 Cheque Received: We have received Cheque #${cheque.chequeNumber} for ${storeSettings.currencySymbol || 'Rs'}${cheque.amount.toFixed(2)} (${cheque.bankName}) with maturity date ${cheque.dueDate}. Reference: ${cheque.relatedInvoiceOrPo || 'General'}.`,
-        newChq.id,
-        false
-      );
+    // 2. Update Customers if any balance recalculated
+    if (plan.updatedCustomers.length > 0) {
+      const custMap = new Map(plan.updatedCustomers.map((c) => [c.id, c]));
+      setCustomers((prev) => {
+        const next = prev.map((c) => custMap.get(c.id) || c);
+        customersRef.current = next;
+        return next;
+      });
+      plan.updatedCustomers.forEach((c) => saveCustomerToFirestore(c).catch(() => {}));
+    }
+
+    // 3. Update Customer Credit Accounts
+    if (plan.updatedCreditAccounts.length > 0) {
+      const accMap = new Map(plan.updatedCreditAccounts.map((a) => [a.customerId, a]));
+      setCustomerCreditAccounts((prev) => {
+        const next = prev.map((a) => accMap.get(a.customerId) || a);
+        accMap.forEach((acc, cid) => {
+          if (!prev.some((p) => p.customerId === cid)) next.push(acc);
+        });
+        customerCreditAccountsRef.current = next;
+        return next;
+      });
+      plan.updatedCreditAccounts.forEach((a) => saveCustomerCreditAccountToFirestore(a).catch(() => {}));
+    }
+
+    // 4. Append new Customer Credit Transactions
+    if (plan.newCreditTxs.length > 0) {
+      setCustomerCreditTxs((prev) => [...plan.newCreditTxs, ...prev]);
+      plan.newCreditTxs.forEach((tx) => saveCustomerCreditTxToFirestore(tx).catch(() => {}));
+    }
+
+    // 5. Update Suppliers if any balance adjusted
+    if (plan.updatedSuppliers.length > 0) {
+      const supMap = new Map(plan.updatedSuppliers.map((s) => [s.id, s]));
+      setSuppliers((prev) => {
+        const next = prev.map((s) => supMap.get(s.id) || s);
+        suppliersRef.current = next;
+        return next;
+      });
+      plan.updatedSuppliers.forEach((s) => saveSupplierToFirestore(s).catch(() => {}));
+    }
+
+    // 6. Append new Supplier Transactions
+    if (plan.newSupplierTxs.length > 0) {
+      setSupplierTransactions((prev) => {
+        const next = [...plan.newSupplierTxs, ...prev];
+        supplierTransactionsRef.current = next;
+        return next;
+      });
+      plan.newSupplierTxs.forEach((tx) => saveSupplierTransactionToFirestore(tx).catch(() => {}));
+    }
+
+    // 7. Apply Bank Account balance changes
+    if (plan.bankBalanceChanges.length > 0) {
+      plan.bankBalanceChanges.forEach(({ bankId, delta }) => {
+        updateBankAccountBalance(bankId, delta);
+      });
+    }
+
+    // 8. Audit Activity Log
+    if (plan.activitySummary) {
+      addActivityLog({
+        actionType: mode === 'create' ? 'cheque_registered' : 'cheque_updated',
+        summary: plan.activitySummary,
+        details: plan.activityDetails || '',
+        referenceId: chq.chequeNumber,
+      });
     }
   };
 
-  const updateChequeStatus = (id: string, status: 'pending' | 'cleared' | 'bounced' | 'deposited', notes?: string) => {
-    setCheques((prev) => {
-      const updated = prev.map((c) => {
-        if (c.id === id) {
-          const updatedChq = {
-            ...c,
-            status,
-            notes: notes ? `${c.notes ? c.notes + ' | ' : ''}${notes}` : c.notes,
-          };
-          saveChequeToFirestore(updatedChq).catch((err) =>
-            console.warn('Firestore updateCheque error:', err)
-          );
-          return updatedChq;
-        }
-        return c;
+  const addCheque = (
+    cheque: Omit<ChequeRecord, 'id'>,
+    options?: {
+      deductImmediately?: boolean;
+      isPosDirect?: boolean;
+      skipAccountingRegistration?: boolean;
+    }
+  ): ChequeRecord => {
+    const newId = `chq_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+
+    if (options?.skipAccountingRegistration) {
+      const directChq: ChequeRecord = {
+        ...cheque,
+        id: newId,
+        statusHistory: cheque.statusHistory || [
+          {
+            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+            status: cheque.status || 'pending',
+            actor: currentUser.name,
+            notes: 'Registered from vendor settlement',
+          },
+        ],
+      };
+      setCheques((prev) => {
+        const updated = [directChq, ...prev];
+        chequesRef.current = updated;
+        safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
+        return updated;
       });
-      localStorage.setItem('textile_cheques', JSON.stringify(updated));
-      return updated;
+      saveChequeToFirestore(directChq).catch((err) => console.warn('Firestore saveCheque error:', err));
+      return directChq;
+    }
+
+    const plan = computeChequeRegistrationPlan({
+      chequeInput: cheque,
+      chequeId: newId,
+      customers: customersRef.current,
+      customerCreditAccounts: customerCreditAccountsRef.current,
+      suppliers: suppliersRef.current,
+      actorName: currentUser.name,
+      currencySymbol: storeSettings.currencySymbol || 'Rs',
+      deductImmediately: options?.deductImmediately,
+      isPosDirect: options?.isPosDirect,
+      defaultCreditLimit: storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+      defaultCreditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
     });
 
-    const targeted = cheques.find((c) => c.id === id);
-    if (targeted) {
-      const partyCust = customers.find((c) => c.name.toLowerCase() === targeted.partyName.toLowerCase());
-      const partySupp = suppliers.find((s) => s.name.toLowerCase() === targeted.partyName.toLowerCase());
-      const recipientPhone = partyCust?.phone || partySupp?.phone || '+1 (555) 778-9901';
-      const currency = storeSettings.currencySymbol || 'Rs';
+    applyChequeAccountingPlan(plan, 'create');
+
+    // Send WhatsApp notification if received
+    if (plan.cheque.type === 'received') {
+      const custPhone = customersRef.current.find((c) => c.id === plan.cheque.partyId)?.phone;
+      const supPhone = suppliersRef.current.find((s) => s.id === plan.cheque.partyId)?.phone;
       sendWhatsAppNotification(
-        targeted.partyName,
-        recipientPhone,
+        plan.cheque.partyName,
+        custPhone || supPhone || '+1 (555) 778-9901',
         'cheque_alert',
-        `🔔 Cheque Status Alert: Cheque #${targeted.chequeNumber} for ${currency} ${targeted.amount.toFixed(2)} has been marked as [${status.toUpperCase()}]. ${notes || ''}`,
-        targeted.id,
+        `🏦 Cheque Received: We have received Cheque #${plan.cheque.chequeNumber} for ${storeSettings.currencySymbol || 'Rs'}${plan.cheque.amount.toFixed(2)} (${plan.cheque.bankName}) with maturity date ${plan.cheque.dueDate}. Reference: ${plan.cheque.relatedInvoiceOrPo || 'General'}.`,
+        plan.cheque.id,
         false
       );
+    }
+
+    return plan.cheque;
+  };
+
+  const endorseChequeToSupplier = (
+    chequeId: string,
+    supplierId: string,
+    options?: {
+      endorsedDate?: string;
+      notes?: string;
+      deductSupplierImmediately?: boolean;
+    }
+  ): { success: boolean; error?: string; cheque?: ChequeRecord } => {
+    const targetCheque = chequesRef.current.find((c) => c.id === chequeId);
+    if (!targetCheque) {
+      return { success: false, error: 'Selected cheque was not found in vault.' };
+    }
+    const targetSupplier = suppliersRef.current.find((s) => s.id === supplierId);
+    if (!targetSupplier) {
+      return { success: false, error: 'Selected supplier was not found.' };
+    }
+
+    const res = computeThirdPartyEndorsementPlan({
+      cheque: targetCheque,
+      supplier: targetSupplier,
+      actorName: currentUser.name,
+      currencySymbol: storeSettings.currencySymbol || 'Rs',
+      endorsedDate: options?.endorsedDate,
+      notes: options?.notes,
+      deductSupplierImmediately: options?.deductSupplierImmediately ?? false,
+    });
+
+    if (!res.success || !res.plan) {
+      return { success: false, error: res.error || 'Unable to endorse cheque.' };
+    }
+
+    applyChequeAccountingPlan(res.plan, 'update');
+    return { success: true, cheque: res.plan.cheque };
+  };
+
+  const updateChequeStatus = (
+    id: string,
+    status: 'pending' | 'cleared' | 'bounced' | 'deposited' | 'cancelled',
+    notes?: string,
+    bankAccountIdOverride?: string
+  ) => {
+    const targeted = chequesRef.current.find((c) => c.id === id);
+    if (!targeted) return;
+
+    const plan = computeChequeStatusTransitionPlan({
+      cheque: targeted,
+      targetStatus: status,
+      notes,
+      bankAccountIdOverride,
+      customers: customersRef.current,
+      customerCreditAccounts: customerCreditAccountsRef.current,
+      suppliers: suppliersRef.current,
+      bankAccounts: bankAccountsRef.current,
+      actorName: currentUser.name,
+      currencySymbol: storeSettings.currencySymbol || 'Rs',
+      defaultCreditLimit: storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+      defaultCreditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+    });
+
+    applyChequeAccountingPlan(plan, 'update');
+
+    const partyCust = customersRef.current.find(
+      (c) => c.id === targeted.partyId || c.name.toLowerCase() === targeted.partyName.toLowerCase()
+    );
+    const partySupp = suppliersRef.current.find(
+      (s) => s.id === targeted.partyId || s.name.toLowerCase() === targeted.partyName.toLowerCase()
+    );
+    const recipientPhone = partyCust?.phone || partySupp?.phone || '+1 (555) 778-9901';
+    const currency = storeSettings.currencySymbol || 'Rs';
+    sendWhatsAppNotification(
+      targeted.partyName,
+      recipientPhone,
+      'cheque_alert',
+      `🔔 Cheque Status Alert: Cheque #${targeted.chequeNumber} for ${currency} ${targeted.amount.toFixed(2)} has been marked as [${status.toUpperCase()}]. ${notes || ''}`,
+      targeted.id,
+      false
+    );
+
+    // If a 3rd-party endorsed cheque clears or bounces, also notify the endorsed supplier
+    if (targeted.isThirdPartyEndorsed && targeted.endorsedToSupplierId && (status === 'cleared' || status === 'bounced')) {
+      const endSup = suppliersRef.current.find((s) => s.id === targeted.endorsedToSupplierId);
+      if (endSup?.phone) {
+        sendWhatsAppNotification(
+          endSup.contactPerson || endSup.name,
+          endSup.phone,
+          'cheque_alert',
+          `🔔 3rd-Party Cheque Notice: Endorsed Cheque #${targeted.chequeNumber} (Drawer: ${targeted.partyName}, ${currency} ${targeted.amount.toFixed(2)}) has been marked [${status.toUpperCase()}]. ${status === 'bounced' ? 'Supplier payable balance has been recalculated accordingly.' : ''}`,
+          targeted.id,
+          false
+        );
+      }
     }
   };
 
@@ -7972,15 +10497,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return c;
       });
-      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      chequesRef.current = updated;
+      safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
       return updated;
     });
   };
 
   const deleteCheque = (id: string) => {
+    const targeted = chequesRef.current.find((c) => c.id === id);
+    if (
+      targeted &&
+      ((targeted.partyAccountDeltaApplied || 0) > 0 ||
+        (targeted.endorsedSupplierDeltaApplied || 0) > 0 ||
+        (targeted.bankBalanceApplied || 0) !== 0)
+    ) {
+      // Revert any applied accounting deltas cleanly before removing the cheque record
+      const revertPlan = computeChequeStatusTransitionPlan({
+        cheque: targeted,
+        targetStatus: 'cancelled',
+        notes: 'Cheque deleted — applied account & bank entries reversed',
+        customers: customersRef.current,
+        customerCreditAccounts: customerCreditAccountsRef.current,
+        suppliers: suppliersRef.current,
+        bankAccounts: bankAccountsRef.current,
+        actorName: currentUser.name,
+        currencySymbol: storeSettings.currencySymbol || 'Rs',
+      });
+      applyChequeAccountingPlan(revertPlan, 'update');
+    }
+
     setCheques((prev) => {
       const updated = prev.filter((c) => c.id !== id);
-      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      chequesRef.current = updated;
+      safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
       return updated;
     });
     deleteChequeFromFirestore(id).catch((err) =>
@@ -7988,11 +10537,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
-  const updateChequeReminder = (id: string, reminderEnabled: boolean, reminderDate?: string, reminderDaysBefore?: number) => {
+  const updateChequeReminder = (
+    id: string,
+    reminderEnabled: boolean,
+    reminderDate?: string,
+    reminderDaysBefore?: number,
+    reminderNotes?: string
+  ) => {
     setCheques((prev) => {
       const updated = prev.map((c) => {
         if (c.id === id) {
-          const updatedChq = { ...c, reminderEnabled, reminderDate, reminderDaysBefore };
+          const updatedChq = {
+            ...c,
+            reminderEnabled,
+            reminderDate,
+            reminderDaysBefore,
+            ...(reminderNotes !== undefined ? { reminderNotes } : {}),
+          };
           saveChequeToFirestore(updatedChq).catch((err) =>
             console.warn('Firestore updateCheque error:', err)
           );
@@ -8000,7 +10561,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return c;
       });
-      localStorage.setItem('textile_cheques', JSON.stringify(updated));
+      chequesRef.current = updated;
+      safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
       return updated;
     });
   };
@@ -8660,8 +11222,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return next;
           });
         } else if (op === 'delete' && id) {
+          markEntitiesDeleted('fabrics', [{ id }], true);
           setFabrics((prev) => prev.filter((f) => f.id !== id));
-          deleteFabricFromFirestore(id).catch(() => {});
+          deleteFabricFromFirestore(id)
+            .then((ok) => {
+              if (ok) {
+                persistTombstones(clearPendingCloudDeletes(tombstoneStateRef.current, 'fabrics', [id]));
+              }
+            })
+            .catch(() => {});
         }
       } else if (entity === 'supplier') {
         if (op === 'add' && data) {
@@ -9032,12 +11601,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const currentStock = fabric.stockByLocation[operationalLocationId] || 0;
     const newStock = Math.max(0, currentStock - meters);
-    updateFabric(fabricId, {
-      stockByLocation: {
-        ...fabric.stockByLocation,
-        [operationalLocationId]: newStock,
+    updateFabric(
+      fabricId,
+      {
+        stockByLocation: {
+          ...fabric.stockByLocation,
+          [operationalLocationId]: newStock,
+        },
       },
-    });
+      { skipStockAlert: true }
+    );
 
     const prefix = storeSettings.featureModules?.remnantBarcodePrefix || 'REM-';
     const cleanCode = fabric.code.replace(/[^A-Za-z0-9]/g, '');
@@ -9531,12 +12104,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const fab = fabrics.find((f) => f.id === item.fabricIdTarget);
         if (fab) {
           const curStock = fab.stockByLocation[grnData.locationId] || 0;
-          updateFabric(item.fabricIdTarget, {
-            stockByLocation: {
-              ...fab.stockByLocation,
-              [grnData.locationId]: curStock + item.acceptedMeters,
+          updateFabric(
+            item.fabricIdTarget,
+            {
+              stockByLocation: {
+                ...fab.stockByLocation,
+                [grnData.locationId]: curStock + item.acceptedMeters,
+              },
             },
-          });
+            { skipStockAlert: true }
+          );
         }
       }
     });
@@ -9920,13 +12497,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalVarianceM += variance;
         totalVarianceC += Math.abs(variance) * (fab.costPrice || 0);
 
-        updateFabric(item.fabricId, {
-          stockByLocation: {
-            ...fab.stockByLocation,
-            [fromLocId]: Math.max(0, curSourceStock - transferMeters),
-            [toLocId]: curDestStock + actualReceivedMeters,
+        updateFabric(
+          item.fabricId,
+          {
+            stockByLocation: {
+              ...fab.stockByLocation,
+              [fromLocId]: Math.max(0, curSourceStock - transferMeters),
+              [toLocId]: curDestStock + actualReceivedMeters,
+            },
           },
-        });
+          { skipStockAlert: true }
+        );
       }
     });
 
@@ -9988,12 +12569,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deletedCount: number;
     errors: string[];
   }> => {
-    // Preserve store settings, locations, branch selection, and authentication status
-    const savedSettings = localStorage.getItem('textile_settings');
+    // Preserve store settings (stripped of stale wiped alert IDs), locations, branch selection, and auth status
+    const cleanedSettings = stripOperationalAlertsFromSettings(
+      storeSettingsRef.current || storeSettings
+    );
     const savedLocations = localStorage.getItem('textile_locations');
     const savedLocId = localStorage.getItem('textile_loc_id');
     const savedAuth = localStorage.getItem('textile_auth_status');
-    const savedUserId = localStorage.getItem('textile_current_user_id');
 
     // Remove all operational / transactional keys from localStorage
     const keysToRemove = [
@@ -10018,6 +12600,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'textile_shifts',
       'textile_current_shift_id',
       'textile_float_discrepancy_alerts',
+      'textile_system_alerts',
+      'textile_local_alert_ledger',
       'textile_activity_logs',
       'textile_fabric_remnants',
       'textile_customer_credit_accounts',
@@ -10031,37 +12615,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'textile_branch_chats',
       'textile_storefront_sessions',
       'textile_offline_queue',
+      'textile_dummy_pending_approvals',
+      'textile_dummy_staged_settings',
+      'textile_dummy_staged_users',
+      'textile_web_active_inquiry_id',
+      'textile_web_cust_name',
+      'textile_web_cust_phone',
+      TOMBSTONES_STORAGE_KEY,
     ];
+    try {
+      const mysqlBufferKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('textile_mysql_buffer_')) {
+          mysqlBufferKeys.push(k);
+        }
+      }
+      mysqlBufferKeys.forEach((k) => localStorage.removeItem(k));
+    } catch {}
     keysToRemove.forEach((k) => {
       try {
         localStorage.removeItem(k);
       } catch {}
     });
+    tombstoneStateRef.current = createEmptyTombstoneState();
 
     try {
       sessionStorage.removeItem('takkufy_active_session_id');
       sessionStorage.removeItem('takkufy_active_session_seconds');
     } catch {}
-
-    // Ensure settings and locations remain preserved in localStorage
-    if (savedSettings) localStorage.setItem('textile_settings', savedSettings);
-    if (savedLocations) localStorage.setItem('textile_locations', savedLocations);
-    if (savedLocId) localStorage.setItem('textile_loc_id', savedLocId);
-    if (savedAuth) localStorage.setItem('textile_auth_status', savedAuth);
-    if (savedUserId) localStorage.setItem('textile_current_user_id', savedUserId);
-
-    // Clear ALL operational caches and queued items in IndexedDB (preserving textile_settings & textile_locations)
-    try {
-      await Promise.all([
-        ...keysToRemove.map((k) => idbDelete(STORES.KEYVAL, k)),
-        idbClear(STORES.OFFLINE_QUEUE),
-        idbClear(STORES.IMAGES),
-      ]);
-      setOfflineQueue([]);
-      await refreshStorageEstimate();
-    } catch (idbErr) {
-      console.warn('IndexedDB operational cache cleanup notice:', idbErr);
-    }
 
     // Preserve active super admin account (and default superadmin baseline)
     const activeSuperUser =
@@ -10072,7 +12654,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       INITIAL_STAFF_USERS[0];
     const preservedStaff = [activeSuperUser];
 
-    // Reset all React state to completely empty arrays
+    // Ensure preserved settings, locations, branch, and active superadmin remain intact in localStorage
+    safeLocalStorageSet('textile_settings', JSON.stringify(cleanedSettings));
+    if (savedLocations) localStorage.setItem('textile_locations', savedLocations);
+    if (savedLocId) localStorage.setItem('textile_loc_id', savedLocId);
+    if (savedAuth) localStorage.setItem('textile_auth_status', savedAuth);
+    safeLocalStorageSet('textile_staff_users', JSON.stringify(preservedStaff));
+    safeLocalStorageSet('textile_current_user_id', activeSuperUser.id);
+
+    // Clear ALL operational caches and queued items in IndexedDB (preserving textile_settings & textile_locations)
+    try {
+      await Promise.all([
+        ...keysToRemove.map((k) => idbDelete(STORES.KEYVAL, k)),
+        idbSet(STORES.KEYVAL, 'textile_settings', cleanedSettings),
+        idbSet(STORES.KEYVAL, 'textile_staff_users', preservedStaff),
+        idbClear(STORES.OFFLINE_QUEUE),
+        idbClear(STORES.IMAGES),
+      ]);
+      setOfflineQueue([]);
+      await refreshStorageEstimate();
+    } catch (idbErr) {
+      console.warn('IndexedDB operational cache cleanup notice:', idbErr);
+    }
+
+    // Clear refs synchronously so any background sync reads empty operational datasets immediately
+    storeSettingsRef.current = cleanedSettings;
+    fabricsRef.current = [];
+    customersRef.current = [];
+    storefrontSessionsRef.current = [];
+    chequesRef.current = [];
+    suppliersRef.current = [];
+    supplierTransactionsRef.current = [];
+    bankAccountsRef.current = [];
+    returnVouchersRef.current = [];
+    systemAlertsRef.current = [];
+    customerCreditAccountsRef.current = [];
+    lastOperationalSyncKeyRef.current = '';
+
+    // Reset all React state to clean empty datasets while keeping storeSettings & locations intact
+    setStoreSettings(cleanedSettings);
     setFabrics([]);
     setCustomers([]);
     setCheques([]);
@@ -10088,6 +12708,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setBankAccounts([]);
     setStaffUsers(preservedStaff);
     setCurrentUserId(activeSuperUser.id);
+    setDummyPendingApprovals([]);
+    setDummyStagedSettings(null);
+    setDummyStagedUsers([]);
     setSales([]);
     setCart([]);
     setSelectedCustomer(null);
@@ -10106,13 +12729,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setBranchChats([]);
     setStorefrontSessions([]);
     setFloatDiscrepancyAlerts([]);
+    setSystemAlerts([]);
+    setLocalAlertLedger({
+      acknowledgedSecurity: [],
+      resolvedSecurity: [],
+      clearedSecurity: [],
+      resolvedOperational: [],
+      clearedOperational: [],
+      resolvedFloat: [],
+      clearedFloat: [],
+    });
     setShifts([]);
     setCurrentShiftId(null);
     setActivityLogs([]);
 
-    // Permanently wipe all transactional collections from Firestore (with terminal session verified)
+    // Permanently wipe all transactional collections from Firestore (with staff + terminal session verified)
     try {
+      await saveStaffUserToFirestore(activeSuperUser).catch(() => {});
       await syncActiveTerminalSession(activeSuperUser);
+      await saveStoreSettingsToFirestore(cleanedSettings).catch(() => {});
       const result = await wipeFirestoreCollectionsExceptSettings(activeSuperUser.id);
       return result;
     } catch (err: any) {
@@ -10159,6 +12794,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         lastCloudDbSyncTime,
         syncSettingsWithCloud,
         testCloudDbConnection,
+        lastAutoSyncTime,
+        lastAutoSyncStatus,
+        isAutoSyncing,
+        triggerAutoSyncNow,
 
         // Authentication & RBAC
         isAuthenticated,
@@ -10225,6 +12864,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         returns: visibleReturns,
         processReturnOrExchange,
         returnVouchers,
+        allReturnVouchers: returnVouchers,
         issueReturnVoucher,
         findReturnVoucherByCode,
         redeemReturnVoucher,
@@ -10242,10 +12882,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         getPreviousShiftForCounter,
         floatDiscrepancyAlerts,
         resolveFloatDiscrepancyAlert,
+        deleteFloatDiscrepancyAlert,
+        resolveAllFloatDiscrepancyAlerts,
+        clearAllFloatDiscrepancyAlerts,
         activityLogs,
         addActivityLog,
         deleteActivityLog,
         clearAllActivityLogs,
+        acknowledgeSecurityAlert,
+        acknowledgeAllSecurityAlerts,
+        resolveSecurityAlert,
+        deleteSecurityAlert,
+        clearAllSecurityAlerts,
+        resolveOperationalAlert,
+        deleteOperationalAlert,
+        resolveAllOperationalAlerts,
+        clearAllOperationalAlerts,
+        restoreOperationalAlerts,
+        runInventoryFraudScan,
+        systemAlerts,
+        resolveSystemAlert,
+        reopenSystemAlert,
+        deleteSystemAlert,
+        bulkUpdateSystemAlertsStatus,
+        purgeResolvedAndClearedAlerts,
+        syncAlertsToDatabaseNow,
         updateStaffCredentials,
         pettyCashCategories: effectiveStoreSettings.pettyCashCategories || [],
         addPettyCashCategory,
@@ -10309,6 +12970,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         cheques: visibleCheques,
         addCheque,
         updateChequeStatus,
+        endorseChequeToSupplier,
         updateCheque,
         deleteCheque,
         updateChequeReminder,

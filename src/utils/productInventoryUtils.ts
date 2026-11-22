@@ -1,14 +1,44 @@
 import {
+  ActiveTab,
   FabricItem,
+  GoodsReceivedNote,
   InwardPurchaseOrder,
   Location,
   ProductVariant,
+  PurchaseOrder,
   ReturnExchangeRecord,
+  ReturnVoucher,
   SaleTransaction,
+  SupplierTransaction,
   VendorReturn,
 } from '../types';
 
-const PLACEHOLDER_CODES = new Set(['', 'sku-000', '0000000000', 'n/a', 'na', 'none', 'null', 'undefined']);
+const PLACEHOLDER_CODES = new Set([
+  '',
+  '-',
+  '--',
+  '---',
+  '0',
+  '00',
+  '000',
+  '0000',
+  'sku',
+  'sku-000',
+  '0000000000',
+  'n/a',
+  'na',
+  'n.a',
+  'not applicable',
+  'none',
+  'nil',
+  'no',
+  'null',
+  'undefined',
+  'tbd',
+  'unknown',
+  'default',
+  'temp',
+]);
 
 /**
  * Parses numeric values from CSV / user strings cleanly, stripping thousands commas,
@@ -27,6 +57,89 @@ export function parseCsvNumber(raw: string | number | null | undefined): number 
   if (!numericMatch) return NaN;
   const parsed = Number(numericMatch[0]);
   return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+function isValidCalendarYmd(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 1900 || year > 2200 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(year, month - 1, day);
+  return dt.getFullYear() === year && dt.getMonth() === month - 1 && dt.getDate() === day;
+}
+
+/**
+ * Normalizes product MFD / EXP date inputs (YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY, DD-MM-YYYY)
+ * to strict ISO calendar string YYYY-MM-DD, or returns undefined if blank/invalid.
+ */
+export function normalizeProductDateInput(raw: string | null | undefined): string | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return undefined;
+
+  const isoPrefix = trimmed.slice(0, 10);
+  const ymd = isoPrefix.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    const m = Number(ymd[2]);
+    const d = Number(ymd[3]);
+    if (isValidCalendarYmd(y, m, d)) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+    return undefined;
+  }
+
+  const dmy = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const m = Number(dmy[2]);
+    const y = Number(dmy[3]);
+    if (isValidCalendarYmd(y, m, d)) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
+export type ProductExpiryState = 'none' | 'fresh' | 'expiring_soon' | 'expired';
+
+export interface ProductExpiryStatusInfo {
+  status: ProductExpiryState;
+  daysRemaining: number | null;
+  normalizedExpiry?: string;
+}
+
+/**
+ * Evaluates a product's shelf-life / expiry status relative to a reference date and lookahead window.
+ */
+export function getProductExpiryStatus(
+  expiryDate?: string | null,
+  lookaheadDays: number = 30,
+  referenceDate: Date = new Date()
+): ProductExpiryStatusInfo {
+  const normalized = normalizeProductDateInput(expiryDate);
+  if (!normalized) {
+    return { status: 'none', daysRemaining: null };
+  }
+  const [y, m, d] = normalized.split('-').map(Number);
+  const expMidnight = new Date(y, m - 1, d);
+  const todayMidnight = new Date(
+    referenceDate.getFullYear(),
+    referenceDate.getMonth(),
+    referenceDate.getDate()
+  );
+  const daysRemaining = Math.round(
+    (expMidnight.getTime() - todayMidnight.getTime()) / (24 * 60 * 60 * 1000)
+  );
+  const safeLookahead = Math.max(1, Number(lookaheadDays) || 30);
+
+  if (daysRemaining <= 0) {
+    return { status: 'expired', daysRemaining, normalizedExpiry: normalized };
+  }
+  if (daysRemaining <= safeLookahead) {
+    return { status: 'expiring_soon', daysRemaining, normalizedExpiry: normalized };
+  }
+  return { status: 'fresh', daysRemaining, normalizedExpiry: normalized };
 }
 
 /**
@@ -77,7 +190,7 @@ function normalizeToken(val: string | undefined | null): string {
 }
 
 function isUsableCodeToken(token: string): boolean {
-  return token.length > 0 && !PLACEHOLDER_CODES.has(token);
+  return token.length >= 2 && !PLACEHOLDER_CODES.has(token) && !/^[-_0.\s]+$/.test(token);
 }
 
 /**
@@ -125,14 +238,16 @@ export function matchesProductIdentity(
  * NEVER matches by color (which previously caused all Red / Natural products to bleed across items).
  */
 export function matchesPurchaseOrderItem(
-  fabric: Pick<FabricItem, 'id' | 'code' | 'name'>,
+  fabric: Pick<FabricItem, 'id' | 'code' | 'name' | 'barcode'>,
   poItem: {
     fabricId?: string | null;
+    fabricIdTarget?: string | null;
     fabricCode?: string | null;
+    barcode?: string | null;
     fabricName?: string | null;
   }
 ): boolean {
-  const candId = String(poItem.fabricId || '').trim();
+  const candId = String(poItem.fabricId || poItem.fabricIdTarget || '').trim();
   const fabId = String(fabric.id || '').trim();
   if (candId.length > 0 && fabId.length > 0) {
     return candId === fabId;
@@ -142,6 +257,12 @@ export function matchesPurchaseOrderItem(
   const candCode = normalizeToken(poItem.fabricCode);
   if (isUsableCodeToken(fabCode) && isUsableCodeToken(candCode)) {
     return candCode === fabCode;
+  }
+
+  const fabBarcode = normalizeToken(fabric.barcode);
+  const candBarcode = normalizeToken(poItem.barcode);
+  if (isUsableCodeToken(fabBarcode) && isUsableCodeToken(candBarcode) && candBarcode === fabBarcode) {
+    return true;
   }
 
   const fabName = normalizeToken(fabric.name);
@@ -166,6 +287,10 @@ export interface ProductAuditCustomerReturnRow {
   originalInvoiceNumber: string;
   date: string;
   customerName: string;
+  processedBy?: string;
+  branchName?: string;
+  returnType?: string;
+  returnVoucherNumber?: string;
   quantity: number;
   refundAmount: number;
 }
@@ -188,6 +313,7 @@ export interface ProductAuditInwardPoRow {
   orderedQty: number;
   receivedQty: number;
   costRate: number;
+  sourceType?: 'Purchase Bill' | 'GRN' | 'Inward PO' | 'Purchase Order';
 }
 
 export interface ProductAuditMetrics {
@@ -202,6 +328,7 @@ export interface ProductAuditMetrics {
   fabricInwardPOs: ProductAuditInwardPoRow[];
   currentTotalStock: number;
   totalCameQty: number;
+  purchaseBillArrivedQty: number;
 }
 
 /**
@@ -213,9 +340,24 @@ export function computeProductAuditMetrics(params: {
   returns: ReturnExchangeRecord[];
   vendorReturns: VendorReturn[];
   inwardPurchaseOrders: InwardPurchaseOrder[];
+  goodsReceivedNotes?: GoodsReceivedNote[];
+  purchaseOrders?: PurchaseOrder[];
+  supplierTransactions?: SupplierTransaction[];
+  returnVouchers?: ReturnVoucher[];
   locations?: Location[];
 }): ProductAuditMetrics {
-  const { fabric, sales, returns, vendorReturns, inwardPurchaseOrders, locations } = params;
+  const {
+    fabric,
+    sales,
+    returns,
+    vendorReturns,
+    inwardPurchaseOrders,
+    goodsReceivedNotes = [],
+    purchaseOrders = [],
+    supplierTransactions = [],
+    returnVouchers = [],
+    locations = [],
+  } = params;
 
   if (!fabric) {
     return {
@@ -230,13 +372,16 @@ export function computeProductAuditMetrics(params: {
       fabricInwardPOs: [],
       currentTotalStock: 0,
       totalCameQty: 0,
+      purchaseBillArrivedQty: 0,
     };
   }
 
+  const locNameMap = new Map((locations || []).map((l) => [l.id, l.name]));
   const fabricSales: ProductAuditSaleRow[] = [];
   const fabricCustomerReturns: ProductAuditCustomerReturnRow[] = [];
 
   (sales || []).forEach((sale) => {
+    if (sale.status === 'voided') return;
     sale.items?.forEach((item) => {
       if (!item) return;
       const matches = matchesProductIdentity(fabric, {
@@ -250,12 +395,16 @@ export function computeProductAuditMetrics(params: {
       const price = Number(item.unitPrice || 0);
 
       if (item.isReturn) {
+        if (item.isReturnVoucherRedemption) return;
         fabricCustomerReturns.push({
           returnId: `${sale.id}_posret`,
           returnNumber: sale.invoiceNumber || 'EXCH',
           originalInvoiceNumber: item.returnSourceInvoice || sale.returnedInvoiceRef || sale.invoiceNumber || 'POS',
           date: sale.date || 'N/A',
           customerName: sale.customerName || 'Walk-in Customer',
+          processedBy: sale.cashierName || 'Cashier',
+          branchName: locNameMap.get(sale.locationId) || 'Branch',
+          returnType: 'POS Receipt Deduction',
           quantity: qty,
           refundAmount: parseFloat((qty * price).toFixed(2)),
         });
@@ -276,7 +425,11 @@ export function computeProductAuditMetrics(params: {
 
   fabricSales.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
+  const seenReturnIds = new Set<string>();
+  const seenVoucherIds = new Set<string>();
   (returns || []).forEach((ret) => {
+    seenReturnIds.add(ret.id);
+    if (ret.returnVoucherId) seenVoucherIds.add(ret.returnVoucherId);
     ret.returnedItems?.forEach((item) => {
       if (!item) return;
       const matches = matchesProductIdentity(fabric, {
@@ -285,14 +438,58 @@ export function computeProductAuditMetrics(params: {
       });
       if (!matches) return;
 
+      const retLocName =
+        ret.restockedLocationName ||
+        (ret.locationId ? locNameMap.get(ret.locationId) : undefined) ||
+        'Branch';
+
       fabricCustomerReturns.push({
         returnId: ret.id,
-        returnNumber: ret.returnNumber || 'RET',
+        returnNumber: ret.returnVoucherNumber || ret.returnNumber || 'RET',
         originalInvoiceNumber: ret.originalInvoiceNumber || 'INV',
         date: ret.date || 'N/A',
         customerName: ret.customerName || 'Customer',
+        processedBy: ret.processedBy || 'Staff',
+        branchName: retLocName,
+        returnType:
+          ret.type === 'deferred_voucher'
+            ? 'Return Voucher'
+            : ret.type === 'exchange'
+            ? 'Exchange'
+            : ret.isManualReturn
+            ? 'Manual Refund'
+            : 'Cash/Credit Refund',
+        returnVoucherNumber: ret.returnVoucherNumber,
         quantity: Math.abs(Number(item.quantity || 0)),
         refundAmount: Number(item.refundAmount || 0),
+      });
+    });
+  });
+
+  // Include any orphan ReturnVouchers whose ReturnExchangeRecord is absent
+  (returnVouchers || []).forEach((rv) => {
+    if (!rv || rv.status === 'voided') return;
+    if (seenVoucherIds.has(rv.id)) return;
+    if (rv.returnRecordId && seenReturnIds.has(rv.returnRecordId)) return;
+    (rv.returnedItems || []).forEach((item) => {
+      if (!item) return;
+      const matches = matchesProductIdentity(fabric, {
+        fabricId: item.fabricId,
+        fabricCode: item.fabricCode,
+      });
+      if (!matches) return;
+      fabricCustomerReturns.push({
+        returnId: rv.id,
+        returnNumber: rv.voucherNumber,
+        originalInvoiceNumber: rv.originalInvoiceNumber || 'MANUAL',
+        date: rv.issuedDate || rv.issuedAt || 'N/A',
+        customerName: rv.customerName || 'Customer',
+        processedBy: rv.issuedBy || 'Cashier',
+        branchName: rv.originLocationName || locNameMap.get(rv.originLocationId) || 'Branch',
+        returnType: 'Return Voucher',
+        returnVoucherNumber: rv.voucherNumber,
+        quantity: Math.abs(Number(item.quantity || 0)),
+        refundAmount: Number(item.refundSubtotal || 0),
       });
     });
   });
@@ -322,7 +519,63 @@ export function computeProductAuditMetrics(params: {
   });
 
   const fabricInwardPOs: ProductAuditInwardPoRow[] = [];
+  const countedGrnPoIds = new Set<string>();
+  const countedBillRefs = new Set<string>();
+
+  // 1. Purchase bills from supplierTransactions
+  (supplierTransactions || []).forEach((tx) => {
+    if (!tx || tx.type !== 'purchase_bill' || !Array.isArray(tx.lineItems)) return;
+    tx.lineItems.forEach((li) => {
+      if (
+        matchesProductIdentity(fabric, {
+          fabricId: li.fabricId,
+          fabricCode: li.fabricCode,
+          barcode: li.barcode,
+        })
+      ) {
+        if (tx.referenceNumber) countedBillRefs.add(String(tx.referenceNumber).trim().toUpperCase());
+        fabricInwardPOs.push({
+          poNumber: tx.referenceNumber || tx.id,
+          date: tx.date || 'N/A',
+          supplierName: tx.supplierName || 'Supplier',
+          orderedQty: Number(li.quantity || 0),
+          receivedQty: Number(li.quantity || 0),
+          costRate: Number(li.unitCost || fabric.costPrice || 0),
+          sourceType: 'Purchase Bill',
+        });
+      }
+    });
+  });
+
+  // 2. Goods Received Notes (GRNs)
+  (goodsReceivedNotes || []).forEach((grn) => {
+    grn.items?.forEach((gi) => {
+      if (matchesPurchaseOrderItem(fabric, gi)) {
+        if (grn.purchaseOrderId) countedGrnPoIds.add(grn.purchaseOrderId);
+        if (grn.poNumber) countedGrnPoIds.add(String(grn.poNumber).trim().toUpperCase());
+        const invRef = String(grn.supplierInvoiceNumber || grn.vendorInvoiceNumber || '').trim().toUpperCase();
+        if (invRef && countedBillRefs.has(invRef)) return;
+        const recv = Number(gi.acceptedQuantity ?? gi.acceptedMeters ?? gi.receivedQuantity ?? gi.actualMetersReceived ?? 0);
+        if (recv > 0) {
+          fabricInwardPOs.push({
+            poNumber: grn.grnNumber || grn.id,
+            date: grn.receivedDate || grn.date || 'N/A',
+            supplierName: grn.supplierName || 'Supplier',
+            orderedQty: Number(gi.orderedQuantity ?? gi.billedMeters ?? recv),
+            receivedQty: recv,
+            costRate: Number(gi.unitCostPrice ?? gi.unitCostRate ?? fabric.costPrice ?? 0),
+            sourceType: 'GRN',
+          });
+        }
+      }
+    });
+  });
+
+  // 3. Inward Purchase Orders (not already covered by GRN)
   (inwardPurchaseOrders || []).forEach((po) => {
+    if (countedGrnPoIds.has(po.id) || (po.poNumber && countedGrnPoIds.has(String(po.poNumber).trim().toUpperCase()))) {
+      return;
+    }
     po.items?.forEach((it) => {
       if (!it) return;
       if (matchesPurchaseOrderItem(fabric, it)) {
@@ -333,6 +586,28 @@ export function computeProductAuditMetrics(params: {
           orderedQty: Number(it.orderedMeters || 0),
           receivedQty: Number(it.receivedMeters || it.orderedMeters || 0),
           costRate: Number(it.unitCostRate || 0),
+          sourceType: 'Inward PO',
+        });
+      }
+    });
+  });
+
+  // 4. Standard Purchase Orders (received_partial / received_full, not already covered by GRN)
+  (purchaseOrders || []).forEach((po) => {
+    if (po.status !== 'received_partial' && po.status !== 'received_full') return;
+    if (countedGrnPoIds.has(po.id) || (po.poNumber && countedGrnPoIds.has(String(po.poNumber).trim().toUpperCase()))) {
+      return;
+    }
+    po.items?.forEach((it) => {
+      if (matchesPurchaseOrderItem(fabric, it)) {
+        fabricInwardPOs.push({
+          poNumber: po.poNumber || 'PO',
+          date: po.orderDate || 'N/A',
+          supplierName: po.supplierName || 'Supplier',
+          orderedQty: Number(it.orderedQuantity || 0),
+          receivedQty: Number(it.receivedQuantity || it.orderedQuantity || 0),
+          costRate: Number(it.unitCostPrice || 0),
+          sourceType: 'Purchase Order',
         });
       }
     });
@@ -350,7 +625,12 @@ export function computeProductAuditMetrics(params: {
 
   const currentTotalStock = getFabricTotalStock(fabric, locations);
   const netMovedOut = totalSoldQty - totalCustomerReturnedQty + totalVendorReturnedQty;
-  const totalCameQty = parseFloat(Math.max(currentTotalStock, currentTotalStock + netMovedOut).toFixed(2));
+  const purchaseBillArrivedQty = parseFloat(
+    fabricInwardPOs.reduce((acc, r) => acc + Number(r.receivedQty || 0), 0).toFixed(2)
+  );
+  const totalCameQty = parseFloat(
+    Math.max(currentTotalStock, currentTotalStock + netMovedOut, purchaseBillArrivedQty).toFixed(2)
+  );
 
   return {
     fabricSales,
@@ -364,6 +644,7 @@ export function computeProductAuditMetrics(params: {
     fabricInwardPOs,
     currentTotalStock,
     totalCameQty,
+    purchaseBillArrivedQty,
   };
 }
 
@@ -374,13 +655,15 @@ export function computeProductAuditMetrics(params: {
  */
 export function mergeAndDedupeFabrics(
   remoteFabrics: FabricItem[],
-  localFabrics: FabricItem[]
+  localFabrics: FabricItem[],
+  excludedIds?: ReadonlySet<string>
 ): { merged: FabricItem[]; missingInRemote: FabricItem[] } {
   const mergedMap = new Map<string, FabricItem>();
   const remoteIds = new Set<string>();
 
   (remoteFabrics || []).forEach((rf) => {
     if (!rf || !rf.id) return;
+    if (excludedIds && excludedIds.has(rf.id)) return;
     mergedMap.set(rf.id, rf);
     remoteIds.add(rf.id);
   });
@@ -388,6 +671,7 @@ export function mergeAndDedupeFabrics(
   const missingInRemote: FabricItem[] = [];
   (localFabrics || []).forEach((lf) => {
     if (!lf || !lf.id) return;
+    if (excludedIds && excludedIds.has(lf.id)) return;
     if (!mergedMap.has(lf.id)) {
       mergedMap.set(lf.id, lf);
     }
@@ -528,5 +812,159 @@ export function filterWebOfferProductsForTerminal(params: {
   }
   return fabrics.filter((f) => getFabricBranchStock(f, operationalLocationId) > 0);
 }
+
+export interface PurchaseDocumentDestination {
+  tab: ActiveTab;
+  subTab?: string;
+  filter?: string;
+  billNumber?: string;
+}
+
+/**
+ * Resolves the exact destination tab & sub-tab for a product's Purchase Bill / GRN / PO reference.
+ * Prevents dead-end redirects to an empty Inward PO table when a document is actually a
+ * Supplier Purchase Bill (Accounting/Vendors), a GRN, or a Wholesale Mill PO, and gracefully
+ * falls back when the primary module is disabled for the current user.
+ */
+export function resolvePurchaseDocumentDestination(params: {
+  docNumber: string;
+  sourceTypeHint?: 'Purchase Bill' | 'GRN' | 'Inward PO' | 'Purchase Order';
+  supplierName?: string;
+  inwardPurchaseOrders?: InwardPurchaseOrder[];
+  goodsReceivedNotes?: GoodsReceivedNote[];
+  purchaseOrders?: PurchaseOrder[];
+  supplierTransactions?: SupplierTransaction[];
+  canAccess?: {
+    purchaseOrders?: boolean;
+    accounting?: boolean;
+    vendors?: boolean;
+    wholesale?: boolean;
+  };
+}): PurchaseDocumentDestination | null {
+  const {
+    docNumber,
+    sourceTypeHint,
+    supplierName,
+    inwardPurchaseOrders = [],
+    goodsReceivedNotes = [],
+    purchaseOrders = [],
+    supplierTransactions = [],
+    canAccess = {
+      purchaseOrders: true,
+      accounting: true,
+      vendors: true,
+      wholesale: true,
+    },
+  } = params;
+
+  const rawDoc = String(docNumber || '').trim();
+  const normDoc = rawDoc.toUpperCase();
+  const allowPO = canAccess.purchaseOrders !== false;
+  const allowAccounting = canAccess.accounting !== false;
+  const allowVendors = canAccess.vendors !== false;
+  const allowWholesale = canAccess.wholesale !== false;
+
+  const matchesGrn = goodsReceivedNotes.some(
+    (g) =>
+      g &&
+      [g.grnNumber, g.vendorInvoiceNumber, g.supplierInvoiceNumber, g.id]
+        .filter(Boolean)
+        .some((v) => String(v).trim().toUpperCase() === normDoc)
+  );
+
+  const matchesInwardPo = inwardPurchaseOrders.some(
+    (p) =>
+      p &&
+      [p.poNumber, p.id].filter(Boolean).some((v) => String(v).trim().toUpperCase() === normDoc)
+  );
+
+  const matchesWholesalePo = purchaseOrders.some(
+    (p) =>
+      p &&
+      [p.poNumber, p.id].filter(Boolean).some((v) => String(v).trim().toUpperCase() === normDoc)
+  );
+
+  const matchesPurchaseBillTx = supplierTransactions.some(
+    (t) =>
+      t &&
+      t.type === 'purchase_bill' &&
+      [t.referenceNumber, t.id].filter(Boolean).some((v) => String(v).trim().toUpperCase() === normDoc)
+  );
+
+  const pickPurchaseBillDestination = (filterVal: string): PurchaseDocumentDestination | null => {
+    if (allowAccounting) {
+      return { tab: 'accounting', subTab: 'purchases', filter: filterVal, billNumber: rawDoc || undefined };
+    }
+    if (allowVendors) {
+      return { tab: 'vendors', subTab: 'ledger', filter: filterVal, billNumber: rawDoc || undefined };
+    }
+    if (allowPO) {
+      return { tab: 'purchase_orders', subTab: 'po', filter: filterVal, billNumber: rawDoc || undefined };
+    }
+    return null;
+  };
+
+  // 1. Explicit exact document matches take highest precedence
+  if (matchesGrn || sourceTypeHint === 'GRN') {
+    if (allowPO) {
+      return { tab: 'purchase_orders', subTab: 'grn', filter: rawDoc, billNumber: rawDoc };
+    }
+    return pickPurchaseBillDestination(rawDoc || supplierName || '');
+  }
+
+  if (matchesInwardPo || sourceTypeHint === 'Inward PO') {
+    if (allowPO) {
+      return { tab: 'purchase_orders', subTab: 'po', filter: rawDoc, billNumber: rawDoc };
+    }
+    return pickPurchaseBillDestination(rawDoc || supplierName || '');
+  }
+
+  if (matchesWholesalePo || sourceTypeHint === 'Purchase Order') {
+    if (allowWholesale) {
+      return { tab: 'wholesale', subTab: 'supply_chain', filter: rawDoc, billNumber: rawDoc };
+    }
+    if (allowPO) {
+      return { tab: 'purchase_orders', subTab: 'po', filter: rawDoc, billNumber: rawDoc };
+    }
+    return pickPurchaseBillDestination(rawDoc || supplierName || '');
+  }
+
+  if (matchesPurchaseBillTx || sourceTypeHint === 'Purchase Bill') {
+    return pickPurchaseBillDestination(rawDoc || supplierName || '');
+  }
+
+  // 2. Prefix heuristics when no exact record was matched (e.g. PB-DIRECT, PB-MAN-..., GRN-...)
+  if (normDoc.startsWith('GRN-')) {
+    if (allowPO) {
+      return { tab: 'purchase_orders', subTab: 'grn', filter: rawDoc, billNumber: rawDoc };
+    }
+  }
+
+  if (normDoc.startsWith('IPO-')) {
+    if (allowPO) {
+      return { tab: 'purchase_orders', subTab: 'po', filter: rawDoc, billNumber: rawDoc };
+    }
+  }
+
+  // Direct/manual/batch/supplier purchase bill references live in Accounting Purchases or Vendor Ledger
+  if (
+    normDoc === 'PB-DIRECT' ||
+    normDoc.startsWith('PB-') ||
+    normDoc.startsWith('BILL-') ||
+    normDoc.startsWith('CSV-') ||
+    Boolean(supplierName)
+  ) {
+    const searchToken =
+      normDoc && normDoc !== 'PB-DIRECT' ? rawDoc : String(supplierName || rawDoc || '').trim();
+    const dest = pickPurchaseBillDestination(searchToken);
+    if (dest) return dest;
+  }
+
+  if (allowPO) {
+    return { tab: 'purchase_orders', subTab: 'po', filter: rawDoc, billNumber: rawDoc };
+  }
+  return pickPurchaseBillDestination(rawDoc || supplierName || '');
+}
+
 
 

@@ -29,7 +29,7 @@ interface ActivityLogsModalProps {
 }
 
 export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, onClose }) => {
-  const { activityLogs, deleteActivityLog, clearAllActivityLogs, currentUser, currentUserId, staffUsers } = useApp();
+  const { activityLogs, deleteActivityLog, clearAllActivityLogs, currentUser, currentUserId, staffUsers, checkModuleFeature } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedActionType, setSelectedActionType] = useState<string>('all');
@@ -47,9 +47,21 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [isExecutingDelete, setIsExecutingDelete] = useState(false);
 
-  // Check if active user is Super Admin
+  // Check if active user is Super Admin or granted log purge permission
   const activeUserObj = staffUsers.find((u) => u.id === currentUserId) || currentUser;
   const isSuperAdmin = activeUserObj?.role === 'super_admin' || currentUserId === 'usr_superadmin';
+  const canDeleteLogs = isSuperAdmin || checkModuleFeature('settings', 'activity_logs_delete');
+
+  const isLogSecurityAlert = (log: ActivityLog): boolean => {
+    return (
+      log.actionType === 'false_return_attempt' ||
+      log.actionType === 'fraud_scan_detected' ||
+      log.actionType === 'manual_stock_adjusted' ||
+      log.actionType === 'below_cost_sale' ||
+      log.actionType === 'below_cost_pricing' ||
+      log.severity === 'critical'
+    );
+  };
 
   // Helper functions to detect deleted and edited entries
   const isLogDeleted = (log: ActivityLog): boolean => {
@@ -184,12 +196,20 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
     website_chat_deleted: { label: 'Website Chat Deleted', badgeColor: 'bg-rose-100 text-rose-800' },
     website_chat_message_deleted: { label: 'Chat Message Deleted', badgeColor: 'bg-amber-100 text-amber-800' },
     website_chat_purged: { label: 'Chat TTL Purged', badgeColor: 'bg-orange-100 text-orange-800' },
+    false_return_attempt: { label: 'Blocked False Return Attempt', badgeColor: 'bg-rose-200 text-rose-900 border border-rose-400' },
+    fraud_scan_detected: { label: 'Fraud Scan: False Return', badgeColor: 'bg-red-200 text-red-900 border border-red-500' },
+    manual_stock_adjusted: { label: 'Manual Stock Adjusted (+/-)', badgeColor: 'bg-amber-200 text-amber-950 border border-amber-400' },
+    below_cost_sale: { label: 'Below-Cost POS Sale', badgeColor: 'bg-orange-200 text-orange-950 border border-orange-400' },
+    below_cost_pricing: { label: 'Below-Cost Product Pricing', badgeColor: 'bg-orange-200 text-orange-950 border border-orange-400' },
+    alert_resolved: { label: 'Dashboard Alert Resolved', badgeColor: 'bg-emerald-100 text-emerald-800 border border-emerald-300' },
+    alert_cleared: { label: 'Dashboard Alert Cleared/Deleted', badgeColor: 'bg-slate-200 text-slate-800 border border-slate-400' },
+    auto_sync: { label: 'Auto-Sync / Replication', badgeColor: 'bg-indigo-100 text-indigo-800' },
   };
 
   // Launch Triple Confirmation Flow for Single Log
   const handleInitiateDeleteLog = (log: ActivityLog) => {
-    if (!isSuperAdmin) {
-      setActionError('Access Denied: Only Super Administrators are permitted to delete audit logs.');
+    if (!canDeleteLogs) {
+      setActionError('Access Denied: Only Super Administrators or authorized roles can delete audit logs.');
       return;
     }
     setTargetLogToDelete(log);
@@ -202,8 +222,8 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
 
   // Launch Triple Confirmation Flow for Purging All Logs
   const handleInitiateBulkClear = () => {
-    if (!isSuperAdmin) {
-      setActionError('Access Denied: Only Super Administrators can clear audit logs.');
+    if (!canDeleteLogs) {
+      setActionError('Access Denied: Only Super Administrators or authorized roles can clear audit logs.');
       return;
     }
     setTargetLogToDelete(null);
@@ -315,7 +335,7 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
           </div>
 
           <div className="flex items-center gap-2">
-            {isSuperAdmin && activityLogs.length > 0 && (
+            {canDeleteLogs && activityLogs.length > 0 && (
               <button
                 type="button"
                 onClick={handleInitiateBulkClear}
@@ -456,6 +476,14 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
                   className="text-xs bg-transparent focus:outline-none font-medium pr-1 text-slate-800"
                 >
                   <option value="all">All Action Types</option>
+                  <option value="false_return_attempt">Blocked False Return Attempts (🚨)</option>
+                  <option value="fraud_scan_detected">Fraud Scan: False Returns (🚨)</option>
+                  <option value="manual_stock_adjusted">Manual Stock Adjustments (+/-) (🚨)</option>
+                  <option value="below_cost_sale">Below-Cost POS Sales (🚨)</option>
+                  <option value="below_cost_pricing">Below-Cost Product Pricing (🚨)</option>
+                  <option value="alert_resolved">Dashboard Alerts Resolved (✅)</option>
+                  <option value="alert_cleared">Dashboard Alerts Cleared (🗑️)</option>
+                  <option value="auto_sync">Auto-Sync / Replication</option>
                   <option value="inventory_deleted">Inventory Deleted (🔴)</option>
                   <option value="inventory_edited">Inventory Edited (🟡)</option>
                   <option value="inventory_added">Inventory Added</option>
@@ -622,6 +650,7 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
             </div>
           ) : (
             filteredLogs.map((log) => {
+              const isSecurityAlert = isLogSecurityAlert(log);
               const isDeleted = isLogDeleted(log);
               const isEdited = isLogEdited(log);
 
@@ -632,7 +661,9 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
 
               // Highlight Card Classnames
               let cardStyle = 'bg-white border-slate-200 hover:border-slate-300 shadow-2xs';
-              if (isDeleted) {
+              if (isSecurityAlert) {
+                cardStyle = 'bg-red-50/90 border-l-4 border-l-red-700 border-red-300 shadow-xs ring-1 ring-red-300/60';
+              } else if (isDeleted) {
                 cardStyle = 'bg-rose-50/70 border-l-4 border-l-rose-600 border-rose-200 shadow-xs ring-1 ring-rose-200/50';
               } else if (isEdited) {
                 cardStyle = 'bg-amber-50/70 border-l-4 border-l-amber-500 border-amber-200 shadow-xs ring-1 ring-amber-200/50';
@@ -646,12 +677,17 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
                   <div className="space-y-1.5 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       {/* Highlighted Tag */}
-                      {isDeleted && (
+                      {isSecurityAlert && (
+                        <span className="px-2 py-0.5 rounded-full font-bold uppercase text-[10px] bg-red-700 text-white shadow-2xs flex items-center gap-1">
+                          <ShieldAlert className="w-3 h-3" /> SECURITY ALERT
+                        </span>
+                      )}
+                      {isDeleted && !isSecurityAlert && (
                         <span className="px-2 py-0.5 rounded-full font-bold uppercase text-[10px] bg-rose-600 text-white shadow-2xs flex items-center gap-1">
                           <Trash2 className="w-3 h-3" /> DELETED / VOIDED
                         </span>
                       )}
-                      {isEdited && !isDeleted && (
+                      {isEdited && !isDeleted && !isSecurityAlert && (
                         <span className="px-2 py-0.5 rounded-full font-bold uppercase text-[10px] bg-amber-500 text-white shadow-2xs flex items-center gap-1">
                           <Edit3 className="w-3 h-3" /> EDITED / MODIFIED
                         </span>
@@ -696,9 +732,9 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
                       </div>
                     </div>
 
-                    {/* Delete Action Button (Super Admin Only with Triple Confirmation) */}
+                    {/* Delete Action Button (Super Admin / Authorized Role with Triple Confirmation) */}
                     <div>
-                      {isSuperAdmin ? (
+                      {canDeleteLogs ? (
                         <button
                           type="button"
                           onClick={() => handleInitiateDeleteLog(log)}

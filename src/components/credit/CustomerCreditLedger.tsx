@@ -5,6 +5,7 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { getOrgNameFontInlineCssString } from '../../utils/customFontManager';
 import { printHtmlDocument } from '../../utils/printReceipt';
 import { buildAdaptiveDocumentCss, resolveDocumentPaperProfile } from '../../utils/documentPaperUtils';
+import { computePartyPendingChequeTotals } from '../../utils/chequeAccountingUtils';
 import {
   CreditCard,
   Search,
@@ -40,8 +41,10 @@ export const CustomerCreditLedger: React.FC = () => {
     customerCreditTxs,
     customers,
     bankAccounts,
+    cheques = [],
     currentLocation,
     recordCustomerCreditPayment,
+    addCheque,
     updateCustomerCreditLimit,
     addCustomer,
     sendWhatsAppNotification,
@@ -49,7 +52,11 @@ export const CustomerCreditLedger: React.FC = () => {
     currentUser,
     navigationTarget,
     clearNavigationTarget,
+    checkModuleFeature,
   } = useApp();
+
+  const canCollectRepayment = checkModuleFeature('credit_ledger', 'collect_repayment');
+  const canSendReminders = checkModuleFeature('credit_ledger', 'send_reminders');
 
   const currency = getCurrencySymbol(storeSettings);
 
@@ -86,6 +93,17 @@ export const CustomerCreditLedger: React.FC = () => {
   const [receiptNumber, setReceiptNumber] = useState('');
   const [paymentNotes, setPaymentNotes] = useState('');
   const [sendWhatsAppReceipt, setSendWhatsAppReceipt] = useState(true);
+  const [payChequeNumber, setPayChequeNumber] = useState('');
+  const [payChequeBank, setPayChequeBank] = useState('');
+  const [payChequeDueDate, setPayChequeDueDate] = useState(() =>
+    new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
+  );
+  const [payChequeDeductNow, setPayChequeDeductNow] = useState(false);
+
+  const partyChequeTotals = useMemo(
+    () => computePartyPendingChequeTotals(cheques || []),
+    [cheques]
+  );
 
   // Edit Terms Form State
   const [newCreditLimit, setNewCreditLimit] = useState<number>(
@@ -232,12 +250,18 @@ export const CustomerCreditLedger: React.FC = () => {
     setSelectedBankId(bankAccounts[0]?.id || '');
     setReceiptNumber(`REC-${Date.now().toString().slice(-5)}`);
     setPaymentNotes('Balance settlement');
+    setPayChequeNumber(`CHQ-${Math.floor(100000 + Math.random() * 900000)}`);
+    setPayChequeBank('');
+    setPayChequeDueDate(new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
+    setPayChequeDeductNow(false);
+    setActionError(null);
   };
 
   // Submit Payment
   const handlePaymentSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!paymentModalAccount || paymentAmount <= 0) return;
+    setActionError(null);
 
     const selectedBank = bankAccounts.find((b) => b.id === selectedBankId);
     const fromDetails = `${paymentModalAccount.customerName} (${paymentModalAccount.customerPhone || 'Credit Account'})`;
@@ -245,6 +269,58 @@ export const CustomerCreditLedger: React.FC = () => {
       destinationType === 'bank_account' && selectedBank
         ? `${selectedBank.bankName} - A/C ...${selectedBank.accountNumber.slice(-4)}`
         : `POS Cash Drawer (${currentLocation?.name || 'Primary Store'})`;
+
+    if (paymentMode === 'cheque') {
+      if (!payChequeNumber.trim()) {
+        setActionError('Please enter the Cheque Number.');
+        return;
+      }
+      addCheque(
+        {
+          chequeNumber: payChequeNumber.trim(),
+          type: 'received',
+          partyType: 'customer',
+          partyId: paymentModalAccount.customerId,
+          partyName: paymentModalAccount.customerName,
+          bankName: payChequeBank.trim() || selectedBank?.bankName || 'Customer Bank',
+          bankAccountId: destinationType === 'bank_account' ? selectedBankId : undefined,
+          amount: paymentAmount,
+          issueDate: new Date().toISOString().slice(0, 10),
+          dueDate: payChequeDueDate || new Date().toISOString().slice(0, 10),
+          status: 'pending',
+          relatedInvoiceOrPo: receiptNumber,
+          notes: paymentNotes || 'Customer credit settlement cheque',
+          reminderEnabled: true,
+          reminderDaysBefore: 2,
+          locationId: currentLocation?.id || 'loc-main',
+        },
+        { deductImmediately: payChequeDeductNow }
+      );
+
+      if (sendWhatsAppReceipt && paymentModalAccount.customerPhone) {
+        const projectedRemaining = payChequeDeductNow
+          ? Math.max(0, paymentModalAccount.outstandingBalance - paymentAmount)
+          : paymentModalAccount.outstandingBalance;
+        const msg = `*CHEQUE RECEIVED*\nDear ${paymentModalAccount.customerName},\nWe have received Cheque #${payChequeNumber.trim()} (${payChequeBank.trim() || 'Customer Bank'}) for ${currency}${paymentAmount.toFixed(2)} (Due: ${payChequeDueDate}) towards your account at ${(storeSettings.businessName || 'Store')}.\n${payChequeDeductNow ? `*Provisional Balance:* ${currency}${projectedRemaining.toFixed(2)} (subject to clearance)` : `*Current Balance:* ${currency}${projectedRemaining.toFixed(2)} (deducts upon clearance)`}\nThank you for your business!`;
+        sendWhatsAppNotification(
+          paymentModalAccount.customerName,
+          paymentModalAccount.customerPhone,
+          'receipt',
+          msg,
+          payChequeNumber.trim(),
+          false
+        );
+      }
+
+      setActionSuccess(
+        payChequeDeductNow
+          ? `Registered Cheque #${payChequeNumber.trim()} (${currency}${paymentAmount.toFixed(2)}) from ${paymentModalAccount.customerName} — provisionally deducted (auto-recalculates if bounced).`
+          : `Registered Cheque #${payChequeNumber.trim()} (${currency}${paymentAmount.toFixed(2)}) from ${paymentModalAccount.customerName} — added to account, deducts when Passed/Cleared.`
+      );
+      setTimeout(() => setActionSuccess(null), 5000);
+      setPaymentModalAccount(null);
+      return;
+    }
 
     recordCustomerCreditPayment(
       paymentModalAccount.customerId,
@@ -357,13 +433,22 @@ export const CustomerCreditLedger: React.FC = () => {
 
     let running = 0;
     return txs.map((t) => {
-      if (t.type === 'sale_credit') {
+      const isBounceIncrease =
+        t.type === 'adjustment' &&
+        (Boolean(t.fromDetails?.includes('Dishonored Cheque')) ||
+          Boolean(t.notes?.includes('Recalculated & added')));
+      if (t.type === 'sale_credit' || isBounceIncrease) {
         running += t.amount;
-      } else if (t.type === 'payment_received' || t.type === 'credit_note_return') {
+      } else if (
+        t.type === 'payment_received' ||
+        t.type === 'credit_note_return' ||
+        t.type === 'adjustment'
+      ) {
         running = Math.max(0, running - t.amount);
       }
       return {
         ...t,
+        isBounceIncrease,
         computedRunningBalance: running,
       };
     }).reverse(); // Display newest first
@@ -375,14 +460,20 @@ export const CustomerCreditLedger: React.FC = () => {
     setActionError(null);
 
     const rows = customerTxsWithRunningBalance.map((t) => {
-      const isCreditReduction = t.type === 'payment_received' || t.type === 'credit_note_return' || t.type === 'adjustment';
+      const isDebit = t.type === 'sale_credit' || Boolean(t.isBounceIncrease);
+      const isCreditReduction =
+        !isDebit && (t.type === 'payment_received' || t.type === 'credit_note_return' || (t.type === 'adjustment' && t.amount > 0));
       const typeLabel =
         t.type === 'payment_received'
           ? 'Payment Received'
           : t.type === 'credit_note_return'
           ? 'Credit Note (Return)'
+          : t.isBounceIncrease
+          ? 'Cheque Bounced (+Due)'
           : t.type === 'adjustment'
-          ? 'Balance Adjustment'
+          ? t.amount === 0
+            ? 'Cheque Pending Notice'
+            : 'Balance Adjustment'
           : 'Credit Sale';
       const fromStr =
         t.fromDetails ||
@@ -405,8 +496,8 @@ export const CustomerCreditLedger: React.FC = () => {
         <td style="padding: 6px 8px;">${typeLabel}</td>
         <td style="padding: 6px 8px; color: #334155; font-weight: 600;">${routingStr}</td>
         <td style="padding: 6px 8px; color: #555;">${t.notes || ''}</td>
-        <td style="padding: 6px 8px; text-align: right; color: ${t.type === 'sale_credit' ? '#b91c1c' : '#555'}; font-weight: ${t.type === 'sale_credit' ? 'bold' : 'normal'};">
-          ${t.type === 'sale_credit' ? `${currency}${t.amount.toFixed(2)}` : '-'}
+        <td style="padding: 6px 8px; text-align: right; color: ${isDebit ? '#b91c1c' : '#555'}; font-weight: ${isDebit ? 'bold' : 'normal'};">
+          ${isDebit ? `${currency}${t.amount.toFixed(2)}` : '-'}
         </td>
         <td style="padding: 6px 8px; text-align: right; color: ${isCreditReduction ? '#047857' : '#555'}; font-weight: ${isCreditReduction ? 'bold' : 'normal'};">
           ${isCreditReduction ? `${currency}${t.amount.toFixed(2)}` : '-'}
@@ -680,6 +771,20 @@ export const CustomerCreditLedger: React.FC = () => {
                             {acc.loyaltyTier} • {acc.loyaltyPoints} pts
                           </span>
                         )}
+                        {partyChequeTotals.customerPendingById[acc.customerId]?.count > 0 && (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold font-mono"
+                            title="Pending cheques in hand / clearing"
+                          >
+                            {partyChequeTotals.customerPendingById[acc.customerId].count} Chq ({currency}
+                            {partyChequeTotals.customerPendingById[acc.customerId].total.toFixed(0)})
+                          </span>
+                        )}
+                        {partyChequeTotals.customerPendingById[acc.customerId]?.bouncedCount > 0 && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-bold">
+                            {partyChequeTotals.customerPendingById[acc.customerId].bouncedCount} Bounced
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-slate-400 flex items-center gap-1 font-mono mt-0.5">
                         <Phone className="w-3 h-3" />
@@ -734,22 +839,26 @@ export const CustomerCreditLedger: React.FC = () => {
                       <div className="flex items-center justify-end gap-1.5">
                         {acc.outstandingBalance > 0 && (
                           <>
-                            <button
-                              onClick={() => handleOpenPayment(acc)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer"
-                              title="Collect cash, UPI, card, or cheque installment"
-                            >
-                              <DollarSign className="w-3 h-3" />
-                              <span>Collect</span>
-                            </button>
+                            {canCollectRepayment && (
+                              <button
+                                onClick={() => handleOpenPayment(acc)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer"
+                                title="Collect cash, UPI, card, or cheque installment"
+                              >
+                                <DollarSign className="w-3 h-3" />
+                                <span>Collect</span>
+                              </button>
+                            )}
 
-                            <button
-                              onClick={() => handleSendReminder(acc)}
-                              className="inline-flex items-center gap-1 px-2 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg text-xs font-medium cursor-pointer"
-                              title="Send WhatsApp payment reminder"
-                            >
-                              <MessageSquare className="w-3 h-3" />
-                            </button>
+                            {canSendReminders && (
+                              <button
+                                onClick={() => handleSendReminder(acc)}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg text-xs font-medium cursor-pointer"
+                                title="Send WhatsApp payment reminder"
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                              </button>
+                            )}
                           </>
                         )}
 
@@ -872,9 +981,67 @@ export const CustomerCreditLedger: React.FC = () => {
                   <option value="upi">Instant UPI / QR / Digital Wallet</option>
                   <option value="card">Debit / Credit Card POS Terminal</option>
                   <option value="bank_transfer">Direct Bank Transfer / NEFT / RTGS</option>
-                  <option value="cheque">Bank Cheque Deposit</option>
+                  <option value="cheque">Bank Cheque (Register & Track Clearance)</option>
                 </select>
               </div>
+
+              {paymentMode === 'cheque' && (
+                <div className="p-3.5 bg-amber-50/70 dark:bg-amber-950/30 rounded-xl border border-amber-200 dark:border-amber-900/60 space-y-2.5 text-xs">
+                  <div className="font-bold text-amber-900 dark:text-amber-300 uppercase tracking-wider text-[10px]">
+                    Cheque Details & Clearance Policy
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-0.5">
+                        Cheque # *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={payChequeNumber}
+                        onChange={(e) => setPayChequeNumber(e.target.value)}
+                        placeholder="CHQ-123456"
+                        className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 rounded-lg font-mono text-xs text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-0.5">
+                        Customer Issuing Bank
+                      </label>
+                      <input
+                        type="text"
+                        value={payChequeBank}
+                        onChange={(e) => setPayChequeBank(e.target.value)}
+                        placeholder="e.g. Commercial Bank"
+                        className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 rounded-lg text-xs text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-0.5">
+                        Maturity / Due Date *
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={payChequeDueDate}
+                        onChange={(e) => setPayChequeDueDate(e.target.value)}
+                        className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 rounded-lg font-mono text-xs text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-start gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={payChequeDeductNow}
+                      onChange={(e) => setPayChequeDeductNow(e.target.checked)}
+                      className="mt-0.5 rounded border-amber-400 text-amber-600"
+                    />
+                    <span>
+                      Deduct customer receivable immediately (provisional — auto-recalculates if bounced; leave unchecked to deduct only when Passed/Cleared)
+                    </span>
+                  </label>
+                </div>
+              )}
 
               {/* TO / DESTINATION ROUTING (Cash Drawer vs Bank Account) */}
               <div className="p-3.5 bg-emerald-50/70 dark:bg-emerald-950/30 rounded-xl border border-emerald-200 dark:border-emerald-900/60 space-y-2.5">
@@ -1309,8 +1476,10 @@ export const CustomerCreditLedger: React.FC = () => {
                 customerTxsWithRunningBalance.map((tx) => {
                   const isCreditNote = tx.type === 'credit_note_return';
                   const isPayment = tx.type === 'payment_received';
-                  const isAdjustment = tx.type === 'adjustment';
-                  const isCreditReduction = isCreditNote || isPayment || isAdjustment;
+                  const isBounceIncrease = Boolean(tx.isBounceIncrease);
+                  const isPendingZeroNotice = tx.type === 'adjustment' && !isBounceIncrease && Number(tx.amount || 0) === 0;
+                  const isAdjustmentReduction = tx.type === 'adjustment' && !isBounceIncrease && Number(tx.amount || 0) > 0;
+                  const isCreditReduction = isCreditNote || isPayment || isAdjustmentReduction;
 
                   return (
                     <div key={tx.id} className="py-3 flex items-center justify-between text-xs hover:bg-slate-50/50 dark:hover:bg-slate-800/30 px-2 rounded-lg transition-colors">
@@ -1319,13 +1488,17 @@ export const CustomerCreditLedger: React.FC = () => {
                           className={`p-2 rounded-xl shrink-0 ${
                             isCreditNote
                               ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                              : isPayment || isAdjustment
+                              : isPendingZeroNotice
+                              ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                              : isPayment || isAdjustmentReduction
                               ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
                               : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
                           }`}
                         >
                           {isCreditReduction ? (
                             <ArrowDownLeft className="w-4 h-4" />
+                          ) : isPendingZeroNotice ? (
+                            <Clock className="w-4 h-4" />
                           ) : (
                             <ArrowUpRight className="w-4 h-4" />
                           )}
@@ -1337,13 +1510,22 @@ export const CustomerCreditLedger: React.FC = () => {
                                 ? 'Credit Note Return (Goods Returned)'
                                 : isPayment
                                 ? 'Payment Received / Settlement'
-                                : isAdjustment
+                                : isBounceIncrease
+                                ? 'Cheque Bounced (+Receivable Restored)'
+                                : isPendingZeroNotice
+                                ? 'Cheque Registered (Pending Clearing)'
+                                : tx.type === 'adjustment'
                                 ? 'Manual Balance Adjustment'
                                 : 'POS Credit Sale Bill'}
                             </span>
                             {isCreditNote && (
                               <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">
                                 Credit Adjusted
+                              </span>
+                            )}
+                            {isBounceIncrease && (
+                              <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300">
+                                Bounced Recalculation
                               </span>
                             )}
                           </div>
@@ -1362,6 +1544,8 @@ export const CustomerCreditLedger: React.FC = () => {
                             <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
                               isCreditNote
                                 ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                                : isPendingZeroNotice
+                                ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
                                 : isCreditReduction
                                 ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
                                 : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
@@ -1386,11 +1570,16 @@ export const CustomerCreditLedger: React.FC = () => {
                       <div className="text-right">
                         <div
                           className={`font-black font-mono text-sm ${
-                            isCreditReduction ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                            isPendingZeroNotice
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : isCreditReduction
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
                           }`}
                         >
-                          {isCreditReduction ? '-' : '+'}
-                          {currency}{tx.amount.toFixed(2)}
+                          {isPendingZeroNotice
+                            ? `${currency}0.00`
+                            : `${isCreditReduction ? '-' : '+'}${currency}${tx.amount.toFixed(2)}`}
                         </div>
                         <div className="text-[10px] text-slate-400 font-mono">
                           Bal: {currency}{tx.computedRunningBalance.toFixed(2)}

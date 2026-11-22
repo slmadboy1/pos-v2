@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { WholesaleOrder, PurchaseOrder } from '../../types';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
@@ -14,6 +14,7 @@ import {
   Boxes,
   X,
   Share2,
+  Search,
 } from 'lucide-react';
 
 export const WholesaleManager: React.FC = () => {
@@ -28,11 +29,41 @@ export const WholesaleManager: React.FC = () => {
     receivePurchaseOrder,
     sendWhatsAppNotification,
     storeSettings,
+    navigationTarget,
+    clearNavigationTarget,
   } = useApp();
 
   const currency = getCurrencySymbol(storeSettings);
 
   const [activeTab, setActiveTab] = useState<'wholesale' | 'supply_chain'>('wholesale');
+  const [poSearch, setPoSearch] = useState('');
+
+  useEffect(() => {
+    if (navigationTarget?.tab === 'wholesale') {
+      if (navigationTarget.subTab === 'supply_chain' || navigationTarget.billNumber) {
+        setActiveTab('supply_chain');
+      } else if (navigationTarget.subTab === 'wholesale') {
+        setActiveTab('wholesale');
+      }
+      const token = (navigationTarget.billNumber || navigationTarget.filter || '').trim();
+      if (token) {
+        setPoSearch(token);
+      }
+      clearNavigationTarget();
+    }
+  }, [navigationTarget, clearNavigationTarget]);
+
+  const filteredPurchaseOrders = useMemo(() => {
+    const q = poSearch.toLowerCase().trim();
+    if (!q) return purchaseOrders;
+    return purchaseOrders.filter(
+      (po) =>
+        po.poNumber.toLowerCase().includes(q) ||
+        po.supplierName.toLowerCase().includes(q) ||
+        po.millLocation.toLowerCase().includes(q) ||
+        po.items.some((item) => item.fabricName.toLowerCase().includes(q))
+    );
+  }, [purchaseOrders, poSearch]);
 
   // Modals
   const [showNewWholesaleModal, setShowNewWholesaleModal] = useState(false);
@@ -363,6 +394,27 @@ export const WholesaleManager: React.FC = () => {
       {/* 2. MILL PROCUREMENT & RECEIVING */}
       {activeTab === 'supply_chain' && (
         <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 shadow-xs">
+            <div className="relative flex-1 min-w-[220px] max-w-md">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={poSearch}
+                onChange={(e) => setPoSearch(e.target.value)}
+                placeholder="Filter by PO #, supplier mill, or fabric..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            {poSearch.trim() && (
+              <button
+                type="button"
+                onClick={() => setPoSearch('')}
+                className="px-2.5 py-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded border border-indigo-200"
+              >
+                Clear Filter ({filteredPurchaseOrders.length}/{purchaseOrders.length})
+              </button>
+            )}
+          </div>
           <div className="bg-white rounded-lg border border-slate-200 shadow-xs overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -378,7 +430,16 @@ export const WholesaleManager: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {purchaseOrders.map((po) => {
+                  {filteredPurchaseOrders.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-400">
+                        {poSearch.trim()
+                          ? `No Mill Purchase Orders match "${poSearch}".`
+                          : 'No Mill Purchase Orders recorded yet.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredPurchaseOrders.map((po) => {
                     const destLoc = locations.find((l) => l.id === po.locationId);
 
                     return (
@@ -421,7 +482,8 @@ export const WholesaleManager: React.FC = () => {
                         </td>
                       </tr>
                     );
-                  })}
+                  })
+                  )}
                 </tbody>
               </table>
             </div>

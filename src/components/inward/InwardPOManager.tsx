@@ -46,13 +46,60 @@ export const InwardPOManager: React.FC = () => {
   // Handle incoming navigation from audit modal or external deep-links
   React.useEffect(() => {
     if (navigationTarget?.tab === 'purchase_orders') {
-      setActiveSection('po');
-      if (navigationTarget.billNumber || navigationTarget.filter) {
-        setSearchQuery(navigationTarget.billNumber || navigationTarget.filter || '');
+      const targetToken = (navigationTarget.billNumber || navigationTarget.filter || '').trim();
+      const normToken = targetToken.toUpperCase();
+      const matchesGrn =
+        Boolean(normToken) &&
+        goodsReceivedNotes.some((g) =>
+          [g.grnNumber, g.vendorInvoiceNumber, g.supplierInvoiceNumber, g.id]
+            .filter(Boolean)
+            .some((v) => String(v).trim().toUpperCase() === normToken)
+        );
+      if (navigationTarget.subTab === 'grn' || matchesGrn || normToken.startsWith('GRN-')) {
+        setActiveSection('grn');
+      } else {
+        setActiveSection('po');
+      }
+      if (targetToken) {
+        setSearchQuery(targetToken);
       }
       clearNavigationTarget();
     }
-  }, [navigationTarget, clearNavigationTarget]);
+  }, [navigationTarget, goodsReceivedNotes, clearNavigationTarget]);
+
+  const filteredInwardPOs = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return inwardPurchaseOrders;
+    return inwardPurchaseOrders.filter(
+      (po) =>
+        (po.poNumber || '').toLowerCase().includes(q) ||
+        (po.supplierName || '').toLowerCase().includes(q) ||
+        (po.notes || '').toLowerCase().includes(q) ||
+        (po.items || []).some(
+          (i) =>
+            (i.fabricName || '').toLowerCase().includes(q) ||
+            (i.fabricCode || '').toLowerCase().includes(q)
+        )
+    );
+  }, [inwardPurchaseOrders, searchQuery]);
+
+  const filteredGrns = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return goodsReceivedNotes;
+    return goodsReceivedNotes.filter(
+      (grn) =>
+        (grn.grnNumber || '').toLowerCase().includes(q) ||
+        (grn.poNumber || '').toLowerCase().includes(q) ||
+        (grn.vendorInvoiceNumber || '').toLowerCase().includes(q) ||
+        (grn.supplierInvoiceNumber || '').toLowerCase().includes(q) ||
+        (grn.supplierName || '').toLowerCase().includes(q) ||
+        (grn.items || []).some(
+          (i) =>
+            (i.fabricName || '').toLowerCase().includes(q) ||
+            (i.fabricCode || '').toLowerCase().includes(q)
+        )
+    );
+  }, [goodsReceivedNotes, searchQuery]);
   const [isCreatePoOpen, setIsCreatePoOpen] = useState(false);
   const [isCreateGrnOpen, setIsCreateGrnOpen] = useState(false);
   const [selectedGrnForPrint, setSelectedGrnForPrint] = useState<GoodsReceivedNote | null>(null);
@@ -245,6 +292,34 @@ export const InwardPOManager: React.FC = () => {
         </button>
       </div>
 
+      {/* Search & Deep-Link Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3 rounded-xl border border-slate-200 shadow-xs">
+        <div className="relative flex-1 min-w-[220px] max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search by PO #, GRN #, vendor bill #, supplier, or fabric..."
+            className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-indigo-500 text-slate-900"
+          />
+        </div>
+        {searchQuery.trim() && (
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-mono text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-1 rounded">
+              Filter: {searchQuery}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-md cursor-pointer"
+            >
+              Clear Filter
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* PO Tab Content */}
       {activeSection === 'po' && (
         <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
@@ -262,14 +337,16 @@ export const InwardPOManager: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {inwardPurchaseOrders.length === 0 ? (
+                {filteredInwardPOs.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="text-center py-12 text-slate-400">
-                      No purchase orders recorded yet.
+                      {searchQuery.trim()
+                        ? `No inward purchase orders matching "${searchQuery}".`
+                        : 'No purchase orders recorded yet.'}
                     </td>
                   </tr>
                 ) : (
-                  inwardPurchaseOrders.map((po) => (
+                  filteredInwardPOs.map((po) => (
                     <tr key={po.id} className="hover:bg-slate-50/70 transition-colors">
                       <td className="px-5 py-3.5 font-mono text-xs font-bold text-indigo-700">
                         {po.poNumber}
@@ -327,14 +404,16 @@ export const InwardPOManager: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {goodsReceivedNotes.length === 0 ? (
+                {filteredGrns.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="text-center py-12 text-slate-400">
-                      No Goods Received Notes generated yet.
+                      {searchQuery.trim()
+                        ? `No Goods Received Notes matching "${searchQuery}".`
+                        : 'No Goods Received Notes generated yet.'}
                     </td>
                   </tr>
                 ) : (
-                  goodsReceivedNotes.map((grn) => (
+                  filteredGrns.map((grn) => (
                     <tr key={grn.id} className="hover:bg-slate-50/70 transition-colors">
                       <td className="px-5 py-3.5 font-mono text-xs font-bold text-emerald-700">
                         {grn.grnNumber}

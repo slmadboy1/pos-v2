@@ -74,8 +74,10 @@ export const SalesReports: React.FC = () => {
     storeSettings,
     currentLocation,
     isGlobalLocation,
+    checkModuleFeature,
   } = useApp();
 
+  const canExportReports = checkModuleFeature('reports', 'export_reports');
   const currency = getCurrencySymbol(storeSettings);
 
   // Active Statement Tab
@@ -919,21 +921,25 @@ export const SalesReports: React.FC = () => {
             )}
           </button>
 
-          <button
-            onClick={handleExportActiveCsv}
-            className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5 text-indigo-600" />
-            <span>Export CSV</span>
-          </button>
+          {canExportReports && (
+            <>
+              <button
+                onClick={handleExportActiveCsv}
+                className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Export CSV</span>
+              </button>
 
-          <button
-            onClick={handlePrintActiveStatement}
-            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Printer className="w-4 h-4" />
-            <span>Print Statement</span>
-          </button>
+              <button
+                onClick={handlePrintActiveStatement}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Printer className="w-4 h-4" />
+                <span>Print Statement</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 

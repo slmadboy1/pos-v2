@@ -48,7 +48,12 @@ import {
 } from '../../utils/csvHelpers';
 import { FabricItem, Location, UnitOfMeasure, BarcodePriceVariant, ProductVariant } from '../../types';
 import { sanitizeCsvField } from '../../utils/securityUtils';
-import { parseCsvNumber, recomputeFabricStockFromVariants } from '../../utils/productInventoryUtils';
+import {
+  getProductExpiryStatus,
+  normalizeProductDateInput,
+  parseCsvNumber,
+  recomputeFabricStockFromVariants,
+} from '../../utils/productInventoryUtils';
 
 interface BulkCsvManagerProps {
   onClose?: () => void;
@@ -70,6 +75,8 @@ interface ParsedProductRow {
   rollId: string;
   batchNumber: string;
   dyeLotNumber?: string;
+  mfdDate?: string;
+  expiryDate?: string;
   unit: UnitOfMeasure;
   costPrice: number;
   retailPrice: number;
@@ -297,6 +304,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       'widthinches', 'width', 'widthin', 'gsm', 'weight',
       'rollid', 'roll', 'boltid', 'rollno', 'batchnumber', 'batch', 'batchno',
       'dyelotnumber', 'dyelot', 'lotnumber', 'shadebatch', 'unit', 'uom',
+      'mfddate', 'mfd', 'manufacturedate', 'manufacturingdate', 'mfgdate', 'mfg',
+      'expirydate', 'expdate', 'exp', 'expiry', 'expirationdate', 'bestbefore',
       'costprice', 'cost', 'purchaseprice', 'buyprice', 'buyingprice', 'cp', 'unitcost', 'purchaserate',
       'retailprice', 'salesprice', 'saleprice', 'sellingprice', 'sellprice', 'retail', 'mrp', 'sp', 'price', 'rate',
       'wholesaleprice', 'wholesale', 'wsprice', 'bulkprice', 'minwholesaleqty', 'moq', 'minwholesale', 'wholesaleminqty',
@@ -418,6 +427,30 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       const batchNumber = getVal(['batchnumber', 'batch', 'batchno']) || '';
       const dyeLotNumber = getVal(['dyelotnumber', 'dyelot', 'lotnumber', 'shadebatch']) || '';
       const rawUnit = getVal(['unit', 'uom']).toLowerCase();
+      const rawMfd = getVal(['mfddate', 'mfd', 'manufacturedate', 'manufacturingdate', 'mfgdate', 'mfg']);
+      const rawExp = getVal(['expirydate', 'expdate', 'exp', 'expiry', 'expirationdate', 'bestbefore']);
+      const mfdDate = normalizeProductDateInput(rawMfd);
+      const expiryDate = normalizeProductDateInput(rawExp);
+      if (rawMfd && !mfdDate) {
+        warnings.push(`Invalid MFD date "${rawMfd}" (expected YYYY-MM-DD); ignored.`);
+      }
+      if (rawExp && !expiryDate) {
+        warnings.push(`Invalid Expiry date "${rawExp}" (expected YYYY-MM-DD); ignored.`);
+      }
+      if (mfdDate && expiryDate && expiryDate < mfdDate) {
+        warnings.push(`Expiry Date (${expiryDate}) is earlier than MFD Date (${mfdDate}).`);
+      }
+      if (expiryDate) {
+        const expCheck = getProductExpiryStatus(
+          expiryDate,
+          storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+        );
+        if (expCheck.status === 'expired') {
+          warnings.push(`Product is already expired (EXP: ${expiryDate}).`);
+        } else if (expCheck.status === 'expiring_soon' && expCheck.daysRemaining !== null) {
+          warnings.push(`Product expires soon (${expCheck.daysRemaining}d left, EXP: ${expiryDate}).`);
+        }
+      }
 
       // Determine Product Type: yards vs ready_made
       let productType: 'yards' | 'ready_made' = 'yards';
@@ -795,6 +828,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         rollId,
         batchNumber,
         dyeLotNumber: dyeLotNumber || undefined,
+        mfdDate,
+        expiryDate,
         unit,
         costPrice,
         retailPrice,
@@ -1040,6 +1075,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             rollId: item.rollId || (item.code ? `ROL-${item.code}` : ''),
             batchNumber: item.batchNumber || '',
             dyeLotNumber: item.dyeLotNumber,
+            mfdDate: item.mfdDate,
+            expiryDate: item.expiryDate,
             unit: item.unit,
             stockByLocation: item.stockByLocation,
             costPrice: item.costPrice,
@@ -1334,6 +1371,8 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
         BatchNumber: sanitizeCsvField(p.batchNumber),
         DyeLotNumber: sanitizeCsvField(p.dyeLotNumber || ''),
         Unit: sanitizeCsvField(p.unit),
+        MfdDate: sanitizeCsvField(p.mfdDate || ''),
+        ExpiryDate: sanitizeCsvField(p.expiryDate || ''),
         CostPrice: p.costPrice.toFixed(2),
         RetailPrice: p.retailPrice.toFixed(2),
         WholesalePrice: p.wholesalePrice.toFixed(2),
@@ -2364,6 +2403,16 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                               <span className="text-slate-400">|</span>
                               <span className="font-semibold text-indigo-700">
                                 {p.variants.length} Variant{p.variants.length === 1 ? '' : 's'}
+                              </span>
+                            </>
+                          )}
+                          {(p.mfdDate || p.expiryDate) && (
+                            <>
+                              <span className="text-slate-400">|</span>
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-amber-50 text-amber-900 border border-amber-200 font-semibold">
+                                {p.mfdDate ? `MFD: ${p.mfdDate}` : ''}
+                                {p.mfdDate && p.expiryDate ? ' · ' : ''}
+                                {p.expiryDate ? `EXP: ${p.expiryDate}` : ''}
                               </span>
                             </>
                           )}

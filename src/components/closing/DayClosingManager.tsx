@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { DayClosingZReport } from '../../types';
 import { requestPrintPreview } from '../../utils/printReceipt';
@@ -35,13 +35,40 @@ export const DayClosingManager: React.FC = () => {
     currentLocation,
     currentUser,
     storeSettings,
+    checkModuleFeature,
+    navigationTarget,
+    clearNavigationTarget,
   } = useApp();
 
+  const canSubmitZReport = checkModuleFeature('day_closing', 'submit_zreport');
   const reportsList = dayClosingZReports || dayClosingReports || [];
 
   const [isGenerateModalOpen, setIsGenerateModalOpen] = useState(false);
   const [selectedZReportForPrint, setSelectedZReportForPrint] = useState<DayClosingZReport | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [reportSearch, setReportSearch] = useState('');
+
+  useEffect(() => {
+    if (navigationTarget?.tab === 'day_closing') {
+      const token = (navigationTarget.billNumber || navigationTarget.filter || '').trim();
+      if (token) {
+        setReportSearch(token);
+      }
+      clearNavigationTarget();
+    }
+  }, [navigationTarget, clearNavigationTarget]);
+
+  const filteredReportsList = useMemo(() => {
+    const q = reportSearch.toLowerCase().trim();
+    if (!q) return reportsList;
+    return reportsList.filter(
+      (rep) =>
+        (rep.reportNumber || '').toLowerCase().includes(q) ||
+        (rep.cashierName || '').toLowerCase().includes(q) ||
+        (rep.date || rep.closedDate || '').toLowerCase().includes(q) ||
+        (rep.varianceReason || '').toLowerCase().includes(q)
+    );
+  }, [reportsList, reportSearch]);
 
   // Denominations for drawer count
   const [denominations, setDenominations] = useState<{ [key: string]: number }>({
@@ -305,18 +332,20 @@ export const DayClosingManager: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => {
-              setIsCountRevealed(!isBlindCountConfigured);
-              setIsGenerateModalOpen(true);
-            }}
-            className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm transition-all shadow-xs cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Generate Today's Z-Report</span>
-          </button>
-        </div>
+        {canSubmitZReport && (
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => {
+                setIsCountRevealed(!isBlindCountConfigured);
+                setIsGenerateModalOpen(true);
+              }}
+              className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm transition-all shadow-xs cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Generate Today's Z-Report</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {actionSuccess && (
@@ -386,9 +415,34 @@ export const DayClosingManager: React.FC = () => {
 
       {/* Historical Z-Reports Table */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-          <h3 className="font-bold text-slate-800 text-sm">Archived Z-Reports</h3>
-          <span className="text-xs text-slate-400 font-mono">{reportsList.length} reports</span>
+        <div className="p-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-3">
+            <h3 className="font-bold text-slate-800 text-sm">Archived Z-Reports</h3>
+            <span className="text-xs text-slate-400 font-mono">
+              {filteredReportsList.length}{reportSearch.trim() ? ` / ${reportsList.length}` : ''} reports
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={reportSearch}
+                onChange={(e) => setReportSearch(e.target.value)}
+                placeholder="Filter by report #, cashier, date..."
+                className="pl-8 pr-3 py-1 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            {reportSearch.trim() && (
+              <button
+                type="button"
+                onClick={() => setReportSearch('')}
+                className="px-2 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded border border-indigo-200"
+              >
+                Clear
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -407,14 +461,16 @@ export const DayClosingManager: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {reportsList.length === 0 ? (
+              {filteredReportsList.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="text-center py-12 text-slate-400">
-                    No Z-Reports generated yet. Click "Generate Today's Z-Report" to close the shift.
+                    {reportSearch.trim()
+                      ? `No Z-Reports matching "${reportSearch}".`
+                      : `No Z-Reports generated yet. Click "Generate Today's Z-Report" to close the shift.`}
                   </td>
                 </tr>
               ) : (
-                reportsList.map((rep) => {
+                filteredReportsList.map((rep) => {
                   const gross = rep.totalGrossSales ?? rep.grossSales ?? 0;
                   const expDrawer = rep.expectedCashInDrawer ?? 0;
                   const countedCash = rep.countedPhysicalCash ?? rep.actualCountedCash ?? 0;

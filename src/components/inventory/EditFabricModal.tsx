@@ -3,7 +3,12 @@ import { useApp } from '../../context/AppContext';
 import { FabricItem, ProductVariant, UnitOfMeasure } from '../../types';
 import { ProductImageUploader } from './ProductImageUploader';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
-import { recomputeFabricStockFromVariants } from '../../utils/productInventoryUtils';
+import {
+  getProductExpiryStatus,
+  normalizeProductDateInput,
+  recomputeFabricStockFromVariants,
+} from '../../utils/productInventoryUtils';
+import { detectBelowCostProductPricing } from '../../utils/returnPriceUtils';
 import {
   X,
   Save,
@@ -37,8 +42,13 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
   onClose,
   onSave,
 }) => {
-  const { locations, suppliers, storeSettings } = useApp();
+  const { locations, suppliers, storeSettings, currentUser, checkPermission, checkModuleFeature } = useApp();
   const currencySymbol = getCurrencySymbol(storeSettings);
+  const canSeeCostPrice =
+    currentUser?.role === 'super_admin' ||
+    Boolean(storeSettings?.showCostPriceToCashiers) ||
+    checkPermission('canViewCostPrices') ||
+    checkModuleFeature('inventory', 'view_cost');
 
   const [formData, setFormData] = useState<FabricItem | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'pricing' | 'stock' | 'sourcing'>('details');
@@ -97,6 +107,12 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
       setFormError('Product name is required.');
       return;
     }
+    const normalizedMfd = normalizeProductDateInput(formData.mfdDate);
+    const normalizedExp = normalizeProductDateInput(formData.expiryDate);
+    if (normalizedMfd && normalizedExp && normalizedExp < normalizedMfd) {
+      setFormError('Expiry Date (EXP) cannot be earlier than Manufacture Date (MFD).');
+      return;
+    }
     const finalBarcode = formData.barcode?.trim() || ('890' + Math.floor(100000000 + Math.random() * 900000000).toString());
     const finalCode = formData.code?.trim() || finalBarcode || ('SKU-' + Date.now().toString().slice(-6));
     const hasVariants = Boolean(formData.allowSingleBarcodeMultiVariant && formData.variants && formData.variants.length > 0);
@@ -110,6 +126,8 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
       barcode: finalBarcode,
       code: finalCode,
       size: formData.size?.trim() || undefined,
+      mfdDate: normalizedMfd,
+      expiryDate: normalizedExp,
       allowSingleBarcodeMultiVariant: Boolean(formData.allowSingleBarcodeMultiVariant),
       variants: hasVariants ? formData.variants : undefined,
       stockByLocation: rolledUpStock,
@@ -458,6 +476,48 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none text-xs"
                   />
                 </div>
+
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">
+                    Manufacture Date (MFD) <span className="text-[10px] text-slate-400 font-normal">(Optional)</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={formData.mfdDate || ''}
+                    onChange={(e) => setFormData({ ...formData, mfdDate: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none text-xs"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-bold text-slate-700">
+                      Expiry Date (EXP) <span className="text-[10px] text-slate-400 font-normal">(Optional)</span>
+                    </label>
+                    {formData.expiryDate && (() => {
+                      const info = getProductExpiryStatus(
+                        formData.expiryDate,
+                        storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+                      );
+                      if (info.status === 'expired') {
+                        return <span className="text-[10px] font-bold text-rose-700">EXPIRED</span>;
+                      }
+                      if (info.status === 'expiring_soon') {
+                        return <span className="text-[10px] font-bold text-amber-700">{info.daysRemaining}d left</span>;
+                      }
+                      if (info.status === 'fresh') {
+                        return <span className="text-[10px] font-bold text-emerald-700">{info.daysRemaining}d left</span>;
+                      }
+                      return null;
+                    })()}
+                  </div>
+                  <input
+                    type="date"
+                    value={formData.expiryDate || ''}
+                    onChange={(e) => setFormData({ ...formData, expiryDate: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none text-xs"
+                  />
+                </div>
               </div>
 
               <div>
@@ -476,6 +536,7 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
           {activeTab === 'pricing' && (
             <div className="space-y-4 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {canSeeCostPrice && (
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
                   <label className="font-bold text-slate-700 block mb-1">
                     Cost Price ({currencySymbol}) / {formData.unit === 'pieces' ? 'pc' : 'yd'}
@@ -489,6 +550,7 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
                   />
                   <p className="text-[10px] text-slate-500 mt-1">Purchase/production cost</p>
                 </div>
+                )}
 
                 <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl">
                   <label className="font-bold text-blue-900 block mb-1">
@@ -1056,6 +1118,27 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
               )}
             </div>
           )}
+
+          {(() => {
+            const belowCostWarnings = detectBelowCostProductPricing(formData);
+            if (belowCostWarnings.length === 0) return null;
+            return (
+              <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-amber-950 text-xs flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-bold">Below-Cost Price Warning</div>
+                  <p className="text-[11px] text-amber-800 mt-0.5">
+                    {belowCostWarnings
+                      .map((w) =>
+                        `${w.priceType.replace('_', ' ')}${w.variantLabel ? ` (${w.variantLabel})` : ''}: ${currencySymbol}${w.attemptedPrice.toFixed(2)} < cost ${currencySymbol}${w.costPrice.toFixed(2)}`
+                      )
+                      .join(' • ')}
+                    . Saving will log a Manager / Super Admin alert.
+                  </p>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Modal Footer Actions */}
           <div className="pt-4 border-t border-slate-200 flex items-center justify-between">

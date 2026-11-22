@@ -2075,6 +2075,8 @@ export interface ProductAuditDossierPrintData {
     color?: string;
     unit?: string;
     batchNumber?: string;
+    mfdDate?: string;
+    expiryDate?: string;
     hsnCode?: string;
     taxRatePercent?: number;
     costPrice?: number;
@@ -2115,12 +2117,17 @@ export interface ProductAuditDossierPrintData {
     orderedQty: number;
     receivedQty: number;
     costRate: number;
+    sourceType?: 'Purchase Bill' | 'GRN' | 'Inward PO' | 'Purchase Order';
   }>;
   customerReturns: Array<{
     date: string;
     returnNumber: string;
     originalInvoiceNumber: string;
     customerName: string;
+    processedBy?: string;
+    branchName?: string;
+    returnType?: string;
+    returnVoucherNumber?: string;
     quantity: number;
     refundAmount: number;
   }>;
@@ -2343,6 +2350,8 @@ export function generateProductAuditDossierHtml(
           Category: <strong>${escapeHtml(data.fabric.category || 'General')}</strong> | 
           Color: <strong>${escapeHtml(data.fabric.color || 'Standard')}</strong> | 
           HSN: <strong>${escapeHtml(data.fabric.hsnCode || 'N/A')}</strong>
+          ${data.fabric.mfdDate ? ` | MFD: <strong>${escapeHtml(data.fabric.mfdDate)}</strong>` : ''}
+          ${data.fabric.expiryDate ? ` | EXP: <strong>${escapeHtml(data.fabric.expiryDate)}</strong>` : ''}
         </div>
       </div>
       <div class="rate-box">
@@ -2405,7 +2414,7 @@ export function generateProductAuditDossierHtml(
     </table>
 
     <div class="sec-title">
-      <span>Sourcing & Inward Purchase Orders (${data.inwardPOs.length})</span>
+      <span>Sourcing, Purchase Bills, GRNs &amp; POs (${data.inwardPOs.length})</span>
       <span>Bill Ref: ${escapeHtml(data.purchaseBillNo)}</span>
     </div>
     ${data.inwardPOs.length === 0 ? `
@@ -2414,7 +2423,8 @@ export function generateProductAuditDossierHtml(
       <table class="data-table">
         <thead>
           <tr>
-            <th>PO Number</th>
+            <th>Doc / Bill #</th>
+            <th>Source</th>
             <th>Date</th>
             <th>Supplier</th>
             <th class="text-right">Ordered</th>
@@ -2426,6 +2436,7 @@ export function generateProductAuditDossierHtml(
           ${data.inwardPOs.map((po) => `
             <tr>
               <td class="mono"><strong>${escapeHtml(po.poNumber)}</strong></td>
+              <td>${escapeHtml(po.sourceType || 'Inward PO')}</td>
               <td class="mono">${escapeHtml(po.date)}</td>
               <td>${escapeHtml(po.supplierName)}</td>
               <td class="text-right mono">${po.orderedQty.toFixed(1)} ${unitLabel}</td>
@@ -2471,6 +2482,45 @@ export function generateProductAuditDossierHtml(
         </tbody>
       </table>
       ${data.sales.length > 15 ? `<div style="font-size: 9px; color: #64748b; text-align: right;">+ Showing first 15 of ${data.sales.length} records</div>` : ''}
+    `}
+
+    <div class="sec-title">
+      <span>Customer POS Returns &amp; Returnee Attribution (${data.customerReturns.length})</span>
+      <span>Total Returned: ${data.totalCustomerReturnedQty.toFixed(1)} ${unitLabel}</span>
+    </div>
+    ${data.customerReturns.length === 0 ? `
+      <div style="font-size: 10px; color: #64748b; font-style: italic; margin-bottom: 8px;">No customer returns logged for this product.</div>
+    ` : `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Return / Voucher #</th>
+            <th>Orig Inv #</th>
+            <th>Customer</th>
+            <th>Processed By (Staff)</th>
+            <th>Branch</th>
+            <th>Type</th>
+            <th class="text-right">Qty</th>
+            <th class="text-right">Refund Value</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${data.customerReturns.slice(0, 20).map((r) => `
+            <tr>
+              <td class="mono">${escapeHtml(String(r.date || '').slice(0, 10))}</td>
+              <td class="mono"><strong>${escapeHtml(r.returnVoucherNumber || r.returnNumber)}</strong></td>
+              <td class="mono">${escapeHtml(r.originalInvoiceNumber)}</td>
+              <td>${escapeHtml(r.customerName)}</td>
+              <td><strong>${escapeHtml(r.processedBy || 'Staff')}</strong></td>
+              <td>${escapeHtml(r.branchName || 'Branch')}</td>
+              <td>${escapeHtml(r.returnType || 'Refund')}</td>
+              <td class="text-right mono">${Number(r.quantity || 0).toFixed(1)} ${unitLabel}</td>
+              <td class="text-right mono">${currency}${Number(r.refundAmount || 0).toFixed(2)}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
     `}
 
     <div class="sign-block">

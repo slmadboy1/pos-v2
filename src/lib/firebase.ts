@@ -55,6 +55,7 @@ import {
   ActivityLog,
   StorefrontVisitorSession,
   ReturnVoucher,
+  SystemAlertRecord,
 } from '../types';
 
 // Silence internal Firestore SDK retry and transient connection warnings so browser stays clean
@@ -182,6 +183,7 @@ const SUPPLIER_TXS_COLLECTION = 'supplierTransactions';
 const ACTIVITY_LOGS_COLLECTION = 'activityLogs';
 const STOREFRONT_SESSIONS_COLLECTION = 'storefrontSessions';
 const RETURN_VOUCHERS_COLLECTION = 'returnVouchers';
+const SYSTEM_ALERTS_COLLECTION = 'systemAlerts';
 
 // Timeout helper for graceful offline fallback (4s timeout) with Single-DB Isolation Guard
 function withTimeout<T>(promise: Promise<T>, timeoutMs = 4000): Promise<T> {
@@ -242,11 +244,15 @@ export async function saveFabricToFirestore(fabric: FabricItem): Promise<boolean
  * Delete a fabric from Firestore
  */
 export async function deleteFabricFromFirestore(id: string): Promise<boolean> {
+  if (!id) return false;
   try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
     const docRef = doc(db, FABRICS_COLLECTION, id);
-    await withTimeout(deleteDoc(docRef), 3000);
+    await withTimeout(deleteDoc(docRef), 8000);
     return true;
-  } catch {
+  } catch (err) {
+    console.warn(`[Firestore DB] Failed to delete fabric ${id}:`, err);
     return false;
   }
 }
@@ -751,6 +757,20 @@ export async function saveFloatDiscrepancyAlertToFirestore(alert: FloatDiscrepan
 }
 
 /**
+ * Permanently delete a float discrepancy alert from Firestore DB (Super Admin)
+ */
+export async function deleteFloatDiscrepancyAlertFromFirestore(alertId: string): Promise<boolean> {
+  try {
+    const docRef = doc(db, DISCREPANCY_ALERTS_COLLECTION, alertId);
+    await withTimeout(deleteDoc(docRef), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to delete float discrepancy alert from DB:', err);
+    return false;
+  }
+}
+
+/**
  * Subscribe to real-time float discrepancy alerts for Super Admin and Manager dashboards
  */
 export function subscribeFloatDiscrepancyAlertsFromFirestore(
@@ -779,6 +799,336 @@ export function subscribeFloatDiscrepancyAlertsFromFirestore(
     console.warn('[Firestore DB] Subscribe discrepancy alerts error:', err);
     return () => {};
   }
+}
+
+// ============================================================================
+// UNIFIED SYSTEM ALERTS & RISK AUDIT DATABASE
+// ============================================================================
+
+let systemAlertsPermissionDeniedUntil = 0;
+let hasLoggedSystemAlertsPermissionWarning = false;
+
+export function isSystemAlertsPermissionBlocked(): boolean {
+  return Date.now() < systemAlertsPermissionDeniedUntil;
+}
+
+export async function fetchSystemAlertsFromFirestore(forceRetry = false): Promise<SystemAlertRecord[] | null> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return null;
+  }
+  if (!forceRetry && Date.now() < systemAlertsPermissionDeniedUntil) {
+    return null;
+  }
+  try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
+    const colRef = collection(db, SYSTEM_ALERTS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 5000);
+    systemAlertsPermissionDeniedUntil = 0;
+    hasLoggedSystemAlertsPermissionWarning = false;
+    if (snap.empty) return [];
+    return snap.docs.map((d) => d.data() as SystemAlertRecord);
+  } catch (err) {
+    logSystemAlertPermissionDiagnostic(err, OperationType.GET);
+    return null;
+  }
+}
+
+function stripUndefinedAndNullFields<T>(obj: T): T {
+  if (Array.isArray(obj)) {
+    return obj
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedAndNullFields(item)) as unknown as T;
+  }
+  if (obj !== null && typeof obj === 'object' && !(obj instanceof Date)) {
+    const cleaned: Record<string, unknown> = {};
+    Object.entries(obj as Record<string, unknown>).forEach(([key, val]) => {
+      if (val !== undefined && val !== null) {
+        cleaned[key] = stripUndefinedAndNullFields(val);
+      }
+    });
+    return cleaned as T;
+  }
+  return obj;
+}
+
+export function sanitizeSystemAlertForFirestore(alert: SystemAlertRecord): SystemAlertRecord | null {
+  if (!alert) return null;
+  const safeId = String(alert.id || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+  if (!safeId) return null;
+
+  const validSourceTypes = new Set(['security', 'float_discrepancy', 'operational']);
+  const sourceType = validSourceTypes.has(alert.sourceType) ? alert.sourceType : 'operational';
+
+  const validSeverities = new Set(['critical', 'warning', 'upcoming', 'info']);
+  const severity = validSeverities.has(alert.severity) ? alert.severity : 'warning';
+
+  const validStatuses = new Set(['active', 'resolved', 'cleared']);
+  const status = validStatuses.has(alert.status) ? alert.status : 'active';
+
+  const category = String(alert.category || 'general_alert').trim().slice(0, 60) || 'general_alert';
+  const title = String(alert.title || category || 'System Alert').trim().slice(0, 195) || 'System Alert';
+  const summary = String(alert.summary ?? title).slice(0, 490);
+  const locationId = String(alert.locationId || 'all').trim().slice(0, 48) || 'all';
+
+  return stripUndefinedAndNullFields({
+    ...alert,
+    id: safeId,
+    sourceType,
+    category,
+    severity,
+    status,
+    title,
+    summary,
+    locationId,
+    daysDelta:
+      typeof alert.daysDelta === 'number' && Number.isFinite(alert.daysDelta)
+        ? alert.daysDelta
+        : undefined,
+    urgencyScore:
+      typeof alert.urgencyScore === 'number' && Number.isFinite(alert.urgencyScore)
+        ? alert.urgencyScore
+        : undefined,
+    details:
+      alert.details !== undefined && alert.details !== null && String(alert.details).length > 0
+        ? String(alert.details).slice(0, 1450)
+        : undefined,
+    resolutionNotes:
+      alert.resolutionNotes !== undefined &&
+      alert.resolutionNotes !== null &&
+      String(alert.resolutionNotes).length > 0
+        ? String(alert.resolutionNotes).slice(0, 590)
+        : undefined,
+  }) as SystemAlertRecord;
+}
+
+function logSystemAlertPermissionDiagnostic(err: unknown, operationType: OperationType, docId?: string) {
+  const errMsg = err instanceof Error ? err.message : String(err);
+  const errCode = typeof err === 'object' && err !== null ? String((err as any).code || '') : '';
+  const isPerm =
+    errCode.includes('permission-denied') ||
+    errMsg.toLowerCase().includes('permission') ||
+    errMsg.toLowerCase().includes('insufficient');
+
+  if (isPerm) {
+    systemAlertsPermissionDeniedUntil = Date.now() + 60_000;
+    if (hasLoggedSystemAlertsPermissionWarning) return;
+    hasLoggedSystemAlertsPermissionWarning = true;
+  }
+
+  const info: FirestoreErrorInfo = {
+    error: errMsg,
+    operationType,
+    path: docId ? `${SYSTEM_ALERTS_COLLECTION}/${docId}` : SYSTEM_ALERTS_COLLECTION,
+    authInfo: {
+      userId: auth.currentUser?.uid || null,
+      email: auth.currentUser?.email || null,
+      emailVerified: auth.currentUser?.emailVerified ?? null,
+      isAnonymous: auth.currentUser?.isAnonymous ?? null,
+      tenantId: auth.currentUser?.tenantId || null,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+  };
+  console.warn(
+    `[Firestore DB] systemAlerts ${operationType} ${isPerm ? '(cloud sync paused 60s — local DB active)' : 'notice'} [project=${firebaseConfig.projectId}, terminalSessionSynced=${terminalSessionSynced}]:`,
+    JSON.stringify({
+      ...info,
+      hint: !auth.currentUser
+        ? `Enable Anonymous Sign-in in Firebase Console (Authentication → Sign-in method) and publish firestore.rules for project "${firebaseConfig.projectId}".`
+        : `Copy & publish updated firestore.rules (including /systemAlerts/{alertId}) in Settings → Database & Migration → Copy Firestore Rules for project "${firebaseConfig.projectId}".`,
+    })
+  );
+}
+
+export async function saveSystemAlertToFirestore(alert: SystemAlertRecord, forceRetry = false): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
+  if (!forceRetry && Date.now() < systemAlertsPermissionDeniedUntil) {
+    return false;
+  }
+  const cleanAlert = sanitizeSystemAlertForFirestore(alert);
+  if (!cleanAlert) return false;
+  try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
+    const docRef = doc(db, SYSTEM_ALERTS_COLLECTION, cleanAlert.id);
+    await withTimeout(setDoc(docRef, cleanAlert, { merge: true }), 4000);
+    systemAlertsPermissionDeniedUntil = 0;
+    hasLoggedSystemAlertsPermissionWarning = false;
+    return true;
+  } catch (err) {
+    logSystemAlertPermissionDiagnostic(err, OperationType.WRITE, cleanAlert.id);
+    return false;
+  }
+}
+
+export async function bulkSaveSystemAlertsToFirestore(
+  alerts: SystemAlertRecord[],
+  forceRetry = false
+): Promise<number> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return 0;
+  }
+  if (!alerts || alerts.length === 0) return 0;
+  if (!forceRetry && Date.now() < systemAlertsPermissionDeniedUntil) {
+    return 0;
+  }
+
+  const cleanAlerts = alerts
+    .map((a) => sanitizeSystemAlertForFirestore(a))
+    .filter((a): a is SystemAlertRecord => Boolean(a));
+  if (cleanAlerts.length === 0) return 0;
+
+  try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
+    let saved = 0;
+    const chunkSize = 350;
+    for (let i = 0; i < cleanAlerts.length; i += chunkSize) {
+      const chunk = cleanAlerts.slice(i, i + chunkSize);
+      try {
+        const batch = writeBatch(db);
+        chunk.forEach((cleanAlert) => {
+          batch.set(doc(db, SYSTEM_ALERTS_COLLECTION, cleanAlert.id), cleanAlert, { merge: true });
+        });
+        await withTimeout(batch.commit(), 8000);
+        saved += chunk.length;
+      } catch (chunkErr: any) {
+        const errCode = String(chunkErr?.code || '');
+        logSystemAlertPermissionDiagnostic(chunkErr, OperationType.WRITE, chunk[0]?.id);
+        // Attempt targeted per-doc writes in case one malformed/locked record poisoned the batch
+        let consecutivePermDenied = 0;
+        for (const cleanAlert of chunk) {
+          try {
+            await withTimeout(
+              setDoc(doc(db, SYSTEM_ALERTS_COLLECTION, cleanAlert.id), cleanAlert, { merge: true }),
+              3500
+            );
+            saved++;
+            consecutivePermDenied = 0;
+          } catch (singleErr: any) {
+            const singleCode = String(singleErr?.code || errCode || '');
+            const singleMsg = String(singleErr?.message || '');
+            if (singleCode.includes('permission-denied') || singleMsg.toLowerCase().includes('permission')) {
+              consecutivePermDenied++;
+              // Abort immediately if Firestore rules/session reject consecutive writes
+              if (consecutivePermDenied >= 2) {
+                throw singleErr;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (saved > 0) {
+      systemAlertsPermissionDeniedUntil = 0;
+      hasLoggedSystemAlertsPermissionWarning = false;
+    }
+    return saved;
+  } catch (err) {
+    logSystemAlertPermissionDiagnostic(err, OperationType.WRITE, cleanAlerts[0]?.id);
+    return 0;
+  }
+}
+
+export async function deleteSystemAlertFromFirestore(alertId: string): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
+  try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
+    const docRef = doc(db, SYSTEM_ALERTS_COLLECTION, alertId);
+    await withTimeout(deleteDoc(docRef), 4000);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to delete systemAlert from DB:', err);
+    return false;
+  }
+}
+
+export async function clearResolvedSystemAlertsFromFirestore(alertIds: string[]): Promise<number> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return 0;
+  }
+  if (!alertIds || alertIds.length === 0) return 0;
+  try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
+    let deleted = 0;
+    const chunkSize = 350;
+    for (let i = 0; i < alertIds.length; i += chunkSize) {
+      const chunk = alertIds.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      chunk.forEach((id) => {
+        if (id) {
+          batch.delete(doc(db, SYSTEM_ALERTS_COLLECTION, id));
+          deleted++;
+        }
+      });
+      await withTimeout(batch.commit(), 8000);
+    }
+    return deleted;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to purge resolved systemAlerts from DB:', err);
+    return 0;
+  }
+}
+
+export function subscribeSystemAlertsFromFirestore(
+  onUpdate: (alerts: SystemAlertRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return () => {};
+  }
+  let disposed = false;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  (async () => {
+    try {
+      await ensureAuthReady();
+      await waitForTerminalSessionReady();
+      if (disposed) return;
+      const colRef = collection(db, SYSTEM_ALERTS_COLLECTION);
+      unsubscribeSnapshot = onSnapshot(
+        colRef,
+        (snapshot) => {
+          const alerts = snapshot.docs.map((d) => d.data() as SystemAlertRecord);
+          onUpdate(alerts);
+        },
+        (error) => {
+          if (onError) onError(error);
+          console.warn('[Firestore DB] Real-time systemAlerts listener notice:', error);
+        }
+      );
+    } catch (err) {
+      if (onError) onError(err);
+      console.warn('[Firestore DB] Subscribe systemAlerts error:', err);
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (unsubscribeSnapshot) {
+      unsubscribeSnapshot();
+      unsubscribeSnapshot = null;
+    }
+  };
 }
 
 /**
@@ -1300,9 +1650,12 @@ export async function saveSupplierToFirestore(sup: Supplier): Promise<boolean> {
  * Delete a supplier from Firestore DB
  */
 export async function deleteSupplierFromFirestore(supplierId: string): Promise<boolean> {
+  if (!supplierId) return false;
   try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
     const docRef = doc(db, SUPPLIERS_COLLECTION, supplierId);
-    await withTimeout(deleteDoc(docRef), 3500);
+    await withTimeout(deleteDoc(docRef), 8000);
     return true;
   } catch (err) {
     console.warn('[Firestore DB] Failed to delete supplier:', err);
@@ -1313,71 +1666,83 @@ export async function deleteSupplierFromFirestore(supplierId: string): Promise<b
 /**
  * Cascade-delete a supplier and all vendor-linked ledgers/orders from Firestore,
  * and unlink supplierId/supplierName from any catalog fabrics referencing the vendor.
+ * Primary supplier deletion executes independently first so child permission/rule
+ * restrictions or batch limits never roll back deletion of the supplier record itself.
  */
 export async function deleteSupplierCascadeFromFirestore(
   supplierId: string,
   supplierName?: string
 ): Promise<boolean> {
+  if (!supplierId) return false;
+  let supplierDeleted = false;
   try {
-    const batch = writeBatch(db);
-    let ops = 0;
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
 
-    // 1. Delete supplier master document
-    batch.delete(doc(db, SUPPLIERS_COLLECTION, supplierId));
-    ops += 1;
-
-    // 2. Delete all vendor-scoped operational collections keyed by supplierId
-    const vendorIdCollections = [
-      SUPPLIER_TXS_COLLECTION,
-      INWARD_PO_COLLECTION,
-      GRN_COLLECTION,
-    ];
-
-    for (const colName of vendorIdCollections) {
-      const snap = await withTimeout(
-        getDocs(query(collection(db, colName), where('supplierId', '==', supplierId))),
-        4000
-      );
-      snap.forEach((d) => {
-        if (ops < 480) {
-          batch.delete(d.ref);
-          ops += 1;
-        }
-      });
-    }
-
-    // Legacy PurchaseOrders are keyed by supplierName
-    if (supplierName) {
-      const poSnap = await withTimeout(
-        getDocs(query(collection(db, PURCHASE_ORDERS_COLLECTION), where('supplierName', '==', supplierName))),
-        4000
-      );
-      poSnap.forEach((d) => {
-        if (ops < 485) {
-          batch.delete(d.ref);
-          ops += 1;
-        }
-      });
-    }
-
-    // 3. Unlink supplier metadata on catalog fabrics (keep physical fabric stock intact)
-    const fabricSnap = await withTimeout(
-      getDocs(query(collection(db, FABRICS_COLLECTION), where('supplierId', '==', supplierId))),
-      4000
-    );
-    fabricSnap.forEach((d) => {
-      if (ops < 495) {
-        batch.set(d.ref, { supplierId: '', supplierName: '' }, { merge: true });
-        ops += 1;
-      }
-    });
-
-    await withTimeout(batch.commit(), 5000);
-    return true;
+    // 1. Delete supplier master document independently so child collection rules cannot abort it
+    await withTimeout(deleteDoc(doc(db, SUPPLIERS_COLLECTION, supplierId)), 8000);
+    supplierDeleted = true;
   } catch (err) {
-    console.warn('[Firestore DB] Failed cascade supplier delete:', err);
+    console.warn(`[Firestore DB] Failed primary supplier delete (${supplierId}):`, err);
     return false;
   }
+
+  // Helper to chunk-delete docs returned by a query without failing other collections
+  const deleteQueryDocsChunked = async (colName: string, fieldName: string, fieldVal: string) => {
+    try {
+      const snap = await withTimeout(
+        getDocs(query(collection(db, colName), where(fieldName, '==', fieldVal))),
+        6000
+      );
+      if (snap.empty) return;
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < snap.docs.length; i += CHUNK_SIZE) {
+        const chunk = snap.docs.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach((d) => batch.delete(d.ref));
+        await withTimeout(batch.commit(), 8000);
+      }
+    } catch (err) {
+      console.warn(`[Firestore DB] Cascade cleanup notice for ${colName} (${fieldVal}):`, err);
+    }
+  };
+
+  // 2. Best-effort cleanup of vendor-scoped operational collections
+  await deleteQueryDocsChunked(SUPPLIER_TXS_COLLECTION, 'supplierId', supplierId);
+  await deleteQueryDocsChunked(INWARD_PO_COLLECTION, 'supplierId', supplierId);
+  await deleteQueryDocsChunked(GRN_COLLECTION, 'supplierId', supplierId);
+
+  if (supplierName) {
+    await deleteQueryDocsChunked(PURCHASE_ORDERS_COLLECTION, 'supplierName', supplierName);
+  }
+
+  // 3. Unlink supplier metadata on catalog fabrics safely in chunks (keep physical stock intact)
+  try {
+    const fabricSnap = await withTimeout(
+      getDocs(query(collection(db, FABRICS_COLLECTION), where('supplierId', '==', supplierId))),
+      6000
+    );
+    if (!fabricSnap.empty) {
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < fabricSnap.docs.length; i += CHUNK_SIZE) {
+        const chunk = fabricSnap.docs.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach((d) => {
+          const safeFabric = sanitizeFabricForFirestoreRule({
+            ...(d.data() as FabricItem),
+            supplierId: '',
+            supplierName: '',
+          });
+          batch.set(d.ref, sanitizeFirestorePayload(safeFabric), { merge: true });
+        });
+        await withTimeout(batch.commit(), 8000);
+      }
+    }
+  } catch (err) {
+    console.warn(`[Firestore DB] Fabric unlink notice during supplier delete (${supplierId}):`, err);
+  }
+
+  return supplierDeleted;
 }
 
 /**
@@ -1894,9 +2259,12 @@ export async function bulkSaveSupplierTransactionsToFirestore(txsList: SupplierT
 }
 
 export async function deleteSupplierTransactionFromFirestore(id: string): Promise<boolean> {
+  if (!id) return false;
   try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
     const docRef = doc(db, SUPPLIER_TXS_COLLECTION, id);
-    await withTimeout(deleteDoc(docRef), 3500);
+    await withTimeout(deleteDoc(docRef), 8000);
     return true;
   } catch (err) {
     console.warn('[Firestore DB] deleteSupplierTransaction error:', err);
@@ -2305,6 +2673,7 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
     ACTIVITY_LOGS_COLLECTION,
     STOREFRONT_SESSIONS_COLLECTION,
     RETURN_VOUCHERS_COLLECTION,
+    SYSTEM_ALERTS_COLLECTION,
   ];
 
   let deletedCount = 0;
@@ -2318,20 +2687,73 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
     }
   };
 
+  const deleteDocsChunked = async (
+    colLabel: string,
+    docsToDelete: { ref: ReturnType<typeof doc> }[]
+  ) => {
+    for (let i = 0; i < docsToDelete.length; i += 450) {
+      const chunk = docsToDelete.slice(i, i + 450);
+      const batch = writeBatch(db);
+      chunk.forEach((d) => {
+        batch.delete(d.ref);
+      });
+      try {
+        await withTimeout(batch.commit(), 15000);
+        deletedCount += chunk.length;
+      } catch (batchErr: any) {
+        const batchMsg = batchErr?.message || String(batchErr);
+        const batchCode = String(batchErr?.code || '');
+        const isPermDenied =
+          batchCode.includes('permission-denied') ||
+          batchMsg.toLowerCase().includes('permission') ||
+          batchMsg.toLowerCase().includes('insufficient');
+
+        if (chunk.length <= 1 || isPermDenied) {
+          errors.push(
+            isPermDenied
+              ? `Error wiping ${colLabel}: Missing or insufficient permissions (publish updated firestore.rules for project "${firebaseConfig.projectId}").`
+              : `Error wiping ${colLabel}: ${batchMsg}`
+          );
+          break;
+        }
+
+        // Fall back to per-doc delete so one restricted legacy doc does not abort the rest of the chunk
+        let chunkErrors = 0;
+        let firstErrMsg = batchMsg;
+        for (const d of chunk) {
+          try {
+            await withTimeout(deleteDoc(d.ref), 8000);
+            deletedCount += 1;
+          } catch (docErr: any) {
+            chunkErrors += 1;
+            const docMsg = docErr?.message || String(docErr);
+            const docCode = String(docErr?.code || '');
+            if (chunkErrors === 1) {
+              firstErrMsg = docMsg;
+            }
+            if (
+              docCode.includes('permission-denied') ||
+              docMsg.toLowerCase().includes('permission') ||
+              docMsg.toLowerCase().includes('insufficient')
+            ) {
+              firstErrMsg = `Missing or insufficient permissions (publish updated firestore.rules for project "${firebaseConfig.projectId}").`;
+              break;
+            }
+          }
+        }
+        if (chunkErrors > 0) {
+          errors.push(`Error wiping ${colLabel}: ${firstErrMsg}`);
+        }
+      }
+    }
+  };
+
   for (const colName of collectionsToWipe) {
     try {
       const colRef = collection(db, colName);
       const snap = await getServerDocs(colRef);
       if (!snap.empty) {
-        for (let i = 0; i < snap.docs.length; i += 450) {
-          const chunk = snap.docs.slice(i, i + 450);
-          const batch = writeBatch(db);
-          chunk.forEach((d) => {
-            batch.delete(d.ref);
-            deletedCount++;
-          });
-          await withTimeout(batch.commit(), 15000);
-        }
+        await deleteDocsChunked(colName, snap.docs);
       }
     } catch (err: any) {
       errors.push(`Error wiping ${colName}: ${err?.message || String(err)}`);
@@ -2346,14 +2768,8 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
       const staffToDelete = snap.docs.filter(
         (d) => d.id !== 'usr_superadmin' && d.id !== preserveStaffId
       );
-      for (let i = 0; i < staffToDelete.length; i += 450) {
-        const chunk = staffToDelete.slice(i, i + 450);
-        const batch = writeBatch(db);
-        chunk.forEach((d) => {
-          batch.delete(d.ref);
-          deletedCount++;
-        });
-        await withTimeout(batch.commit(), 15000);
+      if (staffToDelete.length > 0) {
+        await deleteDocsChunked('staff', staffToDelete);
       }
     }
   } catch (err: any) {
@@ -2387,6 +2803,8 @@ export async function pushAllLocalDataToFirestore(data: {
   wholesaleOrders?: WholesaleOrder[];
   purchaseOrders?: PurchaseOrder[];
   fabricRemnants?: FabricRemnant[];
+  floatDiscrepancyAlerts?: FloatDiscrepancyAlert[];
+  systemAlerts?: SystemAlertRecord[];
 }): Promise<{ success: boolean; pushedCount: number; errors: string[] }> {
   // Ensure anonymous auth is active before running batch operations
   try {
@@ -2428,6 +2846,15 @@ export async function pushAllLocalDataToFirestore(data: {
 
   // 1. Staff Accounts first so authenticated staff doc exists in cloud (sanitized of cleartext credentials)
   await commitChunked(STAFF_COLLECTION, data.staffUsers?.map(sanitizeStaffForCloud));
+  // Re-register terminal session now that staffUsers docs are guaranteed present in Firestore
+  try {
+    const superUser = data.staffUsers?.find((u) => u.role === 'super_admin') || data.staffUsers?.[0];
+    if (superUser) {
+      await syncActiveTerminalSession(superUser);
+    }
+  } catch (_reAuthErr) {
+    // Continue anyway
+  }
 
   // 2. Settings (writing global_config permanently seals the database into strict RBAC)
   if (data.storeSettings) {
@@ -2454,6 +2881,13 @@ export async function pushAllLocalDataToFirestore(data: {
   await commitChunked(WHOLESALE_COLLECTION, data.wholesaleOrders);
   await commitChunked(PURCHASE_ORDERS_COLLECTION, data.purchaseOrders);
   await commitChunked(REMNANTS_COLLECTION, data.fabricRemnants);
+  await commitChunked(DISCREPANCY_ALERTS_COLLECTION, data.floatDiscrepancyAlerts);
+  await commitChunked(
+    SYSTEM_ALERTS_COLLECTION,
+    data.systemAlerts
+      ?.map((a) => sanitizeSystemAlertForFirestore(a))
+      .filter((a): a is SystemAlertRecord => Boolean(a))
+  );
 
   return {
     success: errors.length === 0,

@@ -27,11 +27,17 @@ import {
   AlertCircle,
   Lock,
 } from 'lucide-react';
+import { ActiveTab } from '../../types';
 import { FabricItem } from '../../types';
 import { useApp } from '../../context/AppContext';
+import { TAB_PERMISSIONS_MAP } from '../Navbar';
 import { encodePriceToCipher } from '../../utils/printBarcodes';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
-import { computeProductAuditMetrics } from '../../utils/productInventoryUtils';
+import {
+  computeProductAuditMetrics,
+  getProductExpiryStatus,
+  resolvePurchaseDocumentDestination,
+} from '../../utils/productInventoryUtils';
 import {
   executePrintAuditDossier,
   generateProductAuditDossierHtml,
@@ -58,11 +64,16 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
     suppliers,
     sales,
     returns,
+    returnVouchers,
     vendorReturns,
     inwardPurchaseOrders,
+    goodsReceivedNotes,
+    purchaseOrders,
+    supplierTransactions,
     storeSettings,
     currentUser,
     checkPermission,
+    checkModuleFeature,
     navigateTo,
   } = useApp();
 
@@ -77,10 +88,9 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
   // Check if current user has permission to see mill cost prices
   const canSeeCostPrice =
     currentUser?.role === 'super_admin' ||
-    currentUser?.role === 'branch_admin' ||
-    currentUser?.role === 'inventory_manager' ||
     Boolean(storeSettings?.showCostPriceToCashiers) ||
     Boolean(currentUser?.permissions?.canViewCostPrices) ||
+    (typeof checkModuleFeature === 'function' && checkModuleFeature('inventory', 'view_cost')) ||
     (typeof checkPermission === 'function' ? checkPermission('canViewCostPrices' as any) : false);
 
   // Matched supplier info
@@ -140,6 +150,7 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
     fabricInwardPOs,
     currentTotalStock,
     totalCameQty,
+    purchaseBillArrivedQty,
   } = useMemo(() => {
     return computeProductAuditMetrics({
       fabric,
@@ -147,9 +158,24 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
       returns,
       vendorReturns,
       inwardPurchaseOrders,
+      goodsReceivedNotes,
+      purchaseOrders,
+      supplierTransactions,
+      returnVouchers,
       locations,
     });
-  }, [fabric, sales, returns, vendorReturns, inwardPurchaseOrders, locations]);
+  }, [
+    fabric,
+    sales,
+    returns,
+    vendorReturns,
+    inwardPurchaseOrders,
+    goodsReceivedNotes,
+    purchaseOrders,
+    supplierTransactions,
+    returnVouchers,
+    locations,
+  ]);
 
   // Purchase date and bill no
   const purchaseDate =
@@ -177,15 +203,79 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, fabric, onClose]);
 
-  // Print feedback state (reset cleanly when viewing a different product)
   const [printNotification, setPrintNotification] = useState<{
     type: 'success' | 'warning' | 'info';
     message: string;
   } | null>(null);
+  const [navigationNotice, setNavigationNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setPrintNotification(null);
+    setNavigationNotice(null);
   }, [fabric?.id]);
+
+  const isTabAccessible = (tab: ActiveTab): boolean => {
+    const fm = storeSettings?.featureModules;
+    if (fm) {
+      if (tab === 'pos' && fm.enablePos === false) return false;
+      if (tab === 'vendors' && fm.enableVendors === false) return false;
+      if (tab === 'purchase_orders' && (fm.enablePurchaseOrders === false || (fm as any).enableInwardPO === false)) return false;
+      if (tab === 'accounting' && fm.enableAccounting === false) return false;
+      if (tab === 'wholesale' && fm.enableWholesale === false) return false;
+    }
+    if (Array.isArray(currentUser?.allowedModules) && !currentUser.allowedModules.includes(tab)) {
+      return false;
+    }
+    const perm = TAB_PERMISSIONS_MAP[tab];
+    if (perm && typeof checkPermission === 'function' && !checkPermission(perm)) {
+      return false;
+    }
+    return true;
+  };
+
+  const handleNavigateSafe = (tab: ActiveTab, options?: { subTab?: string; filter?: string; billNumber?: string; id?: string }) => {
+    if (!isTabAccessible(tab)) {
+      setNavigationNotice(`Redirect blocked: Your profile or store settings do not enable the "${tab.replace(/_/g, ' ').toUpperCase()}" module.`);
+      return;
+    }
+    setNavigationNotice(null);
+    navigateTo(tab, options);
+    onClose();
+  };
+
+  const handleNavigatePurchaseDoc = (
+    docNumber: string,
+    sourceTypeHint?: 'Purchase Bill' | 'GRN' | 'Inward PO' | 'Purchase Order'
+  ) => {
+    const dest = resolvePurchaseDocumentDestination({
+      docNumber,
+      sourceTypeHint,
+      supplierName: matchedSupplier?.name || fabric?.supplierName,
+      inwardPurchaseOrders,
+      goodsReceivedNotes,
+      purchaseOrders,
+      supplierTransactions,
+      canAccess: {
+        purchaseOrders: isTabAccessible('purchase_orders'),
+        accounting: isTabAccessible('accounting'),
+        vendors: isTabAccessible('vendors'),
+        wholesale: isTabAccessible('wholesale'),
+      },
+    });
+    if (!dest) {
+      setNavigationNotice(
+        `Cannot open "${docNumber}": Your profile does not have access to Inward PO, Accounting Purchases, or Vendors.`
+      );
+      return;
+    }
+    setNavigationNotice(null);
+    navigateTo(dest.tab, {
+      subTab: dest.subTab,
+      filter: dest.filter,
+      billNumber: dest.billNumber,
+    });
+    onClose();
+  };
 
   // Helper to compile dossier data for printing or file export
   const buildPrintData = (): ProductAuditDossierPrintData => {
@@ -198,6 +288,8 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
         color: fabric.color,
         unit: fabric.unit,
         batchNumber: fabric.batchNumber,
+        mfdDate: fabric.mfdDate,
+        expiryDate: fabric.expiryDate,
         hsnCode: fabric.hsnCode,
         taxRatePercent: fabric.taxRatePercent,
         costPrice: fabric.costPrice,
@@ -372,6 +464,22 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
           </div>
         )}
 
+        {navigationNotice && (
+          <div className="px-4 py-2 text-xs flex items-center justify-between border-b bg-amber-50 text-amber-900 border-amber-200 print:hidden">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+              <span>{navigationNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNavigationNotice(null)}
+              className="underline font-bold text-xs hover:opacity-80 shrink-0 ml-3 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {/* PRINTABLE DOSSIER HEADER (Visible on Print) */}
         <div className="hidden print:block p-6 border-b border-slate-300 bg-white">
           <div className="flex items-start justify-between">
@@ -517,8 +625,7 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                     onClick={() => {
                       const sName = matchedSupplier?.name || fabric.supplierName;
                       if (sName) {
-                        navigateTo('vendors', { subTab: 'suppliers', filter: sName });
-                        onClose();
+                        handleNavigateSafe('vendors', { subTab: 'suppliers', filter: sName });
                       }
                     }}
                     className="inline-flex items-center gap-1 text-slate-900 hover:text-indigo-600 hover:underline cursor-pointer group text-left"
@@ -565,15 +672,14 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                     <span>Purchase Bill:</span>
                     <button
                       type="button"
-                      onClick={() => {
-                        navigateTo('purchase_orders', {
-                          filter: purchaseBillNo,
-                          billNumber: purchaseBillNo,
-                        });
-                        onClose();
-                      }}
+                      onClick={() =>
+                        handleNavigatePurchaseDoc(
+                          purchaseBillNo,
+                          fabricInwardPOs[0]?.sourceType
+                        )
+                      }
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold hover:underline border border-indigo-200 transition-colors cursor-pointer group"
-                      title="Click to go to this purchase order/bill in Inward PO Manager"
+                      title="Click to open this Purchase Bill / PO / GRN at its source module"
                     >
                       <span>{purchaseBillNo}</span>
                       <ExternalLink className="w-3 h-3 text-indigo-500 group-hover:translate-x-0.5 transition-transform" />
@@ -583,12 +689,11 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                     <button
                       type="button"
                       onClick={() => {
-                        navigateTo('accounting', {
+                        handleNavigateSafe('accounting', {
                           subTab: 'purchases',
                           filter: purchaseBillNo,
                           billNumber: purchaseBillNo,
                         });
-                        onClose();
                       }}
                       className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-indigo-600 underline cursor-pointer"
                       title="View in Accounting Purchases Ledger"
@@ -603,6 +708,37 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                       <span>Batch/Lot: {fabric.batchNumber}</span>
                     </div>
                   )}
+                  {(fabric.mfdDate || fabric.expiryDate) && (() => {
+                    const expStatus = getProductExpiryStatus(
+                      fabric.expiryDate,
+                      storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+                    );
+                    const pillCls =
+                      expStatus.status === 'expired'
+                        ? 'bg-rose-100 text-rose-800 border-rose-300'
+                        : expStatus.status === 'expiring_soon'
+                        ? 'bg-amber-100 text-amber-900 border-amber-300'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-200';
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                        {fabric.mfdDate && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                            MFD: {fabric.mfdDate}
+                          </span>
+                        )}
+                        {fabric.expiryDate && (
+                          <span className={`px-1.5 py-0.5 rounded border font-bold ${pillCls}`}>
+                            EXP: {fabric.expiryDate}
+                            {expStatus.status === 'expired'
+                              ? ' (EXPIRED)'
+                              : expStatus.status === 'expiring_soon' && expStatus.daysRemaining !== null
+                              ? ` (${expStatus.daysRemaining}d left)`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {fabric.hsnCode && (
                     <div className="text-[11px] text-slate-500 font-mono">
                       HSN / Tax Code: {fabric.hsnCode} ({fabric.taxRatePercent || 0}%)
@@ -642,17 +778,17 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
               </div>
             </div>
 
-            {/* Linked Inward Purchase Orders Table */}
+            {/* Linked Purchase Bills, GRNs & Inward Purchase Orders Table */}
             {fabricInwardPOs.length > 0 && (
               <div className="mt-3.5 pt-3 border-t border-slate-200">
                 <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 uppercase tracking-wide mb-1.5">
-                  <span>Linked Inward Purchase Orders ({fabricInwardPOs.length})</span>
+                  <span>
+                    Linked Purchase Bills, GRNs &amp; Purchase Orders ({fabricInwardPOs.length}
+                    {purchaseBillArrivedQty > 0 ? ` • ${purchaseBillArrivedQty.toFixed(1)} ${unitLabel} verified arrived` : ''})
+                  </span>
                   <button
                     type="button"
-                    onClick={() => {
-                      navigateTo('purchase_orders');
-                      onClose();
-                    }}
+                    onClick={() => handleNavigateSafe('purchase_orders')}
                     className="text-indigo-600 hover:text-indigo-800 hover:underline flex items-center gap-1 font-semibold normal-case text-[11px] cursor-pointer"
                   >
                     <span>Open PO Manager</span>
@@ -663,7 +799,8 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                   <table className="w-full text-left text-xs border-collapse bg-white rounded-lg border border-slate-200">
                     <thead>
                       <tr className="bg-slate-100/70 text-[10px] text-slate-600 font-bold border-b border-slate-200">
-                        <th className="py-1.5 px-2.5">PO Number</th>
+                        <th className="py-1.5 px-2.5">Doc / Bill #</th>
+                        <th className="py-1.5 px-2.5">Source</th>
                         <th className="py-1.5 px-2.5">Date</th>
                         <th className="py-1.5 px-2.5">Supplier</th>
                         <th className="py-1.5 px-2.5 text-right">Ordered</th>
@@ -678,25 +815,29 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                           <td className="py-1.5 px-2.5 font-mono font-bold text-indigo-700">
                             <button
                               type="button"
-                              onClick={() => {
-                                navigateTo('purchase_orders', { filter: po.poNumber, billNumber: po.poNumber });
-                                onClose();
-                              }}
+                              onClick={() => handleNavigatePurchaseDoc(po.poNumber, po.sourceType)}
                               className="hover:underline inline-flex items-center gap-1 cursor-pointer"
-                              title="Go to this PO in Purchase Orders"
+                              title="Open source arrival document"
                             >
                               <span>{po.poNumber}</span>
                               <ExternalLink className="w-2.5 h-2.5" />
                             </button>
                           </td>
+                          <td className="py-1.5 px-2.5">
+                            <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                              {po.sourceType || 'Inward PO'}
+                            </span>
+                          </td>
                           <td className="py-1.5 px-2.5 font-mono text-[11px] text-slate-600">{po.date}</td>
                           <td className="py-1.5 px-2.5 text-slate-700">
                             <button
                               type="button"
-                              onClick={() => {
-                                navigateTo('vendors', { subTab: 'suppliers', filter: po.supplierName });
-                                onClose();
-                              }}
+                              onClick={() =>
+                                handleNavigateSafe('vendors', {
+                                  subTab: 'suppliers',
+                                  filter: po.supplierName,
+                                })
+                              }
                               className="hover:underline hover:text-indigo-600 cursor-pointer"
                               title="Go to Supplier in Vendor Hub"
                             >
@@ -711,13 +852,10 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                           <td className="py-1.5 px-2.5 text-center">
                             <button
                               type="button"
-                              onClick={() => {
-                                navigateTo('purchase_orders', { filter: po.poNumber, billNumber: po.poNumber });
-                                onClose();
-                              }}
+                              onClick={() => handleNavigatePurchaseDoc(po.poNumber, po.sourceType)}
                               className="px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
                             >
-                              <span>Open PO</span>
+                              <span>Open Doc</span>
                               <ArrowRight className="w-2.5 h-2.5" />
                             </button>
                           </td>
@@ -817,10 +955,7 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    navigateTo('accounting', { subTab: 'sales' });
-                    onClose();
-                  }}
+                  onClick={() => handleNavigateSafe('accounting', { subTab: 'sales' })}
                   className="text-[11px] text-blue-600 hover:text-blue-800 hover:underline flex items-center gap-1 font-semibold cursor-pointer"
                 >
                   <span>Open Sales Ledger</span>
@@ -857,14 +992,13 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                         <td className="py-2 px-3 font-mono font-bold text-slate-900">
                           <button
                             type="button"
-                            onClick={() => {
-                              navigateTo('accounting', {
+                            onClick={() =>
+                              handleNavigateSafe('accounting', {
                                 subTab: 'sales',
                                 filter: s.invoiceNumber,
                                 billNumber: s.invoiceNumber,
-                              });
-                              onClose();
-                            }}
+                              })
+                            }
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 hover:underline border border-blue-200 cursor-pointer group"
                             title="Click to jump to this Invoice in Accounting"
                           >
@@ -875,13 +1009,12 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                         <td className="py-2 px-3 text-slate-700 truncate max-w-[130px]">
                           <button
                             type="button"
-                            onClick={() => {
-                              navigateTo('accounting', {
+                            onClick={() =>
+                              handleNavigateSafe('accounting', {
                                 subTab: 'customers',
                                 filter: s.customerName,
-                              });
-                              onClose();
-                            }}
+                              })
+                            }
                             className="hover:underline hover:text-indigo-600 cursor-pointer text-left truncate block max-w-full"
                             title="Click to view Customer in Accounting"
                           >
@@ -901,10 +1034,9 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                         <td className="py-2 px-3 text-center">
                           <button
                             type="button"
-                            onClick={() => {
-                              navigateTo('pos', { billNumber: s.invoiceNumber });
-                              onClose();
-                            }}
+                            onClick={() =>
+                              handleNavigateSafe('pos', { billNumber: s.invoiceNumber })
+                            }
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-bold cursor-pointer"
                             title="Open Bill in POS"
                           >
@@ -941,83 +1073,104 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                 {fabricCustomerReturns.length === 0 ? (
                   <div className="text-xs text-slate-400 italic">No customer returns logged.</div>
                 ) : (
-                  <table className="w-full text-left text-xs border-collapse border border-slate-100 rounded">
-                    <thead>
-                      <tr className="bg-slate-50 text-[10px] text-slate-500 font-bold border-b border-slate-200">
-                        <th className="py-1.5 px-2.5">Date</th>
-                        <th className="py-1.5 px-2.5">Return #</th>
-                        <th className="py-1.5 px-2.5">Original Inv #</th>
-                        <th className="py-1.5 px-2.5">Customer</th>
-                        <th className="py-1.5 px-2.5 text-right">Returned Qty</th>
-                        <th className="py-1.5 px-2.5 text-right">Refund Amount</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {fabricCustomerReturns.map((r, i) => (
-                        <tr key={i} className="hover:bg-amber-50/40">
-                          <td className="py-1.5 px-2.5 font-mono text-[11px] text-slate-600">
-                            {new Date(r.date).toLocaleDateString()}
-                          </td>
-                          <td className="py-1.5 px-2.5 font-mono font-bold text-amber-800">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigateTo('accounting', {
-                                  subTab: 'sales',
-                                  filter: r.returnNumber,
-                                });
-                                onClose();
-                              }}
-                              className="hover:underline inline-flex items-center gap-1 text-amber-800 cursor-pointer"
-                              title="Go to Return in Accounting"
-                            >
-                              <span>{r.returnNumber}</span>
-                              <ExternalLink className="w-2.5 h-2.5" />
-                            </button>
-                          </td>
-                          <td className="py-1.5 px-2.5 font-mono text-slate-600">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigateTo('accounting', {
-                                  subTab: 'sales',
-                                  filter: r.originalInvoiceNumber,
-                                  billNumber: r.originalInvoiceNumber,
-                                });
-                                onClose();
-                              }}
-                              className="hover:underline inline-flex items-center gap-1 text-blue-600 font-semibold cursor-pointer"
-                              title="Go to Original Invoice in Accounting"
-                            >
-                              <span>{r.originalInvoiceNumber}</span>
-                              <ExternalLink className="w-2.5 h-2.5" />
-                            </button>
-                          </td>
-                          <td className="py-1.5 px-2.5 text-slate-700">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigateTo('accounting', {
-                                  subTab: 'customers',
-                                  filter: r.customerName,
-                                });
-                                onClose();
-                              }}
-                              className="hover:underline hover:text-indigo-600 cursor-pointer"
-                            >
-                              {r.customerName}
-                            </button>
-                          </td>
-                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-rose-700">
-                            {r.quantity.toFixed(1)} {unitLabel}
-                          </td>
-                          <td className="py-1.5 px-2.5 text-right font-mono text-slate-800">
-                            {currencySymbol}{r.refundAmount.toFixed(2)}
-                          </td>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs border-collapse border border-slate-100 rounded">
+                      <thead>
+                        <tr className="bg-slate-50 text-[10px] text-slate-500 font-bold border-b border-slate-200">
+                          <th className="py-1.5 px-2.5">Date</th>
+                          <th className="py-1.5 px-2.5">Return / Voucher #</th>
+                          <th className="py-1.5 px-2.5">Original Inv #</th>
+                          <th className="py-1.5 px-2.5">Customer (Returned By)</th>
+                          <th className="py-1.5 px-2.5">Processed By (Staff)</th>
+                          <th className="py-1.5 px-2.5">Branch</th>
+                          <th className="py-1.5 px-2.5">Return Type</th>
+                          <th className="py-1.5 px-2.5 text-right">Returned Qty</th>
+                          <th className="py-1.5 px-2.5 text-right">Refund Value</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {fabricCustomerReturns.map((r, i) => (
+                          <tr key={i} className="hover:bg-amber-50/40">
+                            <td className="py-1.5 px-2.5 font-mono text-[11px] text-slate-600">
+                              {new Date(r.date).toLocaleDateString()}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono font-bold text-amber-800">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleNavigateSafe('accounting', {
+                                    subTab: 'sales',
+                                    filter: r.returnVoucherNumber || r.returnNumber,
+                                  })
+                                }
+                                className="hover:underline inline-flex items-center gap-1 text-amber-800 cursor-pointer"
+                                title="Go to Return in Accounting"
+                              >
+                                <span>{r.returnVoucherNumber || r.returnNumber}</span>
+                                <ExternalLink className="w-2.5 h-2.5" />
+                              </button>
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono text-slate-600">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleNavigateSafe('accounting', {
+                                    subTab: 'sales',
+                                    filter: r.originalInvoiceNumber,
+                                    billNumber: r.originalInvoiceNumber,
+                                  })
+                                }
+                                className="hover:underline inline-flex items-center gap-1 text-blue-600 font-semibold cursor-pointer"
+                                title="Go to Original Invoice in Accounting"
+                              >
+                                <span>{r.originalInvoiceNumber}</span>
+                                <ExternalLink className="w-2.5 h-2.5" />
+                              </button>
+                            </td>
+                            <td className="py-1.5 px-2.5 text-slate-800 font-medium">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleNavigateSafe('accounting', {
+                                    subTab: 'customers',
+                                    filter: r.customerName,
+                                  })
+                                }
+                                className="hover:underline hover:text-indigo-600 cursor-pointer"
+                              >
+                                {r.customerName}
+                              </button>
+                            </td>
+                            <td className="py-1.5 px-2.5 text-slate-700 font-semibold">
+                              {r.processedBy || 'Staff'}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-slate-600 text-[11px]">
+                              {r.branchName || 'Branch'}
+                            </td>
+                            <td className="py-1.5 px-2.5">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border ${
+                                  r.returnType === 'Return Voucher'
+                                    ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                    : r.returnType === 'Exchange'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                                }`}
+                              >
+                                {r.returnType || 'Refund'}
+                              </span>
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-mono font-bold text-rose-700">
+                              {r.quantity.toFixed(1)} {unitLabel}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-mono text-slate-800">
+                              {currencySymbol}{r.refundAmount.toFixed(2)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </div>
 
@@ -1047,14 +1200,13 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                           <td className="py-1.5 px-2.5 font-mono font-bold text-indigo-700">
                             <button
                               type="button"
-                              onClick={() => {
-                                navigateTo('vendors', {
+                              onClick={() =>
+                                handleNavigateSafe('vendors', {
                                   subTab: 'returns',
                                   billNumber: vr.debitNoteNumber,
                                   filter: vr.debitNoteNumber,
-                                });
-                                onClose();
-                              }}
+                                })
+                              }
                               className="hover:underline inline-flex items-center gap-1 text-indigo-700 cursor-pointer"
                               title="Go to Debit Note in Vendor Returns"
                             >
@@ -1065,10 +1217,12 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                           <td className="py-1.5 px-2.5 text-slate-700">
                             <button
                               type="button"
-                              onClick={() => {
-                                navigateTo('vendors', { subTab: 'suppliers', filter: vr.supplierName });
-                                onClose();
-                              }}
+                              onClick={() =>
+                                handleNavigateSafe('vendors', {
+                                  subTab: 'suppliers',
+                                  filter: vr.supplierName,
+                                })
+                              }
                               className="hover:underline hover:text-indigo-600 cursor-pointer"
                               title="Go to Supplier in Vendor Manager"
                             >

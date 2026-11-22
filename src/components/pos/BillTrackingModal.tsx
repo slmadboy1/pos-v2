@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { SaleTransaction } from '../../types';
 import {
@@ -26,21 +26,34 @@ interface BillTrackingModalProps {
   isOpen: boolean;
   onClose: () => void;
   onInitiateReturn?: (invoiceNumber: string) => void;
+  initialSearchQuery?: string;
 }
 
 export const BillTrackingModal: React.FC<BillTrackingModalProps> = ({
   isOpen,
   onClose,
   onInitiateReturn,
+  initialSearchQuery,
 }) => {
   const { sales, addBillTrackingLog, storeSettings, currentLocation, checkModuleFeature } = useApp();
   const currency = storeSettings.currencySymbol || 'Rs';
 
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState(initialSearchQuery || '');
   const [selectedInvoiceNumber, setSelectedInvoiceNumber] = useState<string | null>(null);
   const [newNote, setNewNote] = useState('');
   const [reprintedSaleId, setReprintedSaleId] = useState<string | null>(null);
   const [editingSale, setEditingSale] = useState<SaleTransaction | null>(null);
+
+  useEffect(() => {
+    if (isOpen && initialSearchQuery) {
+      const q = initialSearchQuery.trim();
+      setSearchQuery(q);
+      const exactMatch = sales.find(
+        (s) => s.invoiceNumber && s.invoiceNumber.toLowerCase() === q.toLowerCase()
+      );
+      setSelectedInvoiceNumber(exactMatch ? exactMatch.invoiceNumber : null);
+    }
+  }, [isOpen, initialSearchQuery, sales]);
 
   // Filter bills
   const filteredSales = useMemo(() => {

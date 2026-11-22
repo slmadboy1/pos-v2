@@ -1,4 +1,4 @@
-import { StockTransferNote, DayClosingZReport, TailoringOrder, FabricRemnant, FabricItem, Location, StoreSettings, SaleTransaction, ReturnVoucher } from '../types';
+import { StockTransferNote, DayClosingZReport, TailoringOrder, FabricRemnant, FabricItem, Location, StoreSettings, SaleTransaction, ReturnVoucher, SystemAlertRecord } from '../types';
 import { getCurrencySymbol } from './currencyUtils';
 import { generateBarcodeSvg } from './printBarcodes';
 import {
@@ -10,6 +10,7 @@ import {
   OperationalPulseSummary,
   getSalePaymentMethodsList,
 } from './reportingAnalyticsUtils';
+import { getAlertCategoryLabel } from './dashboardAlertsUtils';
 import { WebsiteAnalyticsReport, formatDuration } from './websiteAnalyticsUtils';
 import { DocumentPaperSectionKey } from '../types';
 import { buildAdaptiveDocumentCss, resolveDocumentPaperProfile } from './documentPaperUtils';
@@ -1980,6 +1981,100 @@ export function generateReturnVoucherSlipHtml(
       </body>
     </html>
   `;
+}
+
+/**
+ * Printable Statement: Enterprise System Alerts & Risk Audit Ledger
+ */
+export function generateSystemAlertsStatementHtml(params: {
+  rows: SystemAlertRecord[];
+  summary: {
+    total: number;
+    active: number;
+    resolved: number;
+    cleared: number;
+    criticalActive: number;
+    securityActive: number;
+    floatActive: number;
+    operationalActive: number;
+  };
+  settings: StoreSettings;
+  filterSummary: string;
+}): string {
+  const { rows, summary, settings, filterSummary } = params;
+
+  const kpiHtml = `
+    <div class="kpi-card">
+      <div class="kpi-label">Total DB Alerts (Scoped)</div>
+      <div class="kpi-val">${summary.total}</div>
+      <div class="kpi-sub">${summary.active} Active · ${summary.resolved} Resolved · ${summary.cleared} Cleared</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Critical Active Alerts</div>
+      <div class="kpi-val ${summary.criticalActive > 0 ? 'pay' : 'collect'}">${summary.criticalActive}</div>
+      <div class="kpi-sub">Immediate managerial audit focus</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Security &amp; Float Risks</div>
+      <div class="kpi-val ${summary.securityActive + summary.floatActive > 0 ? 'pay' : ''}">${summary.securityActive + summary.floatActive}</div>
+      <div class="kpi-sub">Security: ${summary.securityActive} · Float: ${summary.floatActive}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Operational Exposure</div>
+      <div class="kpi-val">${summary.operationalActive}</div>
+      <div class="kpi-sub">Low stock, dues, receivables &amp; cheques</div>
+    </div>
+  `;
+
+  const bodyRows = rows
+    .slice(0, 300)
+    .map(
+      (r) => `
+      <tr>
+        <td style="font-family:monospace;font-size:9px;">${escapeHtml((r.createdAt || '').replace('T', ' ').slice(0, 16))}</td>
+        <td><span style="text-transform:uppercase;font-weight:700;">${escapeHtml(r.sourceType.replace('_', ' '))}</span><br/><span style="color:#64748b;font-size:9px;">${escapeHtml(getAlertCategoryLabel(r.category))}</span></td>
+        <td style="text-transform:uppercase;font-weight:700;color:${r.severity === 'critical' ? '#b91c1c' : r.severity === 'warning' ? '#b45309' : '#334155'};">${escapeHtml(r.severity)}</td>
+        <td style="text-transform:uppercase;font-weight:700;color:${r.status === 'active' ? '#b91c1c' : r.status === 'resolved' ? '#047857' : '#64748b'};">${escapeHtml(r.status)}</td>
+        <td><strong>${escapeHtml(r.title)}</strong><br/><span style="color:#475569;font-size:9px;">${escapeHtml(r.summary)}</span></td>
+        <td>${escapeHtml(r.locationName || r.locationId)}</td>
+        <td>${escapeHtml(r.operatorName || 'System')}</td>
+        <td class="num">${escapeHtml(r.metricPrimary || '-')}</td>
+        <td>${escapeHtml(r.resolvedBy || r.clearedBy || '-')}${r.resolutionNotes ? `<br/><span style="color:#475569;font-size:8.5px;">${escapeHtml(r.resolutionNotes)}</span>` : ''}</td>
+      </tr>
+    `
+    )
+    .join('');
+
+  const tableHtml = `
+    <table>
+      <thead>
+        <tr>
+          <th>Timestamp</th>
+          <th>Source / Category</th>
+          <th>Severity</th>
+          <th>Status</th>
+          <th>Headline &amp; Summary</th>
+          <th>Branch</th>
+          <th>Staff / Origin</th>
+          <th class="num">Metric</th>
+          <th>Resolution / Audit Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${bodyRows || '<tr><td colspan="9" style="text-align:center;color:#64748b;padding:18px;">No database alerts match selected filters.</td></tr>'}
+      </tbody>
+    </table>
+  `;
+
+  return buildStatementShellHtml({
+    title: 'Enterprise Alerts & Risk Audit DB Statement',
+    subtitle: 'Unified Database Record of Security Anomalies, Float Variances & Operational Risks',
+    settings,
+    filterSummary,
+    landscape: true,
+    kpiHtml,
+    tableHtml,
+  });
 }
 
 

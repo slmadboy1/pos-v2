@@ -28,6 +28,7 @@ export interface BarcodePrintOptions {
   showStoreName: boolean;
   showBarcodeNumber: boolean;
   showPriceCipher?: boolean;
+  showMfdExp?: boolean;
   customWidthMm?: number;
   customHeightMm?: number;
   columnsCount?: 1 | 2 | 3;
@@ -720,6 +721,13 @@ export function generateBarcodesHtml(
             ${options.showWidth && fabric.widthInches ? `<span>${fabric.widthInches}" W</span>` : ''}
             ${cipherText ? `<span class="cipher-badge" title="Cost Code Cipher">${escapeHtml(cipherText)}</span>` : ''}
           </div>
+          ${
+            options.showMfdExp && (fabric.mfdDate || fabric.expiryDate)
+              ? `<div class="meta-row" style="font-size: 72%; font-family: monospace; color: #111; margin-top: 0.5px;">${
+                  fabric.mfdDate ? `<span>MFD:${escapeHtml(fabric.mfdDate)}</span>` : '<span></span>'
+                }${fabric.expiryDate ? `<span style="font-weight: 800;">EXP:${escapeHtml(fabric.expiryDate)}</span>` : ''}</div>`
+              : ''
+          }
 
           <div class="bottom-row">
             ${

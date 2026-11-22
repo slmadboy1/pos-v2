@@ -1080,6 +1080,15 @@ export const INITIAL_STORE_SETTINGS: StoreSettings = {
   enableProductAuditPdfExport: true,
   requireReceiptForReturns: false,
   maxCashDiscrepancyVariance: 50,
+  alertSettings: {
+    persistOperationalAlertsToDb: true,
+    vendorDueLookaheadDays: 10,
+    chequeMaturityLookaheadDays: 14,
+    customerLongDueDays: 25,
+    expiryLookaheadDays: 30,
+    blockExpiredPosSale: false,
+    autoResolveClearedStockAlerts: false,
+  },
 
   // WhatsApp Automation Settings
   whatsAppSenderName: 'Royal Silk Mills Desk',
@@ -1313,6 +1322,15 @@ export const INITIAL_STORE_SETTINGS: StoreSettings = {
 
   // Temporary Website-to-Branch-Cashier Chat Configuration
   branchChatSettings: DEFAULT_BRANCH_CHAT_SETTINGS,
+
+  // Security, Float & Operational Alerts Resolution / Clearing Ledger
+  acknowledgedSecurityAlertIds: [],
+  resolvedSecurityAlertIds: [],
+  clearedSecurityAlertIds: [],
+  resolvedOperationalAlertIds: [],
+  clearedOperationalAlertIds: [],
+  resolvedFloatAlertIds: [],
+  clearedFloatAlertIds: [],
 };
 
 export const INITIAL_BRANCH_PHONE_CONTACTS: BranchPhoneContact[] = [
