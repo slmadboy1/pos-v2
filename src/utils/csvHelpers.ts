@@ -1,11 +1,13 @@
 import { Location, FabricItem, Supplier, UnitOfMeasure } from '../types';
 import { sanitizeCsvField } from './securityUtils';
+import { serializeColorSizeVariantPriceOptions } from './productInventoryUtils';
 import { extractCleanBranchCode } from './invoiceNumberUtils';
 
 export interface CsvColumnSpec {
   key: string;
   group: 'identification' | 'pricing' | 'stock' | 'sourcing' | 'notes_variants';
   required?: boolean;
+  isEssential?: boolean;
   description: string;
   aliases?: string[];
   example?: string;
@@ -74,23 +76,25 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
       key: 'Name',
       group: 'identification',
       required: true,
+      isEssential: true,
       description: 'Required fabric or garment name',
       aliases: ['FabricName', 'ProductName', 'ItemName', 'Title'],
-      example: 'Imperial Mulberry Bridal Silk',
+      example: 'Sample Item',
     },
     {
       key: 'Barcode',
       group: 'identification',
-      description: 'Primary scanner barcode (auto-generated if left blank)',
+      isEssential: true,
+      description: 'Required scanner barcode (shared across products in same group)',
       aliases: ['UPC', 'Bar_Code', 'EAN'],
-      example: 'BAR-90481',
+      example: '100000000001',
     },
     {
       key: 'Code',
       group: 'identification',
       description: 'Internal SKU / design code (defaults to Barcode if omitted)',
       aliases: ['SKU', 'ItemCode', 'ProductCode'],
-      example: 'KANJ-GLD-88',
+      example: 'ITEM-001',
     },
     {
       key: 'ProductType',
@@ -102,23 +106,23 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
     {
       key: 'Category',
       group: 'identification',
-      description: 'Fabric category (Silk, Cotton, Linen, Wool, Brocade, etc.)',
+      description: 'Product category',
       aliases: ['FabricType'],
-      example: 'Silk',
+      example: 'Sample Category',
     },
     {
       key: 'Weave',
       group: 'identification',
-      description: 'Weave structure (Plain, Satin, Twill, Jacquard, Handloom, Embroidery)',
+      description: 'Weave or construction structure',
       aliases: ['WeaveType', 'Structure'],
-      example: 'Jacquard',
+      example: 'Standard',
     },
     {
       key: 'Color',
       group: 'identification',
       description: 'Color / shade name',
       aliases: ['Shade', 'Colour'],
-      example: 'Royal Crimson Gold',
+      example: 'Sample Color',
     },
     {
       key: 'ColorHex',
@@ -196,14 +200,16 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
     {
       key: 'CostPrice',
       group: 'pricing',
-      description: 'Supplier purchase / landed cost rate per unit',
+      isEssential: true,
+      description: 'Required supplier purchase / landed cost rate per unit',
       aliases: ['Cost', 'PurchasePrice', 'BuyPrice', 'CP', 'PurchaseRate', 'UnitCost'],
       example: '52.00',
     },
     {
       key: 'RetailPrice',
       group: 'pricing',
-      description: 'Customer selling price at POS checkout',
+      isEssential: true,
+      description: 'Required customer selling price at POS checkout',
       aliases: ['SalesPrice', 'SalePrice', 'SellingPrice', 'Price', 'Rate', 'MRP', 'SP'],
       example: '115.00',
     },
@@ -271,6 +277,7 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
       return {
         key: `Stock_${shortCode}`,
         group: 'stock',
+        isEssential: true,
         description: `Opening stock for "${loc.name}" (Branch Code: ${loc.code || loc.id} → ${shortCode})`,
         aliases: [shortCode, `Stock_${loc.code}`, loc.code, loc.name],
         example: '45.0',
@@ -286,16 +293,17 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
     {
       key: 'SourceType',
       group: 'sourcing',
-      description: 'supplier (vendor invoice) or own_production (in-house mill)',
+      isEssential: true,
+      description: 'Required sourcing origin: supplier (vendor invoice) or own_production (in-house mill)',
       aliases: ['Source', 'Origin'],
       example: 'supplier',
     },
     {
       key: 'SupplierName',
       group: 'sourcing',
-      description: 'Vendor / mill name (auto-registers vendor if enabled)',
+      description: 'Vendor / mill name (auto-registers vendor if enabled; recommended when SourceType=supplier)',
       aliases: ['Supplier', 'Mill', 'Vendor', 'Party'],
-      example: 'Highland Silk Mills',
+      example: 'Sample Supplier',
     },
     {
       key: 'PurchaseBillRef',
@@ -307,7 +315,8 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
     {
       key: 'PaymentStatus',
       group: 'sourcing',
-      description: 'credit (adds to Vendor Payables) or paid (settles immediately)',
+      isEssential: true,
+      description: 'Required settlement status: credit (Vendor Payable) or paid (settled immediately)',
       aliases: ['Payment', 'BillStatus'],
       example: 'credit',
     },
@@ -374,6 +383,105 @@ export function getProductCsvColumnSpecs(locations: Location[]): CsvColumnSpec[]
   ];
 }
 
+/**
+ * Returns the exact Essentials-Only CSV required headers:
+ * Name, Barcode, all system branch Stock_<CODE> headers, CostPrice, RetailPrice, SourceType, PaymentStatus.
+ */
+export function getEssentialCsvColumnKeys(locations: Location[]): string[] {
+  const specs = getProductCsvColumnSpecs(locations);
+  const branchStockKeys = specs.filter((s) => s.isDynamicLocation).map((s) => s.key);
+  return [
+    'Name',
+    'Barcode',
+    ...branchStockKeys,
+    'CostPrice',
+    'RetailPrice',
+    'SourceType',
+    'PaymentStatus',
+  ];
+}
+
+export type SmartCsvHeaderGroupId =
+  | 'identity'
+  | 'variants_specs'
+  | 'branch_stock'
+  | 'pricing'
+  | 'sourcing_payment';
+
+export interface SmartCsvHeaderGroupSummary {
+  id: SmartCsvHeaderGroupId;
+  title: string;
+  headers: string[];
+}
+
+/**
+ * Intelligently maps arbitrary uploaded CSV column headers into semantic groups
+ * for grouped temp-product preview and validation diagnostics.
+ */
+export function groupUploadedCsvHeaders(
+  rawHeaders: string[],
+  locations: Location[]
+): SmartCsvHeaderGroupSummary[] {
+  const specs = getProductCsvColumnSpecs(locations);
+  const aliasToSpec = new Map<string, CsvColumnSpec>();
+  specs.forEach((spec) => {
+    aliasToSpec.set(normalizeHeader(spec.key), spec);
+    (spec.aliases || []).forEach((al) => aliasToSpec.set(normalizeHeader(al), spec));
+  });
+
+  const buckets: Record<SmartCsvHeaderGroupId, string[]> = {
+    identity: [],
+    variants_specs: [],
+    branch_stock: [],
+    pricing: [],
+    sourcing_payment: [],
+  };
+
+  rawHeaders.forEach((h) => {
+    const norm = normalizeHeader(h);
+    if (!norm) return;
+    const spec = aliasToSpec.get(norm);
+    if (spec) {
+      if (spec.isDynamicLocation || spec.key === 'Quantity' || spec.key === 'MinStockAlert') {
+        buckets.branch_stock.push(h);
+      } else if (spec.key === 'Name' || spec.key === 'Barcode' || spec.key === 'Code' || spec.key === 'ProductType' || spec.key === 'Category') {
+        buckets.identity.push(h);
+      } else if (spec.group === 'pricing') {
+        buckets.pricing.push(h);
+      } else if (spec.group === 'sourcing') {
+        buckets.sourcing_payment.push(h);
+      } else {
+        buckets.variants_specs.push(h);
+      }
+      return;
+    }
+
+    if (norm.startsWith('stock') || locations.some((l) => normalizeHeader(l.code) === norm || normalizeHeader(l.name) === norm)) {
+      buckets.branch_stock.push(h);
+    } else if (['cost', 'price', 'retail', 'wholesale', 'tax', 'gst', 'discount', 'mrp'].some((k) => norm.includes(k))) {
+      buckets.pricing.push(h);
+    } else if (['source', 'supplier', 'vendor', 'bill', 'payment', 'loom'].some((k) => norm.includes(k))) {
+      buckets.sourcing_payment.push(h);
+    } else if (['name', 'barcode', 'code', 'sku', 'type', 'category'].some((k) => norm.includes(k))) {
+      buckets.identity.push(h);
+    } else {
+      buckets.variants_specs.push(h);
+    }
+  });
+
+  const defs: Array<{ id: SmartCsvHeaderGroupId; title: string }> = [
+    { id: 'identity', title: 'Product & Barcode' },
+    { id: 'variants_specs', title: 'Color, Size & Specs' },
+    { id: 'branch_stock', title: 'Branch Stock' },
+    { id: 'pricing', title: 'Pricing & Tax' },
+    { id: 'sourcing_payment', title: 'Source & Payment' },
+  ];
+
+  return defs
+    .map((d) => ({ id: d.id, title: d.title, headers: buckets[d.id] }))
+    .filter((g) => g.headers.length > 0);
+}
+
 export function getTransferCsvColumnSpecs(locations: Location[]): CsvColumnSpec[] {
   const shortCodes = locations.map((l) => getLocationReceiptShortCode(l, locations));
   const exampleFrom = shortCodes[2] || shortCodes[0] || 'CLW';
@@ -410,7 +518,7 @@ export function getTransferCsvColumnSpecs(locations: Location[]): CsvColumnSpec[
       required: true,
       description: 'Exact SKU Code, Roll ID, Barcode, or Product Name',
       aliases: ['FabricCode', 'Code', 'SKU', 'RollId', 'Fabric', 'Product'],
-      example: 'MUL-SILK-01',
+      example: 'ITEM-001',
     },
     {
       key: 'QuantityMeters',
@@ -561,172 +669,17 @@ export function filterCsvSpecsBySelectedColumns(
 }
 
 /**
- * Generates Product CSV Template with real-world sample rows aligned 1-to-1
+ * Generates a headers-only Product CSV Template aligned 1-to-1
  * with getProductCsvColumnSpecs(locations) and user-selected columns.
  */
 export function generateProductsCsvTemplate(
   locations: Location[],
-  suppliers: Supplier[],
+  _suppliers: Supplier[],
   selectedColumnKeys?: string[]
 ): string {
   const allSpecs = getProductCsvColumnSpecs(locations);
   const specs = filterCsvSpecsBySelectedColumns(allSpecs, selectedColumnKeys);
-  const headers = specs.map((s) => s.key).join(',');
-
-  const sampleSup1 = suppliers[0]?.name || 'Highland Silk Mills';
-  const sampleSup2 = suppliers[1]?.name || 'Royal Silk & Brocade Weavers';
-  const locSpecs = allSpecs.filter((s) => s.isDynamicLocation);
-
-  const buildRow = (valuesByKey: Record<string, string>): string => {
-    return specs.map((s) => (valuesByKey[s.key] !== undefined ? valuesByKey[s.key] : '')).join(',');
-  };
-
-  // Sample row 1: Continuous Cut Fabric (Yards) with 10% Auto-Discount
-  const row1LocValues: Record<string, string> = {};
-  locSpecs.forEach((ls, i) => {
-    row1LocValues[ls.key] = i === 0 ? '45.0' : '0';
-  });
-  const row1 = buildRow({
-    Name: '"Imperial Mulberry Bridal Silk"',
-    Barcode: 'BAR-90481',
-    Code: 'KANJ-GLD-88',
-    ProductType: 'yards',
-    Category: 'Silk',
-    Weave: 'Jacquard',
-    Color: '"Royal Crimson Gold"',
-    ColorHex: '#990022',
-    Size: '',
-    WidthInches: '48',
-    GSM: '180',
-    RollId: 'ROL-90481',
-    BatchNumber: 'B-2026-01',
-    DyeLotNumber: 'DL-CR-08',
-    Unit: 'yards',
-    MfdDate: '',
-    ExpiryDate: '',
-    CostPrice: '52.00',
-    RetailPrice: '115.00',
-    WholesalePrice: '85.00',
-    MinWholesaleQty: '30',
-    TaxRatePercent: '12',
-    HSNCode: '5007',
-    DiscountType: 'percentage',
-    DiscountValue: '10',
-    Quantity: '45.0',
-    MinStockAlert: '10',
-    ...row1LocValues,
-    SourceType: 'supplier',
-    SupplierName: `"${sampleSup1}"`,
-    PurchaseBillRef: 'PB-2026-904',
-    PaymentStatus: 'credit',
-    PaymentMethod: 'bank_transfer',
-    LoomNumber: '',
-    Notes: '"High density gold brocade for bridal trousseau - sold by yards"',
-    SameBarcodeMultiPrice: 'TRUE',
-    BarcodePriceVariants: '"Standard:115.00;Clearance:95.00;Wholesale:85.00"',
-    MultiVariantEnabled: 'FALSE',
-    ColorSizeVariants: '',
-  });
-
-  // Sample row 2: Single Barcode Multi-Variant Ready-Made Garment (Colors & Sizes)
-  const row2LocValues: Record<string, string> = {};
-  let row2Total = 0;
-  locSpecs.forEach((ls, i) => {
-    const qty = locSpecs.length >= 3 ? (i === 1 ? 25 : i === 2 ? 15 : 0) : i === 0 ? 25 : 15;
-    row2Total += qty;
-    row2LocValues[ls.key] = qty.toFixed(1);
-  });
-  const row2 = buildRow({
-    Name: '"Royal Heritage Embroidered Sherwani"',
-    Barcode: 'BAR-90482',
-    Code: 'SHER-RYL-02',
-    ProductType: 'ready_made',
-    Category: 'Brocade',
-    Weave: 'Jacquard',
-    Color: '"Antique Gold"',
-    ColorHex: '#dfd3c3',
-    Size: 'M',
-    WidthInches: '0',
-    GSM: '240',
-    RollId: 'ROL-90482',
-    BatchNumber: 'B-2026-02',
-    DyeLotNumber: '',
-    Unit: 'pieces',
-    MfdDate: '',
-    ExpiryDate: '',
-    CostPrice: '85.00',
-    RetailPrice: '220.00',
-    WholesalePrice: '150.00',
-    MinWholesaleQty: '10',
-    TaxRatePercent: '12',
-    HSNCode: '6203',
-    DiscountType: 'fixed',
-    DiscountValue: '15.00',
-    Quantity: row2Total.toFixed(1),
-    MinStockAlert: '5',
-    ...row2LocValues,
-    SourceType: 'supplier',
-    SupplierName: `"${sampleSup2}"`,
-    PurchaseBillRef: 'PB-2026-905',
-    PaymentStatus: 'paid',
-    PaymentMethod: 'bank_transfer',
-    LoomNumber: '',
-    Notes: '"Ready-to-wear designer piece with color & size variants under one barcode"',
-    SameBarcodeMultiPrice: 'FALSE',
-    BarcodePriceVariants: '',
-    MultiVariantEnabled: 'TRUE',
-    ColorSizeVariants: '"Antique Gold|#DFD3C3|M|SHER-GLD-M|220.00|85.00:12;Antique Gold|#DFD3C3|L|SHER-GLD-L|220.00|85.00:13;Midnight Navy|#1E3A8A|M|SHER-NVY-M|230.00|90.00:15"',
-  });
-
-  // Sample row 3: In-House Mill Production Fabric (Yards)
-  const row3LocValues: Record<string, string> = {};
-  locSpecs.forEach((ls, i) => {
-    const targetIdx = locSpecs.length >= 3 ? 2 : 0;
-    row3LocValues[ls.key] = i === targetIdx ? '150.0' : '0';
-  });
-  const row3 = buildRow({
-    Name: '"Pure Belgian Linen Shirting"',
-    Barcode: 'BAR-90483',
-    Code: 'LIN-WHT-09',
-    ProductType: 'yards',
-    Category: 'Linen',
-    Weave: 'Plain',
-    Color: '"Natural Ecru White"',
-    ColorHex: '#f5f5f0',
-    Size: '',
-    WidthInches: '58',
-    GSM: '165',
-    RollId: 'ROL-90483',
-    BatchNumber: 'B-402',
-    DyeLotNumber: 'DL-EC-01',
-    Unit: 'yards',
-    MfdDate: '',
-    ExpiryDate: '',
-    CostPrice: '18.00',
-    RetailPrice: '42.00',
-    WholesalePrice: '29.00',
-    MinWholesaleQty: '50',
-    TaxRatePercent: '5',
-    HSNCode: '5309',
-    DiscountType: '',
-    DiscountValue: '0',
-    Quantity: '150.0',
-    MinStockAlert: '20',
-    ...row3LocValues,
-    SourceType: 'own_production',
-    SupplierName: '',
-    PurchaseBillRef: '',
-    PaymentStatus: '',
-    PaymentMethod: '',
-    LoomNumber: 'L-08',
-    Notes: '"Produced at own powerloom cluster batch B-402"',
-    SameBarcodeMultiPrice: 'FALSE',
-    BarcodePriceVariants: '',
-    MultiVariantEnabled: 'FALSE',
-    ColorSizeVariants: '',
-  });
-
-  return `${headers}\n${row1}\n${row2}\n${row3}`;
+  return specs.map((s) => s.key).join(',');
 }
 
 /**
@@ -770,7 +723,9 @@ export function generateProductsCsvExport(
     const colorSizeSerialized = (f.variants || [])
       .map((v) => {
         const varTotal = Object.values(v.stockByLocation || {}).reduce((s, q) => s + (Number(q) || 0), 0);
-        return `${v.color || ''}|${v.colorHex || '#64748b'}|${v.size || 'Free'}|${v.sku || ''}|${Number(v.retailPrice ?? f.retailPrice ?? 0).toFixed(2)}|${Number(v.costPrice ?? f.costPrice ?? 0).toFixed(2)}:${varTotal}`;
+        const priceOptsStr = serializeColorSizeVariantPriceOptions(v.priceOptions);
+        const core = `${v.color || ''}|${v.colorHex || '#64748b'}|${v.size || 'Free'}|${v.sku || ''}|${Number(v.retailPrice ?? f.retailPrice ?? 0).toFixed(2)}|${Number(v.costPrice ?? f.costPrice ?? 0).toFixed(2)}`;
+        return `${priceOptsStr ? `${core}|${priceOptsStr}` : core}:${varTotal}`;
       })
       .join(';');
 
@@ -827,52 +782,9 @@ export function generateProductsCsvExport(
 }
 
 /**
- * Generates Stock Transfer CSV Template using the system's user-created receipt short codes.
+ * Generates a headers-only Stock Transfer CSV Template aligned with transfer column specs.
  */
-export function generateTransfersCsvTemplate(locations: Location[], fabrics: FabricItem[]): string {
+export function generateTransfersCsvTemplate(locations: Location[], _fabrics: FabricItem[]): string {
   const specs = getTransferCsvColumnSpecs(locations);
-  const headers = specs.map((s) => s.key).join(',');
-
-  const shortCodes = locations.map((l) => getLocationReceiptShortCode(l, locations));
-  const locFrom = shortCodes[2] || shortCodes[1] || shortCodes[0] || 'MAIN';
-  const locTo = shortCodes[0] || 'MAIN';
-  const locAlt = shortCodes[1] || shortCodes[0] || 'MAIN';
-
-  const sampleFab1 = fabrics[0]?.code || 'MUL-SILK-01';
-  const sampleFab2 = fabrics[1]?.code || 'BAN-BROC-02';
-
-  const row1 = [
-    'TRF-2026-101',
-    `"${locFrom}"`,
-    `"${locTo}"`,
-    `"${sampleFab1}"`,
-    '35.0',
-    'in_transit',
-    '"Warehouse Dispatcher"',
-    '"Weekly stock replenishment for showroom bridal section"',
-  ].join(',');
-
-  const row2 = [
-    'TRF-2026-101',
-    `"${locFrom}"`,
-    `"${locTo}"`,
-    `"${sampleFab2}"`,
-    '25.0',
-    'in_transit',
-    '"Warehouse Dispatcher"',
-    '"Bridal brocade matching rolls"',
-  ].join(',');
-
-  const row3 = [
-    'TRF-2026-102',
-    `"${locTo}"`,
-    `"${locAlt}"`,
-    `"${sampleFab1}"`,
-    '10.0',
-    'received',
-    '"Store Manager"',
-    '"Urgent customer sample transfer"',
-  ].join(',');
-
-  return `${headers}\n${row1}\n${row2}\n${row3}`;
+  return specs.map((s) => s.key).join(',');
 }

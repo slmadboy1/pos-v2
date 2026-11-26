@@ -110,14 +110,14 @@ export const WholesaleManager: React.FC = () => {
     quantity: number;
     costPrice: number;
   }>({
-    supplierName: 'Prestige Silk Weaving Mills Ltd.',
-    millLocation: 'Metro Textile Belt',
-    contactPerson: 'Harish Director',
+    supplierName: '',
+    millLocation: '',
+    contactPerson: '',
     expectedDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-    locationId: 'loc_warehouse',
+    locationId: locations[0]?.id || '',
     fabricId: fabrics[0]?.id || '',
-    quantity: 200,
-    costPrice: 28.0,
+    quantity: 50,
+    costPrice: fabrics[0]?.costPrice || 0,
   });
 
   // Save Wholesale Order
@@ -190,6 +190,16 @@ export const WholesaleManager: React.FC = () => {
       paidAmount: 0,
     });
 
+    setNewPO({
+      supplierName: '',
+      millLocation: '',
+      contactPerson: '',
+      expectedDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      locationId: locations[0]?.id || '',
+      fabricId: fabrics[0]?.id || '',
+      quantity: 50,
+      costPrice: fabrics[0]?.costPrice || 0,
+    });
     setShowNewPOModal(false);
   };
 
@@ -201,8 +211,8 @@ export const WholesaleManager: React.FC = () => {
     updateWholesaleStatus(
       selectedOrderForDispatch.id,
       'dispatched',
-      trackingNumber || 'EXP-TRK-7712',
-      transporterName || 'Express Freight Cargo'
+      trackingNumber.trim(),
+      transporterName.trim()
     );
 
     setSelectedOrderForDispatch(null);
@@ -640,7 +650,7 @@ export const WholesaleManager: React.FC = () => {
                   <input
                     type="text"
                     required
-                    placeholder="Prestige Silk Weaving Mills"
+                    placeholder="e.g. Supplier / Mill Name"
                     value={newPO.supplierName}
                     onChange={(e) => setNewPO({ ...newPO, supplierName: e.target.value })}
                     className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs focus:bg-white focus:outline-hidden focus:border-indigo-500"
@@ -650,7 +660,7 @@ export const WholesaleManager: React.FC = () => {
                   <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Mill Location / Cluster</label>
                   <input
                     type="text"
-                    placeholder="Metro Industrial Textile Belt"
+                    placeholder="e.g. City / Industrial Zone"
                     value={newPO.millLocation}
                     onChange={(e) => setNewPO({ ...newPO, millLocation: e.target.value })}
                     className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs focus:bg-white focus:outline-hidden focus:border-indigo-500"
@@ -759,7 +769,7 @@ export const WholesaleManager: React.FC = () => {
                 <input
                   type="text"
                   required
-                  placeholder="BlueDart / Apex Cargo Lines"
+                  placeholder="e.g. Courier / Freight Carrier"
                   value={transporterName}
                   onChange={(e) => setTransporterName(e.target.value)}
                   className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-slate-900 font-medium text-xs focus:bg-white focus:outline-hidden focus:border-indigo-500"
@@ -771,7 +781,7 @@ export const WholesaleManager: React.FC = () => {
                 <input
                   type="text"
                   required
-                  placeholder="BDE-991028-EXP"
+                  placeholder="e.g. TRK-00001"
                   value={trackingNumber}
                   onChange={(e) => setTrackingNumber(e.target.value)}
                   className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono font-bold text-xs focus:bg-white focus:outline-hidden focus:border-indigo-500"

@@ -66,6 +66,7 @@ export const StockTransferManager: React.FC = () => {
     addStockTransferNote,
     updateStockTransferStage,
     confirmDestinationBranchTransfer,
+    stockBalances,
     locations,
     currentLocation,
     fabrics,
@@ -367,9 +368,14 @@ export const StockTransferManager: React.FC = () => {
         </div>
 
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
-          <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">In-Transit Volume</div>
-          <div className="text-2xl font-black text-amber-600 mt-1 font-mono">{(inTransitMeters || 0).toFixed(1)} m</div>
-          <div className="text-[11px] text-slate-400 mt-1">Pending destination sign-off</div>
+          <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">In-Transit Ledger Stock</div>
+          <div className="text-2xl font-black text-amber-600 mt-1 font-mono">
+            {Math.max(
+              inTransitMeters || 0,
+              (stockBalances || []).reduce((s, b) => s + Number(b.inTransitQty || 0), 0)
+            ).toFixed(1)} m
+          </div>
+          <div className="text-[11px] text-slate-400 mt-1">Held in In-Transit Warehouse (not sellable)</div>
         </div>
 
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
@@ -590,11 +596,23 @@ export const StockTransferManager: React.FC = () => {
                         </div>
                       </div>
                     </div>
+                  ) : stn.inTransitDispatched || stn.status === 'on_the_way' || stn.status === 'loaded_to_vehicle' || stn.status === 'handing_over' ? (
+                    <div className="mt-3 p-2.5 bg-amber-50/80 border border-amber-300 rounded-xl flex items-center justify-between gap-2 text-xs text-amber-900">
+                      <div className="flex items-center gap-2">
+                        <Truck className="w-4 h-4 text-amber-700 shrink-0" />
+                        <span>
+                          <strong>In-Transit Ledger Active:</strong> Dispatched stock has been deducted from {fromName} Available stock and isolated in the In-Transit warehouse until {toName} Manager sign-off.
+                        </span>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-amber-200/80 text-amber-950 font-mono font-bold text-[10px] shrink-0">
+                        IN TRANSIT
+                      </span>
+                    </div>
                   ) : (
-                    <div className="mt-3 p-2.5 bg-amber-50/70 border border-amber-200 rounded-xl flex items-center gap-2 text-xs text-amber-800">
-                      <Info className="w-4 h-4 text-amber-600 shrink-0" />
+                    <div className="mt-3 p-2.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center gap-2 text-xs text-slate-700">
+                      <Info className="w-4 h-4 text-slate-500 shrink-0" />
                       <span>
-                        <strong>Stock Safe Mode:</strong> Fabrics remain in origin inventory records until the Destination Branch Manager physically confirms arrival.
+                        <strong>Packed Staging:</strong> Ready for dispatch. Advancing to Loaded / On the Way transfers quantities out of origin Available stock into In Transit.
                       </span>
                     </div>
                   )}

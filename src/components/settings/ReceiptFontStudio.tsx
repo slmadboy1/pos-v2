@@ -1097,13 +1097,13 @@ export const ReceiptFontStudio: React.FC<ReceiptFontStudioProps> = ({
                   </thead>
                   <tbody>
                     <tr>
-                      <td className="py-0.5 font-bold">Pure Mulberry Silk</td>
+                      <td className="py-0.5 font-bold">Sample Item 1</td>
                       <td className="text-right">3.5m</td>
                       <td className="text-right">45.00</td>
                       <td className="text-right font-bold">157.50</td>
                     </tr>
                     <tr>
-                      <td className="py-0.5 font-bold">French Linen Voile</td>
+                      <td className="py-0.5 font-bold">Sample Item 2</td>
                       <td className="text-right">2.0m</td>
                       <td className="text-right">28.00</td>
                       <td className="text-right font-bold">56.00</td>

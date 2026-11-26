@@ -1,3 +1,4 @@
+export * from './types/erp';
 export type UnitOfMeasure = 'meters' | 'yards' | 'rolls' | 'pieces';
 export type ProductType = 'yards' | 'ready_made';
 
@@ -185,6 +186,7 @@ export interface ProductVariant {
   retailPrice?: number;
   costPrice?: number;
   wholesalePrice?: number;
+  priceOptions?: BarcodePriceVariant[];
   stockByLocation: Record<string, number>;
 }
 
@@ -259,6 +261,7 @@ export interface CartItem {
   isReturnVoucherRedemption?: boolean;
   appliedReturnVoucherId?: string;
   appliedReturnVoucherNumber?: string;
+  costAtSale?: number; // Frozen branch AVCO unit cost at transaction time
 }
 
 export interface AdditionalDiscountConfig {
@@ -347,6 +350,16 @@ export interface SaleTransaction {
     originLocationName: string;
   }[];
   returnVoucherCreditUsed?: number;
+  costOfGoodsSold?: number;
+  journalEntryId?: string;
+  idempotencyKey?: string;
+  lineCosts?: Array<{
+    fabricId: string;
+    variantId?: string;
+    qty: number;
+    unitCostAtSale: number;
+    totalCost: number;
+  }>;
 }
 
 export interface ReturnExchangeRecord {
@@ -989,6 +1002,22 @@ export interface StoreSettings {
 
   // System Alert Database & Threshold Configuration
   alertSettings?: StoreAlertSettings;
+
+  // Inventory Manual-Add 42-Header Visibility & Role-Level Access Governance
+  inventoryFieldVisibility?: {
+    hiddenFields?: Record<string, boolean>;
+    lockedFields?: Record<string, boolean>;
+    updatedAt?: string;
+  };
+  roleInventoryFieldAccess?: Partial<
+    Record<
+      UserRole,
+      {
+        allowedGroups?: Record<string, boolean>;
+        deniedFields?: Record<string, boolean>;
+      }
+    >
+  >;
 }
 
 export interface BranchChatMessage {
@@ -1409,8 +1438,12 @@ export interface StaffUser {
   name: string;
   username: string;
   password?: string;
+  passwordHash?: string;
   role: UserRole;
-  pin: string;
+  pin?: string;
+  pinHash?: string;
+  credentialSalt?: string;
+  authUid?: string;
   assignedLocationId?: string; // 'all' or specific location ID (e.g. 'loc_main', 'loc_boutique', 'loc_warehouse')
   email?: string;
   phone?: string;
@@ -1905,7 +1938,17 @@ export interface TailoringOrder {
   measurements: TailoringMeasurement;
   specialInstructions?: string;
   stitchingCharge: number;
+  fabricCharge?: number;
+  liningCharge?: number;
   materialCharge: number;
+  actualMaterialCost?: number;
+  fabricMetersConsumed?: number;
+  materialUnitCostAtConsumption?: number;
+  materialConsumedMovementId?: string;
+  linkedFabricId?: string;
+  linkedFabricVariantId?: string;
+  linkedWarehouseLocationId?: string;
+  wipJournalEntryId?: string;
   totalAmount: number;
   advancePaid: number;
   balanceDue: number;
@@ -2095,24 +2138,33 @@ export interface StockTransferNote {
 // -------------------------------------------------------------
 // Offline Mode & IndexedDB Caching Architecture
 // -------------------------------------------------------------
-export type OfflineQueueActionType = 
-  | 'sale' 
-  | 'stock_update' 
-  | 'customer_credit' 
-  | 'shift_record' 
+export type OfflineQueueActionType =
+  | 'sale'
+  | 'return'
+  | 'customer_credit_payment'
+  | 'stock_adjustment'
+  | 'stock_transfer'
+  | 'po_receive'
+  | 'tailoring_consume'
+  | 'stock_update'
+  | 'customer_credit'
+  | 'shift_record'
   | 'cash_transaction'
   | 'general';
 
 export interface OfflineQueueItem {
   id: string;
+  idempotencyKey?: string;
   actionType: OfflineQueueActionType;
   referenceId?: string;
   summary: string;
   payload: any;
   timestamp: string;
-  status: 'pending' | 'synced' | 'failed';
+  status: 'pending' | 'syncing' | 'synced' | 'conflict' | 'failed';
   retries: number;
   errorMsg?: string;
+  conflictReason?: string;
+  serverConfirmedAt?: string;
   locationId?: string;
   cashierName?: string;
 }

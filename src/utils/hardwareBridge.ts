@@ -160,11 +160,11 @@ export async function sendRawBytesToPrinter(bytes: Uint8Array): Promise<{ succes
 }
 
 /**
- * Triggers the automated cash drawer kick solenoid pulse
+ * Triggers the automated cash drawer kick solenoid pulse via paired USB/Serial ESC/POS printer
  */
 export async function triggerCashDrawerKick(
   hardwareConfig?: HardwareConfig
-): Promise<{ success: boolean; message: string; simulated?: boolean }> {
+): Promise<{ success: boolean; message: string; simulated?: boolean; connected?: boolean; error?: string }> {
   const pin = hardwareConfig?.drawerKickPin || 'pin2';
   const kickBytes = getCashDrawerKickBytes(pin);
 
@@ -172,16 +172,61 @@ export async function triggerCashDrawerKick(
   if (res.success) {
     return {
       success: true,
+      connected: true,
+      simulated: false,
       message: `Cash drawer kicked successfully via ${res.transport.toUpperCase()}!`,
     };
   }
 
-  // Audio chirp & UI notification feedback if direct hardware is not connected
+  const requiresDirectHardware =
+    Boolean(hardwareConfig?.directEscPosEnabled) &&
+    hardwareConfig?.printerInterface &&
+    hardwareConfig.printerInterface !== 'browser';
+
+  if (requiresDirectHardware) {
+    return {
+      success: false,
+      connected: false,
+      simulated: false,
+      error: res.error || 'No paired USB or Serial printer port is currently open.',
+      message: `Hardware Cash Drawer Kick failed (${res.error || 'Printer not connected'}). Re-pair your ${hardwareConfig.printerInterface.toUpperCase()} printer in Settings.`,
+    };
+  }
+
+  // Audio cue when running in Browser Print Preview mode without direct hardware pairing
   playDrawerChirpAudio();
   return {
-    success: true,
+    success: false,
+    connected: false,
     simulated: true,
-    message: 'Cash drawer pulse executed (Simulated - Connect USB/Serial in Settings for direct kick).',
+    error: res.error,
+    message: 'No USB/Serial ESC/POS printer paired — played browser audio cue only.',
+  };
+}
+
+/**
+ * Dispatches raw ZPL II / TSPL2 thermal label script bytes to paired USB or Serial barcode printer
+ */
+export async function sendRawLabelPrinterCommand(
+  commandScript: string
+): Promise<{ success: boolean; transport?: 'usb' | 'serial'; error?: string; message: string }> {
+  if (!commandScript.trim()) {
+    return { success: false, error: 'Empty label command payload', message: 'Cannot send empty barcode script.' };
+  }
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(commandScript);
+  const res = await sendRawBytesToPrinter(bytes);
+  if (res.success && (res.transport === 'usb' || res.transport === 'serial')) {
+    return {
+      success: true,
+      transport: res.transport,
+      message: `Raw ZPL/TSPL label job transmitted over ${res.transport.toUpperCase()} (${bytes.length} bytes).`,
+    };
+  }
+  return {
+    success: false,
+    error: res.error || 'No USB/Serial barcode printer paired',
+    message: `Direct label printer not connected (${res.error || 'Open Common Printers & pair WebUSB/WebSerial device first'}).`,
   };
 }
 

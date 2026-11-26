@@ -6,7 +6,13 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
 import { encodePriceToCipher } from '../../utils/printBarcodes';
 import { formatUnitQuantity, getUnitNoun } from '../../utils/unitUtils';
-import { getFabricBranchStock, getProductExpiryStatus, getVariantBranchStock } from '../../utils/productInventoryUtils';
+import {
+  doesFabricRequireScanPicker,
+  findExactBarcodeOrCodeMatches,
+  getFabricBranchStock,
+  getProductExpiryStatus,
+  getVariantBranchStock,
+} from '../../utils/productInventoryUtils';
 import {
   validateBillReturnQuantities,
   validateManualReturnEligibility,
@@ -21,6 +27,7 @@ import {
   printHtmlDocument,
 } from '../../utils/printReceipt';
 import { triggerCashDrawerKick } from '../../utils/hardwareBridge';
+import { idbGet, idbSet, STORES } from '../../utils/indexedDBStorage';
 import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import {
   Search,
@@ -146,6 +153,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     branchChatSettings,
     findReturnVoucherByCode,
     issueReturnVoucher,
+    getBranchSkuStockSummary,
+    evaluateCartLinePricing,
   } = useApp();
 
   const currentLocation = operationalLocation;
@@ -440,8 +449,33 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     }
   }, [storeSettings.defaultTaxCategoryId]);
 
-  // Held Bills state
+  // Held Bills state (persisted per branch in IndexedDB)
   const [heldBills, setHeldBills] = useState<HeldBill[]>([]);
+  const heldBillsLoadedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const storageKey = `pos_held_bills_${currentLocation.id}`;
+    let cancelled = false;
+    heldBillsLoadedRef.current = null;
+    idbGet<HeldBill[]>(STORES.KEYVAL, storageKey).then((saved) => {
+      if (cancelled) return;
+      heldBillsLoadedRef.current = storageKey;
+      if (Array.isArray(saved)) {
+        setHeldBills(saved);
+      } else {
+        setHeldBills([]);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentLocation.id]);
+
+  useEffect(() => {
+    const storageKey = `pos_held_bills_${currentLocation.id}`;
+    if (heldBillsLoadedRef.current !== storageKey) return;
+    idbSet(STORES.KEYVAL, storageKey, heldBills).catch(() => {});
+  }, [heldBills, currentLocation.id]);
 
   // Selected payment method: 'cash' | 'card' | 'credit'
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'card' | 'credit'>('cash');
@@ -469,8 +503,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   const [quickWalkInPhone, setQuickWalkInPhone] = useState<string>('');
   const [quickWalkInName, setQuickWalkInName] = useState<string>('');
 
-  // Same Barcode Multi-Price Variant Picker modal
-  const [variantModalItem, setVariantModalItem] = useState<FabricItem | null>(null);
+  // Same Barcode / Multi-Variety & Multi-Price Variant Picker modal
+  const [variantModalItems, setVariantModalItems] = useState<FabricItem[]>([]);
   const [variantModalQty, setVariantModalQty] = useState<number>(1);
 
   const handleSelectFabricForCart = (fabric: FabricItem, quantity: number = 1) => {
@@ -480,8 +514,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       return;
     }
 
-    // Check stock level STRICTLY at active branch location
-    const branchStock = getFabricBranchStock(fabric, currentLocation.id);
+    // Check available (On Hand minus Reserved & In Transit) stock at active branch
+    const legacyBranchStock = getFabricBranchStock(fabric, currentLocation.id);
+    const ledgerSummary = getBranchSkuStockSummary(fabric.id, currentLocation.id);
+    const branchStock =
+      ledgerSummary && (ledgerSummary.onHandQty > 0 || ledgerSummary.reservedQty > 0 || ledgerSummary.inTransitQty > 0)
+        ? Math.min(legacyBranchStock, ledgerSummary.availableQty)
+        : legacyBranchStock;
     const minStock = fabric.minStockAlert ?? 10;
     const cipherCode = getProductCipher(fabric);
 
@@ -563,18 +602,16 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       setScannedStockAlert(null);
     }
 
-    const hasColorSizeVariants = Boolean(
-      fabric.allowSingleBarcodeMultiVariant && fabric.variants && fabric.variants.length > 0
-    );
-    const hasMultiPriceVariants = Boolean(
-      fabric.allowSameBarcodeMultiPrice && fabric.barcodePriceVariants && fabric.barcodePriceVariants.length > 0
-    );
-
-    if (hasColorSizeVariants || hasMultiPriceVariants) {
-      setVariantModalItem(fabric);
+    if (doesFabricRequireScanPicker(fabric)) {
+      setVariantModalItems([fabric]);
       setVariantModalQty(quantity);
     } else {
-      addToCart(fabric, quantity);
+      const promo = evaluateCartLinePricing(fabric, quantity, fabric.retailPrice, currentLocation.id);
+      if (promo.appliedRuleName && promo.effectiveUnitPrice < fabric.retailPrice) {
+        addToCart(fabric, quantity, promo.effectiveUnitPrice, `Promo: ${promo.appliedRuleName}`);
+      } else {
+        addToCart(fabric, quantity);
+      }
     }
   };
 
@@ -656,15 +693,30 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       return;
     }
 
-    // 2. Look for exact product match by barcode or code
-    const exactMatch = fabrics.find(
-      (f) =>
-        (f.barcode && f.barcode.toLowerCase() === query) ||
-        (f.code && f.code.toLowerCase() === query)
-    );
+    // 2. Look for all exact product matches by barcode or code (supports multiple varieties sharing a barcode)
+    const exactMatches = findExactBarcodeOrCodeMatches(fabrics, rawQuery);
 
-    if (exactMatch) {
-      handleSelectFabricForCart(exactMatch, 1);
+    if (exactMatches.length === 1) {
+      handleSelectFabricForCart(exactMatches[0], 1);
+      setBarcodeSearch('');
+      return;
+    }
+
+    if (exactMatches.length > 1) {
+      if (!currentShift) {
+        setShowShiftModal(true);
+        return;
+      }
+      const stockedMatches = exactMatches.filter((f) => getFabricBranchStock(f, currentLocation.id) > 0);
+      if (stockedMatches.length === 0) {
+        triggerPrintToast(
+          `None of the ${exactMatches.length} varieties for barcode ${rawQuery} are in stock at ${currentLocation.name}.`,
+          'warning'
+        );
+        return;
+      }
+      setVariantModalItems(exactMatches);
+      setVariantModalQty(1);
       setBarcodeSearch('');
       return;
     }
@@ -948,8 +1000,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   };
 
   const handleOpenCashDrawer = () => {
-    setDrawerKickToast(true);
-    setTimeout(() => setDrawerKickToast(false), 2500);
+    triggerCashDrawerKick(storeSettings.hardwareConfig).then((res) => {
+      if (res.success) {
+        setDrawerKickToast(true);
+        triggerPrintToast(res.message, 'success');
+        setTimeout(() => setDrawerKickToast(false), 2500);
+      } else {
+        triggerPrintToast(res.message || res.error || 'Cash drawer not connected.', 'warning');
+      }
+    });
   };
 
   const handlePrintLastBill = () => {
@@ -1287,8 +1346,10 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     const isCashInvolved = (!isRefundTransaction && paymentMethod === 'cash') || (payments && payments.cash !== 0);
     if (isCashInvolved && storeSettings.hardwareConfig?.autoDrawerKickOnCash !== false) {
       triggerCashDrawerKick(storeSettings.hardwareConfig).then((res) => {
-        if (!res.simulated) {
+        if (res.success && !res.simulated) {
           triggerPrintToast(res.message, 'success');
+        } else if (!res.success && !res.simulated) {
+          triggerPrintToast(res.message || res.error || 'Cash drawer did not respond.', 'warning');
         } else {
           setDrawerKickToast(true);
           setTimeout(() => setDrawerKickToast(false), 2000);
@@ -5474,202 +5535,341 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
         </div>
       )}
 
-      {/* VARIANT / MULTI-PRICE PICKER MODAL (Colors, Sizes & Barcode Price Tiers) */}
-      {variantModalItem && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[88vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-indigo-500/20 text-indigo-400 rounded-lg border border-indigo-500/30">
-                  <Barcode className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-sm text-white">
-                    {variantModalItem.allowSingleBarcodeMultiVariant && variantModalItem.variants?.length
-                      ? 'Select Color & Size Variant'
-                      : 'Select Price Tier'}
-                  </h3>
-                  <p className="text-[11px] text-slate-300">
-                    {variantModalItem.allowSingleBarcodeMultiVariant && variantModalItem.variants?.length
-                      ? `Single Barcode · ${variantModalItem.variants.length} Color/Size Variants`
-                      : `Same Barcode Multi-Price Options (${variantModalItem.barcodePriceVariants?.length || 0} variants)`}
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => setVariantModalItem(null)}
-                className="p-1 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-4 space-y-4 overflow-y-auto">
-              {/* Product Summary Header */}
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between">
-                <div>
-                  <div className="font-bold text-slate-900 text-xs">{variantModalItem.name}</div>
-                  <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full border border-slate-300 inline-block"
-                      style={{ backgroundColor: variantModalItem.colorHex }}
-                    />
-                    <span>{variantModalItem.color}</span>
-                    {variantModalItem.size && (
-                      <>
-                        <span>·</span>
-                        <span>Size {variantModalItem.size}</span>
-                      </>
-                    )}
-                    <span>·</span>
-                    <span className="font-mono">{variantModalItem.code}</span>
+      {/* VARIANT / MULTI-VARIETY / MULTI-PRICE PICKER MODAL */}
+      {variantModalItems.length > 0 && (() => {
+        const primaryItem = variantModalItems[0];
+        const isMultiVariety = variantModalItems.length > 1;
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl max-w-2xl w-full max-h-[88vh] flex flex-col border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+              <div className="px-4 py-3.5 bg-slate-900 text-white flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 bg-indigo-500/20 text-indigo-300 rounded-lg border border-indigo-400/30">
+                    <Barcode className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-semibold text-sm text-white">
+                      {isMultiVariety
+                        ? `Select Variety & Price (${variantModalItems.length} Matching Products)`
+                        : primaryItem.allowSingleBarcodeMultiVariant && primaryItem.variants?.length
+                        ? 'Select Color, Size & Price Option'
+                        : 'Select Price Tier'}
+                    </h3>
+                    <p className="text-[11px] text-slate-300 font-mono tabular-nums">
+                      Barcode: {primaryItem.barcode || primaryItem.code} · {currentLocation.name}
+                    </p>
                   </div>
                 </div>
-                <div className="text-right font-mono">
-                  <div className="text-[10px] text-slate-400">Barcode</div>
-                  <div className="text-xs font-bold text-slate-800">{variantModalItem.barcode}</div>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setVariantModalItems([])}
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                  aria-label="Close picker"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
 
-              {/* Color & Size Matrix Variants (Single-Barcode Multi-Variant) */}
-              {variantModalItem.allowSingleBarcodeMultiVariant &&
-                variantModalItem.variants &&
-                variantModalItem.variants.length > 0 && (
-                  <div className="space-y-2">
-                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider">
-                      Available Colors &amp; Sizes ({currentLocation.name})
-                    </label>
-                    <div className="space-y-2">
-                      {variantModalItem.variants.map((v) => {
-                        const branchQty = getVariantBranchStock(v, currentLocation.id);
-                        const unitPrice = v.retailPrice ?? variantModalItem.retailPrice;
-                        const isOut = branchQty <= 0;
-                        return (
-                          <button
-                            key={v.id}
-                            type="button"
-                            disabled={isOut}
-                            onClick={() => {
-                              addToCart(
-                                variantModalItem,
-                                variantModalQty,
-                                unitPrice,
-                                `${v.color}${v.size ? ' / ' + v.size : ''}`,
-                                { id: v.id, color: v.color, size: v.size }
-                              );
-                              setVariantModalItem(null);
-                            }}
-                            className={`w-full p-3 rounded-xl border text-left transition-all flex items-center justify-between ${
-                              isOut
-                                ? 'border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed'
-                                : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer group'
+              <div className="p-4 space-y-4 overflow-y-auto">
+                {variantModalItems.map((modalItem) => {
+                  const itemBranchStock = getFabricBranchStock(modalItem, currentLocation.id);
+                  const itemOut = itemBranchStock <= 0;
+                  const itemHasVariants = Boolean(
+                    (modalItem.allowSingleBarcodeMultiVariant && modalItem.variants?.length) ||
+                      modalItem.variants?.some((v) => v.priceOptions && v.priceOptions.length > 0)
+                  );
+                  const itemHasPriceTiers = Boolean(
+                    modalItem.allowSameBarcodeMultiPrice &&
+                      modalItem.barcodePriceVariants &&
+                      modalItem.barcodePriceVariants.length > 0
+                  );
+
+                  return (
+                    <div
+                      key={modalItem.id}
+                      className={`rounded-lg border ${
+                        itemOut ? 'border-slate-200 bg-slate-50 opacity-60' : 'border-slate-200 bg-white'
+                      } overflow-hidden`}
+                    >
+                      {/* Product Variety Summary Header */}
+                      <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 text-xs truncate">{modalItem.name}</div>
+                          <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-1.5 mt-0.5">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-slate-300 inline-block shrink-0"
+                              style={{ backgroundColor: modalItem.colorHex || '#64748b' }}
+                            />
+                            <span>{modalItem.color || 'Standard'}</span>
+                            {modalItem.size && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Size {modalItem.size}</span>
+                              </>
+                            )}
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">{modalItem.code}</span>
+                            {modalItem.category && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{modalItem.category}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="text-[10px] text-slate-500">Branch Stock</div>
+                          <div
+                            className={`text-xs font-mono font-semibold tabular-nums ${
+                              itemOut ? 'text-rose-700' : 'text-emerald-700'
                             }`}
                           >
-                            <div className="flex items-center gap-2.5">
-                              <span
-                                className="w-4 h-4 rounded-full border border-slate-300 shrink-0"
-                                style={{ backgroundColor: v.colorHex || '#64748b' }}
-                              />
-                              <div>
-                                <div className="font-bold text-xs text-slate-900">
-                                  {v.color} <span className="text-slate-400">·</span>{' '}
-                                  <span className="font-mono">Size {v.size}</span>
+                            {itemOut ? 'Out of Stock' : formatUnitQuantity(itemBranchStock, modalItem.unit, { short: true })}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="p-3 space-y-2.5">
+                        {/* Color & Size Matrix Variants + Optional Variant Multi-Price Tiers */}
+                        {itemHasVariants &&
+                          (modalItem.variants || []).map((v) => {
+                            const branchQty = getVariantBranchStock(v, currentLocation.id);
+                            const baseUnitPrice = v.retailPrice ?? modalItem.retailPrice;
+                            const isOut = itemOut || branchQty <= 0;
+                            const variantPriceOpts = v.priceOptions || [];
+
+                            if (variantPriceOpts.length > 0) {
+                              return (
+                                <div key={v.id} className="rounded-lg border border-slate-200 p-2.5 space-y-2">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2">
+                                      <span
+                                        className="w-3.5 h-3.5 rounded-full border border-slate-300 shrink-0"
+                                        style={{ backgroundColor: v.colorHex || '#64748b' }}
+                                      />
+                                      <span className="font-semibold text-xs text-slate-900">
+                                        {v.color} · <span className="font-mono">Size {v.size}</span>
+                                      </span>
+                                      {v.sku && <span className="text-[11px] font-mono text-slate-500">SKU {v.sku}</span>}
+                                    </div>
+                                    <span className="text-[11px] font-mono tabular-nums text-slate-600">
+                                      Stock: {formatUnitQuantity(branchQty, modalItem.unit, { short: true })}
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={isOut}
+                                      onClick={() => {
+                                        addToCart(
+                                          modalItem,
+                                          variantModalQty,
+                                          baseUnitPrice,
+                                          `${v.color}${v.size ? ' / ' + v.size : ''} · Standard`,
+                                          { id: v.id, color: v.color, size: v.size }
+                                        );
+                                        setVariantModalItems([]);
+                                      }}
+                                      className={`px-3 py-2 rounded-md border text-left flex items-center justify-between transition-colors ${
+                                        isOut
+                                          ? 'border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed'
+                                          : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer'
+                                      }`}
+                                    >
+                                      <span className="text-xs font-medium text-slate-700">Standard Rate</span>
+                                      <span className="font-mono font-bold text-xs text-slate-900 tabular-nums">
+                                        {currency} {Number(baseUnitPrice || 0).toFixed(2)}
+                                      </span>
+                                    </button>
+                                    {variantPriceOpts.map((opt) => (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        disabled={isOut}
+                                        onClick={() => {
+                                          addToCart(
+                                            modalItem,
+                                            variantModalQty,
+                                            opt.retailPrice,
+                                            `${v.color}${v.size ? ' / ' + v.size : ''} · ${opt.label}`,
+                                            { id: v.id, color: v.color, size: v.size }
+                                          );
+                                          setVariantModalItems([]);
+                                        }}
+                                        className={`px-3 py-2 rounded-md border text-left flex items-center justify-between transition-colors ${
+                                          isOut
+                                            ? 'border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed'
+                                            : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer'
+                                        }`}
+                                      >
+                                        <span className="text-xs font-semibold text-indigo-700 truncate pr-2">{opt.label}</span>
+                                        <span className="font-mono font-bold text-xs text-slate-900 tabular-nums shrink-0">
+                                          {currency} {Number(opt.retailPrice || 0).toFixed(2)}
+                                        </span>
+                                      </button>
+                                    ))}
+                                  </div>
                                 </div>
-                                <div className="text-[11px] text-slate-500 font-mono">
-                                  {v.sku ? `SKU ${v.sku} · ` : ''}
-                                  Stock here: {formatUnitQuantity(branchQty, variantModalItem.unit, { short: true })}
+                              );
+                            }
+
+                            return (
+                              <button
+                                key={v.id}
+                                type="button"
+                                disabled={isOut}
+                                onClick={() => {
+                                  addToCart(
+                                    modalItem,
+                                    variantModalQty,
+                                    baseUnitPrice,
+                                    `${v.color}${v.size ? ' / ' + v.size : ''}`,
+                                    { id: v.id, color: v.color, size: v.size }
+                                  );
+                                  setVariantModalItems([]);
+                                }}
+                                className={`w-full p-2.5 rounded-lg border text-left transition-colors flex items-center justify-between ${
+                                  isOut
+                                    ? 'border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed'
+                                    : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <span
+                                    className="w-3.5 h-3.5 rounded-full border border-slate-300 shrink-0"
+                                    style={{ backgroundColor: v.colorHex || '#64748b' }}
+                                  />
+                                  <div>
+                                    <div className="font-semibold text-xs text-slate-900">
+                                      {v.color} · <span className="font-mono">Size {v.size}</span>
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                      {v.sku ? `SKU ${v.sku} · ` : ''}
+                                      Stock here: {formatUnitQuantity(branchQty, modalItem.unit, { short: true })}
+                                    </div>
+                                  </div>
                                 </div>
+                                <div className="text-right">
+                                  <div className="font-mono font-bold text-sm text-slate-900 tabular-nums">
+                                    {currency} {Number(baseUnitPrice || 0).toFixed(2)}
+                                  </div>
+                                  <span className="text-[10px] font-semibold text-indigo-600">
+                                    {isOut ? 'Out of Stock' : 'Select →'}
+                                  </span>
+                                </div>
+                              </button>
+                            );
+                          })}
+
+                        {/* Item-Level Same-Barcode Multi-Price Tiers */}
+                        {itemHasPriceTiers && (
+                          <div className="space-y-1.5">
+                            {!itemHasVariants && (
+                              <button
+                                type="button"
+                                disabled={itemOut}
+                                onClick={() => {
+                                  addToCart(modalItem, variantModalQty, modalItem.retailPrice, 'Standard Base');
+                                  setVariantModalItems([]);
+                                }}
+                                className={`w-full p-2.5 rounded-lg border text-left transition-colors flex items-center justify-between ${
+                                  itemOut
+                                    ? 'border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed'
+                                    : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer'
+                                }`}
+                              >
+                                <div>
+                                  <div className="font-semibold text-xs text-slate-900">Standard Base Price</div>
+                                  <div className="text-[11px] text-slate-500">Default catalog rate</div>
+                                </div>
+                                <div className="font-mono font-bold text-sm text-slate-900 tabular-nums">
+                                  {currency} {Number(modalItem.retailPrice || 0).toFixed(2)}
+                                </div>
+                              </button>
+                            )}
+                            {(modalItem.barcodePriceVariants || []).map((pv) => (
+                              <button
+                                key={pv.id}
+                                type="button"
+                                disabled={itemOut}
+                                onClick={() => {
+                                  addToCart(modalItem, variantModalQty, pv.retailPrice, pv.label);
+                                  setVariantModalItems([]);
+                                }}
+                                className={`w-full p-2.5 rounded-lg border text-left transition-colors flex items-center justify-between ${
+                                  itemOut
+                                    ? 'border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed'
+                                    : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer'
+                                }`}
+                              >
+                                <div>
+                                  <div className="font-semibold text-xs text-slate-900">{pv.label}</div>
+                                  <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                    {pv.costPrice ? `Cost: ${currency} ${Number(pv.costPrice).toFixed(2)} · ` : ''}
+                                    {pv.wholesalePrice ? `Wholesale: ${currency} ${Number(pv.wholesalePrice).toFixed(2)}` : 'Multi-price tier'}
+                                  </div>
+                                </div>
+                                <div className="text-right">
+                                  <div className="font-mono font-bold text-sm text-indigo-700 tabular-nums">
+                                    {currency} {Number(pv.retailPrice || 0).toFixed(2)}
+                                  </div>
+                                  <span className="text-[10px] font-semibold text-indigo-600">Select →</span>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Direct Variety Fallback when a shared-barcode item has no variants/sub-tiers */}
+                        {!itemHasVariants && !itemHasPriceTiers && (
+                          <button
+                            type="button"
+                            disabled={itemOut}
+                            onClick={() => {
+                              addToCart(modalItem, variantModalQty, modalItem.retailPrice);
+                              setVariantModalItems([]);
+                            }}
+                            className={`w-full p-2.5 rounded-lg border text-left transition-colors flex items-center justify-between ${
+                              itemOut
+                                ? 'border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed'
+                                : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer'
+                            }`}
+                          >
+                            <div>
+                              <div className="font-semibold text-xs text-slate-900">Standard Retail Rate</div>
+                              <div className="text-[11px] text-slate-500">
+                                Add variety directly to cart
                               </div>
                             </div>
                             <div className="text-right">
                               <div className="font-mono font-bold text-sm text-slate-900 tabular-nums">
-                                {currency} {Number(unitPrice || 0).toFixed(2)}
+                                {currency} {Number(modalItem.retailPrice || 0).toFixed(2)}
                               </div>
                               <span className="text-[10px] font-semibold text-indigo-600">
-                                {isOut ? 'Out of Stock' : 'Select →'}
+                                {isMultiVariety ? 'Select Variety →' : 'Select →'}
                               </span>
                             </div>
                           </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-              {/* Same Barcode Multi-Price Tiers */}
-              {variantModalItem.allowSameBarcodeMultiPrice &&
-                variantModalItem.barcodePriceVariants &&
-                variantModalItem.barcodePriceVariants.length > 0 && (
-                  <div className="space-y-2">
-                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider">
-                      Available Pricing Options
-                    </label>
-
-                    {/* Default Base Retail Price */}
-                    <div
-                      onClick={() => {
-                        addToCart(variantModalItem, variantModalQty, variantModalItem.retailPrice, 'Standard Base');
-                        setVariantModalItem(null);
-                      }}
-                      className="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 transition-all cursor-pointer flex items-center justify-between group"
-                    >
-                      <div>
-                        <div className="font-bold text-xs text-slate-900">
-                          Standard Base Price · <span className="font-normal text-slate-500">Default</span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">Regular catalog showroom rate</div>
-                      </div>
-                      <div className="text-right">
-                        <div className="font-mono font-bold text-sm text-slate-900 group-hover:text-indigo-600 tabular-nums">
-                          {currency} {((variantModalItem as any)?.retailPrice ?? 0).toFixed(2)}
-                        </div>
-                        <span className="text-[10px] font-semibold text-indigo-600 group-hover:underline">Select &rarr;</span>
+                        )}
                       </div>
                     </div>
+                  );
+                })}
 
-                    {/* Custom Configured Barcode Variants */}
-                    {(variantModalItem.barcodePriceVariants || []).map((v) => (
-                      <div
-                        key={v.id}
-                        onClick={() => {
-                          addToCart(variantModalItem, variantModalQty, v.retailPrice, v.label);
-                          setVariantModalItem(null);
-                        }}
-                        className="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 transition-all cursor-pointer flex items-center justify-between group"
-                      >
-                        <div>
-                          <div className="font-bold text-xs text-slate-900">
-                            {v.label} · <span className="font-mono font-semibold text-indigo-700">Tier</span>
-                          </div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            {v.costPrice ? `Cost: ${currency} ${(v.costPrice ?? 0).toFixed(2)} | ` : ''}
-                            Special barcode variant rate
-                          </div>
-                        </div>
-                        <div className="text-right">
-                          <div className="font-mono font-bold text-sm text-indigo-700 group-hover:text-indigo-900 tabular-nums">
-                            {currency} {(v.retailPrice ?? 0).toFixed(2)}
-                          </div>
-                          <span className="text-[10px] font-semibold text-indigo-600 group-hover:underline">Select &rarr;</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-              <div className="pt-2 flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => setVariantModalItem(null)}
-                  className="px-4 py-2 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
+                <div className="pt-1 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setVariantModalItems([])}
+                    className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* SCANNED RETURN CREDIT VOUCHER MODAL (Same Branch & Cross-Branch) */}
       {scannedVoucherModal && (() => {

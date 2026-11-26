@@ -21,6 +21,8 @@ import {
   PackageCheck,
   ChevronDown,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   CreditCard,
   Wallet,
   Landmark,
@@ -32,6 +34,9 @@ import {
   Sliders,
   Sparkles,
   Image as ImageIcon,
+  LayoutGrid,
+  List,
+  Barcode,
 } from 'lucide-react';
 import { BulkImageManagerModal } from './BulkImageManagerModal';
 import {
@@ -45,12 +50,18 @@ import {
   getProductCsvColumnSpecs,
   getTransferCsvColumnSpecs,
   filterCsvSpecsBySelectedColumns,
+  getEssentialCsvColumnKeys,
+  groupUploadedCsvHeaders,
+  SmartCsvHeaderGroupSummary,
 } from '../../utils/csvHelpers';
 import { FabricItem, Location, UnitOfMeasure, BarcodePriceVariant, ProductVariant } from '../../types';
 import { sanitizeCsvField } from '../../utils/securityUtils';
+import { safeImageSrc } from '../../utils/imageUtils';
 import {
   getProductExpiryStatus,
+  groupItemsBySharedBarcode,
   normalizeProductDateInput,
+  parseColorSizeVariantPriceOptions,
   parseCsvNumber,
   recomputeFabricStockFromVariants,
 } from '../../utils/productInventoryUtils';
@@ -183,6 +194,12 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   const [parsedTransfers, setParsedTransfers] = useState<ParsedTransferRow[]>([]);
   const [selectedProductRowNumbers, setSelectedProductRowNumbers] = useState<number[]>([]);
   const [detectedLocationCols, setDetectedLocationCols] = useState<Array<{ header: string; locName: string; shortCode: string }>>([]);
+  const [missingEssentialHeaders, setMissingEssentialHeaders] = useState<string[]>([]);
+  const [uploadedHeaderGroups, setUploadedHeaderGroups] = useState<SmartCsvHeaderGroupSummary[]>([]);
+  const [strictEssentialsValidation, setStrictEssentialsValidation] = useState<boolean>(true);
+  const [productPreviewMode, setProductPreviewMode] = useState<'grouped' | 'flat'>('grouped');
+  const [groupedSlideByBarcode, setGroupedSlideByBarcode] = useState<Record<string, number>>({});
+  const [lastRawCsvText, setLastRawCsvText] = useState<string>('');
   const [showBulkImageModal, setShowBulkImageModal] = useState<boolean>(false);
   const [previewPage, setPreviewPage] = useState<number>(1);
   const PREVIEW_PAGE_SIZE = 50;
@@ -224,21 +241,6 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   };
 
   // -------------------------------------------------------------
-  // Quick Demo Data Loaders
-  // -------------------------------------------------------------
-  const handleLoadDemoProducts = () => {
-    const demoCsv = generateProductsCsvTemplate(locations, suppliers);
-    setFileName('demo_textile_products.csv');
-    parseAndValidateProducts(demoCsv);
-  };
-
-  const handleLoadDemoTransfers = () => {
-    const demoCsv = generateTransfersCsvTemplate(locations, fabrics);
-    setFileName('demo_stock_transfers.csv');
-    parseAndValidateTransfers(demoCsv);
-  };
-
-  // -------------------------------------------------------------
   // File Change & Read
   // -------------------------------------------------------------
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -274,6 +276,10 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
     setParsedTransfers([]);
     setSelectedProductRowNumbers([]);
     setDetectedLocationCols([]);
+    setMissingEssentialHeaders([]);
+    setUploadedHeaderGroups([]);
+    setGroupedSlideByBarcode({});
+    setLastRawCsvText('');
     setPreviewPage(1);
     setFileName(null);
     setPastedText('');
@@ -286,13 +292,18 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
   // -------------------------------------------------------------
   // Product CSV Validation & Parsing
   // -------------------------------------------------------------
-  const parseAndValidateProducts = (rawText: string) => {
+  const parseAndValidateProducts = (rawText: string, strictOverride?: boolean) => {
+    const useStrictEssentials = strictOverride ?? strictEssentialsValidation;
+    setLastRawCsvText(rawText);
     setCsvError(null);
     const { headers, rows } = parseCsvText(rawText);
     if (rows.length === 0) {
       setCsvError('The CSV does not contain any data rows.');
       return;
     }
+
+    setUploadedHeaderGroups(groupUploadedCsvHeaders(headers, locations));
+    setGroupedSlideByBarcode({});
 
     // Standard non-location headers must NEVER be hijacked as branch stock columns
     const reservedNormHeaders = new Set<string>([
@@ -364,6 +375,35 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       }
     });
     setDetectedLocationCols(matchedColsSummary);
+
+    // Check Essential Headers coverage (Name, Barcode, all Stock_<BRANCH>, CostPrice, RetailPrice, SourceType, PaymentStatus)
+    const normHeadersSet = new Set(headers.map((h) => normalizeHeader(h)));
+    const matchedLocIdsSet = new Set(Object.values(locationHeaderMapping));
+    const missingEssentials: string[] = [];
+    if (!['name', 'fabricname', 'productname', 'itemname', 'title'].some((k) => normHeadersSet.has(k))) {
+      missingEssentials.push('Name');
+    }
+    if (!['barcode', 'upc', 'bar_code', 'ean'].some((k) => normHeadersSet.has(normalizeHeader(k)))) {
+      missingEssentials.push('Barcode');
+    }
+    locations.forEach((loc) => {
+      if (!matchedLocIdsSet.has(loc.id)) {
+        missingEssentials.push(`Stock_${getLocationReceiptShortCode(loc, locations)}`);
+      }
+    });
+    if (!['costprice', 'cost', 'purchaseprice', 'buyprice', 'buyingprice', 'cp', 'unitcost', 'purchaserate'].some((k) => normHeadersSet.has(k))) {
+      missingEssentials.push('CostPrice');
+    }
+    if (!['retailprice', 'salesprice', 'saleprice', 'sellingprice', 'sellprice', 'retail', 'mrp', 'sp', 'price', 'rate'].some((k) => normHeadersSet.has(k))) {
+      missingEssentials.push('RetailPrice');
+    }
+    if (!['sourcetype', 'source', 'origin'].some((k) => normHeadersSet.has(k))) {
+      missingEssentials.push('SourceType');
+    }
+    if (!['paymentstatus', 'payment', 'billstatus'].some((k) => normHeadersSet.has(k))) {
+      missingEssentials.push('PaymentStatus');
+    }
+    setMissingEssentialHeaders(missingEssentials);
 
     const parsedList: ParsedProductRow[] = [];
     const batchTs = Date.now().toString().slice(-6);
@@ -638,15 +678,47 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       const loomNumber = getVal(['loomnumber', 'loom', 'loomno']);
       const notes = getVal(['notes', 'remarks', 'comment']);
 
-      // Validate required fields
+      // Validate required fields (including Essentials Only rules)
       if (!name) {
-        errors.push('Product Name is required.');
+        errors.push('Name is required.');
+      }
+      if (!rawBarcode) {
+        if (useStrictEssentials) {
+          errors.push('Barcode is required.');
+        } else {
+          warnings.push(`Barcode blank — auto-assigned ${barcode}.`);
+        }
       }
       if (costPrice <= 0) {
-        warnings.push('Cost Price is 0 or negative.');
+        if (useStrictEssentials) {
+          errors.push('CostPrice (> 0) is required.');
+        } else {
+          warnings.push('Cost Price is 0 or negative.');
+        }
       }
-      if (retailPrice < costPrice) {
+      if (retailPrice <= 0 || !retailExtract.matchedHeader) {
+        if (useStrictEssentials) {
+          errors.push('RetailPrice (> 0) is required.');
+        } else {
+          warnings.push('RetailPrice is missing or 0.');
+        }
+      }
+      if (retailPrice < costPrice && retailPrice > 0) {
         warnings.push('Retail Price is less than Cost Price (negative margin).');
+      }
+      if (!rawSource) {
+        if (useStrictEssentials) {
+          errors.push('SourceType (supplier / own_production) is required.');
+        } else {
+          warnings.push('SourceType omitted — defaulted to supplier.');
+        }
+      }
+      if (!rawPayStatus) {
+        if (useStrictEssentials) {
+          errors.push('PaymentStatus (credit / paid) is required.');
+        } else {
+          warnings.push('PaymentStatus omitted — defaulted to credit.');
+        }
       }
 
       // Determine Source Type
@@ -681,6 +753,23 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
           branchSumStock += val;
         }
       });
+
+      // Validate that multi-branch Stock_<CODE> headers have valid numeric entries when present
+      if (useStrictEssentials && locations.length > 0) {
+        const missingLocCells = locations.filter((loc) => {
+          const matchedCol = Object.entries(locationHeaderMapping).find(([, lid]) => lid === loc.id)?.[0];
+          if (!matchedCol) return true;
+          const cellVal = String(row[matchedCol] ?? '').trim();
+          return cellVal === '';
+        });
+        if (missingLocCells.length > 0 && missingLocCells.length === locations.length && !getVal(['quantity', 'totalquantity', 'qty', 'totalqty', 'stock', 'meters', 'initialstock', 'totalstock'])) {
+          errors.push(`Stock branch columns (${locations.map((l) => `Stock_${getLocationReceiptShortCode(l, locations)}`).join(', ')}) are required.`);
+        } else if (missingLocCells.length > 0 && missingLocCells.length < locations.length) {
+          warnings.push(
+            `Blank branch stock for ${missingLocCells.map((l) => `Stock_${getLocationReceiptShortCode(l, locations)}`).join(', ')} (treated as 0).`
+          );
+        }
+      }
 
       const rawQtyStr = getVal(['quantity', 'totalquantity', 'qty', 'totalqty', 'stock', 'meters', 'initialstock', 'totalstock']);
       const parsedQty = parseCsvNumber(rawQtyStr);
@@ -785,6 +874,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             const vSku = fields[3] || undefined;
             const vRetail = fields[4] && !isNaN(parseFloat(fields[4])) ? parseFloat(fields[4]) : undefined;
             const vCost = fields[5] && !isNaN(parseFloat(fields[5])) ? parseFloat(fields[5]) : undefined;
+            const vPriceOptions = fields[6] ? parseColorSizeVariantPriceOptions(fields[6]) : [];
 
             parsedVariants.push({
               id: `var_csv_${rowNum}_${vIdx}_${Date.now().toString().slice(-4)}`,
@@ -794,6 +884,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
               sku: vSku,
               retailPrice: vRetail,
               costPrice: vCost,
+              ...(vPriceOptions.length > 0 ? { priceOptions: vPriceOptions } : {}),
               stockByLocation: qtyVal > 0 ? { [primaryLocId]: qtyVal } : {},
             });
           });
@@ -1535,14 +1626,6 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                   <span>Export Catalog CSV</span>
                 </button>
               )}
-              <button
-                onClick={handleLoadDemoProducts}
-                className="px-2 py-1.5 bg-slate-200/80 hover:bg-slate-300 text-slate-700 rounded text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
-                title="Populate table with 3 demo fabrics for instant testing"
-              >
-                <FileText className="w-3.5 h-3.5 text-slate-600" />
-                <span>Try Demo Products</span>
-              </button>
 
               <button
                 type="button"
@@ -1563,14 +1646,6 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
               >
                 <Download className="w-3.5 h-3.5 text-purple-600" />
                 <span>Download Transfer CSV Template</span>
-              </button>
-              <button
-                onClick={handleLoadDemoTransfers}
-                className="px-2 py-1.5 bg-slate-200/80 hover:bg-slate-300 text-slate-700 rounded text-xs font-medium flex items-center gap-1 transition-colors"
-                title="Populate table with demo branch transfers for testing"
-              >
-                <FileText className="w-3.5 h-3.5 text-slate-600" />
-                <span>Try Demo Transfers</span>
               </button>
             </>
           )}
@@ -1599,40 +1674,28 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const essentials = new Set([
-                      'Name',
-                      'Barcode',
-                      'Code',
-                      'ProductType',
-                      'Category',
-                      'Unit',
-                      'CostPrice',
-                      'RetailPrice',
-                      'Quantity',
-                    ]);
+                    const essentials = new Set(getEssentialCsvColumnKeys(locations));
                     setSelectedCsvColumns(
                       productColumnSpecs.filter((s) => essentials.has(s.key)).map((s) => s.key)
                     );
                   }}
-                  className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-[11px] cursor-pointer"
+                  className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px] cursor-pointer"
+                  title="Name, Barcode, all Branch Stock_<CODE>, CostPrice, RetailPrice, SourceType, PaymentStatus"
                 >
-                  Essential Only
+                  Essential Only ({getEssentialCsvColumnKeys(locations).length} Cols)
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     const multiVarSet = new Set([
-                      'Name',
-                      'Barcode',
+                      ...getEssentialCsvColumnKeys(locations),
+                      'SupplierName',
                       'Code',
                       'ProductType',
                       'Category',
                       'Color',
                       'Size',
                       'Unit',
-                      'CostPrice',
-                      'RetailPrice',
-                      'Quantity',
                       'MultiVariantEnabled',
                       'ColorSizeVariants',
                     ]);
@@ -1663,7 +1726,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                 return (
                   <label
                     key={spec.key}
-                    className={`flex items-center gap-2 px-2 py-1.5 rounded border text-[11px] select-none transition-colors ${
+                    className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded border text-[11px] select-none transition-colors ${
                       isName
                         ? 'bg-slate-100 border-slate-300 text-slate-800 cursor-not-allowed font-semibold'
                         : checked
@@ -1672,25 +1735,32 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                     }`}
                     title={spec.description}
                   >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      disabled={isName}
-                      onChange={(e) => {
-                        if (isName) return;
-                        if (e.target.checked) {
-                          setSelectedCsvColumns((prev) =>
-                            ensureSelectedColumnsIncludeName([...prev, spec.key])
-                          );
-                        } else {
-                          setSelectedCsvColumns((prev) =>
-                            ensureSelectedColumnsIncludeName(prev.filter((k) => k !== spec.key))
-                          );
-                        }
-                      }}
-                      className="rounded text-indigo-600 focus:ring-indigo-500"
-                    />
-                    <span className="truncate font-mono">{spec.key}</span>
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={isName}
+                        onChange={(e) => {
+                          if (isName) return;
+                          if (e.target.checked) {
+                            setSelectedCsvColumns((prev) =>
+                              ensureSelectedColumnsIncludeName([...prev, spec.key])
+                            );
+                          } else {
+                            setSelectedCsvColumns((prev) =>
+                              ensureSelectedColumnsIncludeName(prev.filter((k) => k !== spec.key))
+                            );
+                          }
+                        }}
+                        className="rounded text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span className="truncate font-mono">{spec.key}</span>
+                    </span>
+                    {spec.isEssential && (
+                      <span className="text-[9px] font-bold uppercase px-1 py-0.2 rounded bg-rose-50 text-rose-700 border border-rose-200 shrink-0">
+                        Req
+                      </span>
+                    )}
                   </label>
                 );
               })}
@@ -1993,15 +2063,33 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
           </div>
 
           {activeTab === 'products' && (
-            <label className="flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoCreateSuppliers}
-                onChange={(e) => setAutoCreateSuppliers(e.target.checked)}
-                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-              />
-              <span>Auto-register new suppliers if not found</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer font-medium">
+                <input
+                  type="checkbox"
+                  checked={strictEssentialsValidation}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setStrictEssentialsValidation(next);
+                    const sourceCsv = lastRawCsvText || pastedText;
+                    if (sourceCsv.trim()) {
+                      parseAndValidateProducts(sourceCsv, next);
+                    }
+                  }}
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>Require Essentials (Name, Barcode, Stock_Branch, Cost, Retail, Source, Payment)</span>
+              </label>
+              <label className="flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoCreateSuppliers}
+                  onChange={(e) => setAutoCreateSuppliers(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>Auto-register new suppliers if not found</span>
+              </label>
+            </div>
           )}
         </div>
 
@@ -2060,7 +2148,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             <textarea
               value={pastedText}
               onChange={(e) => setPastedText(e.target.value)}
-              placeholder={`Paste raw CSV or table copied from Excel / Google Sheets here...\nExample:\nName,Code,Category,Weave,CostPrice,RetailPrice,SupplierName,PaymentStatus\nPure Mulberry Silk,SILK-01,Silk,Plain,45.00,95.00,Prestige Silk Mills,credit`}
+              placeholder={`Paste raw CSV or table copied from Excel / Google Sheets here...\nExample:\nName,Barcode,CostPrice,RetailPrice,SourceType,SupplierName,PaymentStatus\nSample Item,100000000001,45.00,95.00,supplier,Sample Supplier,credit`}
               rows={4}
               className="w-full font-mono text-xs p-3 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
             />
@@ -2332,7 +2420,350 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
             </div>
           </div>
 
-          {/* Table Preview */}
+          {/* Missing Essentials Headers Diagnostic + Smart Column Header Groups */}
+          {missingEssentialHeaders.length > 0 && (
+            <div className="mb-3 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  <strong>Missing Essential Headers in CSV:</strong>{' '}
+                  <span className="font-mono">{missingEssentialHeaders.join(', ')}</span>
+                </span>
+              </div>
+              <span className="text-[11px] text-amber-800">
+                Required Essentials: Name, Barcode, all Stock_&lt;Branch&gt;, CostPrice, RetailPrice, SourceType, PaymentStatus
+              </span>
+            </div>
+          )}
+
+          {uploadedHeaderGroups.length > 0 && (
+            <div className="mb-3 p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-bold text-slate-800 uppercase tracking-wide flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Smart Header Grouping ({uploadedHeaderGroups.length} Column Groups Detected)</span>
+                </div>
+                <div className="inline-flex rounded-md border border-slate-300 bg-white overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setProductPreviewMode('grouped')}
+                    className={`px-2.5 py-1 text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                      productPreviewMode === 'grouped'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3 h-3" />
+                    <span>Smart Grouped (Barcode &amp; Headers)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProductPreviewMode('flat')}
+                    className={`px-2.5 py-1 text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap border-l border-slate-200 ${
+                      productPreviewMode === 'flat'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <List className="w-3 h-3" />
+                    <span>Flat CSV Rows</span>
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                {uploadedHeaderGroups.map((grp) => (
+                  <div key={grp.id} className="bg-white p-2 rounded border border-slate-200">
+                    <div className="text-[10px] font-bold text-indigo-800 uppercase mb-1">
+                      {grp.title} ({grp.headers.length})
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {grp.headers.map((hdr) => (
+                        <span
+                          key={hdr}
+                          className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200 font-mono text-[10px]"
+                        >
+                          {hdr}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Smart Grouped Temp Product View OR Flat CSV Preview Table */}
+          {productPreviewMode === 'grouped' ? (() => {
+            const pagedRows = parsedProducts.slice(
+              (previewPage - 1) * PREVIEW_PAGE_SIZE,
+              previewPage * PREVIEW_PAGE_SIZE
+            );
+            const barcodeGroups = groupItemsBySharedBarcode<ParsedProductRow>(pagedRows);
+            const multiGroupsCount = barcodeGroups.filter((g) => g.isSharedGroup).length;
+
+            return (
+              <div className="space-y-3">
+                {multiGroupsCount > 0 && (
+                  <div className="px-3 py-2 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold">
+                      <Barcode className="w-4 h-4 text-indigo-600" />
+                      <span>
+                        Detected {multiGroupsCount} shared barcode group{multiGroupsCount === 1 ? '' : 's'} — grouped below &amp; will auto-group into sliding Web Storefront cards!
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {barcodeGroups.map((grp) => {
+                  const slideIdx = Math.min(groupedSlideByBarcode[grp.groupKey] || 0, Math.max(0, grp.items.length - 1));
+                  const activeItem = grp.items[slideIdx];
+                  const combinedStock = grp.items.reduce((s, item) => s + (item.totalStock || 0), 0);
+                  const combinedCost = grp.items.reduce((s, item) => s + (item.totalCost || 0), 0);
+
+                  return (
+                    <div
+                      key={grp.groupKey}
+                      className={`border rounded-xl overflow-hidden bg-white ${
+                        grp.isSharedGroup ? 'border-indigo-300 shadow-xs' : 'border-slate-200'
+                      }`}
+                    >
+                      {grp.isSharedGroup && (
+                        <div className="bg-slate-900 text-white px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-2.5 flex-wrap">
+                            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-indigo-600 text-white font-mono text-[11px] font-bold">
+                              <Barcode className="w-3.5 h-3.5" />
+                              <span>{grp.barcode}</span>
+                            </span>
+                            <span className="text-xs font-bold">
+                              {grp.items.length} Products Grouped Under Same Barcode
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-300 tabular-nums">
+                              Combined Stock: {combinedStock.toFixed(1)} · Total Cost: {currencySymbol}{combinedCost.toFixed(2)}
+                            </span>
+                          </div>
+
+                          {/* Sliding Web Card Preview Bar */}
+                          {activeItem && (
+                            <div className="flex items-center gap-2 bg-slate-800 px-2.5 py-1 rounded-lg border border-slate-700 text-[11px]">
+                              <span className="text-slate-400">Web Card Slide:</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGroupedSlideByBarcode((prev) => ({
+                                    ...prev,
+                                    [grp.groupKey]: slideIdx === 0 ? grp.items.length - 1 : slideIdx - 1,
+                                  }))
+                                }
+                                className="p-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white cursor-pointer"
+                                title="Previous product in barcode group"
+                              >
+                                <ChevronLeft className="w-3.5 h-3.5" />
+                              </button>
+                              <span className="font-semibold text-white truncate max-w-[180px]">
+                                {slideIdx + 1}/{grp.items.length}: {activeItem.name}
+                              </span>
+                              <span className="font-mono text-emerald-300 font-bold tabular-nums">
+                                {currencySymbol}{activeItem.retailPrice.toFixed(2)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGroupedSlideByBarcode((prev) => ({
+                                    ...prev,
+                                    [grp.groupKey]: (slideIdx + 1) % grp.items.length,
+                                  }))
+                                }
+                                className="p-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white cursor-pointer"
+                                title="Next product in barcode group"
+                              >
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs text-slate-700">
+                          <thead className="bg-slate-100 text-slate-600 font-semibold uppercase text-[10px] border-b border-slate-200">
+                            <tr>
+                              <th className="py-2 px-2.5 w-8 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={grp.items.every((it) => selectedProductRowNumbers.includes(it.rowNumber))}
+                                  onChange={(e) => {
+                                    const rowNums = grp.items.map((it) => it.rowNumber);
+                                    if (e.target.checked) {
+                                      setSelectedProductRowNumbers((prev) => Array.from(new Set([...prev, ...rowNums])));
+                                    } else {
+                                      setSelectedProductRowNumbers((prev) => prev.filter((r) => !rowNums.includes(r)));
+                                    }
+                                  }}
+                                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                                />
+                              </th>
+                              <th className="py-2 px-2">#</th>
+                              <th className="py-2 px-2.5">1. Product &amp; Barcode</th>
+                              <th className="py-2 px-2.5">2. Color, Size &amp; Variants</th>
+                              <th className="py-2 px-2.5 text-right">3. Branch Stock</th>
+                              <th className="py-2 px-2.5">4. Pricing (Cost / WS / Retail)</th>
+                              <th className="py-2 px-2.5">5. Source &amp; Payment</th>
+                              <th className="py-2 px-2.5 text-center">Validation</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {grp.items.map((p, itemIdx) => {
+                              const isSelected = selectedProductRowNumbers.includes(p.rowNumber);
+                              const isActiveSlide = grp.isSharedGroup && itemIdx === slideIdx;
+                              return (
+                                <tr
+                                  key={p.rowNumber}
+                                  className={`${
+                                    !p.isValid
+                                      ? 'bg-rose-50/50'
+                                      : isActiveSlide
+                                      ? 'bg-indigo-50/60'
+                                      : isSelected
+                                      ? 'bg-slate-50/70'
+                                      : 'hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <td className="py-2.5 px-2.5 text-center">
+                                    <input
+                                      type="checkbox"
+                                      checked={isSelected}
+                                      onChange={() => handleToggleProductSelect(p.rowNumber)}
+                                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                                    />
+                                  </td>
+                                  <td className="py-2.5 px-2 font-mono text-slate-400">{p.rowNumber}</td>
+                                  <td className="py-2.5 px-2.5">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="font-semibold text-slate-900">{p.name || 'Unnamed'}</span>
+                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-slate-100 text-slate-700 border border-slate-200">
+                                        {p.productType === 'ready_made' ? 'Pieces' : 'Yards'}
+                                      </span>
+                                      {p.category && (
+                                        <span className="px-1.5 py-0.2 rounded text-[9px] bg-indigo-50 text-indigo-700 font-semibold border border-indigo-100">
+                                          {p.category}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                                      BAR: <strong className="text-indigo-700">{p.barcode || 'Missing'}</strong> · SKU: {p.code || '—'}
+                                    </div>
+                                    {p.errors.length > 0 && (
+                                      <div className="text-[10px] text-rose-700 font-semibold mt-1">
+                                        {p.errors.join(' · ')}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-2.5">
+                                    <div className="flex items-center gap-1.5">
+                                      {p.colorHex && (
+                                        <span
+                                          className="w-2.5 h-2.5 rounded-full border border-slate-300 shrink-0"
+                                          style={{ backgroundColor: p.colorHex }}
+                                        />
+                                      )}
+                                      <span className="text-slate-800 font-medium">{p.color || 'Standard'}</span>
+                                      {p.size && <span className="font-mono text-slate-500">· {p.size}</span>}
+                                    </div>
+                                    {p.variants && p.variants.length > 0 && (
+                                      <div className="text-[10px] text-indigo-700 font-semibold mt-0.5">
+                                        {p.variants.length} embedded color/size variants
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-2.5 text-right">
+                                    <div className="font-mono font-bold text-slate-900 tabular-nums">
+                                      {p.totalStock} {p.unit}
+                                    </div>
+                                    <div className="flex flex-wrap justify-end gap-1 mt-0.5">
+                                      {locations.map((loc) => {
+                                        const qty = p.stockByLocation[loc.id] || 0;
+                                        return (
+                                          <span
+                                            key={loc.id}
+                                            className={`text-[9.5px] font-mono px-1.5 py-0.2 rounded border tabular-nums ${
+                                              qty > 0
+                                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200 font-semibold'
+                                                : 'bg-slate-50 text-slate-400 border-slate-200'
+                                            }`}
+                                          >
+                                            {getLocationReceiptShortCode(loc, locations)}: {qty}
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-2.5 font-mono tabular-nums">
+                                    <div className="text-slate-600 text-[11px]">
+                                      C: <strong className="text-slate-900">{currencySymbol}{p.costPrice.toFixed(2)}</strong>
+                                      {p.wholesalePrice > 0 && (
+                                        <span className="ml-2">WS: <strong>{currencySymbol}{p.wholesalePrice.toFixed(2)}</strong></span>
+                                      )}
+                                    </div>
+                                    <div className="text-emerald-700 font-bold text-xs">
+                                      R: {currencySymbol}{p.retailPrice.toFixed(2)}
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-2.5">
+                                    <div className="font-semibold text-slate-800">
+                                      {p.sourceType === 'own_production'
+                                        ? `In-House Mill${p.loomNumber ? ` (${p.loomNumber})` : ''}`
+                                        : p.supplierName || 'Supplier (Bill)'}
+                                    </div>
+                                    <div className="text-[10px] font-mono">
+                                      <span
+                                        className={
+                                          p.paymentStatus === 'paid'
+                                            ? 'text-emerald-700 font-bold'
+                                            : 'text-amber-700 font-bold'
+                                        }
+                                      >
+                                        {p.paymentStatus.toUpperCase()}
+                                      </span>
+                                      {p.purchaseBillRef && (
+                                        <span className="text-slate-500 ml-1.5">· {p.purchaseBillRef}</span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-2.5 text-center">
+                                    {p.isValid ? (
+                                      p.warnings.length > 0 ? (
+                                        <span
+                                          title={p.warnings.join(' | ')}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 cursor-help"
+                                        >
+                                          <AlertTriangle className="w-3 h-3" /> Ready ({p.warnings.length})
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
+                                          <Check className="w-3 h-3" /> Ready
+                                        </span>
+                                      )
+                                    ) : (
+                                      <span
+                                        title={p.errors.join(' | ')}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 cursor-help"
+                                      >
+                                        <AlertTriangle className="w-3 h-3" /> Error ({p.errors.length})
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })() : (
           <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-[380px]">
             <table className="w-full text-left text-xs text-slate-700">
               <thead className="bg-slate-100 text-slate-600 font-semibold uppercase text-[10px] sticky top-0 border-b border-slate-200 z-10">
@@ -2552,6 +2983,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
               </tbody>
             </table>
           </div>
+          )}
 
           {/* Preview Pagination Controls for large CSV files (1000+ rows) */}
           {parsedProducts.length > PREVIEW_PAGE_SIZE && (

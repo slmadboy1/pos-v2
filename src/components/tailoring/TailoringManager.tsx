@@ -56,6 +56,8 @@ export const TailoringManager: React.FC = () => {
     sendWhatsAppNotification,
     storeSettings,
     currentLocation,
+    fabrics,
+    getBranchSkuStockSummary,
     checkModuleFeature,
   } = useApp();
 
@@ -98,11 +100,22 @@ export const TailoringManager: React.FC = () => {
     inseam: 0,
   });
 
-  // Financials
+  // Financials & Store Fabric Material Consumption
+  const [linkedFabricId, setLinkedFabricId] = useState('');
+  const [fabricMetersConsumed, setFabricMetersConsumed] = useState(0);
+  const [fabricCharge, setFabricCharge] = useState(0);
   const [stitchingCharge, setStitchingCharge] = useState(0);
   const [liningCharge, setLiningCharge] = useState(0);
   const [advancePaid, setAdvancePaid] = useState(0);
   const [specialInstructions, setSpecialInstructions] = useState('');
+
+  const selectedFabric = fabrics.find((f) => f.id === linkedFabricId);
+  const selectedFabricStock = selectedFabric
+    ? getBranchSkuStockSummary(selectedFabric.id, currentLocation.id)
+    : null;
+  const estimatedMaterialAvcoCost = selectedFabric
+    ? Math.round((fabricMetersConsumed * (selectedFabricStock?.avgUnitCost || selectedFabric.costPrice || 0) + Number.EPSILON) * 100) / 100
+    : 0;
 
   const filteredOrders = tailoringOrders.filter((o) => {
     const sQuery = searchQuery.toLowerCase();
@@ -121,7 +134,7 @@ export const TailoringManager: React.FC = () => {
 
   const handleCreateOrderSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const total = stitchingCharge + liningCharge;
+    const total = stitchingCharge + fabricCharge + liningCharge;
     const balance = Math.max(0, total - advancePaid);
 
     const newOrder = addTailoringOrder({
@@ -133,16 +146,24 @@ export const TailoringManager: React.FC = () => {
       trialDate,
       deliveryDate,
       stitchingCharge,
-      fabricCharge: 0,
+      fabricCharge,
       liningCharge,
       totalAmount: total,
       advancePaid,
       balanceDue: balance,
       measurements,
       specialInstructions,
+      linkedFabricId: linkedFabricId || undefined,
+      storeFabricId: linkedFabricId || undefined,
+      fabricMetersConsumed: linkedFabricId && fabricMetersConsumed > 0 ? fabricMetersConsumed : undefined,
+      storeFabricMeters: linkedFabricId && fabricMetersConsumed > 0 ? fabricMetersConsumed : undefined,
+      actualMaterialCost: linkedFabricId && fabricMetersConsumed > 0 ? estimatedMaterialAvcoCost : undefined,
     });
 
     setIsNewOrderModalOpen(false);
+    setLinkedFabricId('');
+    setFabricMetersConsumed(0);
+    setFabricCharge(0);
     setActionSuccess(`Tailoring Order ${newOrder.orderNumber} successfully booked for ${customerName}!`);
     setTimeout(() => setActionSuccess(null), 4000);
 
@@ -348,7 +369,7 @@ export const TailoringManager: React.FC = () => {
                   </div>
 
                   <div className="bg-slate-50 p-3 rounded-lg border border-slate-100">
-                    <div className="text-[10px] uppercase font-semibold text-slate-400">Financials</div>
+                    <div className="text-[10px] uppercase font-semibold text-slate-400">Financials & Material</div>
                     <div className="font-bold text-slate-900 text-sm mt-0.5">
                       Total: {storeSettings.currencySymbol}{order.totalAmount}
                     </div>
@@ -356,6 +377,11 @@ export const TailoringManager: React.FC = () => {
                       <span>Adv: {storeSettings.currencySymbol}{order.advancePaid}</span>
                       <span className="font-bold text-rose-600">Due: {storeSettings.currencySymbol}{order.balanceDue}</span>
                     </div>
+                    {(order.fabricMetersConsumed || order.storeFabricMeters || 0) > 0 && (
+                      <div className="mt-1 pt-1 border-t border-slate-200 text-[10px] font-mono text-indigo-700">
+                        Consumed: {(order.fabricMetersConsumed || order.storeFabricMeters || 0).toFixed(2)}m (WIP Cost: {storeSettings.currencySymbol}{Number(order.actualMaterialCost || 0).toFixed(2)})
+                      </div>
+                    )}
                   </div>
 
                   <div className="bg-slate-50 p-3 rounded-lg border border-slate-100">
@@ -532,8 +558,93 @@ export const TailoringManager: React.FC = () => {
                 </div>
               </div>
 
+              {/* Store Fabric Consumption & Inventory Allocation */}
+              <div className="p-3.5 bg-indigo-50/60 border border-indigo-200 rounded-xl space-y-3">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-bold text-indigo-900 uppercase tracking-wide">
+                    Store Fabric Allocation (Deducts Live Inventory & Posts WIP Cost)
+                  </label>
+                  {selectedFabric && (
+                    <span className="text-[11px] font-mono text-indigo-700 font-semibold">
+                      Avail: {(selectedFabricStock?.availableQty ?? 0).toFixed(2)}m | AVCO: {storeSettings.currencySymbol}{(selectedFabricStock?.avgUnitCost || selectedFabric.costPrice || 0).toFixed(2)}/m
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[10px] font-semibold text-slate-600 uppercase mb-1">
+                      Store Fabric SKU (Optional — Leave blank if client brings own cloth)
+                    </label>
+                    <select
+                      value={linkedFabricId}
+                      onChange={(e) => {
+                        const fid = e.target.value;
+                        setLinkedFabricId(fid);
+                        const fab = fabrics.find((f) => f.id === fid);
+                        if (fab && fabricMetersConsumed > 0) {
+                          setFabricCharge(Math.round(fabricMetersConsumed * fab.retailPrice * 100) / 100);
+                        } else if (!fid) {
+                          setFabricMetersConsumed(0);
+                          setFabricCharge(0);
+                        }
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white"
+                    >
+                      <option value="">-- Customer Own Material (No Stock Deducted) --</option>
+                      {fabrics.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name} ({f.code}) — {storeSettings.currencySymbol}{f.retailPrice}/m
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-600 uppercase mb-1">
+                      Meters Cut / Consumed
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.25"
+                      max={selectedFabricStock ? Math.max(0, selectedFabricStock.availableQty) : undefined}
+                      disabled={!linkedFabricId}
+                      value={fabricMetersConsumed || ''}
+                      onChange={(e) => {
+                        const m = parseFloat(e.target.value) || 0;
+                        setFabricMetersConsumed(m);
+                        if (selectedFabric) {
+                          setFabricCharge(Math.round(m * selectedFabric.retailPrice * 100) / 100);
+                        }
+                      }}
+                      placeholder="e.g. 2.5"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white disabled:bg-slate-100"
+                    />
+                  </div>
+                </div>
+                {linkedFabricId && fabricMetersConsumed > 0 && (
+                  <div className="text-[11px] font-mono text-indigo-800 flex flex-wrap justify-between gap-2 pt-1 border-t border-indigo-200">
+                    <span>Inventory Impact: <strong>-{fabricMetersConsumed.toFixed(2)}m</strong> ({selectedFabric?.name})</span>
+                    <span>Material WIP Cost (AVCO): <strong>{storeSettings.currencySymbol}{estimatedMaterialAvcoCost.toFixed(2)}</strong></span>
+                  </div>
+                )}
+              </div>
+
               {/* Financial charges */}
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">
+                    Fabric Billing ({storeSettings.currencySymbol})
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={fabricCharge}
+                    onChange={(e) => setFabricCharge(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-semibold"
+                  />
+                </div>
+
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">
                     Stitching ({storeSettings.currencySymbol})

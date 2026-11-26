@@ -19,6 +19,8 @@ export const ALLOWED_MYSQL_TABLES = new Set<string>([
   'fabric_remnants',
   'sales',
   'returns',
+  'return_vouchers',
+  'system_alerts',
   'pos_shifts',
   'float_discrepancy_alerts',
   'day_closing_reports',
@@ -46,6 +48,33 @@ export const ALLOWED_MYSQL_TABLES = new Set<string>([
   'store_settings',
   'activity_logs',
   'locations',
+  'chart_of_accounts',
+  'fiscal_periods',
+  'journal_entries',
+  'journal_lines',
+  'warehouse_locations',
+  'stock_balances',
+  'stock_movements',
+  'inventory_cost_snapshots',
+  'rfqs',
+  'supplier_quotations',
+  'supplier_invoices',
+  'payment_allocations',
+  'audit_events',
+  'sync_idempotency_keys',
+  'pricing_rules',
+  'storefront_orders',
+  'staff_credentials_private',
+]);
+
+export const IMMUTABLE_LEDGER_TABLES = new Set<string>([
+  'stock_movements',
+  'journal_entries',
+  'journal_lines',
+  'audit_events',
+  'activity_logs',
+  'sync_idempotency_keys',
+  'inventory_cost_snapshots',
 ]);
 
 const PUBLIC_READ_TABLES = new Set<string>([
@@ -55,7 +84,7 @@ const PUBLIC_READ_TABLES = new Set<string>([
   'branch_chats',
 ]);
 
-const SUPER_ADMIN_DELETE_TABLES = new Set<string>([
+export const SUPER_ADMIN_DELETE_TABLES = new Set<string>([
   'staff_users',
   'store_settings',
   'sales',
@@ -65,15 +94,15 @@ const SUPER_ADMIN_DELETE_TABLES = new Set<string>([
   'cash_transactions',
   'bank_accounts',
   'float_discrepancy_alerts',
+  'system_alerts',
   'activity_logs',
   'day_closing_reports',
-  'inward_purchase_orders',
   'returns',
+  'return_vouchers',
   'inter_branch_settlements',
-  'supplier_transactions',
 ]);
 
-const MANAGER_DELETE_TABLES = new Set<string>([
+export const MANAGER_DELETE_TABLES = new Set<string>([
   'fabrics',
   'customers',
   'suppliers',
@@ -81,14 +110,63 @@ const MANAGER_DELETE_TABLES = new Set<string>([
   'hand_exchanges',
   'wholesale_orders',
   'purchase_orders',
+  'inward_purchase_orders',
   'tailoring_orders',
   'goods_received_notes',
   'stock_transfer_notes',
   'stock_transfers',
   'fabric_remnants',
+  'supplier_transactions',
   'storefront_sessions',
   'locations',
 ]);
+
+/**
+ * Operational tables wiped during Super Admin operational reset (matches wipeFirestoreCollectionsExceptSettings).
+ */
+export const OPERATIONAL_WIPE_MYSQL_TABLES: readonly string[] = [
+  'fabrics',
+  'fabric_remnants',
+  'sales',
+  'returns',
+  'return_vouchers',
+  'system_alerts',
+  'pos_shifts',
+  'float_discrepancy_alerts',
+  'day_closing_reports',
+  'customers',
+  'branch_chats',
+  'tailoring_orders',
+  'storefront_sessions',
+  'suppliers',
+  'supplier_transactions',
+  'purchase_orders',
+  'inward_purchase_orders',
+  'goods_received_notes',
+  'wholesale_orders',
+  'stock_transfers',
+  'stock_transfer_notes',
+  'inter_branch_settlements',
+  'customer_credit_accounts',
+  'customer_credit_txs',
+  'bank_accounts',
+  'cash_transactions',
+  'cheques',
+  'hand_exchanges',
+  'activity_logs',
+  'journal_entries',
+  'journal_lines',
+  'stock_balances',
+  'stock_movements',
+  'inventory_cost_snapshots',
+  'rfqs',
+  'supplier_quotations',
+  'supplier_invoices',
+  'payment_allocations',
+  'audit_events',
+  'sync_idempotency_keys',
+  'storefront_orders',
+] as const;
 
 const SQL_IDENTIFIER_REGEX = /^[a-zA-Z0-9_]{1,64}$/;
 
@@ -145,6 +223,17 @@ export function isSuperAdminRole(role: string | undefined | null): boolean {
   return role === 'super_admin';
 }
 
+export function sanitizeStaffRecordForRead<T extends Record<string, any>>(row: T): T {
+  const copy: Record<string, any> = { ...row };
+  if (typeof copy.password === 'string' && copy.password.length > 0 && !copy.password.startsWith('[SECURED_')) {
+    copy.password = `[SECURED_${copy.password.length}]`;
+  }
+  if (typeof copy.pin === 'string' && copy.pin.length > 0 && !copy.pin.startsWith('[SECURED_')) {
+    copy.pin = `[SECURED_PIN_${copy.pin.length}]`;
+  }
+  return copy as T;
+}
+
 export function isDangerousMigrationSql(sql: string): string | null {
   const dangerousKeywords = [
     'INTO OUTFILE',
@@ -179,28 +268,32 @@ export interface MySqlAuthorizationResult {
 }
 
 /**
- * Mirrors firestore.rules RBAC & field integrity checks for MySQL operations.
+ * Mirrors every collection & validation rule in firestore.rules for MySQL operations.
  */
 export function authorizeMySqlOperation(params: {
   table: string;
-  operation: 'READ' | 'INSERT' | 'UPDATE' | 'DELETE' | 'MIGRATE';
+  operation: 'READ' | 'INSERT' | 'UPDATE' | 'DELETE' | 'MIGRATE' | 'WIPE';
   data?: Record<string, any>;
+  existingData?: Record<string, any> | null;
   auth: MySqlAuthContext;
 }): MySqlAuthorizationResult {
-  const { operation, data = {}, auth } = params;
+  const { operation, data = {}, existingData = null, auth } = params;
   const isBootstrap = Boolean(auth.isBootstrapMode);
   const role = auth.authenticated ? auth.role : 'guest';
   const staffAllowed = auth.authenticated && (isBootstrap || isStaffRole(role));
   const managerAllowed = auth.authenticated && (isBootstrap || isManagerRole(role));
   const superAdminAllowed = auth.authenticated && (isBootstrap || isSuperAdminRole(role));
 
-  if (operation === 'MIGRATE') {
+  if (operation === 'MIGRATE' || operation === 'WIPE') {
     if (!superAdminAllowed) {
       return {
         allowed: false,
         statusCode: 403,
         code: 'RBAC_FORBIDDEN',
-        reason: 'Super Admin authority is required to execute direct SQL schema migration.',
+        reason:
+          operation === 'WIPE'
+            ? 'Super Admin authority is required to wipe operational database tables.'
+            : 'Super Admin authority is required to execute direct SQL schema migration.',
       };
     }
     return { allowed: true, statusCode: 200, code: 'OK' };
@@ -216,8 +309,16 @@ export function authorizeMySqlOperation(params: {
     };
   }
 
-  // READ operations
+  // READ operations (mirrors firestore.rules public vs isStaff() reads)
   if (operation === 'READ') {
+    if (normalizedTable === 'staff_credentials_private') {
+      return {
+        allowed: false,
+        statusCode: 403,
+        code: 'CREDENTIAL_ISOLATED',
+        reason: 'Private staff credential hashes cannot be read over client table fetch endpoints.',
+      };
+    }
     if (PUBLIC_READ_TABLES.has(normalizedTable)) {
       return { allowed: true, statusCode: 200, code: 'OK' };
     }
@@ -232,8 +333,31 @@ export function authorizeMySqlOperation(params: {
     return { allowed: true, statusCode: 200, code: 'OK' };
   }
 
-  // DELETE operations
+  // Strictly block UPDATE or DELETE on immutable accounting/stock/audit ledgers
+  if ((operation === 'UPDATE' || operation === 'DELETE') && IMMUTABLE_LEDGER_TABLES.has(normalizedTable)) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      code: 'IMMUTABLE_LEDGER',
+      reason: `Records in "${normalizedTable}" are append-only and cannot be modified or deleted.`,
+    };
+  }
+
+  // DELETE operations (strict 1:1 parity with firestore.rules)
   if (operation === 'DELETE') {
+    if (normalizedTable === 'fabrics') {
+      // firestore.rules Rule 3: allow delete: if isManager() || getTerminalRole() == 'inventory_manager';
+      if (!managerAllowed && role !== 'inventory_manager') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Manager, Super Admin, or Inventory Manager privileges required to delete products from "fabrics".',
+        };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
     if (SUPER_ADMIN_DELETE_TABLES.has(normalizedTable)) {
       if (!superAdminAllowed) {
         return {
@@ -242,16 +366,6 @@ export function authorizeMySqlOperation(params: {
           code: 'RBAC_FORBIDDEN',
           reason: `Super Admin privileges required to delete records from "${normalizedTable}".`,
         };
-      }
-      if ((normalizedTable === 'sales' || normalizedTable === 'cash_transactions') && data && Object.keys(data).length > 1) {
-        if (!hasValidVoidAudit(data)) {
-          return {
-            allowed: false,
-            statusCode: 403,
-            code: 'AUDIT_REQUIRED',
-            reason: 'Deleting financial records requires a valid voidReason and authorizedBy audit trail.',
-          };
-        }
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }
@@ -363,7 +477,7 @@ export function authorizeMySqlOperation(params: {
         typeof data.name !== 'string' ||
         data.name.trim().length === 0 ||
         data.name.length > 200 ||
-        (data.retailPrice !== undefined && !isValidPrice(Number(data.retailPrice)))
+        !isValidPrice(Number(data.retailPrice))
       ) {
         return {
           allowed: false,
@@ -386,8 +500,8 @@ export function authorizeMySqlOperation(params: {
       }
       if (
         (operation === 'INSERT' && (typeof data.invoiceNumber !== 'string' || !data.invoiceNumber.trim())) ||
-        (data.grandTotal !== undefined && !isValidPrice(Number(data.grandTotal))) ||
-        (operation === 'INSERT' && data.locationId !== undefined && !isValidBranch(data.locationId)) ||
+        !isValidPrice(Number(data.grandTotal)) ||
+        (operation === 'INSERT' && !isValidBranch(data.locationId)) ||
         !hasValidVoidAudit(data)
       ) {
         return {
@@ -396,6 +510,60 @@ export function authorizeMySqlOperation(params: {
           code: 'VALIDATION_FAILED',
           reason: 'Sale requires valid invoiceNumber, branch, non-negative grandTotal, and voidReason/authorizedBy if voided.',
         };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'customer_credit_accounts': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for customer credit accounts.' };
+      }
+      const bal = Number(data.outstandingBalance);
+      if (typeof data.customerId !== 'string' || !data.customerId.trim() || !Number.isFinite(bal) || bal < 0) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Credit account requires customerId and non-negative outstandingBalance.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'customer_credit_txs': {
+      if (operation === 'UPDATE' && !managerAllowed) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Manager or Super Admin authority required to update credit ledger transactions.',
+        };
+      }
+      if (!staffAllowed) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Staff session required for credit transactions.',
+        };
+      }
+      if (
+        operation === 'INSERT' &&
+        (typeof data.customerId !== 'string' ||
+          !data.customerId.trim() ||
+          !isValidPrice(Number(data.amount)) ||
+          !['sale_credit', 'payment_received', 'adjustment', 'credit_note_return'].includes(String(data.type || '')))
+      ) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Invalid customer credit transaction payload.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'pos_shifts': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for POS shift updates.' };
+      }
+      if (
+        typeof data.shiftNumber !== 'string' ||
+        !isValidPrice(Number(data.openingFloat)) ||
+        (data.locationId !== undefined && data.locationId !== null && !isValidBranch(data.locationId))
+      ) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'POS shift requires valid shiftNumber, openingFloat, and locationId.' };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }
@@ -443,6 +611,17 @@ export function authorizeMySqlOperation(params: {
       return { allowed: true, statusCode: 200, code: 'OK' };
     }
 
+    case 'customers':
+    case 'suppliers': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: `Staff session required for ${normalizedTable}.` };
+      }
+      if (typeof data.name !== 'string' || data.name.trim().length === 0 || data.name.length > 150) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Name is required (1-150 chars).' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
     case 'bank_accounts': {
       if (!managerAllowed) {
         return {
@@ -452,33 +631,23 @@ export function authorizeMySqlOperation(params: {
           reason: 'Manager or Super Admin authority required for bank account changes.',
         };
       }
-      if (data.accountNumber !== undefined && (typeof data.accountNumber !== 'string' || data.accountNumber.length > 50)) {
+      if (typeof data.accountNumber !== 'string' || data.accountNumber.length > 50) {
         return {
           allowed: false,
           statusCode: 400,
           code: 'VALIDATION_FAILED',
-          reason: 'Invalid bank accountNumber (max 50 chars).',
+          reason: 'Invalid bank accountNumber (string, max 50 chars).',
         };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }
 
-    case 'customer_credit_txs': {
+    case 'float_discrepancy_alerts': {
       if (operation === 'UPDATE' && !managerAllowed) {
-        return {
-          allowed: false,
-          statusCode: 403,
-          code: 'RBAC_FORBIDDEN',
-          reason: 'Manager or Super Admin authority required to update credit ledger transactions.',
-        };
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Manager privileges required to update float alerts.' };
       }
       if (!staffAllowed) {
-        return {
-          allowed: false,
-          statusCode: 403,
-          code: 'RBAC_FORBIDDEN',
-          reason: 'Staff session required for credit transactions.',
-        };
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for float alerts.' };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }
@@ -493,6 +662,136 @@ export function authorizeMySqlOperation(params: {
       return { allowed: true, statusCode: 200, code: 'OK' };
     }
 
+    case 'cheques': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for cheques.' };
+      if (typeof data.chequeNumber !== 'string' || !isValidPrice(Number(data.amount))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Cheque requires chequeNumber and non-negative amount.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'hand_exchanges': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for hand exchanges.' };
+      if (!isValidPrice(Number(data.amount))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Hand exchange requires valid non-negative amount.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'wholesale_orders': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for wholesale orders.' };
+      const orderTotal = data.totalAmount ?? data.grandTotal;
+      if (typeof data.orderNumber !== 'string' || !isValidPrice(Number(orderTotal))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Wholesale order requires orderNumber and valid totalAmount/grandTotal.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'purchase_orders': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for purchase orders.' };
+      const poTotal = data.totalAmount ?? data.total;
+      if (typeof data.poNumber !== 'string' || !isValidPrice(Number(poTotal))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Purchase order requires poNumber and valid totalAmount/total.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'tailoring_orders': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for tailoring orders.' };
+      if (
+        (data.id !== undefined && !isValidDocId(data.id)) ||
+        typeof data.customerName !== 'string' ||
+        data.customerName.trim().length === 0 ||
+        data.customerName.length > 150 ||
+        !isValidPrice(Number(data.stitchingCharge))
+      ) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Tailoring order requires valid ID, customerName (1-150 chars), and stitchingCharge.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'inward_purchase_orders': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for inward POs.' };
+      if ((data.id !== undefined && !isValidDocId(data.id)) || typeof data.poNumber !== 'string' || data.poNumber.trim().length === 0 || data.poNumber.length > 80) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Inward PO requires valid ID and poNumber (1-80 chars).' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'goods_received_notes': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for GRNs.' };
+      if ((data.id !== undefined && !isValidDocId(data.id)) || typeof data.grnNumber !== 'string' || data.grnNumber.trim().length === 0 || data.grnNumber.length > 80) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'GRN requires valid ID and grnNumber (1-80 chars).' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'stock_transfer_notes': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for STNs.' };
+      if ((data.id !== undefined && !isValidDocId(data.id)) || typeof data.stnNumber !== 'string' || data.stnNumber.trim().length === 0 || data.stnNumber.length > 80) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'STN requires valid ID and stnNumber (1-80 chars).' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'stock_transfers': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for stock transfers.' };
+      if ((data.id !== undefined && !isValidDocId(data.id)) || !isValidBranch(data.fromLocationId) || !isValidBranch(data.toLocationId)) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Stock transfer requires valid ID, fromLocationId, and toLocationId.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'returns': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for returns.' };
+      if (
+        (data.id !== undefined && !isValidDocId(data.id)) ||
+        typeof data.returnNumber !== 'string' ||
+        data.returnNumber.trim().length === 0 ||
+        data.returnNumber.length > 80 ||
+        !isValidPrice(Number(data.totalRefundValue))
+      ) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Return requires valid ID, returnNumber (1-80 chars), and non-negative totalRefundValue.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'fabric_remnants': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for fabric remnants.' };
+      const len = Number(data.lengthMeters);
+      if ((data.id !== undefined && !isValidDocId(data.id)) || !Number.isFinite(len) || len < 0 || !isValidPrice(Number(data.totalDiscountedPrice))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Fabric remnant requires valid ID, non-negative lengthMeters, and totalDiscountedPrice.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'inter_branch_settlements': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for inter-branch settlements.' };
+      if (
+        (data.id !== undefined && !isValidDocId(data.id)) ||
+        !isValidBranch(data.originLocationId) ||
+        !isValidBranch(data.returningLocationId) ||
+        !isValidPrice(Number(data.amount))
+      ) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Settlement requires valid ID, originLocationId, returningLocationId, and amount.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'supplier_transactions': {
+      if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for supplier transactions.' };
+      if (
+        (data.id !== undefined && !isValidDocId(data.id)) ||
+        typeof data.supplierId !== 'string' ||
+        data.supplierId.trim().length === 0 ||
+        data.supplierId.length > 128 ||
+        !isValidPrice(Number(data.amount))
+      ) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Supplier transaction requires valid ID, supplierId, and amount.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
     case 'storefront_sessions': {
       const dur = Number(data.durationSeconds ?? 0);
       if (!Number.isFinite(dur) || dur < 0 || dur > 86400) {
@@ -500,6 +799,148 @@ export function authorizeMySqlOperation(params: {
       }
       if (data.deviceType && !['mobile', 'tablet', 'desktop'].includes(String(data.deviceType))) {
         return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Invalid deviceType.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'return_vouchers': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for return vouchers.' };
+      }
+      const totalCredit = Number(data.totalCreditAmount);
+      const remBalance = Number(data.remainingBalance);
+      const validStatuses = ['active', 'partially_redeemed', 'redeemed', 'voided', 'expired'];
+      if (
+        (data.id !== undefined && !isValidDocId(data.id)) ||
+        typeof data.voucherNumber !== 'string' ||
+        data.voucherNumber.length < 6 ||
+        data.voucherNumber.length > 40 ||
+        !isValidBranch(data.originLocationId) ||
+        !isValidPrice(totalCredit) ||
+        !Number.isFinite(remBalance) ||
+        remBalance < 0 ||
+        remBalance > totalCredit ||
+        !validStatuses.includes(String(data.status || ''))
+      ) {
+        return {
+          allowed: false,
+          statusCode: 400,
+          code: 'VALIDATION_FAILED',
+          reason: 'Return voucher requires valid ID, voucherNumber (6-40 chars), originLocationId, totalCreditAmount, bounded remainingBalance, and valid status.',
+        };
+      }
+      if (operation === 'UPDATE' && existingData) {
+        if (
+          data.voucherNumber !== existingData.voucherNumber ||
+          data.originLocationId !== existingData.originLocationId ||
+          Number(data.totalCreditAmount) !== Number(existingData.totalCreditAmount)
+        ) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'IMMUTABLE_FIELD',
+            reason: 'Return voucher voucherNumber, originLocationId, and totalCreditAmount are immutable once issued.',
+          };
+        }
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'system_alerts': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for system alerts.' };
+      }
+      const validSources = ['security', 'float_discrepancy', 'operational'];
+      const validSeverities = ['critical', 'warning', 'upcoming', 'info'];
+      const validStatuses = ['active', 'resolved', 'cleared'];
+      if (
+        (data.id !== undefined && !isValidDocId(data.id)) ||
+        !validSources.includes(String(data.sourceType || '')) ||
+        typeof data.category !== 'string' ||
+        data.category.trim().length === 0 ||
+        data.category.length > 60 ||
+        !validSeverities.includes(String(data.severity || '')) ||
+        !validStatuses.includes(String(data.status || '')) ||
+        typeof data.title !== 'string' ||
+        data.title.trim().length === 0 ||
+        data.title.length > 200 ||
+        typeof data.summary !== 'string' ||
+        data.summary.length > 500 ||
+        (data.details !== undefined && data.details !== null && (typeof data.details !== 'string' || data.details.length > 1500)) ||
+        (data.resolutionNotes !== undefined && data.resolutionNotes !== null && (typeof data.resolutionNotes !== 'string' || data.resolutionNotes.length > 600)) ||
+        !isValidBranch(data.locationId)
+      ) {
+        return {
+          allowed: false,
+          statusCode: 400,
+          code: 'VALIDATION_FAILED',
+          reason: 'System alert failed Firestore-parity schema & field length checks.',
+        };
+      }
+      if (operation === 'UPDATE' && existingData) {
+        if (data.id !== existingData.id || data.sourceType !== existingData.sourceType) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'IMMUTABLE_FIELD',
+            reason: 'System alert id and sourceType cannot be modified after creation.',
+          };
+        }
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'journal_entries': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required to post journal entries.' };
+      }
+      const dr = Number(data.totalDebit);
+      const cr = Number(data.totalCredit);
+      if (!Number.isFinite(dr) || !Number.isFinite(cr) || Math.abs(dr - cr) > 0.01) {
+        return {
+          allowed: false,
+          statusCode: 400,
+          code: 'UNBALANCED_JOURNAL',
+          reason: `Double-entry violation: totalDebit (${dr}) must equal totalCredit (${cr}).`,
+        };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'journal_lines': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required to post journal lines.' };
+      }
+      if (!isValidPrice(Number(data.debit)) || !isValidPrice(Number(data.credit))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Journal line debit and credit must be non-negative finite numbers.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'stock_movements': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required to record stock movements.' };
+      }
+      if (typeof data.fabricId !== 'string' || !data.fabricId.trim() || !Number.isFinite(Number(data.deltaQty))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Stock movement requires fabricId and finite deltaQty.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'audit_events': {
+      if (!staffAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required to append audit events.' };
+      }
+      if (typeof data.action !== 'string' || !data.action.trim() || typeof data.targetEntity !== 'string') {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Audit event requires action and targetEntity.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'chart_of_accounts':
+    case 'fiscal_periods': {
+      if (!auth.authenticated || (!isBootstrap && role !== 'super_admin' && role !== 'accountant' && role !== 'branch_admin')) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Accountant or Admin authority required for Chart of Accounts / Fiscal Periods.' };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }

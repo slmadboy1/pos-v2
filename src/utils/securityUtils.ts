@@ -191,6 +191,21 @@ export function validateBackupJsonStructure(parsed: any): { valid: boolean; reas
     'storefrontSessions',
     'floatDiscrepancyAlerts',
     'systemAlerts',
+    'chartOfAccounts',
+    'fiscalPeriods',
+    'journalEntries',
+    'journalLines',
+    'warehouseLocations',
+    'stockBalances',
+    'stockMovements',
+    'rfqs',
+    'supplierQuotations',
+    'supplierInvoices',
+    'paymentAllocations',
+    'auditEvents',
+    'syncIdempotencyKeys',
+    'pricingRules',
+    'storefrontOrders',
   ];
 
   for (const field of arrayFields) {

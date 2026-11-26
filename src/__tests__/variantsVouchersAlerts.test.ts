@@ -143,9 +143,7 @@ describe('Selectable CSV Columns, Size & Multi-Variant CSV Import/Export', () =>
     const tpl = generateProductsCsvTemplate(locations, suppliers, ['Barcode', 'Size', 'MultiVariantEnabled', 'ColorSizeVariants']);
     const parsedTpl = parseCsvText(tpl);
     expect(parsedTpl.headers).toEqual(['Name', 'Barcode', 'Size', 'MultiVariantEnabled', 'ColorSizeVariants']);
-    expect(parsedTpl.rows.length).toBe(3);
-    expect(parsedTpl.rows[1].MultiVariantEnabled).toBe('TRUE');
-    expect(parsedTpl.rows[1].ColorSizeVariants).toContain('Antique Gold|#DFD3C3|M');
+    expect(parsedTpl.rows.length).toBe(0);
 
     const fab = recomputeFabricStockFromVariants(makeMultiVariantFabric());
     const exported = generateProductsCsvExport([fab], locations, suppliers, ['Code', 'Size', 'MultiVariantEnabled', 'ColorSizeVariants']);

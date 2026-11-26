@@ -276,7 +276,7 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 13. AUDIT TRAIL (Tamper-Proof Forensic Logs with Super Admin Purge)
+    // 13. AUDIT TRAIL (Append-Only Tamper-Proof Forensic Logs)
     // =========================================================================
     match /activityLogs/{id} {
       allow read: if isStaff();
@@ -286,8 +286,7 @@ service cloud.firestore {
                       (request.resource.data.action is string && request.resource.data.action.size() <= 100) ||
                       (request.resource.data.summary is string && request.resource.data.summary.size() <= 200)
                     );
-      allow update: if false;
-      allow delete: if isSuperAdmin();
+      allow update, delete: if false;
     }
 
     // =========================================================================
@@ -320,7 +319,10 @@ service cloud.firestore {
       allow read: if isStaff();
       allow create, update: if isStaff()
                             && request.resource.data.orderNumber is string
-                            && isValidPrice(request.resource.data.grandTotal);
+                            && (
+                              ('totalAmount' in request.resource.data && isValidPrice(request.resource.data.totalAmount)) ||
+                              ('grandTotal' in request.resource.data && isValidPrice(request.resource.data.grandTotal))
+                            );
       allow delete: if isManager();
     }
 
@@ -328,7 +330,10 @@ service cloud.firestore {
       allow read: if isStaff();
       allow create, update: if isStaff()
                             && request.resource.data.poNumber is string
-                            && isValidPrice(request.resource.data.total);
+                            && (
+                              ('totalAmount' in request.resource.data && isValidPrice(request.resource.data.totalAmount)) ||
+                              ('total' in request.resource.data && isValidPrice(request.resource.data.total))
+                            );
       allow delete: if isManager();
     }
 
@@ -560,7 +565,137 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 19. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
+    // 19. ERP ACCOUNTING, STOCK LEDGER, WAREHOUSE & PURCHASING COLLECTIONS
+    // =========================================================================
+    match /chartOfAccounts/{accountId} {
+      allow read: if isStaff();
+      allow create, update: if isManager() || getTerminalRole() == 'accountant';
+      allow delete: if false;
+    }
+
+    match /fiscalPeriods/{periodId} {
+      allow read: if isStaff();
+      allow create, update: if isManager() || getTerminalRole() == 'accountant';
+      allow delete: if false;
+    }
+
+    match /journalEntries/{entryId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+                    && isValidDocId(entryId)
+                    && request.resource.data.totalDebit is number
+                    && request.resource.data.totalCredit is number
+                    && request.resource.data.totalDebit >= 0
+                    && request.resource.data.totalDebit == request.resource.data.totalCredit
+                    && isValidBranch(request.resource.data.locationId);
+      allow update, delete: if false;
+    }
+
+    match /journalLines/{lineId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+                    && isValidDocId(lineId)
+                    && request.resource.data.journalEntryId is string
+                    && isValidPrice(request.resource.data.debit)
+                    && isValidPrice(request.resource.data.credit);
+      allow update, delete: if false;
+    }
+
+    match /warehouseLocations/{whId} {
+      allow read: if isStaff();
+      allow create, update: if isManager() || getTerminalRole() == 'inventory_manager';
+      allow delete: if isSuperAdmin();
+    }
+
+    match /stockBalances/{balanceId} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && request.resource.data.fabricId is string
+                            && request.resource.data.onHandQty is number
+                            && request.resource.data.onHandQty >= 0
+                            && request.resource.data.reservedQty is number
+                            && request.resource.data.reservedQty >= 0
+                            && request.resource.data.inTransitQty is number
+                            && request.resource.data.inTransitQty >= 0;
+      allow delete: if false;
+    }
+
+    match /stockMovements/{movId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+                    && isValidDocId(movId)
+                    && request.resource.data.fabricId is string
+                    && request.resource.data.deltaQty is number;
+      allow update, delete: if false;
+    }
+
+    match /inventoryCostSnapshots/{snapId} {
+      allow read: if isStaff();
+      allow create: if isStaff() && isValidDocId(snapId);
+      allow update, delete: if false;
+    }
+
+    match /rfqs/{rfqId} {
+      allow read: if isStaff();
+      allow create, update: if isStaff() && isValidDocId(rfqId);
+      allow delete: if isManager();
+    }
+
+    match /supplierQuotations/{quoteId} {
+      allow read: if isStaff();
+      allow create, update: if isStaff() && isValidDocId(quoteId);
+      allow delete: if isManager();
+    }
+
+    match /supplierInvoices/{invId} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+                            && isValidDocId(invId)
+                            && isValidPrice(request.resource.data.grandTotal);
+      allow delete: if isManager();
+    }
+
+    match /paymentAllocations/{allocId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+                    && isValidDocId(allocId)
+                    && isValidPrice(request.resource.data.allocatedAmount);
+      allow update, delete: if false;
+    }
+
+    match /auditEvents/{eventId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+                    && isValidDocId(eventId)
+                    && request.resource.data.immutable == true
+                    && request.resource.data.action is string
+                    && request.resource.data.action.size() > 0;
+      allow update, delete: if false;
+    }
+
+    match /syncIdempotencyKeys/{idemKey} {
+      allow read: if isStaff();
+      allow create: if isStaff() && request.resource.data.idempotencyKey == idemKey;
+      allow update, delete: if false;
+    }
+
+    match /pricingRules/{ruleId} {
+      allow read: if true;
+      allow create, update, delete: if isManager();
+    }
+
+    match /storefrontOrders/{orderId} {
+      allow read: if isStaff();
+      allow create: if isValidDocId(orderId)
+                    && request.resource.data.customerName is string
+                    && request.resource.data.customerName.size() > 0
+                    && isValidPrice(request.resource.data.grandTotal);
+      allow update: if isStaff() && isValidDocId(orderId);
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 20. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
     // =========================================================================
     match /{document=**} {
       allow read, write: if false;

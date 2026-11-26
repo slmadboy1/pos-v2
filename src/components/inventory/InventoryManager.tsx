@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { FabricItem, ProductVariant, UnitOfMeasure } from '../../types';
+import { BarcodePriceVariant, FabricItem, ProductVariant, UnitOfMeasure } from '../../types';
 import { BulkCsvManager } from './BulkCsvManager';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
@@ -8,12 +8,22 @@ import { requestPrintPreview } from '../../utils/printReceipt';
 import { generateInventoryStockSheetHtml } from '../../utils/printDocumentGenerators';
 import {
   getFabricBranchStock,
+  getFabricPriceSummary,
   getFabricTotalStock,
   getProductExpiryStatus,
+  getVariantTotalStock,
+  groupItemsBySharedBarcode,
   normalizeProductDateInput,
   recomputeFabricStockFromVariants,
 } from '../../utils/productInventoryUtils';
 import { detectBelowCostProductPricing, FraudScanReport } from '../../utils/returnPriceUtils';
+import { getLocationStockCsvHeader } from '../../utils/csvHelpers';
+import {
+  INVENTORY_FORM_GROUPS,
+  InventoryFormGroupId,
+  getInventoryFieldDefinitions,
+  resolveEffectiveInventoryFields,
+} from '../../utils/inventoryFieldConfig';
 import {
   UnitConverterModal,
   BoltSettlementModal,
@@ -43,6 +53,8 @@ import {
   RotateCcw,
   SlidersHorizontal,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Percent,
   Sparkles,
@@ -57,7 +69,9 @@ import {
   Printer,
   Scissors,
   Shirt,
+  List,
   ListPlus,
+  LayoutGrid,
   CheckCheck,
   CheckCircle2,
   Eye,
@@ -117,6 +131,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     clearNavigationTarget,
     runInventoryFraudScan,
     navigateTo,
+    adjustStockWithLedger,
+    getBranchSkuStockSummary,
+    getReplenishmentSuggestions,
   } = useApp();
 
   const currencySymbol = getCurrencySymbol(storeSettings);
@@ -227,38 +244,57 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     const currentVal = Number(fabric.stockByLocation[locationId] || 0);
     const newVal = Math.max(0, parseFloat((currentVal + delta).toFixed(2)));
     const actualDelta = Number((newVal - currentVal).toFixed(2));
-    const updatedStock = {
-      ...fabric.stockByLocation,
-      [locationId]: newVal,
-    };
-    updateFabric(fabric.id, {
-      stockByLocation: updatedStock,
+    if (Math.abs(actualDelta) <= 0.0001) return;
+
+    const locName = locations.find((l) => l.id === locationId)?.name || locationId;
+    const res = adjustStockWithLedger({
+      fabricId: fabric.id,
+      branchId: locationId,
+      deltaQty: actualDelta,
+      unitCost: fabric.costPrice,
+      movementType: 'stock_adjustment',
+      reason: `Quick stock adjustment at ${locName} (${actualDelta > 0 ? '+' : ''}${actualDelta})`,
     });
-    if (Math.abs(actualDelta) > 0.0001) {
-      const unitLabel = fabric.unit === 'pieces' ? 'pcs' : 'm';
-      showInventoryToast(
-        `${fabric.name}: Stock ${actualDelta > 0 ? 'increased' : 'decreased'} (${actualDelta > 0 ? '+' : ''}${actualDelta}${unitLabel}) — Dashboard alert dispatched.`
-      );
+
+    if (!res.success) {
+      showInventoryToast(res.error || 'Failed to post stock adjustment to ledger.');
+      return;
     }
+
+    const unitLabel = fabric.unit === 'pieces' ? 'pcs' : 'm';
+    showInventoryToast(
+      `${fabric.name}: Stock ${actualDelta > 0 ? 'increased' : 'decreased'} (${actualDelta > 0 ? '+' : ''}${actualDelta}${unitLabel}) — Stock Ledger & GL updated.`
+    );
   };
 
   const handleSaveInlineStock = (fabric: FabricItem, locationId: string, value: number) => {
     const currentVal = Number(fabric.stockByLocation[locationId] || 0);
     const newVal = Math.max(0, parseFloat(Number(value || 0).toFixed(2)));
     const actualDelta = Number((newVal - currentVal).toFixed(2));
-    const updatedStock = {
-      ...fabric.stockByLocation,
-      [locationId]: newVal,
-    };
-    updateFabric(fabric.id, {
-      stockByLocation: updatedStock,
-    });
-    if (Math.abs(actualDelta) > 0.0001) {
-      const unitLabel = fabric.unit === 'pieces' ? 'pcs' : 'm';
-      showInventoryToast(
-        `${fabric.name}: Stock ${actualDelta > 0 ? 'increased' : 'decreased'} (${actualDelta > 0 ? '+' : ''}${actualDelta}${unitLabel}) — Dashboard alert dispatched.`
-      );
+    if (Math.abs(actualDelta) <= 0.0001) {
+      setEditingStockCell(null);
+      return;
     }
+
+    const locName = locations.find((l) => l.id === locationId)?.name || locationId;
+    const res = adjustStockWithLedger({
+      fabricId: fabric.id,
+      branchId: locationId,
+      deltaQty: actualDelta,
+      unitCost: fabric.costPrice,
+      movementType: 'stock_adjustment',
+      reason: `Inline stock count update at ${locName} (${currentVal} → ${newVal})`,
+    });
+
+    if (!res.success) {
+      showInventoryToast(res.error || 'Failed to save stock adjustment to ledger.');
+      return;
+    }
+
+    const unitLabel = fabric.unit === 'pieces' ? 'pcs' : 'm';
+    showInventoryToast(
+      `${fabric.name}: Stock ${actualDelta > 0 ? 'increased' : 'decreased'} (${actualDelta > 0 ? '+' : ''}${actualDelta}${unitLabel}) — Stock Ledger & GL updated.`
+    );
     setEditingStockCell(null);
   };
 
@@ -283,6 +319,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const [showAdvancedFilters, setShowAdvancedFilters] = useState<boolean>(false);
   const [matrixPage, setMatrixPage] = useState<number>(1);
   const [matrixPageSize, setMatrixPageSize] = useState<number>(50);
+  const [matrixViewMode, setMatrixViewMode] = useState<'grouped' | 'flat'>('grouped');
+  const [expandedMatrixFabricIds, setExpandedMatrixFabricIds] = useState<Record<string, boolean>>({});
+  const [collapsedBarcodeGroups, setCollapsedBarcodeGroups] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     setSelectedLocation(isGlobalLocation ? 'All' : operationalLocation.id);
@@ -348,10 +387,13 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     size: string;
     allowSingleBarcodeMultiVariant: boolean;
     variants: ProductVariant[];
+    allowSameBarcodeMultiPrice: boolean;
+    barcodePriceVariants: BarcodePriceVariant[];
     widthInches: number;
     gsm: number;
     rollId: string;
     batchNumber: string;
+    dyeLotNumber: string;
     unit: UnitOfMeasure;
     costPrice: number;
     retailPrice: number;
@@ -359,6 +401,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     minWholesaleQty: number;
     taxRatePercent: number;
     hsnCode: string;
+    discountType: 'percentage' | 'fixed' | '';
+    discountValue: number;
+    minStockAlert: number;
     featuredImage: string;
     description: string;
     stock: Record<string, number>;
@@ -385,10 +430,13 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     size: '',
     allowSingleBarcodeMultiVariant: false,
     variants: [],
+    allowSameBarcodeMultiPrice: false,
+    barcodePriceVariants: [],
     widthInches: 44,
     gsm: 120,
     rollId: 'R-',
     batchNumber: 'BT-2026-',
+    dyeLotNumber: '',
     unit: 'yards',
     costPrice: 0,
     retailPrice: 0,
@@ -396,6 +444,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     minWholesaleQty: 1,
     taxRatePercent: 12,
     hsnCode: '',
+    discountType: '',
+    discountValue: 0,
+    minStockAlert: 10,
     featuredImage: 'https://images.unsplash.com/photo-1607344645866-009c320c5ab8?w=800&auto=format&fit=crop&q=80',
     description: '',
     stock: {},
@@ -411,6 +462,17 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     expiryDate: '',
   });
 
+  const buildDefaultVariantBranchStocks = (
+    preferredLocId?: string
+  ): Record<string, { checked: boolean; qty: string }> => {
+    const map: Record<string, { checked: boolean; qty: string }> = {};
+    locations.forEach((loc, idx) => {
+      const isDefault = preferredLocId ? loc.id === preferredLocId : idx === 0;
+      map[loc.id] = { checked: isDefault, qty: isDefault ? '10' : '' };
+    });
+    return map;
+  };
+
   const [variantDraft, setVariantDraft] = useState<{
     color: string;
     colorHex: string;
@@ -419,8 +481,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     retailPrice: string;
     costPrice: string;
     wholesalePrice: string;
-    qty: string;
-  }>({
+    branchStocks: Record<string, { checked: boolean; qty: string }>;
+    priceOptions: BarcodePriceVariant[];
+  }>(() => ({
     color: '',
     colorHex: '#4F46E5',
     size: '',
@@ -428,8 +491,161 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     retailPrice: '',
     costPrice: '',
     wholesalePrice: '',
-    qty: '10',
+    branchStocks: buildDefaultVariantBranchStocks(currentLocation?.id || locations[0]?.id),
+    priceOptions: [],
+  }));
+
+  const buildStockByLocationFromDraft = (
+    branchStocks: Record<string, { checked: boolean; qty: string }>
+  ): Record<string, number> => {
+    const stockMap: Record<string, number> = {};
+    locations.forEach((loc) => {
+      const entry = branchStocks[loc.id];
+      if (entry?.checked) {
+        stockMap[loc.id] = Math.max(0, parseFloat(entry.qty || '0') || 0);
+      }
+    });
+    return stockMap;
+  };
+
+  const buildVariantFromDraft = (): ProductVariant => {
+    const colorName = variantDraft.color.trim() || newFabric.color.trim() || 'Default';
+    const sizeName = variantDraft.size.trim() || 'Free';
+    const stockMap = buildStockByLocationFromDraft(variantDraft.branchStocks);
+    return {
+      id: `var_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      color: colorName,
+      colorHex: variantDraft.colorHex || newFabric.colorHex,
+      size: sizeName,
+      sku: variantDraft.sku.trim() || undefined,
+      retailPrice: variantDraft.retailPrice
+        ? Number(variantDraft.retailPrice)
+        : newFabric.retailPrice > 0
+        ? newFabric.retailPrice
+        : undefined,
+      costPrice: variantDraft.costPrice
+        ? Number(variantDraft.costPrice)
+        : newFabric.costPrice > 0
+        ? newFabric.costPrice
+        : undefined,
+      wholesalePrice: variantDraft.wholesalePrice
+        ? Number(variantDraft.wholesalePrice)
+        : newFabric.wholesalePrice > 0
+        ? newFabric.wholesalePrice
+        : undefined,
+      priceOptions:
+        variantDraft.priceOptions.length > 0
+          ? variantDraft.priceOptions.map((po) => ({ ...po }))
+          : undefined,
+      stockByLocation: stockMap,
+    };
+  };
+
+  const handleAddVariantFromDraft = () => {
+    const newVar = buildVariantFromDraft();
+    const nextVariants = [...newFabric.variants, newVar];
+    const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
+    setNewFabric((prev) => ({
+      ...prev,
+      allowSingleBarcodeMultiVariant: true,
+      variants: nextVariants,
+      stock: rolledUp,
+    }));
+    setVariantDraft((d) => ({
+      ...d,
+      color: '',
+      size: '',
+      sku: '',
+      priceOptions: [],
+    }));
+  };
+
+  const [variantPriceTierDraft, setVariantPriceTierDraft] = useState<{
+    label: string;
+    retailPrice: string;
+    wholesalePrice: string;
+    costPrice: string;
+  }>({
+    label: '',
+    retailPrice: '',
+    wholesalePrice: '',
+    costPrice: '',
   });
+
+  const [inlineVariantTierRowId, setInlineVariantTierRowId] = useState<string | null>(null);
+  const [inlineVariantTierDraft, setInlineVariantTierDraft] = useState<{
+    label: string;
+    retailPrice: string;
+    wholesalePrice: string;
+    costPrice: string;
+  }>({
+    label: '',
+    retailPrice: '',
+    wholesalePrice: '',
+    costPrice: '',
+  });
+
+  const [barcodePriceDraft, setBarcodePriceDraft] = useState<{
+    label: string;
+    retailPrice: string;
+    wholesalePrice: string;
+    costPrice: string;
+  }>({
+    label: '',
+    retailPrice: '',
+    wholesalePrice: '',
+    costPrice: '',
+  });
+
+  // 42-Column Manual Add Form Governance: Role Access -> Visibility Settings -> Live Per-Form Toggle
+  const [manualFormMode, setManualFormMode] = useState<'quick' | 'full'>('quick');
+  const [manualFormActiveGroup, setManualFormActiveGroup] = useState<InventoryFormGroupId>('identity');
+  const [showManualColumnCustomizer, setShowManualColumnCustomizer] = useState(false);
+  const [columnCustomizerSearch, setColumnCustomizerSearch] = useState('');
+  const [manualFieldOverrides, setManualFieldOverrides] = useState<Record<string, boolean>>({});
+  const [showQuickBillDetails, setShowQuickBillDetails] = useState(false);
+  const [showQuickVariantsPanel, setShowQuickVariantsPanel] = useState(true);
+  const [showQuickPriceTiersPanel, setShowQuickPriceTiersPanel] = useState(true);
+  const [showSpecsDatesSection, setShowSpecsDatesSection] = useState(false);
+  const [showDiscountSection, setShowDiscountSection] = useState(false);
+
+  const canCustomizeManualColumns =
+    (currentUser?.role === 'super_admin' && !currentUser?.isDummyAdmin) ||
+    checkModuleFeature('inventory', 'customize_form_fields');
+
+  const inventoryFieldDefs = useMemo(() => getInventoryFieldDefinitions(locations), [locations]);
+  const effectiveManualFields = useMemo(
+    () =>
+      resolveEffectiveInventoryFields({
+        locations,
+        role: currentUser?.role || 'staff',
+        isSuperAdmin: currentUser?.role === 'super_admin' && !currentUser?.isDummyAdmin,
+        canSeeCostPrice,
+        roleInventoryFieldAccess: storeSettings?.roleInventoryFieldAccess,
+        inventoryFieldVisibility: storeSettings?.inventoryFieldVisibility,
+        formOverrides: manualFieldOverrides,
+      }),
+    [
+      locations,
+      currentUser?.role,
+      currentUser?.isDummyAdmin,
+      canSeeCostPrice,
+      storeSettings?.roleInventoryFieldAccess,
+      storeSettings?.inventoryFieldVisibility,
+      manualFieldOverrides,
+    ]
+  );
+
+  const isManualFieldVisible = (key: string): boolean => {
+    return effectiveManualFields[key]?.visibleInForm ?? true;
+  };
+
+  const isAnyFieldVisible = (keys: string[]): boolean => keys.some((k) => isManualFieldVisible(k));
+
+  const visibleHeaderCount = useMemo(
+    () => inventoryFieldDefs.filter((f) => effectiveManualFields[f.key]?.visibleInForm).length,
+    [inventoryFieldDefs, effectiveManualFields]
+  );
 
   // Dynamic Location Inwarding Controls (Single Branch vs Multi-Branch Breakdown)
   const [stockAllocationMode, setStockAllocationMode] = useState<'single' | 'breakdown'>('single');
@@ -724,6 +940,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     return filteredFabrics.slice(start, start + matrixPageSize);
   }, [filteredFabrics, safeMatrixPage, matrixPageSize]);
 
+  const groupedPaginatedFabrics = useMemo(
+    () => groupItemsBySharedBarcode(paginatedFabrics),
+    [paginatedFabrics]
+  );
+
   useEffect(() => {
     setMatrixPage(1);
   }, [
@@ -969,13 +1190,66 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const buildCurrentFabricPayload = () => {
     const finalBarcode = (newFabric.barcode?.trim() || getNextSequentialBarcode()).trim();
     const finalCode = (newFabric.code?.trim() || finalBarcode || ('SKU-' + Date.now().toString().slice(-6)));
-    const hasVariants = Boolean(newFabric.allowSingleBarcodeMultiVariant && newFabric.variants.length > 0);
+    const hasPendingDraftVariant = Boolean(
+      variantDraft.color.trim() ||
+        variantDraft.size.trim() ||
+        variantDraft.retailPrice.trim() ||
+        variantDraft.costPrice.trim() ||
+        variantDraft.wholesalePrice.trim()
+    );
+    const committedVariants = hasPendingDraftVariant
+      ? [...newFabric.variants, buildVariantFromDraft()]
+      : newFabric.variants;
+    const hasVariants = Boolean(
+      (newFabric.allowSingleBarcodeMultiVariant || committedVariants.length > 0) &&
+        committedVariants.length > 0
+    );
+    const hasMultiPrice = Boolean(newFabric.allowSameBarcodeMultiPrice && newFabric.barcodePriceVariants.length > 0);
     const effectiveStockByLocation = hasVariants
-      ? recomputeFabricStockFromVariants(newFabric.variants, locations)
+      ? recomputeFabricStockFromVariants(committedVariants, locations)
       : newFabric.stock;
     const totalUnits = (Object.values(effectiveStockByLocation) as number[]).reduce((a: number, b: number) => a + (Number(b) || 0), 0);
-    const totalCost = Number((newFabric.costPrice * totalUnits).toFixed(2));
+
+    const fallbackRetailFromVariants = hasVariants
+      ? committedVariants.find((v) => (v.retailPrice ?? 0) > 0)?.retailPrice ??
+        committedVariants.flatMap((v) => v.priceOptions || []).find((po) => po.retailPrice > 0)?.retailPrice
+      : undefined;
+    const fallbackRetailFromTiers = hasMultiPrice
+      ? newFabric.barcodePriceVariants.find((p) => p.retailPrice > 0)?.retailPrice
+      : undefined;
+    const effectiveRetailPrice =
+      Number(newFabric.retailPrice) > 0
+        ? Number(newFabric.retailPrice)
+        : Number(fallbackRetailFromVariants ?? fallbackRetailFromTiers ?? 0);
+
+    const fallbackCostFromVariants = hasVariants
+      ? committedVariants.find((v) => (v.costPrice ?? 0) > 0)?.costPrice ??
+        committedVariants.flatMap((v) => v.priceOptions || []).find((po) => (po.costPrice ?? 0) > 0)?.costPrice
+      : undefined;
+    const fallbackCostFromTiers = hasMultiPrice
+      ? newFabric.barcodePriceVariants.find((p) => (p.costPrice ?? 0) > 0)?.costPrice
+      : undefined;
+    const effectiveCostPrice =
+      Number(newFabric.costPrice) > 0
+        ? Number(newFabric.costPrice)
+        : Number(fallbackCostFromVariants ?? fallbackCostFromTiers ?? 0);
+
+    const fallbackWsFromVariants = hasVariants
+      ? committedVariants.find((v) => (v.wholesalePrice ?? 0) > 0)?.wholesalePrice ??
+        committedVariants.flatMap((v) => v.priceOptions || []).find((po) => (po.wholesalePrice ?? 0) > 0)?.wholesalePrice
+      : undefined;
+    const fallbackWsFromTiers = hasMultiPrice
+      ? newFabric.barcodePriceVariants.find((p) => (p.wholesalePrice ?? 0) > 0)?.wholesalePrice
+      : undefined;
+    const effectiveWholesalePrice =
+      Number(newFabric.wholesalePrice) > 0
+        ? Number(newFabric.wholesalePrice)
+        : Number(fallbackWsFromVariants ?? fallbackWsFromTiers ?? 0);
+
+    const totalCost = Number((effectiveCostPrice * totalUnits).toFixed(2));
     const matchedSupplier = suppliers.find((s) => s.id === newFabric.supplierId);
+    const normalizedDiscountVal = Math.max(0, Number(newFabric.discountValue) || 0);
+    const activeDiscountType = newFabric.discountType === 'fixed' || newFabric.discountType === 'percentage' ? newFabric.discountType : undefined;
 
     const effectiveBillRef = newFabric.purchaseBillRef.trim() || manualBatchBillRef;
     const payload: Omit<FabricItem, 'id'> = {
@@ -985,30 +1259,47 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       productType: newFabric.productType,
       category: newFabric.category,
       weave: newFabric.weave,
-      color: newFabric.color?.trim() || (hasVariants ? `${newFabric.variants.length} Variants` : 'Custom'),
+      color: newFabric.color?.trim() || (hasVariants ? `${committedVariants.length} Variants` : 'Custom'),
       colorHex: newFabric.colorHex,
       size: newFabric.size?.trim() || undefined,
-      allowSingleBarcodeMultiVariant: newFabric.allowSingleBarcodeMultiVariant || undefined,
-      variants: hasVariants ? newFabric.variants : undefined,
+      allowSingleBarcodeMultiVariant: hasVariants || undefined,
+      variants: hasVariants
+        ? committedVariants.map((v) => ({
+            ...v,
+            stockByLocation: { ...(v.stockByLocation || {}) },
+            priceOptions: v.priceOptions ? v.priceOptions.map((po) => ({ ...po })) : undefined,
+          }))
+        : undefined,
+      allowSameBarcodeMultiPrice: hasMultiPrice || undefined,
+      barcodePriceVariants: hasMultiPrice
+        ? newFabric.barcodePriceVariants.map((p) => ({ ...p }))
+        : undefined,
       widthInches: newFabric.productType === 'ready_made' ? 0 : newFabric.widthInches,
       gsm: newFabric.gsm,
       rollId: newFabric.rollId,
       batchNumber: newFabric.batchNumber,
+      dyeLotNumber: newFabric.dyeLotNumber.trim() || undefined,
       mfdDate: normalizeProductDateInput(newFabric.mfdDate),
       expiryDate: normalizeProductDateInput(newFabric.expiryDate),
       unit: newFabric.unit,
       stockByLocation: effectiveStockByLocation,
-      costPrice: newFabric.costPrice,
-      retailPrice: newFabric.retailPrice,
-      wholesalePrice: newFabric.wholesalePrice,
+      minStockAlert: Math.max(0, Number(newFabric.minStockAlert) || 0),
+      costPrice: effectiveCostPrice,
+      retailPrice: effectiveRetailPrice,
+      wholesalePrice: effectiveWholesalePrice,
       minWholesaleQty: newFabric.minWholesaleQty,
       taxRatePercent: newFabric.taxRatePercent,
       hsnCode: newFabric.hsnCode,
+      discountType: activeDiscountType,
+      discountValue: activeDiscountType && normalizedDiscountVal > 0 ? normalizedDiscountVal : undefined,
+      isOfferItem: Boolean(activeDiscountType && normalizedDiscountVal > 0),
+      offerDiscountPercent:
+        activeDiscountType === 'percentage' && normalizedDiscountVal > 0 ? normalizedDiscountVal : undefined,
       featuredImage: newFabric.featuredImage,
       description: newFabric.description,
       sourceType: newFabric.sourceType,
       supplierId: newFabric.sourceType === 'supplier' ? newFabric.supplierId : undefined,
-      supplierName: newFabric.sourceType === 'supplier' ? matchedSupplier?.name || 'Textile Mill' : undefined,
+      supplierName: newFabric.sourceType === 'supplier' ? (matchedSupplier?.name || undefined) : undefined,
       purchaseBillRef: newFabric.sourceType === 'supplier' ? effectiveBillRef : undefined,
       loomNumber: newFabric.sourceType === 'own' ? newFabric.loomNumber : undefined,
       overseasPricing: isOverseasProduct
@@ -1040,11 +1331,10 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     return { payload, supplierBilling, totalUnits, totalCost, finalBarcode };
   };
 
-  const handleQueueAnotherProduct = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
+  const handleQueueAnotherProduct = (mode: 'same_barcode' | 'next_barcode' = 'same_barcode') => {
     setAddFabricError(null);
     if (!newFabric.name.trim()) {
-      setAddFabricError('Product Name is required to add a product.');
+      setAddFabricError('Product Name is required before adding another product.');
       return;
     }
     const normMfd = normalizeProductDateInput(newFabric.mfdDate);
@@ -1067,8 +1357,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     setStagedProducts((prev) => [...prev, stagedItem]);
     setLastSequenceBarcode(finalBarcode);
 
-    // Auto-calculate the next sequential barcode for the next product!
-    const nextBarcode = getNextSequentialBarcode(finalBarcode);
+    const nextBarcode = mode === 'same_barcode' ? finalBarcode : getNextSequentialBarcode(finalBarcode);
 
     setNewFabric((prev) => ({
       ...prev,
@@ -1077,14 +1366,42 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       barcode: nextBarcode,
       color: '',
       size: '',
+      costPrice: 0,
+      retailPrice: 0,
+      wholesalePrice: 0,
       allowSingleBarcodeMultiVariant: false,
       variants: [],
+      allowSameBarcodeMultiPrice: false,
+      barcodePriceVariants: [],
       stock: {},
       rollId: prev.productType === 'ready_made' ? `LOT-${Date.now().toString().slice(-4)}` : `R-${Date.now().toString().slice(-4)}`,
       batchNumber: `BT-${Date.now().toString().slice(-4)}`,
+      dyeLotNumber: '',
       mfdDate: '',
       expiryDate: '',
+      discountType: '',
+      discountValue: 0,
     }));
+    setVariantDraft({
+      color: '',
+      colorHex: '#4F46E5',
+      size: '',
+      sku: '',
+      retailPrice: '',
+      costPrice: '',
+      wholesalePrice: '',
+      branchStocks: buildDefaultVariantBranchStocks(selectedInwardLocId),
+      priceOptions: [],
+    });
+    setBarcodePriceDraft({ label: '', retailPrice: '', wholesalePrice: '', costPrice: '' });
+    setShowQuickVariantsPanel(true);
+    setShowQuickPriceTiersPanel(true);
+    setInlineVariantTierRowId(null);
+    showInventoryToast(
+      mode === 'same_barcode'
+        ? `Added "${payload.name}" under barcode ${finalBarcode}. Enter next product below.`
+        : `Queued "${payload.name}". Ready with next barcode ${nextBarcode}.`
+    );
   };
 
   const handleRemoveStagedProduct = (stagedId: string) => {
@@ -1107,11 +1424,20 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       colorHex: f.colorHex || '#991B1B',
       size: f.size || '',
       allowSingleBarcodeMultiVariant: Boolean(f.allowSingleBarcodeMultiVariant),
-      variants: f.variants ? f.variants.map((v) => ({ ...v, stockByLocation: { ...v.stockByLocation } })) : [],
+      variants: f.variants
+        ? f.variants.map((v) => ({
+            ...v,
+            stockByLocation: { ...v.stockByLocation },
+            priceOptions: v.priceOptions ? v.priceOptions.map((po) => ({ ...po })) : [],
+          }))
+        : [],
+      allowSameBarcodeMultiPrice: Boolean(f.allowSameBarcodeMultiPrice),
+      barcodePriceVariants: f.barcodePriceVariants ? f.barcodePriceVariants.map((p) => ({ ...p })) : [],
       widthInches: f.widthInches || 0,
       gsm: f.gsm || 0,
       rollId: f.rollId || '',
       batchNumber: f.batchNumber || '',
+      dyeLotNumber: f.dyeLotNumber || '',
       unit: f.unit || 'yards',
       costPrice: f.costPrice || 0,
       retailPrice: f.retailPrice || 0,
@@ -1119,6 +1445,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       minWholesaleQty: f.minWholesaleQty || 1,
       taxRatePercent: f.taxRatePercent || 0,
       hsnCode: f.hsnCode || '',
+      discountType: f.discountType || (f.offerDiscountPercent ? 'percentage' : ''),
+      discountValue: f.discountValue ?? f.offerDiscountPercent ?? 0,
+      minStockAlert: f.minStockAlert ?? 10,
       featuredImage: f.featuredImage || '',
       description: f.description || '',
       stock: { ...(f.stockByLocation || {}) },
@@ -1133,6 +1462,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       mfdDate: f.mfdDate || '',
       expiryDate: f.expiryDate || '',
     }));
+    setShowQuickVariantsPanel(Boolean(f.variants && f.variants.length > 0));
+    setShowQuickPriceTiersPanel(Boolean(f.barcodePriceVariants && f.barcodePriceVariants.length > 0));
+    if (Boolean(f.mfdDate || f.expiryDate || f.discountType || f.overseasPricing)) {
+      setManualFormMode('full');
+      setManualFormActiveGroup('all');
+    }
     setStagedProducts((prev) => prev.filter((p) => p.id !== stagedId));
   };
 
@@ -1208,16 +1543,43 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       size: '',
       allowSingleBarcodeMultiVariant: false,
       variants: [],
+      allowSameBarcodeMultiPrice: false,
+      barcodePriceVariants: [],
+      dyeLotNumber: '',
+      discountType: '',
+      discountValue: 0,
       stock: {},
       purchaseBillRef: '',
       sourcingNotes: '',
       mfdDate: '',
       expiryDate: '',
     }));
+    setShowQuickVariantsPanel(true);
+    setShowQuickPriceTiersPanel(true);
+    setInlineVariantTierRowId(null);
+    setVariantDraft({
+      color: '',
+      colorHex: '#4F46E5',
+      size: '',
+      sku: '',
+      retailPrice: '',
+      costPrice: '',
+      wholesalePrice: '',
+      branchStocks: buildDefaultVariantBranchStocks(selectedInwardLocId),
+      priceOptions: [],
+    });
   };
 
   const handleOpenAddModal = () => {
     setAddFabricError(null);
+    setManualFormMode('quick');
+    setManualFormActiveGroup('identity');
+    setShowManualColumnCustomizer(false);
+    setShowQuickBillDetails(false);
+    setShowQuickVariantsPanel(true);
+    setShowQuickPriceTiersPanel(true);
+    setShowSpecsDatesSection(false);
+    setShowDiscountSection(false);
     const freshRef = `PB-MAN-${Date.now().toString().slice(-5)}`;
     setManualBatchBillRef(freshRef);
     setNewFabric((prev) => ({
@@ -1225,6 +1587,17 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       barcode: prev.barcode || getNextSequentialBarcode(),
       purchaseBillRef: prev.purchaseBillRef || freshRef,
     }));
+    setVariantDraft({
+      color: '',
+      colorHex: '#4F46E5',
+      size: '',
+      sku: '',
+      retailPrice: '',
+      costPrice: '',
+      wholesalePrice: '',
+      branchStocks: buildDefaultVariantBranchStocks(selectedInwardLocId),
+      priceOptions: [],
+    });
     setShowAddFabricModal(true);
   };
 
@@ -1454,11 +1827,19 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
               </button>
             </div>
           ) : (
-            <div className="mt-1 flex items-baseline gap-2">
+            <div className="mt-1 flex items-baseline gap-2 flex-wrap">
               <span className="text-xl font-bold font-mono text-slate-900">
                 {stockTransfers.filter((t) => t.status === 'in_transit').length}
               </span>
               <span className="text-[11px] text-purple-600 font-semibold">In Transit</span>
+              {(() => {
+                const lowCount = getReplenishmentSuggestions(operationalLocation?.id).length;
+                return lowCount > 0 ? (
+                  <span className="text-[10px] font-mono font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                    {lowCount} Reorder
+                  </span>
+                ) : null;
+              })()}
             </div>
           )}
         </div>
@@ -2180,8 +2561,51 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             );
           })()}
 
-          {/* Matrix Table */}
+          {/* Matrix Product Viewing Mechanism Toolbar & Table */}
           <div className="bg-white rounded-lg border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold text-slate-700 text-[11px] uppercase tracking-wider">
+                  View Mechanism
+                </span>
+                <div className="inline-flex items-center p-0.5 bg-slate-200/70 rounded-lg border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setMatrixViewMode('grouped')}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                      matrixViewMode === 'grouped'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Barcode Grouped</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMatrixViewMode('flat')}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                      matrixViewMode === 'flat'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5 text-slate-600" />
+                    <span>All Line Items</span>
+                  </button>
+                </div>
+                {matrixViewMode === 'grouped' && (
+                  <span className="text-[11px] text-slate-500">
+                    {groupedPaginatedFabrics.filter((g) => g.isSharedGroup).length > 0
+                      ? `${groupedPaginatedFabrics.filter((g) => g.isSharedGroup).length} shared barcode group(s) on this page`
+                      : 'Products sharing a barcode automatically group together'}
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Click <strong className="text-slate-700">Variants &amp; Prices</strong> on any item to expand colors, sizes &amp; branch stock
+              </div>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase tracking-wider text-[10px]">
@@ -2225,423 +2649,719 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {paginatedFabrics.map((fabric) => {
-                    const totalQty = isGlobalLocation
-                      ? getFabricTotalStock(fabric, locations)
-                      : getFabricBranchStock(fabric, operationalLocation.id);
+                  {(() => {
+                    const renderFabricMatrixRow = (fabric: FabricItem, isGroupedChild = false) => {
+                      const totalQty = isGlobalLocation
+                        ? getFabricTotalStock(fabric, locations)
+                        : getFabricBranchStock(fabric, operationalLocation.id);
+                      const variantCount = fabric.variants?.length || 0;
+                      const priceTierCount = fabric.barcodePriceVariants?.length || 0;
+                      const hasExpandableDetails = variantCount > 0 || priceTierCount > 0;
+                      const isExpanded = Boolean(expandedMatrixFabricIds[fabric.id]);
+                      const priceSummary = getFabricPriceSummary(fabric);
 
-                    return (
-                      <tr key={fabric.id} className="hover:bg-slate-50/70 transition-colors">
-                        {/* Fabric Info */}
-                        <td className="py-2 px-3">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-8 h-8 rounded bg-slate-100 overflow-hidden shrink-0 border border-slate-200 flex items-center justify-center">
-                              {safeImageSrc(fabric.featuredImage) ? (
-                                <img
-                                  src={safeImageSrc(fabric.featuredImage)}
-                                  alt={fabric.name}
-                                  className="w-full h-full object-cover"
-                                  referrerPolicy="no-referrer"
-                                />
-                              ) : (
-                                <ImageIcon className="w-4 h-4 text-slate-300" />
-                              )}
-                            </div>
-                            <div>
-                              <div className="flex items-center gap-1.5">
+                      return (
+                        <React.Fragment key={fabric.id}>
+                          <tr className={`hover:bg-slate-50/70 transition-colors ${isGroupedChild ? 'bg-indigo-50/20' : ''}`}>
+                            {/* Fabric Info */}
+                            <td className={`py-2 px-3 ${isGroupedChild ? 'pl-7' : ''}`}>
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-8 h-8 rounded bg-slate-100 overflow-hidden shrink-0 border border-slate-200 flex items-center justify-center">
+                                  {safeImageSrc(fabric.featuredImage) ? (
+                                    <img
+                                      src={safeImageSrc(fabric.featuredImage)}
+                                      alt={fabric.name}
+                                      className="w-full h-full object-cover"
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  ) : (
+                                    <ImageIcon className="w-4 h-4 text-slate-300" />
+                                  )}
+                                </div>
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <button
+                                      type="button"
+                                      onClick={() => setAuditFabric(fabric)}
+                                      className="font-bold text-slate-900 text-xs hover:text-indigo-600 hover:underline text-left cursor-pointer transition-colors"
+                                      title="View full product lifecycle, supplier purchase bill, stock & PDF dossier"
+                                    >
+                                      {fabric.name}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      id={`inv-eye-name-${fabric.id}`}
+                                      onClick={() => setAuditFabric(fabric)}
+                                      className="p-0.5 text-slate-400 hover:text-indigo-600 rounded cursor-pointer transition-colors"
+                                      title="View Product Lifecycle & Sourcing Details"
+                                    >
+                                      <Eye className="w-3 h-3 text-indigo-500" />
+                                    </button>
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 flex items-center gap-1 mt-0.5 flex-wrap">
+                                    <span>Code: <strong className="text-slate-700 font-mono">{fabric.code}</strong></span>
+                                    <span>•</span>
+                                    <span>BAR: <strong className="text-indigo-700 font-mono">{fabric.barcode || fabric.code}</strong></span>
+                                    {fabric.rollId && (
+                                      <>
+                                        <span>•</span>
+                                        <span>Roll: <strong className="text-slate-700 font-mono">{fabric.rollId}</strong></span>
+                                      </>
+                                    )}
+                                    {fabric.batchNumber && (
+                                      <>
+                                        <span>•</span>
+                                        <span>Lot: <strong className="text-slate-700 font-mono">{fabric.batchNumber}</strong></span>
+                                      </>
+                                    )}
+                                    {onOpenBarcodePrinter && (
+                                      <button
+                                        onClick={() => onOpenBarcodePrinter(fabric.id)}
+                                        title="Print Barcode Sticker for this item"
+                                        className="ml-1 inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-mono text-[9px] font-bold cursor-pointer transition-colors"
+                                      >
+                                        <Barcode className="w-2.5 h-2.5 text-amber-700" />
+                                        <span>TAG</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                  {(fabric.mfdDate || fabric.expiryDate) && (() => {
+                                    const expInfo = getProductExpiryStatus(
+                                      fabric.expiryDate,
+                                      storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+                                    );
+                                    const badgeClass =
+                                      expInfo.status === 'expired'
+                                        ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                        : expInfo.status === 'expiring_soon'
+                                        ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                        : 'bg-slate-100 text-slate-700 border-slate-200';
+                                    return (
+                                      <div className="flex flex-wrap items-center gap-1 mt-1 text-[9.5px] font-mono">
+                                        {fabric.mfdDate && (
+                                          <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                            MFD: {fabric.mfdDate}
+                                          </span>
+                                        )}
+                                        {fabric.expiryDate && (
+                                          <span className={`px-1.5 py-0.2 rounded border font-bold ${badgeClass}`}>
+                                            EXP: {fabric.expiryDate}
+                                            {expInfo.status === 'expired' && expInfo.daysRemaining !== null
+                                              ? expInfo.daysRemaining === 0
+                                                ? ' · EXP TODAY'
+                                                : ` · EXPIRED (${Math.abs(expInfo.daysRemaining)}d)`
+                                              : expInfo.status === 'expiring_soon' && expInfo.daysRemaining !== null
+                                              ? ` · ${expInfo.daysRemaining}d left`
+                                              : ''}
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
+                                </div>
+                              </div>
+                            </td>
+
+                            {/* Specs */}
+                            <td className="py-2 px-2.5 text-slate-600 text-[11px]">
+                              <div>
+                                Width:{' '}
                                 <button
-                                  type="button"
-                                  onClick={() => setAuditFabric(fabric)}
-                                  className="font-bold text-slate-900 text-xs hover:text-indigo-600 hover:underline text-left cursor-pointer transition-colors"
-                                  title="View full product lifecycle, supplier purchase bill, stock & PDF dossier"
+                                  onClick={() => setSelectedWidth(fabric.widthInches.toString())}
+                                  className="text-slate-800 font-mono font-bold hover:text-indigo-600 underline decoration-dotted"
+                                  title={`Filter by ${fabric.widthInches}" width`}
                                 >
-                                  {fabric.name}
-                                </button>
-                                <button
-                                  type="button"
-                                  id={`inv-eye-name-${fabric.id}`}
-                                  onClick={() => setAuditFabric(fabric)}
-                                  className="p-0.5 text-slate-400 hover:text-indigo-600 rounded cursor-pointer transition-colors"
-                                  title="View Product Lifecycle & Sourcing Details"
-                                >
-                                  <Eye className="w-3 h-3 text-indigo-500" />
+                                  {fabric.widthInches}"
                                 </button>
                               </div>
-                              <div className="text-[10px] text-slate-500 flex items-center gap-1 mt-0.5 flex-wrap">
-                                <span>Code: <strong className="text-slate-700 font-mono">{fabric.code}</strong></span>
-                                <span>•</span>
-                                <span>Roll: <strong className="text-slate-700 font-mono">{fabric.rollId}</strong></span>
-                                <span>•</span>
-                                <span>Lot: <strong className="text-slate-700 font-mono">{fabric.batchNumber}</strong></span>
-                                  {onOpenBarcodePrinter && (
-                                  <button
-                                    onClick={() => onOpenBarcodePrinter(fabric.id)}
-                                    title="Print Barcode Sticker for this item"
-                                    className="ml-1 inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-mono text-[9px] font-bold cursor-pointer transition-colors"
-                                  >
-                                    <Barcode className="w-2.5 h-2.5 text-amber-700" />
-                                    <span>TAG</span>
-                                  </button>
+                              <div>
+                                Weave:{' '}
+                                <button
+                                  onClick={() => setSelectedWeave(fabric.weave)}
+                                  className="text-slate-800 font-medium hover:text-indigo-600 underline decoration-dotted"
+                                  title={`Filter by ${fabric.weave} weave`}
+                                >
+                                  {fabric.weave}
+                                </button>
+                              </div>
+                              <div className="flex items-center gap-1 mt-0.5">
+                                <span
+                                  className="w-2 h-2 rounded-full border border-slate-300 inline-block"
+                                  style={{ backgroundColor: fabric.colorHex }}
+                                />
+                                <button
+                                  onClick={() => setSelectedColor(fabric.color)}
+                                  className="text-[10px] truncate max-w-[80px] hover:text-indigo-600 text-slate-700"
+                                  title={`Filter by ${fabric.color}`}
+                                >
+                                  {fabric.color}
+                                </button>
+                                {fabric.size && (
+                                  <span className="text-[10px] text-slate-500 font-mono">
+                                    · Size {fabric.size}
+                                  </span>
                                 )}
                               </div>
-                              {(fabric.mfdDate || fabric.expiryDate) && (() => {
-                                const expInfo = getProductExpiryStatus(
-                                  fabric.expiryDate,
-                                  storeSettings.alertSettings?.expiryLookaheadDays ?? 30
-                                );
-                                const badgeClass =
-                                  expInfo.status === 'expired'
-                                    ? 'bg-rose-100 text-rose-800 border-rose-300'
-                                    : expInfo.status === 'expiring_soon'
-                                    ? 'bg-amber-100 text-amber-900 border-amber-300'
-                                    : 'bg-slate-100 text-slate-700 border-slate-200';
-                                return (
-                                  <div className="flex flex-wrap items-center gap-1 mt-1 text-[9.5px] font-mono">
-                                    {fabric.mfdDate && (
-                                      <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 border border-slate-200">
-                                        MFD: {fabric.mfdDate}
-                                      </span>
-                                    )}
-                                    {fabric.expiryDate && (
-                                      <span className={`px-1.5 py-0.2 rounded border font-bold ${badgeClass}`}>
-                                        EXP: {fabric.expiryDate}
-                                        {expInfo.status === 'expired' && expInfo.daysRemaining !== null
-                                          ? expInfo.daysRemaining === 0
-                                            ? ' · EXP TODAY'
-                                            : ` · EXPIRED (${Math.abs(expInfo.daysRemaining)}d)`
-                                          : expInfo.status === 'expiring_soon' && expInfo.daysRemaining !== null
-                                          ? ` · ${expInfo.daysRemaining}d left`
-                                          : ''}
-                                      </span>
-                                    )}
-                                  </div>
-                                );
-                              })()}
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* Specs */}
-                        <td className="py-2 px-2.5 text-slate-600 text-[11px]">
-                          <div>
-                            Width:{' '}
-                            <button
-                              onClick={() => setSelectedWidth(fabric.widthInches.toString())}
-                              className="text-slate-800 font-mono font-bold hover:text-indigo-600 underline decoration-dotted"
-                              title={`Filter by ${fabric.widthInches}" width`}
-                            >
-                              {fabric.widthInches}"
-                            </button>
-                          </div>
-                          <div>
-                            Weave:{' '}
-                            <button
-                              onClick={() => setSelectedWeave(fabric.weave)}
-                              className="text-slate-800 font-medium hover:text-indigo-600 underline decoration-dotted"
-                              title={`Filter by ${fabric.weave} weave`}
-                            >
-                              {fabric.weave}
-                            </button>
-                          </div>
-                          <div className="flex items-center gap-1 mt-0.5">
-                            <span
-                              className="w-2 h-2 rounded-full border border-slate-300 inline-block"
-                              style={{ backgroundColor: fabric.colorHex }}
-                            />
-                            <button
-                              onClick={() => setSelectedColor(fabric.color)}
-                              className="text-[10px] truncate max-w-[80px] hover:text-indigo-600 text-slate-700"
-                              title={`Filter by ${fabric.color}`}
-                            >
-                              {fabric.color}
-                            </button>
-                            {fabric.size && (
-                              <span className="text-[10px] text-slate-500 font-mono">
-                                · Size {fabric.size}
-                              </span>
-                            )}
-                          </div>
-                          {fabric.allowSingleBarcodeMultiVariant && fabric.variants && fabric.variants.length > 0 && (
-                            <div className="text-[10px] font-semibold text-indigo-700 mt-0.5">
-                              {fabric.variants.length} Color/Size Variant{fabric.variants.length === 1 ? '' : 's'}
-                            </div>
-                          )}
-                        </td>
-
-                        {/* Origin / Supplier */}
-                        <td className="py-2 px-2.5 text-[11px]">
-                          {fabric.sourceType === 'own' ? (
-                            <div>
-                              <button
-                                onClick={() => setSelectedSupplier('own_production')}
-                                title="Click to filter products produced In-House"
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer text-left"
-                              >
-                                <Factory className="w-2.5 h-2.5 text-amber-600" />
-                                <span>In-House Mill</span>
-                              </button>
-                              {fabric.loomNumber && (
-                                <div className="text-[9px] font-mono text-slate-400 mt-0.5">
-                                  Loom: {fabric.loomNumber}
-                                </div>
-                              )}
-                            </div>
-                          ) : (
-                            <div>
-                              <button
-                                onClick={() => {
-                                  if (fabric.supplierId) {
-                                    setSelectedSupplier(fabric.supplierId);
-                                  } else {
-                                    setSelectedSupplier('all_suppliers');
+                              {hasExpandableDetails && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedMatrixFabricIds((prev) => ({
+                                      ...prev,
+                                      [fabric.id]: !prev[fabric.id],
+                                    }))
                                   }
-                                }}
-                                title={`Click to filter products from ${fabric.supplierName || 'this supplier'}`}
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors cursor-pointer text-left max-w-full"
-                              >
-                                <Building2 className="w-2.5 h-2.5 text-indigo-500 shrink-0" />
-                                <span className="truncate max-w-[125px]">{fabric.supplierName || 'Prestige Silk Mills'}</span>
-                              </button>
-                              {fabric.purchaseBillRef && (
-                                <div className="text-[9px] font-mono text-slate-400 mt-0.5">
-                                  Ref: {fabric.purchaseBillRef}
-                                </div>
-                              )}
-                              {fabric.overseasPricing?.isOverseas && (
-                                <div className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded text-[9px] font-mono font-bold">
-                                  <Plane className="w-2.5 h-2.5 text-blue-500" />
-                                  <span>{fabric.overseasPricing.foreignCurrency} {fabric.overseasPricing.foreignBaseCost} → {fabric.overseasPricing.destinationCurrency || 'SLR'}</span>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </td>
-
-                        {/* Tax Slab */}
-                        <td className="py-2 px-2.5">
-                          <button
-                            onClick={() => setTaxSlabFilter(fabric.taxRatePercent.toString())}
-                            title={`Click to filter by ${fabric.taxRatePercent}% GST`}
-                            className={`px-1.5 py-0.2 rounded font-mono font-bold text-[10px] cursor-pointer hover:opacity-85 transition-opacity ${
-                              fabric.taxRatePercent === 12
-                                ? 'bg-purple-100 text-purple-800 border border-purple-200'
-                                : fabric.taxRatePercent === 18
-                                ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                                : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                            }`}
-                          >
-                            {fabric.taxRatePercent}% GST
-                          </button>
-                          <div className="text-[10px] text-slate-400 mt-0.5 font-mono">HSN: {fabric.hsnCode}</div>
-                        </td>
-
-                        {/* Rates */}
-                        <td className="py-2 px-2.5 text-[11px]">
-                          <div className="space-y-0.5 font-mono">
-                            {canSeeCostPrice && (
-                              <div className="text-slate-500">C: <strong className="text-slate-700">{currencySymbol}{Number(fabric.costPrice || 0).toFixed(2)}</strong></div>
-                            )}
-                            <div className="text-slate-500">W: <strong className="text-slate-700">{currencySymbol}{Number(fabric.wholesalePrice || 0).toFixed(2)}</strong></div>
-                            <div className="text-slate-900 font-bold">R: {currencySymbol}{Number(fabric.retailPrice || 0).toFixed(2)}</div>
-                            {((fabric.discountValue !== undefined && fabric.discountValue > 0) || Boolean(fabric.isOfferItem && fabric.offerDiscountPercent)) && (
-                              <div className="pt-0.5">
-                                <span
-                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-900 border border-amber-300"
-                                  title={`POS Barcode Scan Discount: ${fabric.discountType === 'fixed' ? `${currencySymbol}${fabric.discountValue?.toFixed(2)} OFF` : `${fabric.discountValue || fabric.offerDiscountPercent}% OFF`}`}
+                                  className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
                                 >
-                                  <Tag className="w-2.5 h-2.5 text-amber-700" />
-                                  <span>{fabric.discountType === 'fixed' ? `-${currencySymbol}${fabric.discountValue?.toFixed(2)}` : `-${fabric.discountValue || fabric.offerDiscountPercent}%`}</span>
-                                </span>
-                              </div>
-                            )}
-                          </div>
-                        </td>
+                                  {isExpanded ? <ChevronUp className="w-2.5 h-2.5" /> : <ChevronDown className="w-2.5 h-2.5" />}
+                                  <span>
+                                    Variants &amp; Prices ({variantCount + priceTierCount})
+                                  </span>
+                                </button>
+                              )}
+                            </td>
 
-                        {/* Location Stocks */}
-                        {visibleLocations.map((loc) => {
-                          const stock = getFabricBranchStock(fabric, loc.id);
-                          const isLow = stock < 25;
-                          const isSelected = selectedLocation === loc.id;
-                          const isEditing = editingStockCell?.fabricId === fabric.id && editingStockCell?.locationId === loc.id;
-
-                          return (
-                            <td
-                              key={loc.id}
-                              className={`py-2 px-2 text-center font-mono ${
-                                isSelected ? 'bg-indigo-50/70 border-x-2 border-indigo-200' : ''
-                              }`}
-                            >
-                              {isEditing ? (
-                                <div className="flex items-center justify-center gap-1">
-                                  <input
-                                    type="number"
-                                    autoFocus
-                                    step="0.5"
-                                    min="0"
-                                    value={inlineStockValue}
-                                    onChange={(e) => setInlineStockValue(e.target.value)}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter') {
-                                        handleSaveInlineStock(fabric, loc.id, parseFloat(inlineStockValue) || 0);
-                                      } else if (e.key === 'Escape') {
-                                        setEditingStockCell(null);
-                                      }
-                                    }}
-                                    className="w-14 px-1 py-0.5 bg-white border-2 border-indigo-600 rounded text-center text-xs font-mono font-bold text-indigo-950 focus:outline-none"
-                                  />
+                            {/* Origin / Supplier */}
+                            <td className="py-2 px-2.5 text-[11px]">
+                              {fabric.sourceType === 'own' ? (
+                                <div>
                                   <button
-                                    type="button"
-                                    onClick={() => handleSaveInlineStock(fabric, loc.id, parseFloat(inlineStockValue) || 0)}
-                                    className="p-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] cursor-pointer"
-                                    title="Save stock"
+                                    onClick={() => setSelectedSupplier('own_production')}
+                                    title="Click to filter products produced In-House"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer text-left"
                                   >
-                                    <Check className="w-3 h-3" />
+                                    <Factory className="w-2.5 h-2.5 text-amber-600" />
+                                    <span>In-House Mill</span>
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingStockCell(null)}
-                                    className="p-1 bg-slate-300 hover:bg-slate-400 text-slate-800 rounded text-[10px] cursor-pointer"
-                                    title="Cancel"
-                                  >
-                                    <X className="w-3 h-3" />
-                                  </button>
+                                  {fabric.loomNumber && (
+                                    <div className="text-[9px] font-mono text-slate-400 mt-0.5">
+                                      Loom: {fabric.loomNumber}
+                                    </div>
+                                  )}
                                 </div>
                               ) : (
-                                <div className="inline-flex flex-col items-center group relative">
-                                  <div className="flex items-center justify-center gap-1">
-                                    <span
-                                      className={`inline-block px-1.5 py-0.5 rounded font-bold text-xs ${
-                                        isLow
-                                          ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                                          : isSelected
-                                          ? 'bg-indigo-600 text-white shadow-xs'
-                                          : 'text-slate-800 bg-slate-100'
-                                      }`}
+                                <div>
+                                  {(fabric.supplierId || fabric.supplierName) ? (
+                                    <button
+                                      onClick={() => {
+                                        if (fabric.supplierId) {
+                                          setSelectedSupplier(fabric.supplierId);
+                                        } else {
+                                          setSelectedSupplier('all_suppliers');
+                                        }
+                                      }}
+                                      title={`Click to filter products from ${fabric.supplierName || 'this supplier'}`}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors cursor-pointer text-left max-w-full"
                                     >
-                                      {fabric.unit === 'pieces' ? `${Math.round(stock)} pcs` : `${stock.toFixed(1)}m`}
+                                      <Building2 className="w-2.5 h-2.5 text-indigo-500 shrink-0" />
+                                      <span className="truncate max-w-[125px]">{fabric.supplierName || 'External Supplier'}</span>
+                                    </button>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-500 border border-slate-200">
+                                      <Building2 className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                                      <span>Unassigned Supplier</span>
                                     </span>
-
-                                    {/* Quick Adjustment Controls */}
-                                    {checkModuleFeature('inventory', 'edit_stock') && (
-                                      <div className="flex items-center opacity-0 group-hover:opacity-100 transition-opacity gap-0.5">
-                                        <button
-                                          type="button"
-                                          onClick={() => handleQuickStockAdjust(fabric, loc.id, -1)}
-                                          className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-rose-100 hover:text-rose-700 text-slate-700 text-[10px] font-bold cursor-pointer"
-                                          title={fabric.unit === 'pieces' ? `Subtract 1 pc from ${loc.code}` : `Subtract 1m from ${loc.code}`}
-                                        >
-                                          -
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleQuickStockAdjust(fabric, loc.id, 1)}
-                                          className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-emerald-100 hover:text-emerald-700 text-slate-700 text-[10px] font-bold cursor-pointer"
-                                          title={fabric.unit === 'pieces' ? `Add 1 pc to ${loc.code}` : `Add 1m to ${loc.code}`}
-                                        >
-                                          +
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setEditingStockCell({ fabricId: fabric.id, locationId: loc.id });
-                                            setInlineStockValue(stock.toString());
-                                          }}
-                                          className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-indigo-100 hover:text-indigo-700 text-slate-700 text-[9px] cursor-pointer"
-                                          title="Directly edit stock meterage"
-                                        >
-                                          <Edit className="w-2.5 h-2.5" />
-                                        </button>
-                                      </div>
-                                    )}
-                                  </div>
+                                  )}
+                                  {fabric.purchaseBillRef && (
+                                    <div className="text-[9px] font-mono text-slate-400 mt-0.5">
+                                      Ref: {fabric.purchaseBillRef}
+                                    </div>
+                                  )}
+                                  {fabric.overseasPricing?.isOverseas && (
+                                    <div className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded text-[9px] font-mono font-bold">
+                                      <Plane className="w-2.5 h-2.5 text-blue-500" />
+                                      <span>{fabric.overseasPricing.foreignCurrency} {fabric.overseasPricing.foreignBaseCost} → {fabric.overseasPricing.destinationCurrency || 'SLR'}</span>
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </td>
-                          );
-                        })}
 
-                        {/* Total Stock */}
-                        <td className="py-2 px-3 text-right whitespace-nowrap">
-                          <span className="font-extrabold font-mono text-xs sm:text-sm text-slate-900">
-                            {fabric.unit === 'pieces' ? `${Math.round(totalQty)} pcs` : `${totalQty.toFixed(1)}m`}
-                          </span>
-                          {canSeeCostPrice && (
-                            <span className="text-[10px] text-slate-400 block font-mono">
-                              {currencySymbol}{(totalQty * (fabric.costPrice || 0)).toFixed(0)} cost
-                            </span>
+                            {/* Tax Slab */}
+                            <td className="py-2 px-2.5">
+                              <button
+                                onClick={() => setTaxSlabFilter(fabric.taxRatePercent.toString())}
+                                title={`Click to filter by ${fabric.taxRatePercent}% GST`}
+                                className={`px-1.5 py-0.2 rounded font-mono font-bold text-[10px] cursor-pointer hover:opacity-85 transition-opacity ${
+                                  fabric.taxRatePercent === 12
+                                    ? 'bg-purple-100 text-purple-800 border border-purple-200'
+                                    : fabric.taxRatePercent === 18
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                    : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                }`}
+                              >
+                                {fabric.taxRatePercent}% GST
+                              </button>
+                              <div className="text-[10px] text-slate-400 mt-0.5 font-mono">HSN: {fabric.hsnCode}</div>
+                            </td>
+
+                            {/* Rates */}
+                            <td className="py-2 px-2.5 text-[11px]">
+                              <div className="space-y-0.5 font-mono tabular-nums">
+                                {canSeeCostPrice && (
+                                  <div className="text-slate-500">C: <strong className="text-slate-700">{currencySymbol}{Number(fabric.costPrice || 0).toFixed(2)}</strong></div>
+                                )}
+                                <div className="text-slate-500">W: <strong className="text-slate-700">{currencySymbol}{Number(fabric.wholesalePrice || 0).toFixed(2)}</strong></div>
+                                <div className="text-slate-900 font-bold">
+                                  R: {currencySymbol}{Number(fabric.retailPrice || 0).toFixed(2)}
+                                  {priceSummary.hasMultiplePrices && priceSummary.maxRetail > priceSummary.minRetail && (
+                                    <span className="text-[9.5px] text-indigo-700 font-semibold ml-1">
+                                      ({currencySymbol}{priceSummary.minRetail.toFixed(0)}–{currencySymbol}{priceSummary.maxRetail.toFixed(0)})
+                                    </span>
+                                  )}
+                                </div>
+                                {((fabric.discountValue !== undefined && fabric.discountValue > 0) || Boolean(fabric.isOfferItem && fabric.offerDiscountPercent)) && (
+                                  <div className="pt-0.5">
+                                    <span
+                                      className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-900 border border-amber-300"
+                                      title={`POS Barcode Scan Discount: ${fabric.discountType === 'fixed' ? `${currencySymbol}${fabric.discountValue?.toFixed(2)} OFF` : `${fabric.discountValue || fabric.offerDiscountPercent}% OFF`}`}
+                                    >
+                                      <Tag className="w-2.5 h-2.5 text-amber-700" />
+                                      <span>{fabric.discountType === 'fixed' ? `-${currencySymbol}${fabric.discountValue?.toFixed(2)}` : `-${fabric.discountValue || fabric.offerDiscountPercent}%`}</span>
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+
+                            {/* Location Stocks */}
+                            {visibleLocations.map((loc) => {
+                              const stock = getFabricBranchStock(fabric, loc.id);
+                              const ledgerSummary = getBranchSkuStockSummary(fabric.id, loc.id);
+                              const isLow = stock < 25;
+                              const isSelected = selectedLocation === loc.id;
+                              const isEditing = editingStockCell?.fabricId === fabric.id && editingStockCell?.locationId === loc.id;
+
+                              return (
+                                <td
+                                  key={loc.id}
+                                  className={`py-2 px-2 text-center font-mono tabular-nums ${
+                                    isSelected ? 'bg-indigo-50/70 border-x-2 border-indigo-200' : ''
+                                  }`}
+                                >
+                                  {isEditing ? (
+                                    <div className="flex items-center justify-center gap-1">
+                                      <input
+                                        type="number"
+                                        autoFocus
+                                        step="0.5"
+                                        min="0"
+                                        value={inlineStockValue}
+                                        onChange={(e) => setInlineStockValue(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            handleSaveInlineStock(fabric, loc.id, parseFloat(inlineStockValue) || 0);
+                                          } else if (e.key === 'Escape') {
+                                            setEditingStockCell(null);
+                                          }
+                                        }}
+                                        className="w-14 px-1 py-0.5 bg-white border-2 border-indigo-600 rounded text-center text-xs font-mono font-bold text-indigo-950 focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSaveInlineStock(fabric, loc.id, parseFloat(inlineStockValue) || 0)}
+                                        className="p-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] cursor-pointer"
+                                        title="Save stock"
+                                      >
+                                        <Check className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingStockCell(null)}
+                                        className="p-1 bg-slate-300 hover:bg-slate-400 text-slate-800 rounded text-[10px] cursor-pointer"
+                                        title="Cancel"
+                                      >
+                                        <X className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="inline-flex flex-col items-center group relative">
+                                      <div className="flex items-center justify-center gap-1">
+                                        <span
+                                          className={`inline-block px-1.5 py-0.5 rounded font-bold text-xs ${
+                                            isLow
+                                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                              : isSelected
+                                              ? 'bg-indigo-600 text-white shadow-xs'
+                                              : 'text-slate-800 bg-slate-100'
+                                          }`}
+                                          title={
+                                            ledgerSummary
+                                              ? `On Hand: ${ledgerSummary.onHandQty.toFixed(1)} | Available: ${ledgerSummary.availableQty.toFixed(1)} | Reserved: ${ledgerSummary.reservedQty.toFixed(1)} | In Transit: ${ledgerSummary.inTransitQty.toFixed(1)}`
+                                              : undefined
+                                          }
+                                        >
+                                          {fabric.unit === 'pieces' ? `${Math.round(stock)} pcs` : `${stock.toFixed(1)}m`}
+                                        </span>
+
+                                        {/* Quick Adjustment Controls */}
+                                        {checkModuleFeature('inventory', 'edit_stock') && (
+                                          <div className="flex items-center opacity-0 group-hover:opacity-100 transition-opacity gap-0.5">
+                                            <button
+                                              type="button"
+                                              onClick={() => handleQuickStockAdjust(fabric, loc.id, -1)}
+                                              className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-rose-100 hover:text-rose-700 text-slate-700 text-[10px] font-bold cursor-pointer"
+                                              title={fabric.unit === 'pieces' ? `Subtract 1 pc from ${loc.code}` : `Subtract 1m from ${loc.code}`}
+                                            >
+                                              -
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleQuickStockAdjust(fabric, loc.id, 1)}
+                                              className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-emerald-100 hover:text-emerald-700 text-slate-700 text-[10px] font-bold cursor-pointer"
+                                              title={fabric.unit === 'pieces' ? `Add 1 pc to ${loc.code}` : `Add 1m from ${loc.code}`}
+                                            >
+                                              +
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setEditingStockCell({ fabricId: fabric.id, locationId: loc.id });
+                                                setInlineStockValue(stock.toString());
+                                              }}
+                                              className="w-4 h-4 flex items-center justify-center rounded bg-slate-200 hover:bg-indigo-100 hover:text-indigo-700 text-slate-700 text-[9px] cursor-pointer"
+                                              title="Directly edit stock meterage"
+                                            >
+                                              <Edit className="w-2.5 h-2.5" />
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                      {ledgerSummary && (ledgerSummary.reservedQty > 0 || ledgerSummary.inTransitQty > 0) && (
+                                        <div className="flex items-center gap-1 mt-0.5 text-[9px] font-mono">
+                                          <span className="text-emerald-700">Av:{ledgerSummary.availableQty.toFixed(0)}</span>
+                                          {ledgerSummary.reservedQty > 0 && (
+                                            <span className="text-amber-700">Rsv:{ledgerSummary.reservedQty.toFixed(0)}</span>
+                                          )}
+                                          {ledgerSummary.inTransitQty > 0 && (
+                                            <span className="text-purple-700">Tr:{ledgerSummary.inTransitQty.toFixed(0)}</span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                              );
+                            })}
+
+                            {/* Total Stock */}
+                            <td className="py-2 px-3 text-right whitespace-nowrap tabular-nums">
+                              <span className="font-extrabold font-mono text-xs sm:text-sm text-slate-900">
+                                {fabric.unit === 'pieces' ? `${Math.round(totalQty)} pcs` : `${totalQty.toFixed(1)}m`}
+                              </span>
+                              {canSeeCostPrice && (
+                                <span className="text-[10px] text-slate-400 block font-mono">
+                                  {currencySymbol}{(totalQty * (fabric.costPrice || 0)).toFixed(0)} cost
+                                </span>
+                              )}
+                            </td>
+
+                            {/* Product Actions */}
+                            <td className="py-2 px-3 text-center whitespace-nowrap">
+                              <div className="flex items-center justify-center gap-1">
+                                <button
+                                  type="button"
+                                  id={`inv-action-view-${fabric.id}`}
+                                  onClick={() => setAuditFabric(fabric)}
+                                  title="View full product lifecycle, supplier purchase bill, stock & PDF dossier"
+                                  className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                                >
+                                  <Eye className="w-3 h-3 text-indigo-600" />
+                                  <span>View</span>
+                                </button>
+                                {(checkModuleFeature('inventory', 'edit_pricing') || checkModuleFeature('inventory', 'edit_stock')) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEdit(fabric)}
+                                    title="Edit product specs, pricing, stock, or image"
+                                    className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                                  >
+                                    <Edit2 className="w-3 h-3" />
+                                    <span>Edit</span>
+                                  </button>
+                                )}
+                                {checkModuleFeature('inventory', 'edit_stock') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSettlementFabric(fabric)}
+                                    title="Bolt Settlement & Shrinkage Wastage Loss Write-Off"
+                                    className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                                  >
+                                    <Scissors className="w-3 h-3 text-amber-700" />
+                                    <span>Settle</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setInterBranchFabric(fabric)}
+                                  title="Check Stock Across All Branches & Request Transfer"
+                                  className="px-2 py-1 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                                >
+                                  <Building2 className="w-3 h-3 text-teal-700" />
+                                  <span>Branches</span>
+                                </button>
+                                {checkModuleFeature('inventory', 'delete_rolls') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenDelete(fabric)}
+                                    title="Delete fabric product"
+                                    className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Delete</span>
+                                  </button>
+                                )}
+                                {onOpenBarcodePrinter && checkPermission('canPrintBarcodes') && checkModuleFeature('barcodes', 'print_tags') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenBarcodePrinter(fabric.id)}
+                                    title="Print roll barcode tags"
+                                    className="p-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded transition-colors cursor-pointer"
+                                  >
+                                    <Barcode className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+
+                          {/* Expandable Variant, Multi-Price & Per-Branch Stock Inspector */}
+                          {isExpanded && hasExpandableDetails && (
+                            <tr className="bg-slate-50/90 border-b border-slate-200">
+                              <td colSpan={7 + visibleLocations.length} className="px-4 py-3">
+                                <div className="space-y-2.5">
+                                  {priceTierCount > 0 && (
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="text-[10.5px] font-bold text-slate-600 uppercase">
+                                        Barcode Multi-Price Tiers:
+                                      </span>
+                                      {fabric.barcodePriceVariants!.map((bp) => (
+                                        <span
+                                          key={bp.id}
+                                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono tabular-nums"
+                                        >
+                                          <strong className="font-sans text-slate-800">{bp.label}:</strong>
+                                          <span className="text-emerald-700 font-bold">
+                                            R {currencySymbol}{Number(bp.retailPrice || 0).toFixed(2)}
+                                          </span>
+                                          {bp.wholesalePrice != null && (
+                                            <span className="text-blue-700">
+                                              · W {currencySymbol}{Number(bp.wholesalePrice).toFixed(2)}
+                                            </span>
+                                          )}
+                                          {canSeeCostPrice && bp.costPrice != null && (
+                                            <span className="text-slate-500">
+                                              · C {currencySymbol}{Number(bp.costPrice).toFixed(2)}
+                                            </span>
+                                          )}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {variantCount > 0 && (
+                                    <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                                      <table className="w-full text-left text-[11px]">
+                                        <thead className="bg-slate-100 text-slate-600 border-b border-slate-200 font-semibold">
+                                          <tr>
+                                            <th className="py-1.5 px-2.5">Color &amp; Size Variant</th>
+                                            <th className="py-1.5 px-2.5">Variant Prices (Cost / WS / Retail + Tiers)</th>
+                                            <th className="py-1.5 px-2.5">Selected Branches &amp; Stock</th>
+                                            <th className="py-1.5 px-2.5 text-right">Variant Total</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                          {fabric.variants!.map((v) => {
+                                            const vTotal = getVariantTotalStock(v, visibleLocations);
+                                            const vCost = v.costPrice ?? fabric.costPrice;
+                                            const vWs = v.wholesalePrice ?? fabric.wholesalePrice;
+                                            const vRet = v.retailPrice ?? fabric.retailPrice;
+                                            return (
+                                              <tr key={v.id}>
+                                                <td className="py-1.5 px-2.5">
+                                                  <div className="flex items-center gap-1.5">
+                                                    <span
+                                                      className="w-3 h-3 rounded-full border border-slate-300 shrink-0"
+                                                      style={{ backgroundColor: v.colorHex || fabric.colorHex }}
+                                                    />
+                                                    <span className="font-semibold text-slate-800">{v.color}</span>
+                                                    <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 font-mono text-[10px]">
+                                                      {v.size}
+                                                    </span>
+                                                    {v.sku && (
+                                                      <span className="text-[10px] font-mono text-slate-400">
+                                                        ({v.sku})
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                </td>
+                                                <td className="py-1.5 px-2.5 font-mono tabular-nums">
+                                                  <div className="flex flex-wrap items-center gap-1.5">
+                                                    {canSeeCostPrice && (
+                                                      <span className="text-slate-500">
+                                                        C: {currencySymbol}{Number(vCost || 0).toFixed(2)}
+                                                      </span>
+                                                    )}
+                                                    <span className="text-slate-600">
+                                                      W: {currencySymbol}{Number(vWs || 0).toFixed(2)}
+                                                    </span>
+                                                    <span className="font-bold text-slate-900">
+                                                      R: {currencySymbol}{Number(vRet || 0).toFixed(2)}
+                                                    </span>
+                                                    {(v.priceOptions || []).map((po) => (
+                                                      <span
+                                                        key={po.id}
+                                                        className="px-1.5 py-0.2 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px]"
+                                                      >
+                                                        {po.label}: {currencySymbol}{po.retailPrice.toFixed(2)}
+                                                      </span>
+                                                    ))}
+                                                  </div>
+                                                </td>
+                                                <td className="py-1.5 px-2.5">
+                                                  <div className="flex flex-wrap items-center gap-1.5 font-mono tabular-nums">
+                                                    {visibleLocations.map((loc) => {
+                                                      const hasLoc = Object.prototype.hasOwnProperty.call(
+                                                        v.stockByLocation || {},
+                                                        loc.id
+                                                      );
+                                                      const qty = Number(v.stockByLocation?.[loc.id] || 0);
+                                                      if (!hasLoc && qty === 0) return null;
+                                                      return (
+                                                        <span
+                                                          key={loc.id}
+                                                          className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                                            qty > 0
+                                                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                                              : 'bg-slate-50 border-slate-200 text-slate-500'
+                                                          }`}
+                                                        >
+                                                          {loc.code}: {fabric.unit === 'pieces' ? Math.round(qty) : qty.toFixed(1)}
+                                                        </span>
+                                                      );
+                                                    })}
+                                                  </div>
+                                                </td>
+                                                <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                                                  {fabric.unit === 'pieces' ? `${Math.round(vTotal)} pcs` : `${vTotal.toFixed(1)}m`}
+                                                </td>
+                                              </tr>
+                                            );
+                                          })}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
                           )}
-                        </td>
+                        </React.Fragment>
+                      );
+                    };
 
-                        {/* Product Actions */}
-                        <td className="py-2 px-3 text-center whitespace-nowrap">
-                          <div className="flex items-center justify-center gap-1">
-                            <button
-                              type="button"
-                              id={`inv-action-view-${fabric.id}`}
-                              onClick={() => setAuditFabric(fabric)}
-                              title="View full product lifecycle, supplier purchase bill, stock & PDF dossier"
-                              className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                            >
-                              <Eye className="w-3 h-3 text-indigo-600" />
-                              <span>View</span>
-                            </button>
-                            {(checkModuleFeature('inventory', 'edit_pricing') || checkModuleFeature('inventory', 'edit_stock')) && (
+                    if (matrixViewMode === 'flat') {
+                      return paginatedFabrics.map((fabric) => renderFabricMatrixRow(fabric, false));
+                    }
+
+                    return groupedPaginatedFabrics.map((group) => {
+                      if (!group.isSharedGroup) {
+                        return renderFabricMatrixRow(group.items[0], false);
+                      }
+
+                      const isGroupCollapsed = Boolean(collapsedBarcodeGroups[group.key]);
+                      const groupTotal = group.items.reduce(
+                        (sum, item) =>
+                          sum +
+                          (isGlobalLocation
+                            ? getFabricTotalStock(item, locations)
+                            : getFabricBranchStock(item, operationalLocation.id)),
+                        0
+                      );
+
+                      return (
+                        <React.Fragment key={group.key}>
+                          <tr className="bg-slate-100/80 border-y border-slate-200">
+                            <td colSpan={5} className="py-2 px-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCollapsedBarcodeGroups((prev) => ({
+                                      ...prev,
+                                      [group.key]: !prev[group.key],
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-2 text-left cursor-pointer"
+                                >
+                                  {isGroupCollapsed ? (
+                                    <ChevronRight className="w-3.5 h-3.5 text-indigo-700" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5 text-indigo-700" />
+                                  )}
+                                  <Barcode className="w-3.5 h-3.5 text-indigo-600" />
+                                  <span className="font-mono font-bold text-xs text-slate-900">
+                                    Shared Barcode: {group.barcode}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-semibold">
+                                    {group.items.length} Varieties
+                                  </span>
+                                </button>
+                                <div className="flex items-center gap-1.5 text-[10.5px] text-slate-600 flex-wrap">
+                                  {group.items.slice(0, 4).map((item) => (
+                                    <span
+                                      key={item.id}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-white border border-slate-200 rounded"
+                                    >
+                                      <span
+                                        className="w-2 h-2 rounded-full border border-slate-300"
+                                        style={{ backgroundColor: item.colorHex }}
+                                      />
+                                      <span className="truncate max-w-[90px]">{item.name}</span>
+                                    </span>
+                                  ))}
+                                  {group.items.length > 4 && (
+                                    <span className="text-[10px] text-slate-500">
+                                      +{group.items.length - 4} more
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                            {visibleLocations.map((loc) => {
+                              const locSum = group.items.reduce(
+                                (sum, item) => sum + getFabricBranchStock(item, loc.id),
+                                0
+                              );
+                              return (
+                                <td key={loc.id} className="py-2 px-2 text-center font-mono text-[11px] font-bold text-slate-700 tabular-nums">
+                                  {locSum.toFixed(1)}
+                                </td>
+                              );
+                            })}
+                            <td className="py-2 px-3 text-right font-mono font-extrabold text-xs text-indigo-900 tabular-nums">
+                              {groupTotal.toFixed(1)}
+                            </td>
+                            <td className="py-2 px-3 text-center">
                               <button
                                 type="button"
-                                onClick={() => handleOpenEdit(fabric)}
-                                title="Edit product specs, pricing, stock, or image"
-                                className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                                onClick={() =>
+                                  setCollapsedBarcodeGroups((prev) => ({
+                                    ...prev,
+                                    [group.key]: !prev[group.key],
+                                  }))
+                                }
+                                className="px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 text-[10.5px] font-semibold cursor-pointer"
                               >
-                                <Edit2 className="w-3 h-3" />
-                                <span>Edit</span>
+                                {isGroupCollapsed ? 'Expand' : 'Collapse'}
                               </button>
-                            )}
-                            {checkModuleFeature('inventory', 'edit_stock') && (
-                              <button
-                                type="button"
-                                onClick={() => setSettlementFabric(fabric)}
-                                title="Bolt Settlement & Shrinkage Wastage Loss Write-Off"
-                                className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                              >
-                                <Scissors className="w-3 h-3 text-amber-700" />
-                                <span>Settle</span>
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setInterBranchFabric(fabric)}
-                              title="Check Stock Across All Branches & Request Transfer"
-                              className="px-2 py-1 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                            >
-                              <Building2 className="w-3 h-3 text-teal-700" />
-                              <span>Branches</span>
-                            </button>
-                            {checkModuleFeature('inventory', 'delete_rolls') && (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenDelete(fabric)}
-                                title="Delete fabric product"
-                                className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                <span>Delete</span>
-                              </button>
-                            )}
-                            {onOpenBarcodePrinter && checkPermission('canPrintBarcodes') && checkModuleFeature('barcodes', 'print_tags') && (
-                              <button
-                                type="button"
-                                onClick={() => onOpenBarcodePrinter(fabric.id)}
-                                title="Print roll barcode tags"
-                                className="p-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded transition-colors cursor-pointer"
-                              >
-                                <Barcode className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                            </td>
+                          </tr>
+                          {!isGroupCollapsed && group.items.map((fabric) => renderFabricMatrixRow(fabric, true))}
+                        </React.Fragment>
+                      );
+                    });
+                  })()}
 
                   {/* Empty state when filters return 0 results */}
                   {filteredFabrics.length === 0 && (
@@ -3020,1160 +3740,3120 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
         </div>
       )}
 
-      {/* MODAL: ADD NEW FABRIC ITEM */}
+      {/* MODAL: ADD NEW PRODUCT */}
       {showAddFabricModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
-          <div className="bg-white rounded-xl max-w-5xl w-full p-4 shadow-2xl border border-slate-200 space-y-3 animate-in zoom-in duration-150 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
-              <div className="flex items-center gap-2">
-                <h3 className="font-bold text-slate-900 text-sm">REGISTER NEW PRODUCT (FABRIC / READY-MADE)</h3>
+          <div
+            className={`bg-white rounded-xl w-full p-5 shadow-2xl border border-slate-200 space-y-4 max-h-[92vh] overflow-y-auto transition-all ${
+              manualFormMode === 'quick' && !showManualColumnCustomizer ? 'max-w-3xl' : 'max-w-5xl'
+            }`}
+          >
+            {/* Clean Header: Title + Mode Switcher + Secondary Utilities */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <h3 className="font-semibold text-slate-900 text-base tracking-tight whitespace-nowrap">
+                  Add New Product
+                </h3>
+                <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualFormMode('quick');
+                      setShowManualColumnCustomizer(false);
+                    }}
+                    className={`px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      manualFormMode === 'quick'
+                        ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Quick Add
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManualFormMode('full')}
+                    className={`px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      manualFormMode === 'full'
+                        ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Full Form ({visibleHeaderCount})
+                  </button>
+                </div>
                 {stagedProducts.length > 0 && (
-                  <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold border border-emerald-300">
-                    {stagedProducts.length} in queue
+                  <span className="text-xs font-medium text-emerald-700 tabular-nums whitespace-nowrap">
+                    {stagedProducts.length} queued
                   </span>
                 )}
               </div>
-              <button
-                onClick={() => setShowAddFabricModal(false)}
-                className="p-1 rounded text-slate-400 hover:text-slate-600"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
 
-            {/* Quick Bulk CSV tip */}
-            <div className="bg-indigo-50/80 border border-indigo-200/80 rounded-lg p-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <FileSpreadsheet className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span className="text-[11px] text-indigo-950">
-                  Adding multiple fabrics or purchase bills? Use <strong>Bulk CSV Upload</strong> to auto-generate supplier accounts and branch stocks in one batch.
-                </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {(checkModuleFeature('inventory', 'bulk_csv') || checkModuleFeature('inventory', 'export_inventory')) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddFabricModal(false);
+                      setActiveSubTab('bulk_csv');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-900 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    title="Switch to Bulk CSV Import"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500" />
+                    <span>CSV Import</span>
+                  </button>
+                )}
+                {canCustomizeManualColumns && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !showManualColumnCustomizer;
+                      setShowManualColumnCustomizer(next);
+                      if (next && manualFormMode === 'quick') {
+                        setManualFormMode('full');
+                      }
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer tabular-nums ${
+                      showManualColumnCustomizer
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                    title="Show or hide permitted columns inside this manual entry form"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Columns ({visibleHeaderCount}/{inventoryFieldDefs.length})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowAddFabricModal(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  aria-label="Close modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowAddFabricModal(false);
-                  setActiveSubTab('bulk_csv');
-                }}
-                className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[10px] whitespace-nowrap shadow-2xs transition-colors"
-              >
-                Open CSV Hub
-              </button>
             </div>
 
-            <form onSubmit={handleSaveNewFabric} className="space-y-2.5 text-xs">
+            {/* Clean Group Navigation (shown only in Full Form) */}
+            {manualFormMode === 'full' && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-slate-100">
+                {INVENTORY_FORM_GROUPS.map((grp, idx) => {
+                  const grpFields = inventoryFieldDefs.filter((f) => f.group === grp.id);
+                  const permittedInGrp = grpFields.filter((f) => effectiveManualFields[f.key]?.permittedByRole).length;
+                  if (permittedInGrp === 0) return null;
+                  return (
+                    <button
+                      key={grp.id}
+                      type="button"
+                      onClick={() => setManualFormActiveGroup(grp.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        manualFormActiveGroup === grp.id
+                          ? 'bg-indigo-600 text-white font-semibold'
+                          : 'bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      {idx + 1}. {grp.shortLabel}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setManualFormActiveGroup('all')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ml-auto ${
+                    manualFormActiveGroup === 'all'
+                      ? 'bg-slate-900 text-white font-semibold'
+                      : 'bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  Show All ({visibleHeaderCount})
+                </button>
+              </div>
+            )}
+
+            {/* Per-Form Live Column Toggle Drawer */}
+            {showManualColumnCustomizer && canCustomizeManualColumns && (
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-slate-900">
+                      Visible Form Headers ({visibleHeaderCount} of {inventoryFieldDefs.length})
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Customize fields shown here. Role-blocked headers remain locked by Roles &amp; Access.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={columnCustomizerSearch}
+                      onChange={(e) => setColumnCustomizerSearch(e.target.value)}
+                      placeholder="Filter headers..."
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded text-xs w-40 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next: Record<string, boolean> = {};
+                        inventoryFieldDefs.forEach((f) => {
+                          if (effectiveManualFields[f.key]?.permittedByRole) {
+                            next[f.key] = true;
+                          }
+                        });
+                        setManualFieldOverrides(next);
+                      }}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      Show All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const essential = new Set(['Name', 'Barcode', 'Category', 'ProductType', 'Unit', 'CostPrice', 'RetailPrice', 'Quantity']);
+                        const next: Record<string, boolean> = {};
+                        inventoryFieldDefs.forEach((f) => {
+                          if (f.required || essential.has(f.key)) {
+                            if (effectiveManualFields[f.key]?.permittedByRole) next[f.key] = true;
+                          } else {
+                            next[f.key] = false;
+                          }
+                        });
+                        setManualFieldOverrides(next);
+                      }}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      Essentials Only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setManualFieldOverrides({})}
+                      className="px-2.5 py-1 bg-indigo-50 border border-indigo-200 rounded text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto pr-1">
+                  {INVENTORY_FORM_GROUPS.map((grp) => {
+                    const q = columnCustomizerSearch.trim().toLowerCase();
+                    const grpFields = inventoryFieldDefs.filter(
+                      (f) =>
+                        f.group === grp.id &&
+                        (!q || f.key.toLowerCase().includes(q) || f.label.toLowerCase().includes(q))
+                    );
+                    if (grpFields.length === 0) return null;
+                    return (
+                      <div key={grp.id} className="bg-white border border-slate-200 rounded-lg p-2 space-y-1.5">
+                        <div className="text-[11px] font-semibold text-slate-800 border-b border-slate-100 pb-1">
+                          {grp.label}
+                        </div>
+                        <div className="space-y-1">
+                          {grpFields.map((field) => {
+                            const st = effectiveManualFields[field.key];
+                            const disabled = st.required || !st.permittedByRole;
+                            return (
+                              <label
+                                key={field.key}
+                                className={`flex items-center justify-between gap-2 text-[11px] px-1.5 py-0.5 rounded ${
+                                  disabled ? 'opacity-60 cursor-not-allowed' : 'hover:bg-slate-50 cursor-pointer'
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 truncate">
+                                  <input
+                                    type="checkbox"
+                                    checked={st.visibleInForm}
+                                    disabled={disabled}
+                                    onChange={(e) =>
+                                      setManualFieldOverrides((prev) => ({
+                                        ...prev,
+                                        [field.key]: e.target.checked,
+                                      }))
+                                    }
+                                    className="rounded text-indigo-600 w-3.5 h-3.5"
+                                  />
+                                  <span className="font-medium text-slate-800 truncate">{field.label}</span>
+                                </span>
+                                <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                  {st.required ? 'Req' : !st.permittedByRole ? 'Role' : field.key}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveNewFabric} className="space-y-4 text-xs">
               {addFabricError && (
-                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-xs font-bold flex items-center gap-2">
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
                   <span>{addFabricError}</span>
                 </div>
               )}
-              {/* Product Sourcing Origin Selector */}
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-slate-800 font-bold text-xs flex items-center gap-1.5">
-                    <span>Product Sourcing Origin *</span>
-                  </label>
-                  <span className="text-[10px] text-slate-500">Track origin for inventory & accounts</span>
-                </div>
 
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    id="btn-source-supplier"
-                    onClick={() => setNewFabric({ ...newFabric, sourceType: 'supplier' })}
-                    className={`p-2 rounded-lg border text-left flex items-center gap-2 transition-all ${
-                      newFabric.sourceType === 'supplier'
-                        ? 'bg-indigo-50 border-indigo-600 text-indigo-900 shadow-xs'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Building2
-                      className={`w-4 h-4 ${
-                        newFabric.sourceType === 'supplier' ? 'text-indigo-600' : 'text-slate-400'
-                      }`}
-                    />
-                    <div>
-                      <div className="font-bold text-xs">Sourced from Supplier / Mill</div>
-                      <div className="text-[10px] text-slate-500">Bought from external textile vendor</div>
-                    </div>
-                  </button>
+              {/* MODE 1: QUICK ADD (Barcode-First -> Multiple Products -> Multi Color, Size & Price) */}
+              {manualFormMode === 'quick' && (
+                <div className="space-y-4">
+                  {/* Step 1: Parent Barcode Anchor */}
+                  {isManualFieldVisible('Barcode') && (() => {
+                    const trimmedBc = newFabric.barcode.trim().toLowerCase();
+                    const existingUnderBarcode = trimmedBc
+                      ? fabrics.filter((f) => String(f.barcode || '').trim().toLowerCase() === trimmedBc).length
+                      : 0;
+                    const queuedUnderBarcode = trimmedBc
+                      ? stagedProducts.filter((s) => String(s.fabricPayload.barcode || '').trim().toLowerCase() === trimmedBc).length
+                      : 0;
+                    return (
+                      <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <label className="text-slate-900 font-semibold text-xs flex items-center gap-1.5">
+                              <Barcode className="w-4 h-4 text-indigo-600" />
+                              <span>1. Barcode (Shared Parent for Products Below)</span>
+                            </label>
+                            <p className="text-[11px] text-slate-500">
+                              Scan or generate one barcode, then add one or multiple products with multi color, size &amp; prices under it.
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={handleSetAutoBarcode}
+                              className="text-[11px] px-2.5 py-1 bg-white hover:bg-slate-100 text-slate-700 font-medium rounded-md border border-slate-200 cursor-pointer"
+                            >
+                              +Seq
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleSetRandomBarcode}
+                              className="text-[11px] px-2.5 py-1 bg-white hover:bg-slate-100 text-slate-700 font-medium rounded-md border border-slate-200 cursor-pointer"
+                            >
+                              Random
+                            </button>
+                          </div>
+                        </div>
 
-                  <button
-                    type="button"
-                    id="btn-source-own"
-                    onClick={() => setNewFabric({ ...newFabric, sourceType: 'own' })}
-                    className={`p-2 rounded-lg border text-left flex items-center gap-2 transition-all ${
-                      newFabric.sourceType === 'own'
-                        ? 'bg-indigo-50 border-indigo-600 text-indigo-900 shadow-xs'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Factory
-                      className={`w-4 h-4 ${
-                        newFabric.sourceType === 'own' ? 'text-indigo-600' : 'text-slate-400'
-                      }`}
-                    />
-                    <div>
-                      <div className="font-bold text-xs">Our Own In-House Production</div>
-                      <div className="text-[10px] text-slate-500">Woven on merchant's own looms</div>
-                    </div>
-                  </button>
-                </div>
-
-                {newFabric.sourceType === 'supplier' ? (
-                  <div className="space-y-2 pt-1 border-t border-slate-200">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                          Select Supplier / Mill *
-                        </label>
-                        <select
-                          value={newFabric.supplierId}
-                          onChange={(e) => setNewFabric({ ...newFabric, supplierId: e.target.value })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-none"
-                        >
-                          {suppliers.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.name} ({s.category}) - Due: {currencySymbol}{(s.outstandingPayable || 0).toFixed(0)}
-                            </option>
-                          ))}
-                        </select>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <input
+                            type="text"
+                            placeholder="Scan or enter barcode..."
+                            value={newFabric.barcode}
+                            onChange={(e) => setNewFabric({ ...newFabric, barcode: e.target.value })}
+                            className="flex-1 min-w-[220px] px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono font-semibold focus:outline-none focus:border-indigo-500 text-xs tabular-nums"
+                          />
+                          {(existingUnderBarcode > 0 || queuedUnderBarcode > 0) && (
+                            <div className="text-[11px] text-indigo-700 font-medium tabular-nums">
+                              {queuedUnderBarcode > 0 && `${queuedUnderBarcode} queued`}
+                              {queuedUnderBarcode > 0 && existingUnderBarcode > 0 && ' · '}
+                              {existingUnderBarcode > 0 && `${existingUnderBarcode} in catalog`}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                      <div>
-                        <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                          Supplier Invoice / Bill Ref
+                    );
+                  })()}
+
+                  {/* Step 2: Product Under This Barcode (Name, Type, Base Color/Size/Price, Multi-Colour & Multi-Price) */}
+                  <div className="p-3.5 bg-white rounded-xl border border-slate-200 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                      <span className="text-xs font-semibold text-slate-900">
+                        2. Product Under Barcode {newFabric.barcode ? `(${newFabric.barcode})` : ''}
+                      </span>
+                      {isManualFieldVisible('ProductType') && (
+                        <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() => setNewFabric({ ...newFabric, productType: 'yards', unit: 'yards' })}
+                            className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                              newFabric.productType === 'yards'
+                                ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            <Scissors className="w-3.5 h-3.5 text-slate-500" />
+                            <span>Fabric (Yards)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setNewFabric({ ...newFabric, productType: 'ready_made', unit: 'pieces' })}
+                            className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                              newFabric.productType === 'ready_made'
+                                ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            <Shirt className="w-3.5 h-3.5 text-slate-500" />
+                            <span>Ready-Made (Pieces)</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                      <div className="sm:col-span-2">
+                        <label className="text-slate-700 font-medium block mb-1 text-xs">
+                          Product Name {stagedProducts.length === 0 && <span className="text-rose-600">*</span>}
                         </label>
                         <input
                           type="text"
-                          placeholder="e.g. INV-2026-8812"
-                          value={newFabric.purchaseBillRef}
-                          onChange={(e) => setNewFabric({ ...newFabric, purchaseBillRef: e.target.value })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs focus:outline-none"
+                          required={stagedProducts.length === 0}
+                          placeholder={newFabric.productType === 'ready_made' ? 'e.g. Royal Silk Sherwani' : 'e.g. Royal Organza Tissue'}
+                          value={newFabric.name}
+                          onChange={(e) => setNewFabric({ ...newFabric, name: e.target.value })}
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-indigo-500 text-xs"
                         />
                       </div>
+
+                      {isManualFieldVisible('Category') && (
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-xs">Category</label>
+                          <select
+                            value={newFabric.category}
+                            onChange={(e) => setNewFabric({ ...newFabric, category: e.target.value as any })}
+                            className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-indigo-500 text-xs"
+                          >
+                            {availableCategories.filter((c) => c !== 'All').map((c) => (
+                              <option key={c} value={c}>{c}</option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('Unit') && (
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-xs">Unit</label>
+                          <select
+                            value={newFabric.unit}
+                            onChange={(e) => setNewFabric({ ...newFabric, unit: e.target.value as UnitOfMeasure })}
+                            className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-indigo-500 text-xs capitalize"
+                          >
+                            <option value="yards">yards</option>
+                            <option value="meters">meters</option>
+                            <option value="pieces">pieces</option>
+                            <option value="rolls">rolls</option>
+                            <option value="kgs">kgs</option>
+                          </select>
+                        </div>
+                      )}
                     </div>
 
-                    <div className="p-2 bg-indigo-50/70 rounded border border-indigo-100 space-y-1.5">
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={newFabric.recordInSupplierAccount}
-                          onChange={(e) =>
-                            setNewFabric({ ...newFabric, recordInSupplierAccount: e.target.checked })
-                          }
-                          className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
-                        />
-                        <span className="font-bold text-indigo-900 text-xs">
-                          Record in Supplier Account for Financial & Payment Tracking
-                        </span>
-                      </label>
+                    {/* Base Color, Size & Price Row */}
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                      {isManualFieldVisible('Color') && (
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-[11px]">Base Color</label>
+                          <div className="flex items-center gap-1.5">
+                            {isManualFieldVisible('ColorHex') && (
+                              <input
+                                type="color"
+                                value={newFabric.colorHex || '#991B1B'}
+                                onChange={(e) => setNewFabric({ ...newFabric, colorHex: e.target.value })}
+                                className="w-8 h-8 p-0.5 border border-slate-300 rounded-lg cursor-pointer shrink-0 bg-white"
+                                title="Color swatch"
+                              />
+                            )}
+                            <input
+                              type="text"
+                              placeholder="e.g. Emerald"
+                              value={newFabric.color}
+                              onChange={(e) => setNewFabric({ ...newFabric, color: e.target.value })}
+                              className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-indigo-500 text-xs"
+                            />
+                          </div>
+                        </div>
+                      )}
 
-                      {newFabric.recordInSupplierAccount && (
-                        <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
-                          <div>
-                            <span className="text-slate-600 block mb-0.5 font-semibold">Payment Settlement:</span>
-                            <div className="flex items-center gap-2">
-                              <label className="flex items-center gap-1 cursor-pointer">
-                                <input
-                                  type="radio"
-                                  name="modalPayStatus"
-                                  checked={newFabric.paymentStatus === 'credit'}
-                                  onChange={() => setNewFabric({ ...newFabric, paymentStatus: 'credit' })}
-                                />
-                                <span className="font-bold text-rose-700">Credit (Pay Later)</span>
-                              </label>
-                              <label className="flex items-center gap-1 cursor-pointer">
-                                <input
-                                  type="radio"
-                                  name="modalPayStatus"
-                                  checked={newFabric.paymentStatus === 'paid'}
-                                  onChange={() => setNewFabric({ ...newFabric, paymentStatus: 'paid' })}
-                                />
-                                <span className="font-bold text-emerald-700">Immediate Paid</span>
-                              </label>
+                      {isManualFieldVisible('Size') && (
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-[11px]">Base Size / Length</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. L, 6 Yds"
+                            value={newFabric.size}
+                            onChange={(e) => setNewFabric({ ...newFabric, size: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-indigo-500 text-xs"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('RetailPrice') && (
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-[11px]">
+                            Retail ({currencySymbol})
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={newFabric.retailPrice || ''}
+                            placeholder="0.00"
+                            onChange={(e) => setNewFabric({ ...newFabric, retailPrice: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono font-semibold focus:outline-none focus:border-indigo-500 text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('CostPrice') && (
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-[11px]">
+                            Cost ({currencySymbol})
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={newFabric.costPrice || ''}
+                            placeholder="0.00"
+                            onChange={(e) => setNewFabric({ ...newFabric, costPrice: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono focus:outline-none focus:border-indigo-500 text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('WholesalePrice') && (
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-[11px]">
+                            Wholesale ({currencySymbol})
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={newFabric.wholesalePrice || ''}
+                            placeholder="0.00"
+                            onChange={(e) => setNewFabric({ ...newFabric, wholesalePrice: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono focus:outline-none focus:border-indigo-500 text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {isManualFieldVisible('Quantity') && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-[11px]">Inward Branch</label>
+                          <select
+                            value={selectedInwardLocId}
+                            onChange={(e) => {
+                              const newLocId = e.target.value;
+                              const currentQty = newFabric.stock[selectedInwardLocId] || 0;
+                              setSelectedInwardLocId(newLocId);
+                              setNewFabric((prev) => ({
+                                ...prev,
+                                stock: { [newLocId]: currentQty },
+                              }));
+                            }}
+                            className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-indigo-500 text-xs"
+                          >
+                            {locations.map((loc) => (
+                              <option key={loc.id} value={loc.id}>
+                                {loc.name} ({loc.code})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-slate-700 font-medium block mb-1 text-[11px]">
+                            Opening Quantity ({newFabric.unit})
+                          </label>
+                          {newFabric.allowSingleBarcodeMultiVariant && newFabric.variants.length > 0 ? (
+                            <div className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 text-xs flex items-center justify-between tabular-nums">
+                              <span>
+                                {(Object.values(recomputeFabricStockFromVariants(newFabric.variants, locations)) as number[]).reduce(
+                                  (a, b) => a + (Number(b) || 0),
+                                  0
+                                )}{' '}
+                                {newFabric.unit} across {newFabric.variants.length} variant{newFabric.variants.length === 1 ? '' : 's'}
+                              </span>
                             </div>
+                          ) : (
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.5"
+                              value={newFabric.stock[selectedInwardLocId] ?? ''}
+                              placeholder="0"
+                              onChange={(e) => {
+                                const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                setNewFabric((prev) => ({
+                                  ...prev,
+                                  stock: { [selectedInwardLocId]: val },
+                                }));
+                              }}
+                              className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono font-semibold focus:outline-none focus:border-indigo-500 text-xs tabular-nums"
+                            />
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Multi-Variant & Multi-Price Builder directly inside Product Under Barcode */}
+                    {isAnyFieldVisible(['MultiVariantEnabled', 'ColorSizeVariants']) && (
+                      <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-semibold text-slate-800">
+                              Product Variants ({newFabric.variants.length})
+                            </span>
+                            <span className="text-[11px] text-slate-500 ml-2">
+                              For <strong className="text-slate-700">{newFabric.name.trim() || 'this product'}</strong>
+                              {newFabric.barcode ? ` · Barcode ${newFabric.barcode}` : ''} — Color, Size, Prices (Cost/Wholesale/Retail) &amp; Branch Stock
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowQuickVariantsPanel((p) => !p)}
+                            className="text-[11px] font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+                          >
+                            {showQuickVariantsPanel ? 'Collapse' : 'Expand'}
+                          </button>
+                        </div>
+
+                        {(showQuickVariantsPanel || newFabric.variants.length > 0) && (
+                          <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2.5">
+                            <div className="bg-white p-2.5 rounded-lg border border-slate-200 space-y-2.5">
+                              <div className={`grid grid-cols-2 ${canSeeCostPrice ? 'sm:grid-cols-6' : 'sm:grid-cols-5'} gap-2 items-end`}>
+                                <div>
+                                  <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Color *</label>
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="color"
+                                      value={variantDraft.colorHex}
+                                      onChange={(e) => setVariantDraft({ ...variantDraft, colorHex: e.target.value })}
+                                      className="w-7 h-7 p-0.5 border border-slate-300 rounded cursor-pointer shrink-0"
+                                    />
+                                    <input
+                                      type="text"
+                                      placeholder="Crimson"
+                                      value={variantDraft.color}
+                                      onChange={(e) => setVariantDraft({ ...variantDraft, color: e.target.value })}
+                                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
+                                    />
+                                  </div>
+                                </div>
+                                <div>
+                                  <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Size</label>
+                                  <input
+                                    type="text"
+                                    placeholder="M / XL / Free"
+                                    value={variantDraft.size}
+                                    onChange={(e) => setVariantDraft({ ...variantDraft, size: e.target.value })}
+                                    className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
+                                  />
+                                </div>
+                                {canSeeCostPrice && (
+                                  <div>
+                                    <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Cost Price</label>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.01"
+                                      placeholder={`${newFabric.costPrice || 0}`}
+                                      value={variantDraft.costPrice}
+                                      onChange={(e) => setVariantDraft({ ...variantDraft, costPrice: e.target.value })}
+                                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                    />
+                                  </div>
+                                )}
+                                <div>
+                                  <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Wholesale Price</label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="0.01"
+                                    placeholder={`${newFabric.wholesalePrice || 0}`}
+                                    value={variantDraft.wholesalePrice}
+                                    onChange={(e) => setVariantDraft({ ...variantDraft, wholesalePrice: e.target.value })}
+                                    className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Retail Price</label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="0.01"
+                                    placeholder={`${newFabric.retailPrice || 0}`}
+                                    value={variantDraft.retailPrice}
+                                    onChange={(e) => setVariantDraft({ ...variantDraft, retailPrice: e.target.value })}
+                                    className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                  />
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={handleAddVariantFromDraft}
+                                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg text-xs cursor-pointer whitespace-nowrap shrink-0"
+                                >
+                                  + Add More
+                                </button>
+                              </div>
+
+                              {/* Branches Checkboxes -> Checked reveals Stock Qty input */}
+                              <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                                <div className="text-[10.5px] font-semibold text-slate-700">
+                                  Select Branches &amp; Stock Quantity (check a branch to enter stock)
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {locations.map((loc) => {
+                                    const entry = variantDraft.branchStocks[loc.id] || { checked: false, qty: '' };
+                                    return (
+                                      <div
+                                        key={loc.id}
+                                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-colors ${
+                                          entry.checked
+                                            ? 'bg-indigo-50/70 border-indigo-300 text-slate-900'
+                                            : 'bg-slate-50 border-slate-200 text-slate-600'
+                                        }`}
+                                      >
+                                        <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium select-none">
+                                          <input
+                                            type="checkbox"
+                                            checked={entry.checked}
+                                            onChange={(e) => {
+                                              const isChecked = e.target.checked;
+                                              setVariantDraft((d) => ({
+                                                ...d,
+                                                branchStocks: {
+                                                  ...d.branchStocks,
+                                                  [loc.id]: {
+                                                    checked: isChecked,
+                                                    qty: isChecked ? (entry.qty || '10') : '',
+                                                  },
+                                                },
+                                              }));
+                                            }}
+                                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                                          />
+                                          <span className="font-mono font-bold text-[11px]">{loc.code}</span>
+                                          <span className="text-[10.5px] text-slate-500 hidden sm:inline">
+                                            ({loc.name})
+                                          </span>
+                                        </label>
+                                        {entry.checked && (
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            step="1"
+                                            placeholder="Stock"
+                                            value={entry.qty}
+                                            onChange={(e) => {
+                                              const val = e.target.value;
+                                              setVariantDraft((d) => ({
+                                                ...d,
+                                                branchStocks: {
+                                                  ...d.branchStocks,
+                                                  [loc.id]: { checked: true, qty: val },
+                                                },
+                                              }));
+                                            }}
+                                            className="w-16 px-1.5 py-0.5 bg-white border border-indigo-300 rounded font-mono text-xs font-semibold text-slate-900 tabular-nums"
+                                          />
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
+                              <span className="text-slate-500 font-medium mr-1">Sizes:</span>
+                              {['XS', 'S', 'M', 'L', 'XL', 'XXL', 'Free'].map((sz) => (
+                                <button
+                                  key={sz}
+                                  type="button"
+                                  onClick={() => setVariantDraft((d) => ({ ...d, size: sz }))}
+                                  className={`px-2 py-0.5 rounded border text-[10.5px] font-mono cursor-pointer ${
+                                    variantDraft.size === sz
+                                      ? 'bg-indigo-600 text-white border-indigo-600 font-semibold'
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  {sz}
+                                </button>
+                              ))}
+                            </div>
+
+                            {newFabric.variants.length > 0 && (
+                              <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
+                                <table className="w-full text-left text-[11px]">
+                                  <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
+                                    <tr>
+                                      <th className="py-1.5 px-2">Color</th>
+                                      <th className="py-1.5 px-2">Size</th>
+                                      <th className="py-1.5 px-2">Prices (C / WS / R + Price)</th>
+                                      <th className="py-1.5 px-2">Branches &amp; Stock</th>
+                                      <th className="py-1.5 px-2 text-right">Remove</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100">
+                                    {newFabric.variants.map((v, vIdx) => (
+                                      <React.Fragment key={v.id}>
+                                        <tr>
+                                          <td className="py-1.5 px-2 flex items-center gap-1.5">
+                                            <span
+                                              className="w-3 h-3 rounded-full border border-slate-300 inline-block shrink-0"
+                                              style={{ backgroundColor: v.colorHex || '#64748b' }}
+                                            />
+                                            <span className="font-semibold text-slate-800">{v.color}</span>
+                                          </td>
+                                          <td className="py-1.5 px-2 font-mono">{v.size}</td>
+                                          <td className="py-1.5 px-2">
+                                            <div className="flex flex-wrap items-center gap-1.5 font-mono tabular-nums">
+                                              {canSeeCostPrice && (
+                                                <span className="text-slate-500">
+                                                  C:{currencySymbol}{(v.costPrice ?? Number(newFabric.costPrice || 0)).toFixed(0)}
+                                                </span>
+                                              )}
+                                              <span className="text-slate-600">
+                                                W:{currencySymbol}{(v.wholesalePrice ?? Number(newFabric.wholesalePrice || 0)).toFixed(0)}
+                                              </span>
+                                              <span className="text-slate-900 font-semibold">
+                                                R:{currencySymbol}{(v.retailPrice ?? Number(newFabric.retailPrice || 0)).toFixed(2)}
+                                              </span>
+                                              {(v.priceOptions || []).map((po) => (
+                                                <span
+                                                  key={po.id}
+                                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-900 text-[10px]"
+                                                >
+                                                  <span>{po.label}: {currencySymbol}{po.retailPrice.toFixed(2)}</span>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      const nextVariants = newFabric.variants.map((item, i) =>
+                                                        i === vIdx
+                                                          ? { ...item, priceOptions: (item.priceOptions || []).filter((p) => p.id !== po.id) }
+                                                          : item
+                                                      );
+                                                      setNewFabric((prev) => ({ ...prev, variants: nextVariants }));
+                                                    }}
+                                                    className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                                                  >
+                                                    <X className="w-2.5 h-2.5" />
+                                                  </button>
+                                                </span>
+                                              ))}
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setInlineVariantTierRowId(inlineVariantTierRowId === v.id ? null : v.id);
+                                                  setInlineVariantTierDraft({ label: '', retailPrice: '', wholesalePrice: '', costPrice: '' });
+                                                }}
+                                                className="px-1.5 py-0.5 rounded border border-indigo-300 text-indigo-700 hover:bg-indigo-50 text-[10px] font-sans font-semibold cursor-pointer"
+                                              >
+                                                + Price
+                                              </button>
+                                            </div>
+                                          </td>
+                                          <td className="py-1.5 px-2">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              {locations.map((loc) => {
+                                                const isChecked = Object.prototype.hasOwnProperty.call(
+                                                  v.stockByLocation || {},
+                                                  loc.id
+                                                );
+                                                const qtyVal = v.stockByLocation?.[loc.id] ?? 0;
+                                                return (
+                                                  <div
+                                                    key={loc.id}
+                                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] ${
+                                                      isChecked
+                                                        ? 'bg-indigo-50/60 border-indigo-200 text-slate-900'
+                                                        : 'bg-slate-50 border-slate-200 text-slate-400'
+                                                    }`}
+                                                  >
+                                                    <label className="inline-flex items-center gap-1 cursor-pointer font-mono font-semibold">
+                                                      <input
+                                                        type="checkbox"
+                                                        checked={isChecked}
+                                                        onChange={(e) => {
+                                                          const nextVariants = newFabric.variants.map((item, i) => {
+                                                            if (i !== vIdx) return item;
+                                                            const nextLocMap = { ...(item.stockByLocation || {}) };
+                                                            if (e.target.checked) {
+                                                              nextLocMap[loc.id] = nextLocMap[loc.id] ?? 10;
+                                                            } else {
+                                                              delete nextLocMap[loc.id];
+                                                            }
+                                                            return { ...item, stockByLocation: nextLocMap };
+                                                          });
+                                                          const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
+                                                          setNewFabric((prev) => ({
+                                                            ...prev,
+                                                            variants: nextVariants,
+                                                            stock: rolledUp,
+                                                          }));
+                                                        }}
+                                                        className="rounded border-slate-300 text-indigo-600 cursor-pointer"
+                                                      />
+                                                      <span>{loc.code}</span>
+                                                    </label>
+                                                    {isChecked && (
+                                                      <input
+                                                        type="number"
+                                                        min="0"
+                                                        step="1"
+                                                        value={qtyVal}
+                                                        onChange={(e) => {
+                                                          const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                                          const nextVariants = newFabric.variants.map((item, i) =>
+                                                            i === vIdx
+                                                              ? {
+                                                                  ...item,
+                                                                  stockByLocation: {
+                                                                    ...item.stockByLocation,
+                                                                    [loc.id]: val,
+                                                                  },
+                                                                }
+                                                              : item
+                                                          );
+                                                          const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
+                                                          setNewFabric((prev) => ({
+                                                            ...prev,
+                                                            variants: nextVariants,
+                                                            stock: rolledUp,
+                                                          }));
+                                                        }}
+                                                        className="w-12 px-1 py-0.2 bg-white border border-slate-300 rounded font-mono text-[10.5px] tabular-nums"
+                                                      />
+                                                    )}
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          </td>
+                                          <td className="py-1.5 px-2 text-right">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                const nextVariants = newFabric.variants.filter((item) => item.id !== v.id);
+                                                const rolledUp =
+                                                  nextVariants.length > 0
+                                                    ? recomputeFabricStockFromVariants(nextVariants, locations)
+                                                    : {};
+                                                setNewFabric((prev) => ({
+                                                  ...prev,
+                                                  variants: nextVariants,
+                                                  stock: nextVariants.length > 0 ? rolledUp : prev.stock,
+                                                }));
+                                              }}
+                                              className="text-rose-600 hover:text-rose-800 p-1 cursor-pointer"
+                                              title="Remove variant"
+                                            >
+                                              <Trash2 className="w-3.5 h-3.5" />
+                                            </button>
+                                          </td>
+                                        </tr>
+                                        {inlineVariantTierRowId === v.id && (
+                                          <tr className="bg-indigo-50/40">
+                                            <td colSpan={5} className="px-2 py-1.5">
+                                              <div className="flex flex-wrap items-center gap-1.5">
+                                                <input
+                                                  type="text"
+                                                  placeholder="Price Name (e.g. Festive / Bulk)"
+                                                  value={inlineVariantTierDraft.label}
+                                                  onChange={(e) => setInlineVariantTierDraft({ ...inlineVariantTierDraft, label: e.target.value })}
+                                                  className="px-2 py-1 bg-white border border-slate-300 rounded text-[11px] w-44"
+                                                />
+                                                <input
+                                                  type="number"
+                                                  min="0"
+                                                  step="0.01"
+                                                  placeholder="Retail *"
+                                                  value={inlineVariantTierDraft.retailPrice}
+                                                  onChange={(e) => setInlineVariantTierDraft({ ...inlineVariantTierDraft, retailPrice: e.target.value })}
+                                                  className="px-2 py-1 bg-white border border-slate-300 rounded font-mono text-[11px] w-24"
+                                                />
+                                                <input
+                                                  type="number"
+                                                  min="0"
+                                                  step="0.01"
+                                                  placeholder="Wholesale"
+                                                  value={inlineVariantTierDraft.wholesalePrice}
+                                                  onChange={(e) => setInlineVariantTierDraft({ ...inlineVariantTierDraft, wholesalePrice: e.target.value })}
+                                                  className="px-2 py-1 bg-white border border-slate-300 rounded font-mono text-[11px] w-24"
+                                                />
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    const lbl = inlineVariantTierDraft.label.trim();
+                                                    const ret = parseFloat(inlineVariantTierDraft.retailPrice);
+                                                    if (!lbl || isNaN(ret) || ret < 0) return;
+                                                    const ws = inlineVariantTierDraft.wholesalePrice ? parseFloat(inlineVariantTierDraft.wholesalePrice) : undefined;
+                                                    const nextVariants = newFabric.variants.map((item, i) =>
+                                                      i === vIdx
+                                                        ? {
+                                                            ...item,
+                                                            priceOptions: [
+                                                              ...(item.priceOptions || []),
+                                                              {
+                                                                id: `vpo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                                                label: lbl,
+                                                                retailPrice: ret,
+                                                                wholesalePrice: ws != null && !isNaN(ws) ? ws : undefined,
+                                                              },
+                                                            ],
+                                                          }
+                                                        : item
+                                                    );
+                                                    setNewFabric((prev) => ({ ...prev, variants: nextVariants }));
+                                                    setInlineVariantTierRowId(null);
+                                                  }}
+                                                  className="px-2.5 py-1 bg-indigo-600 text-white rounded text-[10.5px] font-semibold cursor-pointer"
+                                                >
+                                                  Add Price
+                                                </button>
+                                              </div>
+                                            </td>
+                                          </tr>
+                                        )}
+                                      </React.Fragment>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Multi-Price Tiers directly inside Product Under Barcode */}
+                    {isAnyFieldVisible(['SameBarcodeMultiPrice', 'BarcodePriceVariants']) && (
+                      <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-semibold text-slate-800">
+                              Multi-Price Tiers ({newFabric.barcodePriceVariants.length})
+                            </span>
+                            <span className="text-[11px] text-slate-500 ml-2">
+                              Offer multiple prices for this product (e.g. Export Grade, Standard, Bulk)
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowQuickPriceTiersPanel((p) => !p)}
+                            className="text-[11px] font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+                          >
+                            {showQuickPriceTiersPanel ? 'Collapse' : 'Expand'}
+                          </button>
+                        </div>
+
+                        {(showQuickPriceTiersPanel || newFabric.barcodePriceVariants.length > 0) && (
+                          <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                            <div className={`grid grid-cols-2 ${canSeeCostPrice ? 'sm:grid-cols-5' : 'sm:grid-cols-4'} gap-2 items-end bg-white p-2 rounded-lg border border-slate-200`}>
+                              <div>
+                                <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Price Name *</label>
+                                <input
+                                  type="text"
+                                  placeholder="e.g. Export Grade"
+                                  value={barcodePriceDraft.label}
+                                  onChange={(e) => setBarcodePriceDraft({ ...barcodePriceDraft, label: e.target.value })}
+                                  className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Retail *</label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  placeholder="0.00"
+                                  value={barcodePriceDraft.retailPrice}
+                                  onChange={(e) => setBarcodePriceDraft({ ...barcodePriceDraft, retailPrice: e.target.value })}
+                                  className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Wholesale</label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  placeholder="Optional"
+                                  value={barcodePriceDraft.wholesalePrice}
+                                  onChange={(e) => setBarcodePriceDraft({ ...barcodePriceDraft, wholesalePrice: e.target.value })}
+                                  className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                />
+                              </div>
+                              {canSeeCostPrice && (
+                                <div>
+                                  <label className="text-[10.5px] font-medium text-slate-600 block mb-0.5">Cost</label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="0.01"
+                                    placeholder="Optional"
+                                    value={barcodePriceDraft.costPrice}
+                                    onChange={(e) => setBarcodePriceDraft({ ...barcodePriceDraft, costPrice: e.target.value })}
+                                    className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                  />
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const lbl = barcodePriceDraft.label.trim();
+                                  const ret = parseFloat(barcodePriceDraft.retailPrice);
+                                  if (!lbl || isNaN(ret) || ret < 0) return;
+                                  const ws = barcodePriceDraft.wholesalePrice ? parseFloat(barcodePriceDraft.wholesalePrice) : undefined;
+                                  const cp = barcodePriceDraft.costPrice ? parseFloat(barcodePriceDraft.costPrice) : undefined;
+                                  const tier: BarcodePriceVariant = {
+                                    id: `bp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                    label: lbl,
+                                    retailPrice: ret,
+                                    wholesalePrice: ws != null && !isNaN(ws) ? ws : undefined,
+                                    costPrice: cp != null && !isNaN(cp) ? cp : undefined,
+                                  };
+                                  setNewFabric((prev) => ({
+                                    ...prev,
+                                    allowSameBarcodeMultiPrice: true,
+                                    barcodePriceVariants: [...prev.barcodePriceVariants, tier],
+                                  }));
+                                  setBarcodePriceDraft({ label: '', retailPrice: '', wholesalePrice: '', costPrice: '' });
+                                }}
+                                className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded text-xs cursor-pointer whitespace-nowrap"
+                              >
+                                + Add Price
+                              </button>
+                            </div>
+                            {newFabric.barcodePriceVariants.length > 0 && (
+                              <div className="flex flex-wrap gap-2">
+                                {newFabric.barcodePriceVariants.map((bp) => (
+                                  <div
+                                    key={bp.id}
+                                    className="inline-flex items-center gap-2 px-2.5 py-1 bg-white border border-slate-200 rounded-md text-xs"
+                                  >
+                                    <span className="font-semibold text-slate-800">{bp.label}</span>
+                                    <span className="font-mono text-emerald-700 font-semibold tabular-nums">
+                                      {currencySymbol}{bp.retailPrice.toFixed(2)}
+                                    </span>
+                                    {bp.wholesalePrice != null && (
+                                      <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                        WS {currencySymbol}{bp.wholesalePrice.toFixed(2)}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setNewFabric((prev) => ({
+                                          ...prev,
+                                          barcodePriceVariants: prev.barcodePriceVariants.filter((t) => t.id !== bp.id),
+                                        }))
+                                      }
+                                      className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {(() => {
+                      const belowCostWarnings = detectBelowCostProductPricing({
+                        name: newFabric.name || 'New Product',
+                        costPrice: newFabric.costPrice,
+                        wholesalePrice: newFabric.wholesalePrice,
+                        retailPrice: newFabric.retailPrice,
+                        variants: newFabric.variants,
+                      });
+                      if (belowCostWarnings.length === 0) return null;
+                      return (
+                        <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 text-xs flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span>
+                            Selling rate is below cost price ({currencySymbol}{newFabric.costPrice.toFixed(2)}). Manager alert will be recorded on save.
+                          </span>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  {/* Step 3: Compact Sourcing */}
+                  {isAnyFieldVisible(['SourceType', 'SupplierName', 'LoomNumber']) && (
+                    <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-800">3. Source</span>
+                        {isManualFieldVisible('SourceType') && (
+                          <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                            <button
+                              type="button"
+                              onClick={() => setNewFabric({ ...newFabric, sourceType: 'supplier' })}
+                              className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
+                                newFabric.sourceType === 'supplier'
+                                  ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Supplier / Mill
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setNewFabric({ ...newFabric, sourceType: 'own' })}
+                              className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
+                                newFabric.sourceType === 'own'
+                                  ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Own In-House
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {newFabric.sourceType === 'supplier' ? (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {isManualFieldVisible('SupplierName') && (
+                              <select
+                                value={newFabric.supplierId}
+                                onChange={(e) => setNewFabric({ ...newFabric, supplierId: e.target.value })}
+                                className="flex-1 min-w-[200px] px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 text-xs focus:outline-none focus:border-indigo-500"
+                              >
+                                {suppliers.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.name} ({s.category})
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            {isAnyFieldVisible(['PurchaseBillRef', 'PaymentStatus', 'PaymentMethod']) && (
+                              <button
+                                type="button"
+                                onClick={() => setShowQuickBillDetails((p) => !p)}
+                                className="px-3 py-2 border border-slate-200 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                              >
+                                {showQuickBillDetails ? 'Hide Bill Terms' : 'Bill Ref & Payment Terms'}
+                              </button>
+                            )}
                           </div>
 
-                          {newFabric.paymentStatus === 'paid' && (
-                            <div>
-                              <span className="text-slate-600 block mb-0.5 font-semibold">Paid Via:</span>
-                              <select
-                                value={newFabric.paymentMethod}
-                                onChange={(e) =>
-                                  setNewFabric({ ...newFabric, paymentMethod: e.target.value as any })
-                                }
-                                className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs"
+                          {showQuickBillDetails && isAnyFieldVisible(['PurchaseBillRef', 'PaymentStatus', 'PaymentMethod']) && (
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                              {isManualFieldVisible('PurchaseBillRef') && (
+                                <div>
+                                  <label className="text-slate-600 font-medium block mb-1 text-[11px]">Bill Ref</label>
+                                  <input
+                                    type="text"
+                                    placeholder="e.g. INV-2026-8812"
+                                    value={newFabric.purchaseBillRef}
+                                    onChange={(e) => setNewFabric({ ...newFabric, purchaseBillRef: e.target.value })}
+                                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono text-xs"
+                                  />
+                                </div>
+                              )}
+                              {isManualFieldVisible('PaymentStatus') && (
+                                <div>
+                                  <label className="text-slate-600 font-medium block mb-1 text-[11px]">Ledger Status</label>
+                                  <select
+                                    value={newFabric.recordInSupplierAccount ? newFabric.paymentStatus : 'skip'}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      if (val === 'skip') {
+                                        setNewFabric({ ...newFabric, recordInSupplierAccount: false });
+                                      } else {
+                                        setNewFabric({
+                                          ...newFabric,
+                                          recordInSupplierAccount: true,
+                                          paymentStatus: val as 'credit' | 'paid',
+                                        });
+                                      }
+                                    }}
+                                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 text-xs"
+                                  >
+                                    <option value="credit">Credit (Pay Later)</option>
+                                    <option value="paid">Paid Immediately</option>
+                                    <option value="skip">Do Not Post to Ledger</option>
+                                  </select>
+                                </div>
+                              )}
+                              {isManualFieldVisible('PaymentMethod') && newFabric.recordInSupplierAccount && newFabric.paymentStatus === 'paid' && (
+                                <div>
+                                  <label className="text-slate-600 font-medium block mb-1 text-[11px]">Method</label>
+                                  <select
+                                    value={newFabric.paymentMethod}
+                                    onChange={(e) => setNewFabric({ ...newFabric, paymentMethod: e.target.value as any })}
+                                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 text-xs"
+                                  >
+                                    <option value="bank_transfer">Bank Transfer</option>
+                                    <option value="cash">Cash Register</option>
+                                    <option value="cheque">Cheque</option>
+                                  </select>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        isManualFieldVisible('LoomNumber') && (
+                          <input
+                            type="text"
+                            placeholder="Loom / Machine ID (optional)"
+                            value={newFabric.loomNumber}
+                            onChange={(e) => setNewFabric({ ...newFabric, loomNumber: e.target.value })}
+                            className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono text-xs"
+                          />
+                        )
+                      )}
+                    </div>
+                  )}
+
+                  {/* Progressive Disclosure Quick-Jump Strip */}
+                  <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                    <span>More catalog fields:</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isAnyFieldVisible(['WidthInches', 'GSM', 'RollId', 'BatchNumber', 'DyeLotNumber', 'MfdDate', 'ExpiryDate']) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManualFormMode('full');
+                            setManualFormActiveGroup('specs_dates');
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 font-medium cursor-pointer whitespace-nowrap"
+                        >
+                          + Specs &amp; Dates
+                        </button>
+                      )}
+                      {isAnyFieldVisible(['TaxRatePercent', 'HSNCode', 'MinWholesaleQty', 'DiscountType']) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManualFormMode('full');
+                            setManualFormActiveGroup('pricing');
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 font-medium cursor-pointer whitespace-nowrap"
+                        >
+                          + Tax, FX &amp; Discounts
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualFormMode('full');
+                          setManualFormActiveGroup('all');
+                        }}
+                        className="px-2.5 py-1 rounded-md text-slate-700 hover:text-slate-900 font-semibold cursor-pointer whitespace-nowrap"
+                      >
+                        Show All {visibleHeaderCount} Fields →
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* MODE 2: FULL FORM (6 Clean Groups + Optional Collapsible Advanced Sections) */}
+              {manualFormMode === 'full' && (
+                <>
+              {/* GROUP 1: IDENTITY & CLASSIFICATION (9 fields) */}
+              {(manualFormActiveGroup === 'all' || manualFormActiveGroup === 'identity') &&
+                isAnyFieldVisible(['Name', 'Barcode', 'Code', 'ProductType', 'Category', 'Weave', 'Color', 'ColorHex', 'Size']) && (
+                  <div className="p-3.5 bg-white rounded-xl border border-slate-200 space-y-3">
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                      <span className="font-semibold text-slate-900 text-xs">1. Identity &amp; Classification</span>
+                      <span className="text-[11px] text-slate-400">Name, Barcode, SKU, Category &amp; Shade</span>
+                    </div>
+
+                    {isManualFieldVisible('ProductType') && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setNewFabric({ ...newFabric, productType: 'yards', unit: 'yards' })}
+                          className={`p-2 rounded-lg border text-left flex items-center gap-2 transition-all cursor-pointer ${
+                            newFabric.productType === 'yards'
+                              ? 'bg-blue-50 border-blue-600 text-blue-900'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Scissors className={`w-4 h-4 ${newFabric.productType === 'yards' ? 'text-blue-600' : 'text-slate-400'}`} />
+                          <div>
+                            <div className="font-bold text-xs">Yards (Fabric by Length)</div>
+                            <div className="text-[10px] text-slate-500">Continuous roll/bolt sold per yard</div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewFabric({ ...newFabric, productType: 'ready_made', unit: 'pieces' })}
+                          className={`p-2 rounded-lg border text-left flex items-center gap-2 transition-all cursor-pointer ${
+                            newFabric.productType === 'ready_made'
+                              ? 'bg-amber-50 border-amber-600 text-amber-900'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Shirt className={`w-4 h-4 ${newFabric.productType === 'ready_made' ? 'text-amber-600' : 'text-slate-400'}`} />
+                          <div>
+                            <div className="font-bold text-xs">Ready-Made (Garment / Piece)</div>
+                            <div className="text-[10px] text-slate-500">Suits, sarees, shirts sold per piece</div>
+                          </div>
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                          Product Name {stagedProducts.length === 0 && <span className="text-rose-600">*</span>}
+                        </label>
+                        <input
+                          type="text"
+                          required={stagedProducts.length === 0}
+                          placeholder="e.g. Sample Item"
+                          value={newFabric.name}
+                          onChange={(e) => setNewFabric({ ...newFabric, name: e.target.value })}
+                          className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white text-xs"
+                        />
+                      </div>
+
+                      {isManualFieldVisible('Barcode') && (
+                        <div>
+                          <div className="flex items-center justify-between mb-0.5">
+                            <label className="text-slate-700 font-semibold text-[11px] flex items-center gap-1">
+                              <Barcode className="w-3.5 h-3.5 text-indigo-600" />
+                              <span>Barcode</span>
+                            </label>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={handleSetAutoBarcode}
+                                className="text-[10px] px-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded border border-indigo-200 cursor-pointer"
                               >
-                                <option value="bank_transfer">Bank Wire / Transfer</option>
-                                <option value="cash">Cash Register Outflow</option>
-                                <option value="cheque">Company Cheque</option>
-                              </select>
-                              {newFabric.paymentMethod === 'cash' && (
-                                <p className="text-[10px] font-mono text-emerald-700 font-semibold mt-1">
-                                  Drawer Cash ({operationalLocation.name}): {currencySymbol}{Number(getRegisterBalance(operationalLocation.id) || 0).toFixed(2)}
+                                +Seq
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleSetRandomBarcode}
+                                className="text-[10px] px-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded border border-slate-300 cursor-pointer"
+                              >
+                                Random
+                              </button>
+                            </div>
+                          </div>
+                          <input
+                            type="text"
+                            placeholder="Enter or generate barcode"
+                            value={newFabric.barcode}
+                            onChange={(e) => setNewFabric({ ...newFabric, barcode: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-indigo-50/50 border border-indigo-300 rounded text-indigo-950 font-mono font-bold focus:outline-none focus:bg-white text-xs"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('Code') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                            Item Code / SKU <span className="text-slate-400 font-normal">(Optional)</span>
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Defaults to Barcode"
+                            value={newFabric.code}
+                            onChange={(e) => setNewFabric({ ...newFabric, code: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 uppercase font-mono focus:outline-none focus:bg-white text-xs"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                      {isManualFieldVisible('Category') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Category</label>
+                          <select
+                            value={newFabric.category}
+                            onChange={(e) => setNewFabric({ ...newFabric, category: e.target.value as any })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
+                          >
+                            {availableCategories.filter((c) => c !== 'All').map((c) => (
+                              <option key={c} value={c}>{c}</option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('Weave') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Weave Type</label>
+                          <select
+                            value={newFabric.weave}
+                            onChange={(e) => setNewFabric({ ...newFabric, weave: e.target.value as any })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
+                          >
+                            {(storeSettings?.customWeaveTypes && storeSettings.customWeaveTypes.length > 0
+                              ? storeSettings.customWeaveTypes
+                              : ['Plain', 'Satin', 'Twill', 'Jacquard', 'Handloom', 'Embroidery']
+                            ).map((w) => (
+                              <option key={w} value={w}>{w}</option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('Color') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Color Name</label>
+                          <input
+                            type="text"
+                            placeholder="Teal Peacock"
+                            value={newFabric.color}
+                            onChange={(e) => setNewFabric({ ...newFabric, color: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('ColorHex') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Color Swatch Hex</label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="color"
+                              value={newFabric.colorHex || '#991B1B'}
+                              onChange={(e) => setNewFabric({ ...newFabric, colorHex: e.target.value })}
+                              className="w-8 h-7 p-0.5 border border-slate-300 rounded cursor-pointer shrink-0"
+                            />
+                            <input
+                              type="text"
+                              value={newFabric.colorHex}
+                              onChange={(e) => setNewFabric({ ...newFabric, colorHex: e.target.value })}
+                              className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono text-xs uppercase"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('Size') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Primary Size</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. L, XL, 42, 6 Yds"
+                            value={newFabric.size}
+                            onChange={(e) => setNewFabric({ ...newFabric, size: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+              {/* GROUP 2: TEXTILE SPECS & SHELF-LIFE DATES (8 fields) */}
+              {(manualFormActiveGroup === 'all' || manualFormActiveGroup === 'specs_dates') &&
+                isAnyFieldVisible(['WidthInches', 'GSM', 'RollId', 'BatchNumber', 'DyeLotNumber', 'Unit', 'MfdDate', 'ExpiryDate']) && (
+                  <div className="p-3 bg-white rounded-xl border border-slate-200 space-y-2.5">
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                      <span className="font-bold text-slate-900 text-xs">2. Textile Specs &amp; Shelf-Life Dates</span>
+                      <span className="text-[10px] text-slate-400">Width, GSM, Roll, Batch, Dye Lot, Unit, MFD &amp; EXP</span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                      {isManualFieldVisible('WidthInches') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Width (Inches)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.5"
+                            value={newFabric.widthInches}
+                            onChange={(e) => setNewFabric({ ...newFabric, widthInches: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('GSM') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Density (GSM)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={newFabric.gsm}
+                            onChange={(e) => setNewFabric({ ...newFabric, gsm: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('RollId') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Roll / Bolt ID</label>
+                          <input
+                            type="text"
+                            placeholder="R-9901"
+                            value={newFabric.rollId}
+                            onChange={(e) => setNewFabric({ ...newFabric, rollId: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 uppercase font-mono text-xs"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('BatchNumber') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Batch Number</label>
+                          <input
+                            type="text"
+                            placeholder="BT-2026-X"
+                            value={newFabric.batchNumber}
+                            onChange={(e) => setNewFabric({ ...newFabric, batchNumber: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 uppercase font-mono text-xs"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('DyeLotNumber') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Dye Lot Number</label>
+                          <input
+                            type="text"
+                            placeholder="DL-CR-08"
+                            value={newFabric.dyeLotNumber}
+                            onChange={(e) => setNewFabric({ ...newFabric, dyeLotNumber: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 uppercase font-mono text-xs"
+                          />
+                        </div>
+                      )}
+
+                      {isManualFieldVisible('Unit') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Unit (UOM)</label>
+                          <select
+                            value={newFabric.unit}
+                            onChange={(e) => setNewFabric({ ...newFabric, unit: e.target.value as UnitOfMeasure })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs capitalize"
+                          >
+                            <option value="yards">yards</option>
+                            <option value="meters">meters</option>
+                            <option value="pieces">pieces</option>
+                            <option value="rolls">rolls</option>
+                            <option value="kgs">kgs</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    {isAnyFieldVisible(['MfdDate', 'ExpiryDate']) && (() => {
+                      const datesExpanded = showSpecsDatesSection || Boolean(newFabric.mfdDate || newFabric.expiryDate);
+                      return (
+                        <div className="pt-2 border-t border-slate-100">
+                          {!datesExpanded ? (
+                            <button
+                              type="button"
+                              onClick={() => setShowSpecsDatesSection(true)}
+                              className="text-xs font-medium text-indigo-700 hover:text-indigo-800 cursor-pointer"
+                            >
+                              + Add Manufacture &amp; Expiry Dates (MFD / EXP)
+                            </button>
+                          ) : (
+                            <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-slate-800">
+                                  Manufacture &amp; Expiry Dates
+                                </span>
+                                {newFabric.expiryDate && (() => {
+                                  const expPreview = getProductExpiryStatus(
+                                    newFabric.expiryDate,
+                                    storeSettings.alertSettings?.expiryLookaheadDays ?? 30
+                                  );
+                                  if (expPreview.status === 'expired') {
+                                    return (
+                                      <span className="text-[11px] font-semibold text-rose-700 font-mono tabular-nums">
+                                        Expired ({expPreview.daysRemaining === 0 ? 'Today' : `${Math.abs(expPreview.daysRemaining || 0)}d ago`})
+                                      </span>
+                                    );
+                                  }
+                                  if (expPreview.status === 'expiring_soon') {
+                                    return (
+                                      <span className="text-[11px] font-semibold text-amber-700 font-mono tabular-nums">
+                                        Expiring in {expPreview.daysRemaining}d
+                                      </span>
+                                    );
+                                  }
+                                  if (expPreview.status === 'fresh') {
+                                    return (
+                                      <span className="text-[11px] font-semibold text-emerald-700 font-mono tabular-nums">
+                                        Fresh ({expPreview.daysRemaining}d left)
+                                      </span>
+                                    );
+                                  }
+                                  return null;
+                                })()}
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                {isManualFieldVisible('MfdDate') && (
+                                  <div>
+                                    <label className="text-slate-700 font-medium block mb-0.5 text-[11px]">Manufacture Date (MFD)</label>
+                                    <input
+                                      type="date"
+                                      value={newFabric.mfdDate}
+                                      onChange={(e) => setNewFabric({ ...newFabric, mfdDate: e.target.value })}
+                                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs"
+                                    />
+                                  </div>
+                                )}
+                                {isManualFieldVisible('ExpiryDate') && (
+                                  <div>
+                                    <label className="text-slate-700 font-medium block mb-0.5 text-[11px]">Expiry / Best-Before Date (EXP)</label>
+                                    <input
+                                      type="date"
+                                      value={newFabric.expiryDate}
+                                      onChange={(e) => setNewFabric({ ...newFabric, expiryDate: e.target.value })}
+                                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                              {newFabric.mfdDate && newFabric.expiryDate && newFabric.expiryDate < newFabric.mfdDate && (
+                                <p className="text-[11px] font-semibold text-rose-700">
+                                  Warning: Expiry Date is earlier than Manufacture Date (MFD).
                                 </p>
                               )}
                             </div>
                           )}
                         </div>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-2 pt-1 border-t border-slate-200">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                          Loom / Production Machine ID
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="LOOM-04 (Air-jet Section)"
-                          value={newFabric.loomNumber}
-                          onChange={(e) => setNewFabric({ ...newFabric, loomNumber: e.target.value })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                          Production Remarks
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="In-house weave finished on 100% Jacquard setup"
-                          value={newFabric.sourcingNotes}
-                          onChange={(e) => setNewFabric({ ...newFabric, sourcingNotes: e.target.value })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-none"
-                        />
-                      </div>
-                    </div>
+                      );
+                    })()}
                   </div>
                 )}
-              </div>
 
-              {/* Product Type Classification: Yards vs Ready-Made */}
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-slate-800 font-bold text-xs flex items-center gap-1.5">
-                    <span>Product Classification & Unit *</span>
-                  </label>
-                  <span className="text-[10px] text-slate-500 font-medium">
-                    {newFabric.productType === 'yards' ? 'Cut fabric length sold per yard' : 'Stitched garment or individual piece'}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setNewFabric({ ...newFabric, productType: 'yards', unit: 'yards' })}
-                    className={`p-2.5 rounded-lg border text-left flex items-center gap-2.5 transition-all cursor-pointer ${
-                      newFabric.productType === 'yards'
-                        ? 'bg-blue-50 border-blue-600 text-blue-900 shadow-xs'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Scissors className={`w-4 h-4 ${newFabric.productType === 'yards' ? 'text-blue-600' : 'text-slate-400'}`} />
-                    <div>
-                      <div className="font-bold text-xs">Yards (Fabric by Length)</div>
-                      <div className="text-[10px] text-slate-500">Continuous roll/bolt sold per yard</div>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setNewFabric({ ...newFabric, productType: 'ready_made', unit: 'pieces' })}
-                    className={`p-2.5 rounded-lg border text-left flex items-center gap-2.5 transition-all cursor-pointer ${
-                      newFabric.productType === 'ready_made'
-                        ? 'bg-amber-50 border-amber-600 text-amber-900 shadow-xs'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Shirt className={`w-4 h-4 ${newFabric.productType === 'ready_made' ? 'text-amber-600' : 'text-slate-400'}`} />
-                    <div>
-                      <div className="font-bold text-xs">Ready-Made (Garment / Piece)</div>
-                      <div className="text-[10px] text-slate-500">Suits, sarees, shirts sold per piece</div>
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Product Name *</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder={newFabric.productType === 'ready_made' ? 'e.g. Royal Silk Sherwani' : 'e.g. Royal Organza Tissue'}
-                    value={newFabric.name}
-                    onChange={(e) => setNewFabric({ ...newFabric, name: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white text-xs"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-0.5">
-                    <label className="text-slate-700 font-semibold text-[11px] flex items-center gap-1">
-                      <Barcode className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>Barcode *</span>
-                    </label>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={handleSetAutoBarcode}
-                        className="text-[10px] px-1.5 py-0.2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded border border-indigo-200 transition-colors cursor-pointer"
-                        title="Auto-sequence from typed barcode or last sequence"
-                      >
-                        +Seq
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleSetRandomBarcode}
-                        className="text-[10px] px-1.5 py-0.2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded border border-slate-300 transition-colors cursor-pointer"
-                        title="Generate random barcode"
-                      >
-                        Random
-                      </button>
-                    </div>
-                  </div>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Enter or generate barcode"
-                    value={newFabric.barcode}
-                    onChange={(e) => setNewFabric({ ...newFabric, barcode: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-indigo-50/50 border border-indigo-300 rounded text-indigo-950 font-mono font-bold focus:outline-none focus:bg-white text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                    Item Code / SKU <span className="text-slate-400 font-normal">(Optional)</span>
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Optional (defaults to Barcode)"
-                    value={newFabric.code}
-                    onChange={(e) => setNewFabric({ ...newFabric, code: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 uppercase font-mono focus:outline-none focus:bg-white text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Category</label>
-                  <select
-                    value={newFabric.category}
-                    onChange={(e) => setNewFabric({ ...newFabric, category: e.target.value as any })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
-                  >
-                    {availableCategories.filter((c) => c !== 'All').map((c) => (
-                      <option key={c} value={c}>{c}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Weave Type</label>
-                  <select
-                    value={newFabric.weave}
-                    onChange={(e) => setNewFabric({ ...newFabric, weave: e.target.value as any })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
-                  >
-                    <option value="Plain">Plain</option>
-                    <option value="Satin">Satin</option>
-                    <option value="Twill">Twill</option>
-                    <option value="Jacquard">Jacquard</option>
-                    <option value="Handloom">Handloom</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Tax Slab</label>
-                  <select
-                    value={newFabric.taxRatePercent}
-                    onChange={(e) => setNewFabric({ ...newFabric, taxRatePercent: Number(e.target.value) })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-bold font-mono focus:outline-none focus:bg-white"
-                  >
-                    <option value={5}>5% Standard Fabric</option>
-                    <option value={12}>12% Luxury / Brocade</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Color Name</label>
-                  <input
-                    type="text"
-                    placeholder="Teal Peacock"
-                    value={newFabric.color}
-                    onChange={(e) => setNewFabric({ ...newFabric, color: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Size (Optional)</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. L, XL, 42, 6 Yards"
-                    value={newFabric.size}
-                    onChange={(e) => setNewFabric({ ...newFabric, size: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Roll / Bolt ID</label>
-                  <input
-                    type="text"
-                    placeholder="R-9901"
-                    value={newFabric.rollId}
-                    onChange={(e) => setNewFabric({ ...newFabric, rollId: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 uppercase font-mono focus:outline-none focus:bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Batch / Lot #</label>
-                  <input
-                    type="text"
-                    placeholder="BT-2026-X"
-                    value={newFabric.batchNumber}
-                    onChange={(e) => setNewFabric({ ...newFabric, batchNumber: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 uppercase font-mono focus:outline-none focus:bg-white"
-                  />
-                </div>
-              </div>
-
-              {/* Optional Shelf-Life Dates (MFD / EXP for packaged retail e.g. diapers, baby care) */}
-              <div className="p-2.5 bg-amber-50/40 rounded-lg border border-amber-200/80 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <span className="text-[11px] font-bold text-slate-800">
-                      Manufacture &amp; Expiry Dates <span className="text-slate-500 font-normal">(Optional — Diapers, Care Packs &amp; Shelf-Life Items)</span>
-                    </span>
-                  </div>
-                  {newFabric.expiryDate && (() => {
-                    const expPreview = getProductExpiryStatus(
-                      newFabric.expiryDate,
-                      storeSettings.alertSettings?.expiryLookaheadDays ?? 30
-                    );
-                    if (expPreview.status === 'expired') {
-                      return (
-                        <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-bold font-mono">
-                          EXPIRED ({expPreview.daysRemaining === 0 ? 'Today' : `${Math.abs(expPreview.daysRemaining || 0)}d ago`})
-                        </span>
-                      );
-                    }
-                    if (expPreview.status === 'expiring_soon') {
-                      return (
-                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold font-mono">
-                          Expiring in {expPreview.daysRemaining}d
-                        </span>
-                      );
-                    }
-                    if (expPreview.status === 'fresh') {
-                      return (
-                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold font-mono">
-                          Fresh ({expPreview.daysRemaining}d left)
-                        </span>
-                      );
-                    }
-                    return null;
-                  })()}
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                      Manufacture Date (MFD)
-                    </label>
-                    <input
-                      type="date"
-                      value={newFabric.mfdDate}
-                      onChange={(e) => setNewFabric({ ...newFabric, mfdDate: e.target.value })}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                      Expiry / Best-Before Date (EXP)
-                    </label>
-                    <input
-                      type="date"
-                      value={newFabric.expiryDate}
-                      onChange={(e) => setNewFabric({ ...newFabric, expiryDate: e.target.value })}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                </div>
-                {newFabric.mfdDate && newFabric.expiryDate && newFabric.expiryDate < newFabric.mfdDate && (
-                  <p className="text-[10.5px] font-semibold text-rose-700">
-                    Warning: Expiry Date is earlier than Manufacture Date (MFD).
-                  </p>
-                )}
-              </div>
-
-              {/* Optional Single-Barcode Multi-Variant (Colors & Sizes) Configuration */}
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-bold text-slate-900">
-                      Single Barcode · Multi-Variant (Colors &amp; Sizes)
-                    </div>
-                    <div className="text-[10.5px] text-slate-500">
-                      Optional: Share one parent barcode across multiple color &amp; size combinations. Branch totals roll up automatically.
-                    </div>
-                  </div>
-                  <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-800">
-                    <input
-                      type="checkbox"
-                      checked={newFabric.allowSingleBarcodeMultiVariant}
-                      onChange={(e) =>
-                        setNewFabric((prev) => ({
-                          ...prev,
-                          allowSingleBarcodeMultiVariant: e.target.checked,
-                        }))
-                      }
-                      className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
-                    />
-                    <span>Enable Multi-Variant Matrix</span>
-                  </label>
-                </div>
-
-                {newFabric.allowSingleBarcodeMultiVariant && (
-                  <div className="pt-2 border-t border-slate-200 space-y-2.5">
-                    <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 items-end bg-white p-2.5 rounded-lg border border-slate-200">
+              {/* GROUP 3: PRICING, TAX & PROMOS (8 fields + Overseas FX Helper) */}
+              {(manualFormActiveGroup === 'all' || manualFormActiveGroup === 'pricing') &&
+                isAnyFieldVisible([
+                  'CostPrice',
+                  'RetailPrice',
+                  'WholesalePrice',
+                  'MinWholesaleQty',
+                  'TaxRatePercent',
+                  'HSNCode',
+                  'DiscountType',
+                  'DiscountValue',
+                ]) && (
+                  <div className="p-3.5 bg-white rounded-xl border border-slate-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
                       <div>
-                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Color *</label>
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="color"
-                            value={variantDraft.colorHex}
-                            onChange={(e) => setVariantDraft({ ...variantDraft, colorHex: e.target.value })}
-                            className="w-7 h-7 p-0.5 border border-slate-300 rounded cursor-pointer shrink-0"
-                          />
-                          <input
-                            type="text"
-                            placeholder="Crimson"
-                            value={variantDraft.color}
-                            onChange={(e) => setVariantDraft({ ...variantDraft, color: e.target.value })}
-                            className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
-                          />
-                        </div>
+                        <span className="font-semibold text-slate-900 text-xs">3. Pricing, Tax &amp; Promotions</span>
+                        <span className="text-[11px] text-slate-400 ml-2">Rates, MOQ, Tax Slab &amp; Auto-Discounts</span>
                       </div>
-                      <div>
-                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Size</label>
-                        <input
-                          type="text"
-                          placeholder="M / XL / Free"
-                          value={variantDraft.size}
-                          onChange={(e) => setVariantDraft({ ...variantDraft, size: e.target.value })}
-                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Variant SKU</label>
-                        <input
-                          type="text"
-                          placeholder="Optional"
-                          value={variantDraft.sku}
-                          onChange={(e) => setVariantDraft({ ...variantDraft, sku: e.target.value })}
-                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Retail Override</label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          placeholder={`${newFabric.retailPrice || 0}`}
-                          value={variantDraft.retailPrice}
-                          onChange={(e) => setVariantDraft({ ...variantDraft, retailPrice: e.target.value })}
-                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">
-                          Qty ({locations.find((l) => l.id === selectedInwardLocId)?.code || 'Branch'})
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="1"
-                          value={variantDraft.qty}
-                          onChange={(e) => setVariantDraft({ ...variantDraft, qty: e.target.value })}
-                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const colorName = variantDraft.color.trim() || newFabric.color.trim() || 'Default';
-                          const sizeName = variantDraft.size.trim() || 'Free';
-                          const qtyNum = Math.max(0, parseFloat(variantDraft.qty) || 0);
-                          const newVar: ProductVariant = {
-                            id: `var_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                            color: colorName,
-                            colorHex: variantDraft.colorHex || newFabric.colorHex,
-                            size: sizeName,
-                            sku: variantDraft.sku.trim() || undefined,
-                            retailPrice: variantDraft.retailPrice ? Number(variantDraft.retailPrice) : undefined,
-                            costPrice: variantDraft.costPrice ? Number(variantDraft.costPrice) : undefined,
-                            wholesalePrice: variantDraft.wholesalePrice ? Number(variantDraft.wholesalePrice) : undefined,
-                            stockByLocation: {
-                              [selectedInwardLocId]: qtyNum,
-                            },
-                          };
-                          const nextVariants = [...newFabric.variants, newVar];
-                          const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
-                          setNewFabric((prev) => ({
-                            ...prev,
-                            variants: nextVariants,
-                            stock: rolledUp,
-                          }));
-                          setVariantDraft((d) => ({ ...d, size: '', sku: '' }));
-                        }}
-                        className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs cursor-pointer"
-                      >
-                        + Add Variant
-                      </button>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                      <span className="text-slate-500 font-semibold mr-1">Quick Size:</span>
-                      {['XS', 'S', 'M', 'L', 'XL', 'XXL', 'Free'].map((sz) => (
+                      {isAnyFieldVisible(['CostPrice', 'WholesalePrice', 'RetailPrice']) && (
                         <button
-                          key={sz}
                           type="button"
-                          onClick={() => setVariantDraft((d) => ({ ...d, size: sz }))}
-                          className={`px-2 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
-                            variantDraft.size === sz
-                              ? 'bg-indigo-600 text-white border-indigo-600 font-bold'
-                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          onClick={() => setIsOverseasProduct(!isOverseasProduct)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer border transition-colors ${
+                            isOverseasProduct
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
                           }`}
                         >
-                          {sz}
+                          <Globe className="w-3.5 h-3.5" />
+                          <span>{isOverseasProduct ? 'Hide FX Calculator' : 'Import FX Calculator'}</span>
                         </button>
-                      ))}
+                      )}
                     </div>
 
-                    {newFabric.variants.length > 0 && (
-                      <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
-                        <table className="w-full text-left text-[11px]">
-                          <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
-                            <tr>
-                              <th className="py-1.5 px-2">Color</th>
-                              <th className="py-1.5 px-2">Size</th>
-                              <th className="py-1.5 px-2">SKU</th>
-                              <th className="py-1.5 px-2 text-right">Retail Override</th>
-                              <th className="py-1.5 px-2">Branch Qty ({locations.find((l) => l.id === selectedInwardLocId)?.code || 'Target'})</th>
-                              <th className="py-1.5 px-2 text-right">Remove</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {newFabric.variants.map((v, vIdx) => (
-                              <tr key={v.id}>
-                                <td className="py-1.5 px-2 flex items-center gap-1.5">
-                                  <span
-                                    className="w-3 h-3 rounded-full border border-slate-300 inline-block shrink-0"
-                                    style={{ backgroundColor: v.colorHex || '#64748b' }}
-                                  />
-                                  <span className="font-semibold text-slate-800">{v.color}</span>
-                                </td>
-                                <td className="py-1.5 px-2 font-mono">{v.size}</td>
-                                <td className="py-1.5 px-2 font-mono text-slate-500">{v.sku || '—'}</td>
-                                <td className="py-1.5 px-2 text-right font-mono">
-                                  {v.retailPrice != null ? `${currencySymbol}${v.retailPrice.toFixed(2)}` : 'Base'}
-                                </td>
-                                <td className="py-1.5 px-2">
+                    {isOverseasProduct && isAnyFieldVisible(['CostPrice', 'WholesalePrice', 'RetailPrice']) && (
+                      <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+                          <Plane className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          <span>Overseas Landed Cost Converter</span>
+                        </div>
+                        <div className="pt-2 border-t border-slate-200 space-y-2">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-700 block mb-0.5">Foreign Currency</label>
+                                <select
+                                  value={foreignCurrency}
+                                  onChange={(e) => setForeignCurrency(e.target.value)}
+                                  className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-bold text-slate-800"
+                                >
+                                  <option value="USD">USD</option>
+                                  <option value="EUR">EUR</option>
+                                  <option value="GBP">GBP</option>
+                                  <option value="INR">INR</option>
+                                  <option value="CNY">CNY</option>
+                                  <option value="AED">AED</option>
+                                  <option value="OTHER">Other...</option>
+                                </select>
+                                {foreignCurrency === 'OTHER' && (
                                   <input
-                                    type="number"
-                                    min="0"
-                                    step="1"
-                                    value={v.stockByLocation[selectedInwardLocId] ?? 0}
-                                    onChange={(e) => {
-                                      const val = Math.max(0, parseFloat(e.target.value) || 0);
-                                      const nextVariants = newFabric.variants.map((item, i) =>
-                                        i === vIdx
-                                          ? {
-                                              ...item,
-                                              stockByLocation: {
-                                                ...item.stockByLocation,
-                                                [selectedInwardLocId]: val,
-                                              },
-                                            }
-                                          : item
-                                      );
-                                      const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
-                                      setNewFabric((prev) => ({
-                                        ...prev,
-                                        variants: nextVariants,
-                                        stock: rolledUp,
-                                      }));
-                                    }}
-                                    className="w-20 px-2 py-0.5 border border-slate-300 rounded font-mono text-xs"
+                                    type="text"
+                                    placeholder="THB/MYR"
+                                    value={customForeignCurrency}
+                                    onChange={(e) => setCustomForeignCurrency(e.target.value)}
+                                    className="w-full mt-1 px-2 py-1 bg-white border border-blue-300 rounded text-xs font-mono uppercase"
                                   />
-                                </td>
-                                <td className="py-1.5 px-2 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const nextVariants = newFabric.variants.filter((item) => item.id !== v.id);
-                                      const rolledUp =
-                                        nextVariants.length > 0
-                                          ? recomputeFabricStockFromVariants(nextVariants, locations)
-                                          : {};
-                                      setNewFabric((prev) => ({
-                                        ...prev,
-                                        variants: nextVariants,
-                                        stock: nextVariants.length > 0 ? rolledUp : prev.stock,
-                                      }));
-                                    }}
-                                    className="text-rose-600 hover:text-rose-800 p-1 cursor-pointer"
-                                    title="Remove variant"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                                )}
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-700 block mb-0.5">Foreign Unit Price</label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  value={foreignBasePrice}
+                                  onChange={(e) => setForeignBasePrice(parseFloat(e.target.value) || 0)}
+                                  className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono font-bold tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-700 block mb-0.5">Exchange Rate</label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  value={exchangeRate}
+                                  onChange={(e) => setExchangeRate(parseFloat(e.target.value) || 0)}
+                                  className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono font-bold tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-700 block mb-0.5">Destination Currency</label>
+                                <select
+                                  value={destinationCurrency}
+                                  onChange={(e) => setDestinationCurrency(e.target.value)}
+                                  className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-bold"
+                                >
+                                  {storeSettings?.currencyCode && (
+                                    <option value={storeSettings.currencyCode}>{storeSettings.currencyCode}</option>
+                                  )}
+                                  <option value="USD">USD</option>
+                                  <option value="SLR">SLR</option>
+                                  <option value="INR">INR</option>
+                                  <option value="OTHER">Other...</option>
+                                </select>
+                                {destinationCurrency === 'OTHER' && (
+                                  <input
+                                    type="text"
+                                    value={customDestCurrency}
+                                    onChange={(e) => setCustomDestCurrency(e.target.value)}
+                                    className="w-full mt-1 px-2 py-1 bg-white border border-blue-300 rounded text-xs font-mono uppercase"
+                                  />
+                                )}
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 items-end">
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-700 block mb-0.5">Tax &amp; VAT (%)</label>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="0"
+                                  value={taxVatPercent}
+                                  onChange={(e) => setTaxVatPercent(parseFloat(e.target.value) || 0)}
+                                  className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-700 block mb-0.5">Customs Duty (%)</label>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="0"
+                                  value={customsDutyPercent}
+                                  onChange={(e) => setCustomsDutyPercent(parseFloat(e.target.value) || 0)}
+                                  className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono tabular-nums"
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cost = overseasLandedUnitCost;
+                                  setNewFabric({
+                                    ...newFabric,
+                                    costPrice: cost,
+                                    wholesalePrice: Math.round(cost * 1.25 * 100) / 100,
+                                    retailPrice: Math.round(cost * 1.5 * 100) / 100,
+                                  });
+                                }}
+                                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded text-[11px] font-bold cursor-pointer"
+                              >
+                                Apply Landed Cost ({effectiveDestCurrency} {overseasLandedUnitCost.toFixed(2)})
+                              </button>
+                            </div>
+                          </div>
                       </div>
                     )}
-                  </div>
-                )}
-              </div>
 
-              {/* Product Image Uploader with File Drop & Swatch Presets */}
-              <ProductImageUploader
-                value={newFabric.featuredImage}
-                onChange={(img) => setNewFabric({ ...newFabric, featuredImage: img })}
-                label="Fabric Product Image (File Upload, Drag & Drop, or URL)"
-              />
-
-              {/* Overseas Import & Currency Converter Toggle (Requirement 8a) */}
-              <div className="p-3 bg-gradient-to-r from-blue-50 to-indigo-50 rounded-xl border border-blue-200 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Plane className="w-4 h-4 text-blue-600" />
-                    <div>
-                      <div className="text-xs font-bold text-slate-900 flex items-center gap-1">
-                        <span>Overseas / Imported Product</span>
-                        <span className="text-[10px] px-1.5 py-0.2 bg-blue-200 text-blue-800 font-bold rounded-full">
-                          Multi-Currency & Tax/VAT
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-slate-500">
-                        Manually enter foreign currency, exchange rate, and tax/VAT converted to destination currency
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setIsOverseasProduct(!isOverseasProduct)}
-                    className={`px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                      isOverseasProduct
-                        ? 'bg-blue-600 text-white shadow-xs'
-                        : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Globe className="w-3.5 h-3.5" />
-                    <span>{isOverseasProduct ? 'Overseas Sourcing Enabled' : 'Enable Overseas Converter'}</span>
-                  </button>
-                </div>
-
-                {isOverseasProduct && (
-                  <div className="pt-2 border-t border-blue-200/80 space-y-3 animate-in fade-in duration-150">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      {/* Foreign Currency */}
-                      <div>
-                        <label className="text-[10px] font-bold text-slate-700 block mb-0.5">
-                          Foreign Currency (Source)
-                        </label>
-                        <select
-                          value={foreignCurrency}
-                          onChange={(e) => setForeignCurrency(e.target.value)}
-                          className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-bold text-slate-800 focus:outline-none"
-                        >
-                          <option value="USD">USD ($ - US Dollar)</option>
-                          <option value="EUR">EUR (€ - Euro)</option>
-                          <option value="GBP">GBP (£ - British Pound)</option>
-                          <option value="INR">INR (₹ - Indian Rupee)</option>
-                          <option value="CNY">CNY (¥ - Chinese Yuan)</option>
-                          <option value="AED">AED (د.إ - UAE Dirham)</option>
-                          <option value="SGD">SGD (S$ - Singapore Dollar)</option>
-                          <option value="JPY">JPY (¥ - Japanese Yen)</option>
-                          <option value="OTHER">Custom / Manual Currency...</option>
-                        </select>
-                        {foreignCurrency === 'OTHER' && (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                      {isManualFieldVisible('CostPrice') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                            Cost ({currencySymbol})
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={newFabric.costPrice}
+                            onChange={(e) => setNewFabric({ ...newFabric, costPrice: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono font-semibold text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+                      {isManualFieldVisible('WholesalePrice') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                            Wholesale ({currencySymbol})
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={newFabric.wholesalePrice}
+                            onChange={(e) => setNewFabric({ ...newFabric, wholesalePrice: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono font-semibold text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+                      {isManualFieldVisible('RetailPrice') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
+                            Retail ({currencySymbol})
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={newFabric.retailPrice}
+                            onChange={(e) => setNewFabric({ ...newFabric, retailPrice: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono font-bold text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+                      {isManualFieldVisible('MinWholesaleQty') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Min Wholesale Qty</label>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={newFabric.minWholesaleQty}
+                            onChange={(e) => setNewFabric({ ...newFabric, minWholesaleQty: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono text-xs tabular-nums"
+                          />
+                        </div>
+                      )}
+                      {isManualFieldVisible('TaxRatePercent') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Tax Slab (%)</label>
+                          <select
+                            value={newFabric.taxRatePercent}
+                            onChange={(e) => setNewFabric({ ...newFabric, taxRatePercent: Number(e.target.value) })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-bold font-mono text-xs"
+                          >
+                            <option value={0}>0% Exempt</option>
+                            <option value={5}>5% Standard</option>
+                            <option value={12}>12% Luxury</option>
+                            <option value={18}>18% Special</option>
+                          </select>
+                        </div>
+                      )}
+                      {isManualFieldVisible('HSNCode') && (
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">HSN Textile Code</label>
                           <input
                             type="text"
-                            placeholder="e.g. THB, AUD, MYR"
-                            value={customForeignCurrency}
-                            onChange={(e) => setCustomForeignCurrency(e.target.value)}
-                            className="w-full mt-1 px-2 py-1 bg-white border border-blue-300 rounded text-xs font-mono uppercase"
+                            placeholder="e.g. 5007"
+                            value={newFabric.hsnCode}
+                            onChange={(e) => setNewFabric({ ...newFabric, hsnCode: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono text-xs"
                           />
-                        )}
-                      </div>
-
-                      {/* Foreign Base Price */}
-                      <div>
-                        <label className="text-[10px] font-bold text-slate-700 block mb-0.5">
-                          Foreign Unit Price ({effectiveForeignCurrency})
-                        </label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          value={foreignBasePrice}
-                          onChange={(e) => setForeignBasePrice(parseFloat(e.target.value) || 0)}
-                          className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono font-bold text-slate-900 focus:outline-none"
-                        />
-                      </div>
-
-                      {/* Exchange Rate */}
-                      <div>
-                        <label className="text-[10px] font-bold text-slate-700 block mb-0.5">
-                          Exchange Rate (1 {effectiveForeignCurrency} = ?)
-                        </label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          value={exchangeRate}
-                          onChange={(e) => setExchangeRate(parseFloat(e.target.value) || 0)}
-                          className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono font-bold text-slate-900 focus:outline-none"
-                        />
-                      </div>
-
-                      {/* Destination Currency */}
-                      <div>
-                        <label className="text-[10px] font-bold text-slate-700 block mb-0.5">
-                          Destination Currency
-                        </label>
-                        <select
-                          value={destinationCurrency}
-                          onChange={(e) => setDestinationCurrency(e.target.value)}
-                          className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-bold text-slate-800 focus:outline-none"
-                        >
-                          {storeSettings?.currencyCode && (
-                            <option value={storeSettings.currencyCode}>
-                              {storeSettings.currencyCode} ({storeSettings.currencySymbol || 'Rs'} - Store Base Currency)
-                            </option>
-                          )}
-                          <option value="USD">USD ($ - US Dollar)</option>
-                          <option value="SLR">SLR / LKR (Rs - Sri Lankan Rupee)</option>
-                          <option value="EUR">EUR (€ - Euro)</option>
-                          <option value="INR">INR (₹ - Indian Rupee)</option>
-                          <option value="GBP">GBP (£ - British Pound)</option>
-                          <option value="AED">AED (د.إ - UAE Dirham)</option>
-                          <option value="OTHER">Custom Currency...</option>
-                        </select>
-                        {destinationCurrency === 'OTHER' && (
-                          <input
-                            type="text"
-                            placeholder="e.g. CAD, PKR"
-                            value={customDestCurrency}
-                            onChange={(e) => setCustomDestCurrency(e.target.value)}
-                            className="w-full mt-1 px-2 py-1 bg-white border border-blue-300 rounded text-xs font-mono uppercase"
-                          />
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="text-[10px] font-bold text-slate-700 block mb-0.5">
-                          Tax & VAT Percentage (%)
-                        </label>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min="0"
-                          value={taxVatPercent}
-                          onChange={(e) => setTaxVatPercent(parseFloat(e.target.value) || 0)}
-                          placeholder="18% VAT"
-                          className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono font-semibold"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-bold text-slate-700 block mb-0.5">
-                          Import Duty / Freight & Clearance (%)
-                        </label>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min="0"
-                          value={customsDutyPercent}
-                          onChange={(e) => setCustomsDutyPercent(parseFloat(e.target.value) || 0)}
-                          placeholder="5% Duty"
-                          className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono font-semibold"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Converted Calculation Summary */}
-                    <div className="p-2.5 bg-white rounded-lg border border-blue-200 text-xs flex flex-wrap items-center justify-between gap-2">
-                      <div className="space-y-0.5">
-                        <div className="text-[10px] text-slate-500">
-                          Base Converted: <span className="font-mono font-bold text-slate-800">{effectiveDestCurrency} {overseasBaseInDest.toFixed(2)}</span>
-                          {' '}+ Tax/VAT/Duty ({taxVatPercent + customsDutyPercent}%): <span className="font-mono font-bold text-slate-800">+{effectiveDestCurrency} {overseasTaxAmount.toFixed(2)}</span>
                         </div>
-                        <div className="font-bold text-blue-950 flex items-center gap-1.5">
-                          <Calculator className="w-3.5 h-3.5 text-blue-600" />
-                          <span>Landed Unit Cost in {effectiveDestCurrency}:</span>
-                          <span className="font-mono text-sm font-black text-blue-700">
-                            {effectiveDestCurrency} {overseasLandedUnitCost.toFixed(2)}
-                          </span>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const cost = overseasLandedUnitCost;
-                          setNewFabric({
-                            ...newFabric,
-                            costPrice: cost,
-                            wholesalePrice: Math.round(cost * 1.25 * 100) / 100,
-                            retailPrice: Math.round(cost * 1.5 * 100) / 100,
-                          });
-                        }}
-                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-xs flex items-center gap-1 cursor-pointer shadow-2xs"
-                      >
-                        <span>Apply to Cost & Set Margins</span>
-                        <ArrowRight className="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                    Cost Price ({currencySymbol}{newFabric.unit === 'pieces' ? '/pc' : '/yd'})
-                  </label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={newFabric.costPrice}
-                    onChange={(e) => setNewFabric({ ...newFabric, costPrice: parseFloat(e.target.value) || 0 })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono font-semibold focus:outline-none focus:bg-white text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                    Wholesale Price ({currencySymbol}{newFabric.unit === 'pieces' ? '/pc' : '/yd'})
-                  </label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={newFabric.wholesalePrice}
-                    onChange={(e) => setNewFabric({ ...newFabric, wholesalePrice: parseFloat(e.target.value) || 0 })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono font-semibold focus:outline-none focus:bg-white text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
-                    Retail Price ({currencySymbol}{newFabric.unit === 'pieces' ? '/pc' : '/yd'})
-                  </label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={newFabric.retailPrice}
-                    onChange={(e) => setNewFabric({ ...newFabric, retailPrice: parseFloat(e.target.value) || 0 })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono font-bold focus:outline-none focus:bg-white text-xs"
-                  />
-                </div>
-              </div>
-
-              {(() => {
-                const belowCostWarnings = detectBelowCostProductPricing({
-                  name: newFabric.name || 'New Product',
-                  costPrice: newFabric.costPrice,
-                  wholesalePrice: newFabric.wholesalePrice,
-                  retailPrice: newFabric.retailPrice,
-                  variants: newFabric.variants,
-                });
-                if (belowCostWarnings.length === 0) return null;
-                return (
-                  <div className="p-2.5 bg-amber-50 border border-amber-300 rounded-lg text-amber-950 text-[11px] flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-bold">Below-Cost Pricing Warning:</span>{' '}
-                      <span>
-                        {belowCostWarnings
-                          .map((w) => `${w.priceType.replace('_', ' ')} (${currencySymbol}${w.attemptedPrice.toFixed(2)} < cost ${currencySymbol}${w.costPrice.toFixed(2)})`)
-                          .join(', ')}. Saving will log an alert to Staff Activity &amp; Manager Dashboard.
-                      </span>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* DYNAMIC STOCK ALLOCATION ACROSS LOCATIONS (NO HARDCODED VALUES) */}
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <label className="text-slate-800 font-bold text-xs flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>Initial Stock Inwarding ({newFabric.unit === 'pieces' ? 'Pieces' : 'Yards'})</span>
-                    </label>
-                    <p className="text-[10px] text-slate-500">
-                      Allocate starting stock to your active branch or distribute across multiple branches.
-                    </p>
-                  </div>
-
-                  {/* Mode Toggle */}
-                  <div className="flex items-center bg-white border border-slate-300 rounded p-0.5 text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() => setStockAllocationMode('single')}
-                      className={`px-2 py-0.5 rounded font-medium transition-colors ${
-                        stockAllocationMode === 'single'
-                          ? 'bg-indigo-600 text-white font-bold'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Single Branch
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setStockAllocationMode('breakdown')}
-                      className={`px-2 py-0.5 rounded font-medium transition-colors ${
-                        stockAllocationMode === 'breakdown'
-                          ? 'bg-indigo-600 text-white font-bold'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Branch Matrix ({locations.length})
-                    </button>
-                  </div>
-                </div>
-
-                {stockAllocationMode === 'single' ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                    <div>
-                      <label className="text-slate-600 font-semibold block mb-0.5 text-[10px]">
-                        Target Inward Branch
-                      </label>
-                      <select
-                        value={selectedInwardLocId}
-                        onChange={(e) => {
-                          const newLocId = e.target.value;
-                          const currentQty = newFabric.stock[selectedInwardLocId] || 0;
-                          setSelectedInwardLocId(newLocId);
-                          setNewFabric((prev) => ({
-                            ...prev,
-                            stock: {
-                              [newLocId]: currentQty,
-                            },
-                          }));
-                        }}
-                        className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:ring-1 focus:ring-indigo-500 focus:outline-none"
-                      >
-                        {locations.map((loc) => (
-                          <option key={loc.id} value={loc.id}>
-                            {loc.name} ({loc.code})
-                          </option>
-                        ))}
-                      </select>
+                      )}
                     </div>
 
-                    <div>
-                      <label className="text-slate-600 font-semibold block mb-0.5 text-[10px]">
-                        Quantity to Inward ({newFabric.unit === 'pieces' ? 'Pcs' : 'Yds'})
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="1"
-                        value={newFabric.stock[selectedInwardLocId] ?? ''}
-                        placeholder="0"
-                        onChange={(e) => {
-                          const val = parseFloat(e.target.value) || 0;
-                          setNewFabric((prev) => ({
-                            ...prev,
-                            stock: {
-                              [selectedInwardLocId]: val,
-                            },
-                          }));
-                        }}
-                        className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono font-bold focus:outline-none focus:ring-1 focus:ring-indigo-500 text-xs"
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="pt-1 space-y-2">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                      {locations.map((loc) => {
-                        const qty = newFabric.stock[loc.id] ?? 0;
+                    {isAnyFieldVisible(['DiscountType', 'DiscountValue']) && (() => {
+                      const discountExpanded =
+                        showDiscountSection || Boolean(newFabric.discountType || Number(newFabric.discountValue) > 0);
+                      if (!discountExpanded) {
                         return (
-                          <div key={loc.id} className="p-2 bg-white rounded border border-slate-200 space-y-1">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="font-bold text-slate-800 truncate">{loc.name}</span>
-                              <span className="text-[10px] font-mono text-slate-500 bg-slate-100 px-1 rounded">{loc.code}</span>
+                          <div className="pt-1 border-t border-slate-100">
+                            <button
+                              type="button"
+                              onClick={() => setShowDiscountSection(true)}
+                              className="text-xs font-medium text-indigo-700 hover:text-indigo-800 cursor-pointer"
+                            >
+                              + Add Auto Barcode Discount on POS Scan
+                            </button>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                          {isManualFieldVisible('DiscountType') && (
+                            <div>
+                              <label className="text-slate-700 font-medium block mb-0.5 text-[11px]">Auto Barcode Discount Mode</label>
+                              <select
+                                value={newFabric.discountType}
+                                onChange={(e) =>
+                                  setNewFabric({
+                                    ...newFabric,
+                                    discountType: e.target.value as 'percentage' | 'fixed' | '',
+                                  })
+                                }
+                                className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs font-medium text-slate-900"
+                              >
+                                <option value="">No Auto Discount</option>
+                                <option value="percentage">Percentage (%)</option>
+                                <option value="fixed">Fixed Amount ({currencySymbol})</option>
+                              </select>
                             </div>
+                          )}
+                          {isManualFieldVisible('DiscountValue') && (
+                            <div>
+                              <label className="text-slate-700 font-medium block mb-0.5 text-[11px]">
+                                Discount Value {newFabric.discountType === 'fixed' ? `(${currencySymbol})` : '(%)'}
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.1"
+                                value={newFabric.discountValue}
+                                onChange={(e) => {
+                                  const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                  setNewFabric((prev) => ({
+                                    ...prev,
+                                    discountValue: val,
+                                    discountType: val > 0 && !prev.discountType ? 'percentage' : prev.discountType,
+                                  }));
+                                }}
+                                className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono font-semibold text-slate-900 tabular-nums"
+                              />
+                            </div>
+                          )}
+                          <div className="text-xs bg-white border border-slate-200 rounded px-2.5 py-1.5 flex items-center justify-between">
+                            <span className="text-slate-600 font-medium">POS Auto Price:</span>
+                            <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                              {currencySymbol}
+                              {(() => {
+                                const base = Number(newFabric.retailPrice || 0);
+                                const dv = Number(newFabric.discountValue || 0);
+                                if (!newFabric.discountType || dv <= 0) return base.toFixed(2);
+                                if (newFabric.discountType === 'fixed') return Math.max(0, base - dv).toFixed(2);
+                                return Math.max(0, base * (1 - Math.min(100, dv) / 100)).toFixed(2);
+                              })()}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {(() => {
+                      const belowCostWarnings = detectBelowCostProductPricing({
+                        name: newFabric.name || 'New Product',
+                        costPrice: newFabric.costPrice,
+                        wholesalePrice: newFabric.wholesalePrice,
+                        retailPrice: newFabric.retailPrice,
+                        variants: newFabric.variants,
+                      });
+                      if (belowCostWarnings.length === 0) return null;
+                      return (
+                        <div className="p-2.5 bg-amber-50 border border-amber-300 rounded-lg text-amber-950 text-[11px] flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="font-bold">Below-Cost Pricing Warning:</span>{' '}
+                            <span>
+                              {belowCostWarnings
+                                .map((w) => `${w.priceType.replace('_', ' ')} (${currencySymbol}${w.attemptedPrice.toFixed(2)} < cost ${currencySymbol}${w.costPrice.toFixed(2)})`)
+                                .join(', ')}. Saving will log an alert to Staff Activity &amp; Manager Dashboard.
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+
+              {/* GROUP 4: BRANCH STOCK & ALERTS (Quantity, MinStockAlert, Stock_<CODE>) */}
+              {(manualFormActiveGroup === 'all' || manualFormActiveGroup === 'stock') &&
+                isAnyFieldVisible([
+                  'Quantity',
+                  'MinStockAlert',
+                  ...locations.map((loc) => getLocationStockCsvHeader(loc, locations)),
+                ]) && (
+                  <div className="p-3 bg-white rounded-xl border border-slate-200 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+                      <div>
+                        <label className="text-slate-900 font-bold text-xs flex items-center gap-1.5">
+                          <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>4. Branch Stock &amp; Reorder Alerts ({newFabric.unit})</span>
+                        </label>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {isManualFieldVisible('MinStockAlert') && (
+                          <div className="flex items-center gap-1.5">
+                            <label className="text-[10.5px] font-semibold text-slate-600">Min Alert:</label>
                             <input
                               type="number"
                               min="0"
                               step="1"
-                              value={qty === 0 ? '' : qty}
-                              placeholder="0"
-                              onChange={(e) => {
-                                const val = parseFloat(e.target.value) || 0;
-                                setNewFabric((prev) => ({
-                                  ...prev,
-                                  stock: {
-                                    ...prev.stock,
-                                    [loc.id]: val,
-                                  },
-                                }));
-                              }}
-                              className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono text-xs focus:bg-white focus:outline-none"
+                              value={newFabric.minStockAlert}
+                              onChange={(e) =>
+                                setNewFabric({ ...newFabric, minStockAlert: Math.max(0, parseFloat(e.target.value) || 0) })
+                              }
+                              className="w-16 px-2 py-0.5 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
                             />
                           </div>
-                        );
-                      })}
+                        )}
+                        <div className="flex items-center bg-slate-100 border border-slate-200 rounded p-0.5 text-[10px]">
+                          <button
+                            type="button"
+                            onClick={() => setStockAllocationMode('single')}
+                            className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer ${
+                              stockAllocationMode === 'single'
+                                ? 'bg-indigo-600 text-white font-bold'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Single Branch
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setStockAllocationMode('breakdown')}
+                            className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer ${
+                              stockAllocationMode === 'breakdown'
+                                ? 'bg-indigo-600 text-white font-bold'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Branch Matrix ({locations.length})
+                          </button>
+                        </div>
+                      </div>
                     </div>
+
+                    {stockAllocationMode === 'single' ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                        <div>
+                          <label className="text-slate-600 font-semibold block mb-0.5 text-[10.5px]">Target Inward Branch</label>
+                          <select
+                            value={selectedInwardLocId}
+                            onChange={(e) => {
+                              const newLocId = e.target.value;
+                              const currentQty = newFabric.stock[selectedInwardLocId] || 0;
+                              setSelectedInwardLocId(newLocId);
+                              setNewFabric((prev) => ({
+                                ...prev,
+                                stock: { [newLocId]: currentQty },
+                              }));
+                            }}
+                            className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs"
+                          >
+                            {locations.map((loc) => (
+                              <option key={loc.id} value={loc.id}>
+                                {loc.name} ({loc.code})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        {isManualFieldVisible('Quantity') && (
+                          <div>
+                            <label className="text-slate-600 font-semibold block mb-0.5 text-[10.5px]">
+                              Opening Quantity ({newFabric.unit})
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.5"
+                              value={newFabric.stock[selectedInwardLocId] ?? ''}
+                              placeholder="0"
+                              onChange={(e) => {
+                                const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                setNewFabric((prev) => ({
+                                  ...prev,
+                                  stock: { [selectedInwardLocId]: val },
+                                }));
+                              }}
+                              className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono font-bold text-xs tabular-nums"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+                        {locations.map((loc) => {
+                          const headerKey = getLocationStockCsvHeader(loc, locations);
+                          if (!isManualFieldVisible(headerKey) && !isManualFieldVisible('Quantity')) return null;
+                          const qty = newFabric.stock[loc.id] ?? 0;
+                          return (
+                            <div key={loc.id} className="p-2 bg-slate-50 rounded border border-slate-200 space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-bold text-slate-800 truncate">{loc.name}</span>
+                                <span className="text-[10px] font-mono text-slate-500 bg-white border border-slate-200 px-1 rounded">
+                                  {headerKey}
+                                </span>
+                              </div>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.5"
+                                value={qty === 0 ? '' : qty}
+                                placeholder="0"
+                                onChange={(e) => {
+                                  const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                  setNewFabric((prev) => ({
+                                    ...prev,
+                                    stock: { ...prev.stock, [loc.id]: val },
+                                  }));
+                                }}
+                                className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs tabular-nums"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Stock Inward Summary Footer */}
+                    {(() => {
+                      const effectiveStockMap =
+                        newFabric.allowSingleBarcodeMultiVariant && newFabric.variants.length > 0
+                          ? recomputeFabricStockFromVariants(newFabric.variants, locations)
+                          : newFabric.stock;
+                      const totalUnits = (Object.values(effectiveStockMap) as number[]).reduce((a, b) => a + (Number(b) || 0), 0);
+                      const totalValuation = (newFabric.costPrice || 0) * totalUnits;
+                      return (
+                        <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] text-slate-600">Total Inward Units:</span>
+                            <span className="font-mono font-bold px-2 py-0.5 bg-indigo-50 text-indigo-900 border border-indigo-200 rounded text-xs tabular-nums">
+                              {totalUnits} {newFabric.unit}
+                            </span>
+                          </div>
+                          {canSeeCostPrice && (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] text-slate-600">Total Stock Cost:</span>
+                              <span className="font-mono font-bold text-emerald-700 text-xs tabular-nums">
+                                {currencySymbol}{totalValuation.toFixed(2)}
+                              </span>
+                            </div>
+                          )}
+                          {newFabric.sourceType === 'supplier' && newFabric.recordInSupplierAccount && totalUnits > 0 && (
+                            <div className="w-full text-[10px] text-slate-600 flex items-center gap-1 bg-slate-50 p-1.5 rounded border border-slate-200">
+                              <Receipt className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                              <span>
+                                Posts a <strong>{currencySymbol}{totalValuation.toFixed(2)}</strong> {newFabric.paymentStatus === 'credit' ? 'payable credit bill' : 'paid voucher'} to {suppliers.find((s) => s.id === newFabric.supplierId)?.name || 'supplier'} account.
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 
-                {/* Stock Inward Summary Footer */}
-                {(() => {
-                  const effectiveStockMap =
-                    newFabric.allowSingleBarcodeMultiVariant && newFabric.variants.length > 0
-                      ? recomputeFabricStockFromVariants(newFabric.variants, locations)
-                      : newFabric.stock;
-                  const totalUnits = (Object.values(effectiveStockMap) as number[]).reduce((a, b) => a + (Number(b) || 0), 0);
-                  const totalValuation = (newFabric.costPrice || 0) * totalUnits;
-                  return (
-                    <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-slate-600">Total Inward Units:</span>
-                        <span className="font-mono font-bold px-2 py-0.5 bg-indigo-100 text-indigo-900 rounded text-xs">
-                          {totalUnits} {newFabric.unit}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11px] text-slate-600">Total Stock Cost:</span>
-                        <span className="font-mono font-bold text-emerald-700 text-xs">
-                          {currencySymbol}{totalValuation.toFixed(2)}
-                        </span>
-                      </div>
-
-                      {newFabric.sourceType === 'supplier' && newFabric.recordInSupplierAccount && totalUnits > 0 && (
-                        <div className="w-full text-[10px] text-slate-600 flex items-center gap-1 bg-white p-1.5 rounded border border-slate-200">
-                          <Receipt className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                          <span>
-                            Posts a <strong>{currencySymbol}{totalValuation.toFixed(2)}</strong> {newFabric.paymentStatus === 'credit' ? 'payable credit bill' : 'paid voucher'} to {suppliers.find(s => s.id === newFabric.supplierId)?.name || 'supplier'} account for {totalUnits} {newFabric.unit}.
-                          </span>
-                        </div>
-                      )}
+              {/* GROUP 5: SOURCING & MILL BILLING (6 fields) */}
+              {(manualFormActiveGroup === 'all' || manualFormActiveGroup === 'sourcing') &&
+                isAnyFieldVisible(['SourceType', 'SupplierName', 'PurchaseBillRef', 'PaymentStatus', 'PaymentMethod', 'LoomNumber']) && (
+                  <div className="p-3 bg-white rounded-xl border border-slate-200 space-y-2.5">
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                      <span className="font-bold text-slate-900 text-xs">5. Sourcing &amp; Mill Billing</span>
+                      <span className="text-[10px] text-slate-400">Vendor Origin, Invoice Ref, Settlement &amp; Loom ID</span>
                     </div>
-                  );
-                })()}
-              </div>
+
+                    {isManualFieldVisible('SourceType') && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          id="btn-source-supplier"
+                          onClick={() => setNewFabric({ ...newFabric, sourceType: 'supplier' })}
+                          className={`p-2 rounded-lg border text-left flex items-center gap-2 transition-all cursor-pointer ${
+                            newFabric.sourceType === 'supplier'
+                              ? 'bg-indigo-50 border-indigo-600 text-indigo-900'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Building2 className={`w-4 h-4 ${newFabric.sourceType === 'supplier' ? 'text-indigo-600' : 'text-slate-400'}`} />
+                          <div>
+                            <div className="font-bold text-xs">Sourced from Supplier / Mill</div>
+                            <div className="text-[10px] text-slate-500">Bought from external textile vendor</div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          id="btn-source-own"
+                          onClick={() => setNewFabric({ ...newFabric, sourceType: 'own' })}
+                          className={`p-2 rounded-lg border text-left flex items-center gap-2 transition-all cursor-pointer ${
+                            newFabric.sourceType === 'own'
+                              ? 'bg-indigo-50 border-indigo-600 text-indigo-900'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Factory className={`w-4 h-4 ${newFabric.sourceType === 'own' ? 'text-indigo-600' : 'text-slate-400'}`} />
+                          <div>
+                            <div className="font-bold text-xs">Our Own In-House Production</div>
+                            <div className="text-[10px] text-slate-500">Woven on merchant&apos;s own looms</div>
+                          </div>
+                        </button>
+                      </div>
+                    )}
+
+                    {newFabric.sourceType === 'supplier' ? (
+                      <div className="space-y-2 pt-1">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {isManualFieldVisible('SupplierName') && (
+                            <div>
+                              <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Select Supplier / Mill</label>
+                              <select
+                                value={newFabric.supplierId}
+                                onChange={(e) => setNewFabric({ ...newFabric, supplierId: e.target.value })}
+                                className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs"
+                              >
+                                {suppliers.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.name} ({s.category}) - Due: {currencySymbol}{(s.outstandingPayable || 0).toFixed(0)}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                          {isManualFieldVisible('PurchaseBillRef') && (
+                            <div>
+                              <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Supplier Invoice / Bill Ref</label>
+                              <input
+                                type="text"
+                                placeholder="e.g. INV-2026-8812"
+                                value={newFabric.purchaseBillRef}
+                                onChange={(e) => setNewFabric({ ...newFabric, purchaseBillRef: e.target.value })}
+                                className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs"
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        {isAnyFieldVisible(['PaymentStatus', 'PaymentMethod']) && (
+                          <div className="p-2.5 bg-slate-50 rounded border border-slate-200 space-y-2">
+                            <label className="flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={newFabric.recordInSupplierAccount}
+                                onChange={(e) => setNewFabric({ ...newFabric, recordInSupplierAccount: e.target.checked })}
+                                className="rounded text-indigo-600 w-4 h-4"
+                              />
+                              <span className="font-bold text-slate-800 text-xs">Record in Supplier Account Ledger</span>
+                            </label>
+                            {newFabric.recordInSupplierAccount && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-[11px]">
+                                {isManualFieldVisible('PaymentStatus') && (
+                                  <div>
+                                    <span className="text-slate-600 block mb-0.5 font-semibold">Payment Status:</span>
+                                    <div className="flex items-center gap-3">
+                                      <label className="flex items-center gap-1 cursor-pointer">
+                                        <input
+                                          type="radio"
+                                          name="modalPayStatus"
+                                          checked={newFabric.paymentStatus === 'credit'}
+                                          onChange={() => setNewFabric({ ...newFabric, paymentStatus: 'credit' })}
+                                        />
+                                        <span className="font-bold text-rose-700">Credit (Pay Later)</span>
+                                      </label>
+                                      <label className="flex items-center gap-1 cursor-pointer">
+                                        <input
+                                          type="radio"
+                                          name="modalPayStatus"
+                                          checked={newFabric.paymentStatus === 'paid'}
+                                          onChange={() => setNewFabric({ ...newFabric, paymentStatus: 'paid' })}
+                                        />
+                                        <span className="font-bold text-emerald-700">Immediate Paid</span>
+                                      </label>
+                                    </div>
+                                  </div>
+                                )}
+                                {isManualFieldVisible('PaymentMethod') && newFabric.paymentStatus === 'paid' && (
+                                  <div>
+                                    <span className="text-slate-600 block mb-0.5 font-semibold">Payment Method:</span>
+                                    <select
+                                      value={newFabric.paymentMethod}
+                                      onChange={(e) => setNewFabric({ ...newFabric, paymentMethod: e.target.value as any })}
+                                      className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs"
+                                    >
+                                      <option value="bank_transfer">Bank Wire / Transfer</option>
+                                      <option value="cash">Cash Register Outflow</option>
+                                      <option value="cheque">Company Cheque</option>
+                                    </select>
+                                    {newFabric.paymentMethod === 'cash' && (
+                                      <p className="text-[10px] font-mono text-emerald-700 font-semibold mt-1 tabular-nums">
+                                        Drawer ({operationalLocation.name}): {currencySymbol}{Number(getRegisterBalance(operationalLocation.id) || 0).toFixed(2)}
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                        {isManualFieldVisible('LoomNumber') && (
+                          <div>
+                            <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Loom / Machine ID</label>
+                            <input
+                              type="text"
+                              placeholder="LOOM-04 (Air-jet Section)"
+                              value={newFabric.loomNumber}
+                              onChange={(e) => setNewFabric({ ...newFabric, loomNumber: e.target.value })}
+                              className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono text-xs"
+                            />
+                          </div>
+                        )}
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Production Remarks</label>
+                          <input
+                            type="text"
+                            placeholder="In-house weave batch note"
+                            value={newFabric.sourcingNotes}
+                            onChange={(e) => setNewFabric({ ...newFabric, sourcingNotes: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {/* GROUP 6: VARIANTS, MULTI-PRICE & NOTES (5 fields) */}
+              {(manualFormActiveGroup === 'all' || manualFormActiveGroup === 'variants_notes') &&
+                isAnyFieldVisible([
+                  'SameBarcodeMultiPrice',
+                  'BarcodePriceVariants',
+                  'MultiVariantEnabled',
+                  'ColorSizeVariants',
+                  'Notes',
+                ]) && (
+                  <div className="p-3 bg-white rounded-xl border border-slate-200 space-y-3">
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                      <span className="font-bold text-slate-900 text-xs">6. Multi-Variant (Multi-Price), Barcode Tiers &amp; Notes</span>
+                      <span className="text-[10px] text-slate-400">Same-Barcode Multi-Price, Color/Size Price Options &amp; Media</span>
+                    </div>
+
+                    {/* Joined Section: Single Barcode · Multi-Price Tiers & Color/Size Variants */}
+                    {isAnyFieldVisible([
+                      'SameBarcodeMultiPrice',
+                      'BarcodePriceVariants',
+                      'MultiVariantEnabled',
+                      'ColorSizeVariants',
+                    ]) && (() => {
+                      const isJoinedMultiEnabled = Boolean(
+                        newFabric.allowSameBarcodeMultiPrice || newFabric.allowSingleBarcodeMultiVariant
+                      );
+                      const canShowMultiToggle = isAnyFieldVisible(['SameBarcodeMultiPrice', 'MultiVariantEnabled']);
+                      const showPriceTiersSection =
+                        isJoinedMultiEnabled && isAnyFieldVisible(['SameBarcodeMultiPrice', 'BarcodePriceVariants']);
+                      const showVariantMatrixSection =
+                        isJoinedMultiEnabled && isAnyFieldVisible(['MultiVariantEnabled', 'ColorSizeVariants']);
+
+                      return (
+                        <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-200 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-bold text-slate-900">
+                                Single Barcode · Multi-Price Tiers &amp; Color/Size Variants
+                              </div>
+                              <div className="text-[10.5px] text-slate-500">
+                                Offer multiple barcode price tiers (e.g. Export Grade, Standard, Bulk) and/or Color &amp; Size variants with multiple price options on POS scan.
+                              </div>
+                            </div>
+                            {canShowMultiToggle && (
+                              <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-800">
+                                <input
+                                  type="checkbox"
+                                  checked={isJoinedMultiEnabled}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setNewFabric((prev) => ({
+                                      ...prev,
+                                      allowSameBarcodeMultiPrice: checked,
+                                      allowSingleBarcodeMultiVariant: checked,
+                                    }));
+                                  }}
+                                  className="rounded text-indigo-600 w-4 h-4"
+                                />
+                                <span>Enable Multi-Price &amp; Variants</span>
+                              </label>
+                            )}
+                          </div>
+
+                          {/* Part A: Same-Barcode Multiple Price Tiers */}
+                          {showPriceTiersSection && isManualFieldVisible('BarcodePriceVariants') && (
+                            <div className="pt-2.5 border-t border-slate-200 space-y-2">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[11px] font-bold text-slate-800">
+                                  Barcode Price Tiers ({newFabric.barcodePriceVariants.length})
+                                </span>
+                                <span className="text-[10px] text-slate-500">
+                                  Optional named price options on this product&apos;s barcode
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 items-end bg-white p-2 rounded border border-slate-200">
+                                <div>
+                                  <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Tier Label *</label>
+                                  <input
+                                    type="text"
+                                    placeholder="e.g. VIP / Export"
+                                    value={barcodePriceDraft.label}
+                                    onChange={(e) => setBarcodePriceDraft({ ...barcodePriceDraft, label: e.target.value })}
+                                    className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Retail Price *</label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="0.01"
+                                    placeholder="0.00"
+                                    value={barcodePriceDraft.retailPrice}
+                                    onChange={(e) => setBarcodePriceDraft({ ...barcodePriceDraft, retailPrice: e.target.value })}
+                                    className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Wholesale Price</label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="0.01"
+                                    placeholder="Optional"
+                                    value={barcodePriceDraft.wholesalePrice}
+                                    onChange={(e) => setBarcodePriceDraft({ ...barcodePriceDraft, wholesalePrice: e.target.value })}
+                                    className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
+                                  />
+                                </div>
+                                {canSeeCostPrice && (
+                                  <div>
+                                    <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Cost Price</label>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.01"
+                                      placeholder="Optional"
+                                      value={barcodePriceDraft.costPrice}
+                                      onChange={(e) => setBarcodePriceDraft({ ...barcodePriceDraft, costPrice: e.target.value })}
+                                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
+                                    />
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const lbl = barcodePriceDraft.label.trim();
+                                    const ret = parseFloat(barcodePriceDraft.retailPrice);
+                                    if (!lbl || isNaN(ret) || ret < 0) return;
+                                    const ws = barcodePriceDraft.wholesalePrice ? parseFloat(barcodePriceDraft.wholesalePrice) : undefined;
+                                    const cp = barcodePriceDraft.costPrice ? parseFloat(barcodePriceDraft.costPrice) : undefined;
+                                    const tier: BarcodePriceVariant = {
+                                      id: `bp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                      label: lbl,
+                                      retailPrice: ret,
+                                      wholesalePrice: ws != null && !isNaN(ws) ? ws : undefined,
+                                      costPrice: cp != null && !isNaN(cp) ? cp : undefined,
+                                    };
+                                    setNewFabric((prev) => ({
+                                      ...prev,
+                                      allowSameBarcodeMultiPrice: true,
+                                      barcodePriceVariants: [...prev.barcodePriceVariants, tier],
+                                    }));
+                                    setBarcodePriceDraft({ label: '', retailPrice: '', wholesalePrice: '', costPrice: '' });
+                                  }}
+                                  className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs cursor-pointer"
+                                >
+                                  + Add Price Tier
+                                </button>
+                              </div>
+                              {newFabric.barcodePriceVariants.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {newFabric.barcodePriceVariants.map((bp) => (
+                                    <div
+                                      key={bp.id}
+                                      className="inline-flex items-center gap-2 px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-[11px]"
+                                    >
+                                      <span className="font-bold text-slate-800">{bp.label}</span>
+                                      <span className="font-mono text-emerald-700 font-bold tabular-nums">
+                                        {currencySymbol}{bp.retailPrice.toFixed(2)}
+                                      </span>
+                                      {bp.wholesalePrice != null && (
+                                        <span className="font-mono text-[10px] text-blue-700 tabular-nums">
+                                          WS {currencySymbol}{bp.wholesalePrice.toFixed(2)}
+                                        </span>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setNewFabric((prev) => ({
+                                            ...prev,
+                                            barcodePriceVariants: prev.barcodePriceVariants.filter((t) => t.id !== bp.id),
+                                          }))
+                                        }
+                                        className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                                      >
+                                        <X className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Part B: Color & Size Variant Matrix with Per-Variant Multi-Price Options */}
+                          {showVariantMatrixSection && isManualFieldVisible('ColorSizeVariants') && (
+                            <div className="pt-2.5 border-t border-slate-200 space-y-2.5">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[11px] font-bold text-slate-800">
+                                  Color &amp; Size Variants ({newFabric.variants.length})
+                                </span>
+                                <span className="text-[10px] text-slate-500">
+                                  Each Color/Size variant can carry its own branch stock &amp; multiple price options
+                                </span>
+                              </div>
+                              <div className="bg-white p-2.5 rounded-lg border border-slate-200 space-y-2.5">
+                                <div className={`grid grid-cols-2 ${canSeeCostPrice ? 'sm:grid-cols-6' : 'sm:grid-cols-5'} gap-2 items-end`}>
+                                  <div>
+                                    <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Color *</label>
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="color"
+                                        value={variantDraft.colorHex}
+                                        onChange={(e) => setVariantDraft({ ...variantDraft, colorHex: e.target.value })}
+                                        className="w-7 h-7 p-0.5 border border-slate-300 rounded cursor-pointer shrink-0"
+                                      />
+                                      <input
+                                        type="text"
+                                        placeholder="Crimson"
+                                        value={variantDraft.color}
+                                        onChange={(e) => setVariantDraft({ ...variantDraft, color: e.target.value })}
+                                        className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
+                                      />
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Size</label>
+                                    <input
+                                      type="text"
+                                      placeholder="M / XL / Free"
+                                      value={variantDraft.size}
+                                      onChange={(e) => setVariantDraft({ ...variantDraft, size: e.target.value })}
+                                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Variant SKU</label>
+                                    <input
+                                      type="text"
+                                      placeholder="Optional"
+                                      value={variantDraft.sku}
+                                      onChange={(e) => setVariantDraft({ ...variantDraft, sku: e.target.value })}
+                                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs"
+                                    />
+                                  </div>
+                                  {canSeeCostPrice && (
+                                    <div>
+                                      <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Cost Rate</label>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="0.01"
+                                        placeholder={`${newFabric.costPrice || 0}`}
+                                        value={variantDraft.costPrice}
+                                        onChange={(e) => setVariantDraft({ ...variantDraft, costPrice: e.target.value })}
+                                        className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                      />
+                                    </div>
+                                  )}
+                                  <div>
+                                    <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Wholesale Rate</label>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.01"
+                                      placeholder={`${newFabric.wholesalePrice || 0}`}
+                                      value={variantDraft.wholesalePrice}
+                                      onChange={(e) => setVariantDraft({ ...variantDraft, wholesalePrice: e.target.value })}
+                                      className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="text-[10px] font-semibold text-slate-600 block mb-0.5">Retail Rate</label>
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="0.01"
+                                        placeholder={`${newFabric.retailPrice || 0}`}
+                                        value={variantDraft.retailPrice}
+                                        onChange={(e) => setVariantDraft({ ...variantDraft, retailPrice: e.target.value })}
+                                        className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-xs tabular-nums"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={handleAddVariantFromDraft}
+                                        className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs cursor-pointer whitespace-nowrap shrink-0"
+                                      >
+                                        + Add More
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                                  <div className="text-[10.5px] font-semibold text-slate-700">
+                                    Branches &amp; Stock Quantity (check a branch to enter stock)
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {locations.map((loc) => {
+                                      const entry = variantDraft.branchStocks[loc.id] || { checked: false, qty: '' };
+                                      return (
+                                        <div
+                                          key={loc.id}
+                                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs ${
+                                            entry.checked
+                                              ? 'bg-indigo-50/70 border-indigo-300 text-slate-900'
+                                              : 'bg-slate-50 border-slate-200 text-slate-600'
+                                          }`}
+                                        >
+                                          <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium select-none">
+                                            <input
+                                              type="checkbox"
+                                              checked={entry.checked}
+                                              onChange={(e) => {
+                                                const isChecked = e.target.checked;
+                                                setVariantDraft((d) => ({
+                                                  ...d,
+                                                  branchStocks: {
+                                                    ...d.branchStocks,
+                                                    [loc.id]: {
+                                                      checked: isChecked,
+                                                      qty: isChecked ? (entry.qty || '10') : '',
+                                                    },
+                                                  },
+                                                }));
+                                              }}
+                                              className="rounded border-slate-300 text-indigo-600 cursor-pointer"
+                                            />
+                                            <span className="font-mono font-bold text-[11px]">{loc.code}</span>
+                                          </label>
+                                          {entry.checked && (
+                                            <input
+                                              type="number"
+                                              min="0"
+                                              step="1"
+                                              placeholder="Stock"
+                                              value={entry.qty}
+                                              onChange={(e) => {
+                                                const val = e.target.value;
+                                                setVariantDraft((d) => ({
+                                                  ...d,
+                                                  branchStocks: {
+                                                    ...d.branchStocks,
+                                                    [loc.id]: { checked: true, qty: val },
+                                                  },
+                                                }));
+                                              }}
+                                              className="w-16 px-1.5 py-0.5 bg-white border border-indigo-300 rounded font-mono text-xs font-semibold text-slate-900 tabular-nums"
+                                            />
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+
+                                {/* Draft Multi-Price Options for this Variant */}
+                                <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                                  <div className="text-[10.5px] font-bold text-slate-700">
+                                    Optional Multi-Price Options for this Variant ({variantDraft.priceOptions.length} staged)
+                                  </div>
+                                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 items-end">
+                                    <input
+                                      type="text"
+                                      placeholder="Tier (e.g. Premium)"
+                                      value={variantPriceTierDraft.label}
+                                      onChange={(e) => setVariantPriceTierDraft({ ...variantPriceTierDraft, label: e.target.value })}
+                                      className="px-2 py-1 bg-slate-50 border border-slate-300 rounded text-[11px]"
+                                    />
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.01"
+                                      placeholder="Retail *"
+                                      value={variantPriceTierDraft.retailPrice}
+                                      onChange={(e) => setVariantPriceTierDraft({ ...variantPriceTierDraft, retailPrice: e.target.value })}
+                                      className="px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-[11px]"
+                                    />
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.01"
+                                      placeholder="Wholesale"
+                                      value={variantPriceTierDraft.wholesalePrice}
+                                      onChange={(e) => setVariantPriceTierDraft({ ...variantPriceTierDraft, wholesalePrice: e.target.value })}
+                                      className="px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-[11px]"
+                                    />
+                                    {canSeeCostPrice && (
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="0.01"
+                                        placeholder="Cost"
+                                        value={variantPriceTierDraft.costPrice}
+                                        onChange={(e) => setVariantPriceTierDraft({ ...variantPriceTierDraft, costPrice: e.target.value })}
+                                        className="px-2 py-1 bg-slate-50 border border-slate-300 rounded font-mono text-[11px]"
+                                      />
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const lbl = variantPriceTierDraft.label.trim();
+                                        const ret = parseFloat(variantPriceTierDraft.retailPrice);
+                                        if (!lbl || isNaN(ret) || ret < 0) return;
+                                        const ws = variantPriceTierDraft.wholesalePrice ? parseFloat(variantPriceTierDraft.wholesalePrice) : undefined;
+                                        const cp = variantPriceTierDraft.costPrice ? parseFloat(variantPriceTierDraft.costPrice) : undefined;
+                                        setVariantDraft((d) => ({
+                                          ...d,
+                                          priceOptions: [
+                                            ...d.priceOptions,
+                                            {
+                                              id: `vpo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                              label: lbl,
+                                              retailPrice: ret,
+                                              wholesalePrice: ws != null && !isNaN(ws) ? ws : undefined,
+                                              costPrice: cp != null && !isNaN(cp) ? cp : undefined,
+                                            },
+                                          ],
+                                        }));
+                                        setVariantPriceTierDraft({ label: '', retailPrice: '', wholesalePrice: '', costPrice: '' });
+                                      }}
+                                      className="px-2 py-1 bg-slate-800 hover:bg-slate-900 text-white rounded text-[10.5px] font-bold cursor-pointer"
+                                    >
+                                      + Attach Price
+                                    </button>
+                                  </div>
+                                  {variantDraft.priceOptions.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {variantDraft.priceOptions.map((po) => (
+                                        <span
+                                          key={po.id}
+                                          className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-indigo-50 border border-indigo-200 rounded text-[10.5px] text-indigo-950 font-medium"
+                                        >
+                                          <span>{po.label}:</span>
+                                          <span className="font-mono font-bold tabular-nums">{currencySymbol}{po.retailPrice.toFixed(2)}</span>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setVariantDraft((d) => ({
+                                                ...d,
+                                                priceOptions: d.priceOptions.filter((item) => item.id !== po.id),
+                                              }))
+                                            }
+                                            className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                                          >
+                                            <X className="w-3 h-3" />
+                                          </button>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                                <span className="text-slate-500 font-semibold mr-1">Quick Size:</span>
+                                {['XS', 'S', 'M', 'L', 'XL', 'XXL', 'Free'].map((sz) => (
+                                  <button
+                                    key={sz}
+                                    type="button"
+                                    onClick={() => setVariantDraft((d) => ({ ...d, size: sz }))}
+                                    className={`px-2 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+                                      variantDraft.size === sz
+                                        ? 'bg-indigo-600 text-white border-indigo-600 font-bold'
+                                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {sz}
+                                  </button>
+                                ))}
+                              </div>
+
+                              {newFabric.variants.length > 0 && (
+                                <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
+                                  <table className="w-full text-left text-[11px]">
+                                    <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
+                                      <tr>
+                                        <th className="py-1.5 px-2">Color</th>
+                                        <th className="py-1.5 px-2">Size</th>
+                                        <th className="py-1.5 px-2">SKU</th>
+                                        <th className="py-1.5 px-2">Multi-Price Options</th>
+                                        <th className="py-1.5 px-2">Branches &amp; Stock</th>
+                                        <th className="py-1.5 px-2 text-right">Remove</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                      {newFabric.variants.map((v, vIdx) => (
+                                        <React.Fragment key={v.id}>
+                                          <tr>
+                                            <td className="py-1.5 px-2 flex items-center gap-1.5">
+                                              <span
+                                                className="w-3 h-3 rounded-full border border-slate-300 inline-block shrink-0"
+                                                style={{ backgroundColor: v.colorHex || '#64748b' }}
+                                              />
+                                              <span className="font-semibold text-slate-800">{v.color}</span>
+                                            </td>
+                                            <td className="py-1.5 px-2 font-mono">{v.size}</td>
+                                            <td className="py-1.5 px-2 font-mono text-slate-500">{v.sku || '—'}</td>
+                                            <td className="py-1.5 px-2">
+                                              <div className="flex flex-wrap items-center gap-1 font-mono tabular-nums">
+                                                {canSeeCostPrice && (
+                                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">
+                                                    C:{currencySymbol}{(v.costPrice ?? Number(newFabric.costPrice || 0)).toFixed(0)}
+                                                  </span>
+                                                )}
+                                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">
+                                                  W:{currencySymbol}{(v.wholesalePrice ?? Number(newFabric.wholesalePrice || 0)).toFixed(0)}
+                                                </span>
+                                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-900 font-semibold text-[10px]">
+                                                  R:{v.retailPrice != null ? `${currencySymbol}${v.retailPrice.toFixed(2)}` : `${currencySymbol}${Number(newFabric.retailPrice || 0).toFixed(2)}`}
+                                                </span>
+                                                {(v.priceOptions || []).map((po) => (
+                                                  <span
+                                                    key={po.id}
+                                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-900 font-mono text-[10px] tabular-nums"
+                                                  >
+                                                    <span>{po.label}: {currencySymbol}{po.retailPrice.toFixed(2)}</span>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                        const nextVariants = newFabric.variants.map((item, i) =>
+                                                          i === vIdx
+                                                            ? { ...item, priceOptions: (item.priceOptions || []).filter((p) => p.id !== po.id) }
+                                                            : item
+                                                        );
+                                                        setNewFabric((prev) => ({ ...prev, variants: nextVariants }));
+                                                      }}
+                                                      className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                                                    >
+                                                      <X className="w-2.5 h-2.5" />
+                                                    </button>
+                                                  </span>
+                                                ))}
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setInlineVariantTierRowId(inlineVariantTierRowId === v.id ? null : v.id);
+                                                    setInlineVariantTierDraft({ label: '', retailPrice: '', wholesalePrice: '', costPrice: '' });
+                                                  }}
+                                                  className="px-1.5 py-0.5 rounded border border-indigo-300 text-indigo-700 hover:bg-indigo-50 text-[10px] font-sans font-bold cursor-pointer"
+                                                >
+                                                  + Price
+                                                </button>
+                                              </div>
+                                            </td>
+                                            <td className="py-1.5 px-2">
+                                              <div className="flex flex-wrap items-center gap-1.5">
+                                                {locations.map((loc) => {
+                                                  const isChecked = Object.prototype.hasOwnProperty.call(
+                                                    v.stockByLocation || {},
+                                                    loc.id
+                                                  );
+                                                  const qtyVal = v.stockByLocation?.[loc.id] ?? 0;
+                                                  return (
+                                                    <div
+                                                      key={loc.id}
+                                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] ${
+                                                        isChecked
+                                                          ? 'bg-indigo-50/60 border-indigo-200 text-slate-900'
+                                                          : 'bg-slate-50 border-slate-200 text-slate-400'
+                                                      }`}
+                                                    >
+                                                      <label className="inline-flex items-center gap-1 cursor-pointer font-mono font-semibold">
+                                                        <input
+                                                          type="checkbox"
+                                                          checked={isChecked}
+                                                          onChange={(e) => {
+                                                            const nextVariants = newFabric.variants.map((item, i) => {
+                                                              if (i !== vIdx) return item;
+                                                              const nextLocMap = { ...(item.stockByLocation || {}) };
+                                                              if (e.target.checked) {
+                                                                nextLocMap[loc.id] = nextLocMap[loc.id] ?? 10;
+                                                              } else {
+                                                                delete nextLocMap[loc.id];
+                                                              }
+                                                              return { ...item, stockByLocation: nextLocMap };
+                                                            });
+                                                            const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
+                                                            setNewFabric((prev) => ({
+                                                              ...prev,
+                                                              variants: nextVariants,
+                                                              stock: rolledUp,
+                                                            }));
+                                                          }}
+                                                          className="rounded border-slate-300 text-indigo-600 cursor-pointer"
+                                                        />
+                                                        <span>{loc.code}</span>
+                                                      </label>
+                                                      {isChecked && (
+                                                        <input
+                                                          type="number"
+                                                          min="0"
+                                                          step="1"
+                                                          value={qtyVal}
+                                                          onChange={(e) => {
+                                                            const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                                            const nextVariants = newFabric.variants.map((item, i) =>
+                                                              i === vIdx
+                                                                ? {
+                                                                    ...item,
+                                                                    stockByLocation: {
+                                                                      ...item.stockByLocation,
+                                                                      [loc.id]: val,
+                                                                    },
+                                                                  }
+                                                                : item
+                                                            );
+                                                            const rolledUp = recomputeFabricStockFromVariants(nextVariants, locations);
+                                                            setNewFabric((prev) => ({
+                                                              ...prev,
+                                                              variants: nextVariants,
+                                                              stock: rolledUp,
+                                                            }));
+                                                          }}
+                                                          className="w-14 px-1 py-0.2 bg-white border border-slate-300 rounded font-mono text-[10.5px] tabular-nums"
+                                                        />
+                                                      )}
+                                                    </div>
+                                                  );
+                                                })}
+                                              </div>
+                                            </td>
+                                            <td className="py-1.5 px-2 text-right">
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  const nextVariants = newFabric.variants.filter((item) => item.id !== v.id);
+                                                  const rolledUp =
+                                                    nextVariants.length > 0
+                                                      ? recomputeFabricStockFromVariants(nextVariants, locations)
+                                                      : {};
+                                                  setNewFabric((prev) => ({
+                                                    ...prev,
+                                                    variants: nextVariants,
+                                                    stock: nextVariants.length > 0 ? rolledUp : prev.stock,
+                                                  }));
+                                                }}
+                                                className="text-rose-600 hover:text-rose-800 p-1 cursor-pointer"
+                                                title="Remove variant"
+                                              >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                              </button>
+                                            </td>
+                                          </tr>
+                                          {inlineVariantTierRowId === v.id && (
+                                            <tr className="bg-indigo-50/40">
+                                              <td colSpan={6} className="px-2 py-1.5">
+                                                <div className="flex flex-wrap items-center gap-1.5">
+                                                  <input
+                                                    type="text"
+                                                    placeholder="Price Label (e.g. Festive Rate)"
+                                                    value={inlineVariantTierDraft.label}
+                                                    onChange={(e) => setInlineVariantTierDraft({ ...inlineVariantTierDraft, label: e.target.value })}
+                                                    className="px-2 py-1 bg-white border border-slate-300 rounded text-[11px] w-40"
+                                                  />
+                                                  <input
+                                                    type="number"
+                                                    min="0"
+                                                    step="0.01"
+                                                    placeholder="Retail *"
+                                                    value={inlineVariantTierDraft.retailPrice}
+                                                    onChange={(e) => setInlineVariantTierDraft({ ...inlineVariantTierDraft, retailPrice: e.target.value })}
+                                                    className="px-2 py-1 bg-white border border-slate-300 rounded font-mono text-[11px] w-24"
+                                                  />
+                                                  <input
+                                                    type="number"
+                                                    min="0"
+                                                    step="0.01"
+                                                    placeholder="Wholesale"
+                                                    value={inlineVariantTierDraft.wholesalePrice}
+                                                    onChange={(e) => setInlineVariantTierDraft({ ...inlineVariantTierDraft, wholesalePrice: e.target.value })}
+                                                    className="px-2 py-1 bg-white border border-slate-300 rounded font-mono text-[11px] w-24"
+                                                  />
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      const lbl = inlineVariantTierDraft.label.trim();
+                                                      const ret = parseFloat(inlineVariantTierDraft.retailPrice);
+                                                      if (!lbl || isNaN(ret) || ret < 0) return;
+                                                      const ws = inlineVariantTierDraft.wholesalePrice ? parseFloat(inlineVariantTierDraft.wholesalePrice) : undefined;
+                                                      const nextVariants = newFabric.variants.map((item, i) =>
+                                                        i === vIdx
+                                                          ? {
+                                                              ...item,
+                                                              priceOptions: [
+                                                                ...(item.priceOptions || []),
+                                                                {
+                                                                  id: `vpo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                                                  label: lbl,
+                                                                  retailPrice: ret,
+                                                                  wholesalePrice: ws != null && !isNaN(ws) ? ws : undefined,
+                                                                },
+                                                              ],
+                                                            }
+                                                          : item
+                                                      );
+                                                      setNewFabric((prev) => ({ ...prev, variants: nextVariants }));
+                                                      setInlineVariantTierRowId(null);
+                                                    }}
+                                                    className="px-2.5 py-1 bg-indigo-600 text-white rounded text-[10.5px] font-bold cursor-pointer"
+                                                  >
+                                                    Add Price Option
+                                                  </button>
+                                                </div>
+                                              </td>
+                                            </tr>
+                                          )}
+                                        </React.Fragment>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {isManualFieldVisible('Notes') && (
+                      <div className="space-y-2.5">
+                        <div>
+                          <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">Description / Weaving Notes</label>
+                          <textarea
+                            rows={2}
+                            placeholder="Additional fabric specs, yarn count, washing care..."
+                            value={newFabric.description}
+                            onChange={(e) => setNewFabric({ ...newFabric, description: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs focus:outline-none focus:bg-white"
+                          />
+                        </div>
+                        <ProductImageUploader
+                          value={newFabric.featuredImage}
+                          onChange={(img) => setNewFabric({ ...newFabric, featuredImage: img })}
+                          label="Fabric Product Image (File Upload, Drag & Drop, or URL)"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+                </>
+              )}
 
               {/* CSV-STYLE TEMPORARY STAGING LIST & BILL SUMMARY */}
               {stagedProducts.length > 0 && (() => {
@@ -4197,50 +6877,53 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                       <div className="flex items-center gap-2">
                         <Layers className="w-4 h-4 text-indigo-600" />
                         <div>
-                          <span className="text-xs font-extrabold text-slate-900 block">
-                            Temporary Product Staging List ({stagedProducts.length} Item{stagedProducts.length === 1 ? '' : 's'})
+                          <span className="text-xs font-semibold text-slate-900 block">
+                            {(() => {
+                              const uniqueBarcodes = new Set(stagedProducts.map((it) => it.fabricPayload.barcode));
+                              if (uniqueBarcodes.size === 1) {
+                                const onlyBc = Array.from(uniqueBarcodes)[0];
+                                return `Products Under Barcode ${onlyBc} (${stagedProducts.length})`;
+                              }
+                              return `Queued Products (${stagedProducts.length} Item${stagedProducts.length === 1 ? '' : 's'})`;
+                            })()}
                           </span>
-                          <span className="text-[10px] text-slate-500">
-                            Review, edit, or remove staged rows before final confirmation. Supplier items sharing the same bill post as 1 consolidated ledger entry.
+                          <span className="text-[11px] text-slate-500">
+                            Review, edit, or remove products before saving.
                           </span>
                         </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handleClearStagedProducts}
-                          className="px-2 py-1 text-[10px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors cursor-pointer"
-                        >
-                          Clear All
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={handleClearStagedProducts}
+                        className="px-2 py-1 text-[10px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors cursor-pointer"
+                      >
+                        Clear All
+                      </button>
                     </div>
 
-                    {/* Bill Summary Ribbon */}
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
                       <div className="bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
                         <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Staged Units</span>
-                        <span className="font-mono font-extrabold text-slate-900">{totalStagedUnits}</span>
+                        <span className="font-mono font-extrabold text-slate-900 tabular-nums">{totalStagedUnits}</span>
                       </div>
                       <div className="bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
                         <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Total Inward Cost</span>
-                        <span className="font-mono font-extrabold text-emerald-700">{currencySymbol}{totalStagedValuation.toFixed(2)}</span>
+                        <span className="font-mono font-extrabold text-emerald-700 tabular-nums">{currencySymbol}{totalStagedValuation.toFixed(2)}</span>
                       </div>
                       <div className="bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
                         <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Supplier Bills</span>
-                        <span className="font-mono font-extrabold text-indigo-700">
+                        <span className="font-mono font-extrabold text-indigo-700 tabular-nums">
                           {uniqueBillKeys.size} Bill{uniqueBillKeys.size === 1 ? '' : 's'}
                         </span>
                       </div>
                       <div className="bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
                         <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Credit / Immediate Paid</span>
-                        <span className="font-mono font-bold text-slate-700 text-[10.5px]">
+                        <span className="font-mono font-bold text-slate-700 text-[10.5px] tabular-nums">
                           {currencySymbol}{stagedCreditPayable.toFixed(0)} Cr / {currencySymbol}{stagedPaidNow.toFixed(0)} Pd
                         </span>
                       </div>
                     </div>
 
-                    {/* CSV-Style Data Grid Table */}
                     <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white max-h-56 overflow-y-auto">
                       <table className="w-full text-left text-[11px] whitespace-nowrap">
                         <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[9.5px] border-b border-slate-200 sticky top-0">
@@ -4249,13 +6932,13 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                             <th className="py-1.5 px-2">Product</th>
                             <th className="py-1.5 px-2">SKU / Barcode</th>
                             <th className="py-1.5 px-2">Type / Unit</th>
-                            <th className="py-1.5 px-2">Color</th>
+                            <th className="py-1.5 px-2">Color / Variants</th>
                             <th className="py-1.5 px-2">Branch Stock</th>
                             <th className="py-1.5 px-2 text-right">Cost</th>
                             <th className="py-1.5 px-2 text-right">Wholesale</th>
                             <th className="py-1.5 px-2 text-right">Retail</th>
                             <th className="py-1.5 px-2 text-right">Tax %</th>
-                            <th className="py-1.5 px-2">Supplier / Bill Ref / Status</th>
+                            <th className="py-1.5 px-2">Supplier / Bill Ref</th>
                             <th className="py-1.5 px-2 text-right">Line Total</th>
                             <th className="py-1.5 px-2 text-center">Actions</th>
                           </tr>
@@ -4280,25 +6963,31 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                 </td>
                                 <td className="py-1.5 px-2">
                                   <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[9.5px]">
-                                    {f.productType === 'ready_made' ? 'Ready-Made' : 'Fabric'} • {f.unit}
+                                    {f.productType === 'ready_made' ? 'Ready-Made' : 'Fabric'} · {f.unit}
                                   </span>
-                                  {(f.mfdDate || f.expiryDate) && (
-                                    <span className="block text-[9px] font-mono text-slate-500 mt-0.5">
-                                      {f.mfdDate ? `MFD ${f.mfdDate}` : ''}{f.mfdDate && f.expiryDate ? ' · ' : ''}{f.expiryDate ? `EXP ${f.expiryDate}` : ''}
-                                    </span>
-                                  )}
                                 </td>
                                 <td className="py-1.5 px-2 text-slate-600">
-                                  {f.color || '-'}{f.size ? ` · ${f.size}` : ''}
-                                  {f.allowSingleBarcodeMultiVariant && f.variants && f.variants.length > 0 ? ` (${f.variants.length} vars)` : ''}
+                                  {f.allowSingleBarcodeMultiVariant && f.variants && f.variants.length > 0 ? (
+                                    <span>
+                                      {Array.from(new Set(f.variants.map((v) => v.color))).slice(0, 3).join(', ')}
+                                      {Array.from(new Set(f.variants.map((v) => v.color))).length > 3 ? '...' : ''} ({f.variants.length} vars)
+                                    </span>
+                                  ) : (
+                                    <span>
+                                      {f.color || '-'}{f.size ? ` · ${f.size}` : ''}
+                                    </span>
+                                  )}
+                                  {f.allowSameBarcodeMultiPrice && f.barcodePriceVariants && f.barcodePriceVariants.length > 0
+                                    ? ` · ${f.barcodePriceVariants.length} prices`
+                                    : ''}
                                 </td>
                                 <td className="py-1.5 px-2 font-mono text-[10px] text-indigo-700">
                                   {branchSummary || `Total: ${staged.totalUnits}`}
                                 </td>
-                                <td className="py-1.5 px-2 text-right font-mono">{currencySymbol}{Number(f.costPrice || 0).toFixed(2)}</td>
-                                <td className="py-1.5 px-2 text-right font-mono">{currencySymbol}{Number(f.wholesalePrice || 0).toFixed(2)}</td>
-                                <td className="py-1.5 px-2 text-right font-mono font-bold text-slate-900">{currencySymbol}{Number(f.retailPrice || 0).toFixed(2)}</td>
-                                <td className="py-1.5 px-2 text-right font-mono text-slate-500">{Number(f.taxRatePercent || 0)}%</td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums">{currencySymbol}{Number(f.costPrice || 0).toFixed(2)}</td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums">{currencySymbol}{Number(f.wholesalePrice || 0).toFixed(2)}</td>
+                                <td className="py-1.5 px-2 text-right font-mono font-bold text-slate-900 tabular-nums">{currencySymbol}{Number(f.retailPrice || 0).toFixed(2)}</td>
+                                <td className="py-1.5 px-2 text-right font-mono text-slate-500 tabular-nums">{Number(f.taxRatePercent || 0)}%</td>
                                 <td className="py-1.5 px-2 text-[10px]">
                                   {f.sourceType === 'own_production' ? (
                                     <span className="text-purple-700 font-bold">Own Mill {f.loomNumber ? `(${f.loomNumber})` : ''}</span>
@@ -4306,15 +6995,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                     <div>
                                       <span className="font-semibold text-slate-800">{f.supplierName || 'Supplier'}</span>
                                       <span className="block font-mono text-slate-500">
-                                        #{staged.supplierBilling?.billRef || manualBatchBillRef} •{' '}
-                                        <span className={staged.supplierBilling?.paymentStatus === 'paid' ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>
-                                          {staged.supplierBilling?.paymentStatus === 'paid' ? 'PAID' : 'CREDIT'}
-                                        </span>
+                                        #{staged.supplierBilling?.billRef || manualBatchBillRef}
                                       </span>
                                     </div>
                                   )}
                                 </td>
-                                <td className="py-1.5 px-2 text-right font-mono font-bold text-emerald-700">
+                                <td className="py-1.5 px-2 text-right font-mono font-bold text-emerald-700 tabular-nums">
                                   {currencySymbol}{staged.totalCost.toFixed(2)}
                                 </td>
                                 <td className="py-1.5 px-2 text-center">
@@ -4322,7 +7008,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                     <button
                                       type="button"
                                       onClick={() => handleEditStagedProduct(staged.id)}
-                                      className="p-1 text-indigo-600 hover:bg-indigo-50 rounded transition-colors cursor-pointer"
+                                      className="p-1 text-indigo-600 hover:bg-indigo-50 rounded cursor-pointer"
                                       title="Load row back into editor"
                                     >
                                       <Edit2 className="w-3.5 h-3.5" />
@@ -4330,7 +7016,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                                     <button
                                       type="button"
                                       onClick={() => handleRemoveStagedProduct(staged.id)}
-                                      className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
+                                      className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
                                       title="Remove row from staging list"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
@@ -4348,53 +7034,63 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
               })()}
 
               {/* ACTION BUTTONS */}
-              <div className="pt-2 flex flex-col sm:flex-row items-center gap-2">
+              <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     setStagedProducts([]);
                     setShowAddFabricModal(false);
                   }}
-                  className="w-full sm:w-auto px-4 py-2 border border-slate-300 text-slate-700 font-semibold rounded-md text-xs hover:bg-slate-50 cursor-pointer"
+                  className="px-4 py-2 border border-slate-300 text-slate-700 font-medium rounded-lg text-xs hover:bg-slate-50 cursor-pointer whitespace-nowrap"
                 >
                   Cancel
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleQueueAnotherProduct}
-                  className="w-full sm:flex-1 py-2 bg-slate-100 hover:bg-indigo-50 border border-indigo-200 text-indigo-700 font-bold rounded-md text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                  title="Stage current item into temporary list and auto-increment barcode for next item"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>+ Add to Temporary List &amp; Next Barcode</span>
-                </button>
-
-                {stagedProducts.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={handleConfirmAllStaged}
-                    className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-md text-xs shadow-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-                    title="Commit only staged rows without adding empty current form"
+                    onClick={() => handleQueueAnotherProduct('same_barcode')}
+                    title="Keep the same barcode and add another product variety under it"
+                    className="px-3.5 py-2 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    <CheckCheck className="w-3.5 h-3.5" />
-                    <span>Confirm Temp List ({stagedProducts.length})</span>
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Another Product (Same Barcode)</span>
                   </button>
-                )}
 
-                <button
-                  type="submit"
-                  className="w-full sm:flex-1 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-md text-xs shadow-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>
-                    {stagedProducts.length > 0
-                      ? newFabric.name.trim()
-                        ? `Final Confirm All (${stagedProducts.length + 1} Products)`
-                        : `Final Confirm (${stagedProducts.length} Staged Products)`
-                      : 'Final Confirm & Inward Product'}
-                  </span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQueueAnotherProduct('next_barcode')}
+                    title="Queue this product and advance to a new barcode"
+                    className="px-3 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-medium rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    + Next New Barcode
+                  </button>
+
+                  {stagedProducts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleConfirmAllStaged}
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg text-xs transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" />
+                      <span>Save Queued ({stagedProducts.length})</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="submit"
+                    className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg text-xs transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      {stagedProducts.length > 0
+                        ? newFabric.name.trim()
+                          ? `Save All (${stagedProducts.length + 1})`
+                          : `Save All (${stagedProducts.length})`
+                        : 'Save Product'}
+                    </span>
+                  </button>
+                </div>
               </div>
             </form>
           </div>

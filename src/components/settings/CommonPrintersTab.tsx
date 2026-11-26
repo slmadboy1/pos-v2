@@ -101,9 +101,14 @@ export const CommonPrintersTab: React.FC<CommonPrintersTabProps> = ({
 
   const handleTestDrawer = async () => {
     setIsTestingDrawer(true);
+    setHardwareNotice(null);
     try {
       const res = await triggerCashDrawerKick(hwConfig);
-      triggerSuccess(res.message);
+      if (res.success) {
+        triggerSuccess(res.message);
+      } else {
+        setHardwareNotice(res.message || res.error || 'Cash drawer did not respond.');
+      }
     } finally {
       setIsTestingDrawer(false);
     }

@@ -301,6 +301,43 @@ export const markOfflineActionSynced = async (id: string): Promise<void> => {
   }
 };
 
+export const getAllOfflineQueue = async (): Promise<OfflineQueueItem[]> => {
+  if (isIndexedDBSupported()) {
+    try {
+      return await idbGetAll<OfflineQueueItem>(STORES.OFFLINE_QUEUE);
+    } catch {}
+  }
+  try {
+    const raw = localStorage.getItem('textile_offline_queue');
+    return raw ? (JSON.parse(raw) as OfflineQueueItem[]) : [];
+  } catch {
+    return [];
+  }
+};
+
+export const saveOfflineQueueState = async (items: OfflineQueueItem[]): Promise<void> => {
+  if (isIndexedDBSupported()) {
+    try {
+      const db = await getIndexedDB();
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(STORES.OFFLINE_QUEUE, 'readwrite');
+        const store = tx.objectStore(STORES.OFFLINE_QUEUE);
+        store.clear();
+        for (const item of items) {
+          store.put(item);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (e) {
+      console.warn('[IndexedDB] saveOfflineQueueState error:', e);
+    }
+  }
+  try {
+    localStorage.setItem('textile_offline_queue', JSON.stringify(items.slice(0, 100)));
+  } catch {}
+};
+
 export const clearSyncedOfflineQueue = async (): Promise<void> => {
   if (isIndexedDBSupported()) {
     try {

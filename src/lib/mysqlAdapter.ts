@@ -97,6 +97,74 @@ export async function syncMySqlTerminalSession(user: {
   return sessionSyncPromise;
 }
 
+export async function loginWithMySqlServer(params: {
+  username: string;
+  password?: string;
+  pin?: string;
+  userConfig?: Partial<DatabaseConfig>;
+}): Promise<{ success: boolean; token?: string; user?: any; error?: string }> {
+  const config = params.userConfig || getSavedConfig();
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: params.username,
+        password: params.password,
+        pin: params.pin,
+        config,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await safeParseResponse(res);
+    if (res.ok && data.success && data.token) {
+      inMemorySessionToken = data.token;
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, data.token);
+        }
+      } catch {}
+      return { success: true, token: data.token, user: data.user };
+    }
+    return { success: false, error: data.error || 'Server login failed.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Login endpoint unreachable' };
+  }
+}
+
+export async function requestMySqlOverrideToken(params: {
+  staffIdOrUsername: string;
+  pin?: string;
+  password?: string;
+  action: string;
+  branchId: string;
+  userConfig?: Partial<DatabaseConfig>;
+}): Promise<{ success: boolean; overrideToken?: string; approver?: { id: string; name: string; role: string }; error?: string }> {
+  const config = params.userConfig || getSavedConfig();
+  try {
+    const res = await fetch('/api/auth/verify-override', {
+      method: 'POST',
+      headers: buildAuthorizedHeaders(),
+      body: JSON.stringify({
+        staffIdOrUsername: params.staffIdOrUsername,
+        pin: params.pin,
+        password: params.password,
+        action: params.action,
+        branchId: params.branchId,
+        config,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await safeParseResponse(res);
+    if (res.ok && data.success && data.overrideToken) {
+      return { success: true, overrideToken: data.overrideToken, approver: data.approver };
+    }
+    return { success: false, error: data.error || 'Override authorization failed.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Override endpoint unreachable' };
+  }
+}
+
 function buildAuthorizedHeaders(): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const token = getMySqlSessionToken();
@@ -364,3 +432,50 @@ export async function fetchTableFromMySql<T>(
 
   return null;
 }
+
+/**
+ * Super Admin operational wipe when MySQL is the authoritative provider.
+ * Preserves store_settings, locations, and active Super Admin account.
+ */
+export async function wipeMySqlOperationalTables(
+  preserveStaffId?: string,
+  userConfig?: Partial<DatabaseConfig>
+): Promise<{ success: boolean; deletedCount: number; errors: string[] }> {
+  if (!isMySqlActive()) {
+    return { success: false, deletedCount: 0, errors: ['Active database is not MySQL.'] };
+  }
+
+  if (sessionSyncPromise) {
+    try { await sessionSyncPromise; } catch {}
+  }
+
+  const config = userConfig || getSavedConfig();
+  try {
+    const res = await fetch('/api/db/mysql/wipe-operational', {
+      method: 'POST',
+      headers: buildAuthorizedHeaders(),
+      body: JSON.stringify({ preserveStaffId, config }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await safeParseResponse(res);
+    if (res.ok && data.success) {
+      return {
+        success: true,
+        deletedCount: Number(data.deletedCount || 0),
+        errors: [],
+      };
+    }
+    return {
+      success: false,
+      deletedCount: 0,
+      errors: [data.error || 'MySQL operational wipe denied or failed.'],
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      deletedCount: 0,
+      errors: [err?.message || 'Could not reach MySQL backend for operational wipe.'],
+    };
+  }
+}
+

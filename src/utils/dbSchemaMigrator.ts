@@ -70,6 +70,57 @@ export function sanitizeFabricItem(raw: any, locations: Location[] = []): Fabric
   const rawMinWs = Number(raw.minWholesaleQty);
   const rawTax = Number(raw.taxRatePercent);
 
+  const sanitizePriceOptions = (opts: any): Array<{ id: string; label: string; retailPrice: number; wholesalePrice?: number; costPrice?: number }> | undefined => {
+    if (!Array.isArray(opts) || opts.length === 0) return undefined;
+    const cleaned = opts
+      .filter((o) => o && typeof o === 'object')
+      .map((o, idx) => {
+        const rp = Number(o.retailPrice);
+        const wp = Number(o.wholesalePrice);
+        const cp = Number(o.costPrice);
+        return {
+          id: String(o.id || `opt_${idx}`),
+          label: String(o.label || `Tier ${idx + 1}`).trim(),
+          retailPrice: Number.isFinite(rp) && rp >= 0 ? rp : 0,
+          ...(Number.isFinite(wp) && wp >= 0 ? { wholesalePrice: wp } : {}),
+          ...(Number.isFinite(cp) && cp >= 0 ? { costPrice: cp } : {}),
+        };
+      });
+    return cleaned.length > 0 ? cleaned : undefined;
+  };
+
+  const sanitizedVariants = Array.isArray(raw.variants) && raw.variants.length > 0
+    ? raw.variants
+        .filter((v: any) => v && typeof v === 'object')
+        .map((v: any, idx: number) => {
+          const vStockMap: Record<string, number> = {};
+          if (v.stockByLocation && typeof v.stockByLocation === 'object') {
+            for (const [k, qty] of Object.entries(v.stockByLocation)) {
+              const p = Number(qty);
+              vStockMap[k] = Number.isFinite(p) && p >= 0 ? p : 0;
+            }
+          }
+          const vPriceOpts = sanitizePriceOptions(v.priceOptions);
+          const vRp = Number(v.retailPrice);
+          const vWp = Number(v.wholesalePrice);
+          const vCp = Number(v.costPrice);
+          return {
+            id: String(v.id || `var_${resolvedId}_${idx}`),
+            color: String(v.color || raw.color || 'Standard'),
+            colorHex: String(v.colorHex || raw.colorHex || '#64748b'),
+            size: String(v.size || 'Free'),
+            ...(v.sku ? { sku: String(v.sku) } : {}),
+            ...(Number.isFinite(vRp) && vRp >= 0 ? { retailPrice: vRp } : {}),
+            ...(Number.isFinite(vWp) && vWp >= 0 ? { wholesalePrice: vWp } : {}),
+            ...(Number.isFinite(vCp) && vCp >= 0 ? { costPrice: vCp } : {}),
+            ...(vPriceOpts ? { priceOptions: vPriceOpts } : {}),
+            stockByLocation: vStockMap,
+          };
+        })
+    : undefined;
+
+  const sanitizedBarcodePriceVariants = sanitizePriceOptions(raw.barcodePriceVariants);
+
   return {
     ...raw,
     id: resolvedId,
@@ -84,6 +135,7 @@ export function sanitizeFabricItem(raw: any, locations: Location[] = []): Fabric
     gsm: Number.isFinite(rawGsm) && rawGsm >= 0 ? rawGsm : 0,
     rollId: typeof raw.rollId === 'string' ? raw.rollId : '',
     batchNumber: typeof raw.batchNumber === 'string' ? raw.batchNumber : '',
+    dyeLotNumber: typeof raw.dyeLotNumber === 'string' ? raw.dyeLotNumber : '',
     unit:
       raw.unit === 'meters' ||
       raw.unit === 'yards' ||
@@ -103,12 +155,18 @@ export function sanitizeFabricItem(raw: any, locations: Location[] = []): Fabric
     description: String(raw.description || ''),
     isOfferItem: Boolean(raw.isOfferItem),
     offerDiscountPercent: Number(raw.offerDiscountPercent) || 0,
+    discountType: raw.discountType === 'fixed' || raw.discountType === 'percentage' ? raw.discountType : undefined,
+    discountValue: raw.discountValue !== undefined && Number.isFinite(Number(raw.discountValue)) ? Number(raw.discountValue) : undefined,
     minStockAlert: raw.minStockAlert !== undefined && Number.isFinite(Number(raw.minStockAlert)) ? Number(raw.minStockAlert) : undefined,
     sourceType: raw.sourceType || 'supplier',
     supplierId: raw.supplierId,
     supplierName: raw.supplierName,
     mfdDate: normalizeProductDateInput(raw.mfdDate),
     expiryDate: normalizeProductDateInput(raw.expiryDate),
+    allowSingleBarcodeMultiVariant: Boolean(raw.allowSingleBarcodeMultiVariant || (sanitizedVariants && sanitizedVariants.length > 0)),
+    ...(sanitizedVariants ? { variants: sanitizedVariants } : {}),
+    allowSameBarcodeMultiPrice: Boolean(raw.allowSameBarcodeMultiPrice || (sanitizedBarcodePriceVariants && sanitizedBarcodePriceVariants.length > 0)),
+    ...(sanitizedBarcodePriceVariants ? { barcodePriceVariants: sanitizedBarcodePriceVariants } : {}),
   };
 }
 

@@ -1,5 +1,6 @@
 import {
   ActiveTab,
+  BarcodePriceVariant,
   FabricItem,
   GoodsReceivedNote,
   InwardPurchaseOrder,
@@ -965,6 +966,245 @@ export function resolvePurchaseDocumentDestination(params: {
   }
   return pickPurchaseBillDestination(rawDoc || supplierName || '');
 }
+
+/**
+ * Returns ALL products matching an exact scanned barcode or SKU/product code (case-insensitive).
+ * Supports multi-variety products sharing the same manufacturer/store barcode.
+ */
+export function findExactBarcodeOrCodeMatches(fabrics: FabricItem[], rawQuery: string): FabricItem[] {
+  const query = String(rawQuery || '').trim().toLowerCase();
+  if (!query || !Array.isArray(fabrics)) return [];
+
+  const barcodeMatches: FabricItem[] = [];
+  const codeMatches: FabricItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const fab of fabrics) {
+    if (!fab || !fab.id) continue;
+    const fabBarcode = String(fab.barcode || '').trim().toLowerCase();
+    const fabCode = String(fab.code || '').trim().toLowerCase();
+    if (fabBarcode && fabBarcode === query) {
+      if (!seenIds.has(fab.id)) {
+        seenIds.add(fab.id);
+        barcodeMatches.push(fab);
+      }
+    } else if (fabCode && fabCode === query) {
+      if (!seenIds.has(fab.id)) {
+        seenIds.add(fab.id);
+        codeMatches.push(fab);
+      }
+    }
+  }
+
+  return barcodeMatches.length > 0 ? [...barcodeMatches, ...codeMatches] : codeMatches;
+}
+
+/**
+ * Returns true if selecting/scanning this product must open the POS Variant & Multi-Price picker modal
+ * (has Color/Size variants, variant-level priceOptions, or item-level same-barcode price tiers).
+ */
+export function doesFabricRequireScanPicker(fabric: FabricItem | null | undefined): boolean {
+  if (!fabric) return false;
+  const hasColorSizeVariants = Boolean(
+    fabric.allowSingleBarcodeMultiVariant && Array.isArray(fabric.variants) && fabric.variants.length > 0
+  );
+  const hasVariantPriceOptions = Boolean(
+    Array.isArray(fabric.variants) &&
+      fabric.variants.some((v) => Array.isArray(v.priceOptions) && v.priceOptions.length > 0)
+  );
+  const hasMultiPriceVariants = Boolean(
+    fabric.allowSameBarcodeMultiPrice &&
+      Array.isArray(fabric.barcodePriceVariants) &&
+      fabric.barcodePriceVariants.length > 0
+  );
+  return hasColorSizeVariants || hasVariantPriceOptions || hasMultiPriceVariants;
+}
+
+/**
+ * Serializes variant multi-price tiers into CSV-safe compact format:
+ * Label=Retail~Wholesale~Cost^Label2=Retail~Wholesale~Cost
+ */
+export function serializeColorSizeVariantPriceOptions(options?: BarcodePriceVariant[]): string {
+  if (!Array.isArray(options) || options.length === 0) return '';
+  return options
+    .filter((o) => o && (o.label || Number.isFinite(Number(o.retailPrice))))
+    .map((o) => {
+      const cleanLabel = String(o.label || 'Tier').replace(/[|;:=^~]/g, ' ').trim() || 'Tier';
+      const retail = Number(o.retailPrice || 0).toFixed(2);
+      const wholesale = Number(o.wholesalePrice ?? o.retailPrice ?? 0).toFixed(2);
+      const cost = Number(o.costPrice || 0).toFixed(2);
+      return `${cleanLabel}=${retail}~${wholesale}~${cost}`;
+    })
+    .join('^');
+}
+
+/**
+ * Parses CSV 7th pipe field `Label=Retail~Wholesale~Cost^...` back into BarcodePriceVariant[].
+ */
+export function parseColorSizeVariantPriceOptions(raw: string | undefined | null): BarcodePriceVariant[] {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return [];
+  const results: BarcodePriceVariant[] = [];
+  trimmed
+    .split('^')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .forEach((token, idx) => {
+      const eqIdx = token.indexOf('=');
+      if (eqIdx < 0) return;
+      const label = token.slice(0, eqIdx).trim() || `Tier ${idx + 1}`;
+      const nums = token.slice(eqIdx + 1).split('~');
+      const retailPrice = parseFloat(nums[0] || '');
+      if (!Number.isFinite(retailPrice) || retailPrice < 0) return;
+      const ws = nums[1] !== undefined ? parseFloat(nums[1]) : NaN;
+      const cost = nums[2] !== undefined ? parseFloat(nums[2]) : NaN;
+      results.push({
+        id: `vp_${idx}_${Date.now().toString().slice(-4)}`,
+        label,
+        retailPrice: parseFloat(retailPrice.toFixed(2)),
+        wholesalePrice: Number.isFinite(ws) && ws >= 0 ? parseFloat(ws.toFixed(2)) : undefined,
+        costPrice: Number.isFinite(cost) && cost >= 0 ? parseFloat(cost.toFixed(2)) : undefined,
+      });
+    });
+  return results;
+}
+
+export interface BarcodeProductGroup<T> {
+  groupKey: string;
+  barcode: string;
+  normalizedBarcode: string;
+  isSharedGroup: boolean;
+  items: T[];
+}
+
+/**
+ * Groups items (catalog products, Bulk CSV preview rows, etc.) that share the same non-empty barcode
+ * into a single group while preserving original encounter order. Items without a barcode remain standalone.
+ */
+export function groupItemsBySharedBarcode<
+  T extends { id?: string; rowNumber?: number; barcode?: string; name?: string }
+>(items: T[]): BarcodeProductGroup<T>[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const groups: BarcodeProductGroup<T>[] = [];
+  const byNormBarcode = new Map<string, BarcodeProductGroup<T>>();
+
+  items.forEach((item, idx) => {
+    const rawBarcode = String(item?.barcode || '').trim();
+    const normBarcode = rawBarcode.toLowerCase();
+    if (normBarcode) {
+      const existing = byNormBarcode.get(normBarcode);
+      if (existing) {
+        existing.items.push(item);
+        existing.isSharedGroup = existing.items.length > 1;
+        return;
+      }
+      const created: BarcodeProductGroup<T> = {
+        groupKey: `bc:${normBarcode}`,
+        barcode: rawBarcode,
+        normalizedBarcode: normBarcode,
+        isSharedGroup: false,
+        items: [item],
+      };
+      byNormBarcode.set(normBarcode, created);
+      groups.push(created);
+    } else {
+      const fallbackId = item?.id || (item?.rowNumber != null ? `row_${item.rowNumber}` : `idx_${idx}`);
+      groups.push({
+        groupKey: `single:${fallbackId}`,
+        barcode: '',
+        normalizedBarcode: '',
+        isSharedGroup: false,
+        items: [item],
+      });
+    }
+  });
+
+  return groups;
+}
+
+/**
+ * Computes total stock across locations for a single Color/Size ProductVariant.
+ */
+export function getVariantTotalStock(variant: ProductVariant, locations: Location[] = []): number {
+  if (!variant || !variant.stockByLocation) return 0;
+  if (locations.length > 0) {
+    const knownIds = new Set(locations.map((l) => l.id));
+    let sum = 0;
+    Object.entries(variant.stockByLocation).forEach(([locId, qty]) => {
+      if (knownIds.has(locId)) {
+        sum += Math.max(0, Number(qty) || 0);
+      }
+    });
+    return Number(sum.toFixed(2));
+  }
+  return Number(
+    Object.values(variant.stockByLocation)
+      .reduce((acc, q) => acc + Math.max(0, Number(q) || 0), 0)
+      .toFixed(2)
+  );
+}
+
+/**
+ * Summarizes retail price spread across base item, variants, variant priceOptions, and barcodePriceVariants.
+ */
+export function getFabricPriceSummary(fabric: FabricItem): {
+  minRetail: number;
+  maxRetail: number;
+  hasMultiplePrices: boolean;
+  totalVariantCount: number;
+  priceOptionCount: number;
+} {
+  const prices: number[] = [];
+  const baseRet = Number(fabric.retailPrice || 0);
+  if (baseRet > 0) prices.push(baseRet);
+
+  const variants = Array.isArray(fabric.variants) ? fabric.variants : [];
+  let optionCount = 0;
+
+  variants.forEach((v) => {
+    if (v.retailPrice != null && Number(v.retailPrice) > 0) {
+      prices.push(Number(v.retailPrice));
+    }
+    if (Array.isArray(v.priceOptions)) {
+      v.priceOptions.forEach((po) => {
+        if (Number(po.retailPrice) > 0) {
+          prices.push(Number(po.retailPrice));
+          optionCount += 1;
+        }
+      });
+    }
+  });
+
+  if (Array.isArray(fabric.barcodePriceVariants)) {
+    fabric.barcodePriceVariants.forEach((bp) => {
+      if (Number(bp.retailPrice) > 0) {
+        prices.push(Number(bp.retailPrice));
+        optionCount += 1;
+      }
+    });
+  }
+
+  if (prices.length === 0) {
+    return {
+      minRetail: 0,
+      maxRetail: 0,
+      hasMultiplePrices: false,
+      totalVariantCount: variants.length,
+      priceOptionCount: optionCount,
+    };
+  }
+
+  const minRetail = Math.min(...prices);
+  const maxRetail = Math.max(...prices);
+  return {
+    minRetail,
+    maxRetail,
+    hasMultiplePrices: maxRetail > minRetail + 0.001 || optionCount > 0,
+    totalVariantCount: variants.length,
+    priceOptionCount: optionCount,
+  };
+}
+
 
 
 

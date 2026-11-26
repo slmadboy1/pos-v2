@@ -253,6 +253,115 @@
         "clearedBy": { "type": "string", "description": "Manager/Admin name who cleared alert" },
         "metadata": { "type": "object", "description": "Structured metadata snapshot" }
       }
+    },
+    "chartOfAccounts": {
+      "title": "ChartOfAccount",
+      "description": "General ledger Chart of Accounts master definitions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Account ID" },
+        "code": { "type": "string", "description": "GL account code" },
+        "name": { "type": "string", "description": "Account name" },
+        "classification": { "type": "string", "description": "asset | liability | equity | revenue | cogs | expense" }
+      }
+    },
+    "fiscalPeriods": {
+      "title": "FiscalPeriod",
+      "description": "Accounting fiscal period open/close calendar",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Fiscal period ID" },
+        "code": { "type": "string", "description": "Period code" },
+        "status": { "type": "string", "description": "open | soft_closed | closed" }
+      }
+    },
+    "journalEntries": {
+      "title": "JournalEntry",
+      "description": "Double-entry accounting journal headers",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Journal entry ID" },
+        "entryNumber": { "type": "string", "description": "Sequential JE number" },
+        "totalDebit": { "type": "number", "description": "Total debit amount" },
+        "totalCredit": { "type": "number", "description": "Total credit amount" }
+      }
+    },
+    "journalLines": {
+      "title": "JournalLine",
+      "description": "Double-entry accounting debit and credit lines",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Line ID" },
+        "journalEntryId": { "type": "string", "description": "Parent journal entry ID" },
+        "accountCode": { "type": "string", "description": "GL account code" },
+        "debit": { "type": "number", "description": "Debit amount" },
+        "credit": { "type": "number", "description": "Credit amount" }
+      }
+    },
+    "warehouseLocations": {
+      "title": "WarehouseLocation",
+      "description": "Company -> Branch -> Warehouse -> Internal Location -> Zone/Bin hierarchy",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Warehouse node ID" },
+        "name": { "type": "string", "description": "Location name" },
+        "nodeType": { "type": "string", "description": "company | branch | warehouse | internal_location | zone_bin" },
+        "purposeType": { "type": "string", "description": "showroom | back_store | damaged | returns | quarantine | reserved | in_transit" }
+      }
+    },
+    "stockBalances": {
+      "title": "StockBalance",
+      "description": "Per-SKU per-warehouse stock states (OnHand, Reserved, InTransit, Available, AVCO)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Composite balance key" },
+        "fabricId": { "type": "string", "description": "Fabric SKU ID" },
+        "onHandQty": { "type": "number", "description": "Physical on-hand units" },
+        "reservedQty": { "type": "number", "description": "Reserved units" },
+        "inTransitQty": { "type": "number", "description": "Units in transit between branches" },
+        "avgUnitCost": { "type": "number", "description": "Weighted average unit cost (AVCO)" }
+      }
+    },
+    "stockMovements": {
+      "title": "StockMovement",
+      "description": "Immutable stock movement audit ledger",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Movement ID" },
+        "fabricId": { "type": "string", "description": "Fabric SKU ID" },
+        "deltaQty": { "type": "number", "description": "Signed quantity delta" },
+        "movementType": { "type": "string", "description": "Movement category" }
+      }
+    },
+    "supplierInvoices": {
+      "title": "SupplierInvoice",
+      "description": "Supplier bills with 3-way match against PO and GRN",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Supplier invoice ID" },
+        "invoiceNumber": { "type": "string", "description": "Internal invoice number" },
+        "grandTotal": { "type": "number", "description": "Total billed amount" }
+      }
+    },
+    "auditEvents": {
+      "title": "AuditEvent",
+      "description": "Immutable append-only security and operational audit records",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Audit event ID" },
+        "action": { "type": "string", "description": "Action identifier" },
+        "immutable": { "type": "boolean", "description": "Always true" }
+      }
+    },
+    "storefrontOrders": {
+      "title": "StorefrontOrder",
+      "description": "Customer e-commerce storefront checkout orders",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Order ID" },
+        "orderNumber": { "type": "string", "description": "Order reference number" },
+        "grandTotal": { "type": "number", "description": "Order grand total" }
+      }
     }
   },
   "firestore": {
@@ -327,6 +436,46 @@
     "/systemAlerts/{alertId}": {
       "schema": "systemAlerts",
       "description": "Unified persistent security, float discrepancy, and operational alert audit database"
+    },
+    "/chartOfAccounts/{accountId}": {
+      "schema": "chartOfAccounts",
+      "description": "Double-entry GL Chart of Accounts"
+    },
+    "/fiscalPeriods/{periodId}": {
+      "schema": "fiscalPeriods",
+      "description": "Accounting fiscal periods"
+    },
+    "/journalEntries/{entryId}": {
+      "schema": "journalEntries",
+      "description": "Double-entry journal entry headers"
+    },
+    "/journalLines/{lineId}": {
+      "schema": "journalLines",
+      "description": "Double-entry journal debit/credit lines"
+    },
+    "/warehouseLocations/{whId}": {
+      "schema": "warehouseLocations",
+      "description": "Multi-level warehouse & bin hierarchy"
+    },
+    "/stockBalances/{balanceId}": {
+      "schema": "stockBalances",
+      "description": "Real-time SKU stock states and AVCO cost per warehouse"
+    },
+    "/stockMovements/{movId}": {
+      "schema": "stockMovements",
+      "description": "Immutable stock movement ledger"
+    },
+    "/supplierInvoices/{invId}": {
+      "schema": "supplierInvoices",
+      "description": "Supplier invoices with 3-way matching"
+    },
+    "/auditEvents/{eventId}": {
+      "schema": "auditEvents",
+      "description": "Append-only immutable audit log"
+    },
+    "/storefrontOrders/{orderId}": {
+      "schema": "storefrontOrders",
+      "description": "Storefront online checkout orders"
     }
   }
 }

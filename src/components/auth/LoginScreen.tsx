@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { checkLoginLockout, recordFailedLogin, recordSuccessfulLogin } from '../../utils/securityUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
+import { SYSTEM_NAME } from '../../utils/systemBrand';
 
 interface LoginScreenProps {
   onBackToWebsite?: () => void;
@@ -24,7 +25,7 @@ interface LoginScreenProps {
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLoginSuccess }) => {
-  const { login, storeSettings } = useApp();
+  const { loginWithServerVerification, storeSettings } = useApp();
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -48,7 +49,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim()) {
       setErrorMessage('Please enter your username.');
@@ -65,8 +66,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
     setIsLoading(true);
     setErrorMessage(null);
 
-    setTimeout(() => {
-      const result = login(username, password);
+    try {
+      const result = await loginWithServerVerification(username, password);
       setIsLoading(false);
       if (!result.success) {
         const failedLock = recordFailedLogin(username);
@@ -82,7 +83,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
           onLoginSuccess();
         }
       }
-    }, 200);
+    } catch (err: any) {
+      setIsLoading(false);
+      setErrorMessage(err?.message || 'Authentication failed. Please try again.');
+    }
   };
 
   return (
@@ -122,10 +126,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
             className="text-2xl font-bold tracking-tight text-white"
             style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
           >
-            {storeSettings.businessName || 'Textile & Fabric POS'}
+            {storeSettings.businessName || SYSTEM_NAME}
           </h1>
           <p className="text-xs text-indigo-300/80 mt-1">
-            Enterprise Textile POS, Barcode Printing & Inventory ERP
+            <span className="font-bold text-indigo-200 tracking-wide">{SYSTEM_NAME}</span> · Enterprise Textile POS, Barcode Printing & Inventory ERP
           </p>
         </div>
 

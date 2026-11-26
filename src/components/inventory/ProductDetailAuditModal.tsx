@@ -36,6 +36,7 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
   computeProductAuditMetrics,
   getProductExpiryStatus,
+  getVariantTotalStock,
   resolvePurchaseDocumentDestination,
 } from '../../utils/productInventoryUtils';
 import {
@@ -75,13 +76,31 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
     checkPermission,
     checkModuleFeature,
     navigateTo,
+    explainSkuStock,
+    warehouseLocations,
+    operationalLocation,
   } = useApp();
+
+  const [activeSiblingId, setActiveSiblingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveSiblingId(inputFabric?.id || null);
+  }, [inputFabric?.id]);
 
   // Always resolve the latest live fabric record by exact ID so stock & edits stay accurate
   const fabric = useMemo(() => {
     if (!inputFabric) return null;
-    return fabrics.find((f) => f.id === inputFabric.id) || inputFabric;
-  }, [fabrics, inputFabric]);
+    const targetId = activeSiblingId || inputFabric.id;
+    return fabrics.find((f) => f.id === targetId) || fabrics.find((f) => f.id === inputFabric.id) || inputFabric;
+  }, [fabrics, inputFabric, activeSiblingId]);
+
+  const siblingBarcodeProducts = useMemo(() => {
+    if (!fabric) return [];
+    const bar = (fabric.barcode || '').trim().toLowerCase();
+    if (!bar) return [fabric];
+    const matches = fabrics.filter((f) => (f.barcode || '').trim().toLowerCase() === bar);
+    return matches.length > 0 ? matches : [fabric];
+  }, [fabrics, fabric]);
 
   const currencySymbol = getCurrencySymbol(storeSettings);
 
@@ -485,7 +504,7 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
           <div className="flex items-start justify-between">
             <div>
               <h1 className="text-xl font-black text-slate-900 uppercase tracking-tight">
-                {storeSettings?.businessName || 'Royal Silk Mills & Textile Emporium'}
+                {storeSettings?.businessName || 'RAZT Store'}
               </h1>
               <p className="text-xs text-slate-600 font-medium">
                 {storeSettings?.address} • Phone: {storeSettings?.phone} • Email: {storeSettings?.email}
@@ -523,6 +542,45 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
         {/* MODAL BODY */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5 print:p-6 print:overflow-visible">
           
+          {siblingBarcodeProducts.length > 1 && (
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2 print:hidden">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                  <Barcode className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>
+                    Products Sharing Barcode {fabric.barcode} ({siblingBarcodeProducts.length} Varieties)
+                  </span>
+                </div>
+                <span className="text-[10.5px] text-slate-500">Click any variety to inspect its stock &amp; history</span>
+              </div>
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {siblingBarcodeProducts.map((sib) => {
+                  const isActiveSib = sib.id === fabric.id;
+                  return (
+                    <button
+                      key={sib.id}
+                      type="button"
+                      onClick={() => setActiveSiblingId(sib.id)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs shrink-0 cursor-pointer transition-colors ${
+                        isActiveSib
+                          ? 'bg-indigo-600 text-white border-indigo-600 font-semibold'
+                          : 'bg-white text-slate-800 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-white/70 shrink-0"
+                        style={{ backgroundColor: sib.colorHex }}
+                      />
+                      <span>{sib.name}</span>
+                      <span className={`font-mono text-[10px] ${isActiveSib ? 'text-indigo-100' : 'text-slate-500'}`}>
+                        ({sib.code}) · {currencySymbol}{Number(sib.retailPrice || 0).toFixed(0)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           {/* SECTION 1: 4-PILLAR RECONCILIATION SUMMARY */}
           <div>
             <div className="flex items-center justify-between mb-2">
@@ -620,20 +678,24 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                   Supplier Name & Mill
                 </span>
                 <div className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const sName = matchedSupplier?.name || fabric.supplierName;
-                      if (sName) {
-                        handleNavigateSafe('vendors', { subTab: 'suppliers', filter: sName });
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 text-slate-900 hover:text-indigo-600 hover:underline cursor-pointer group text-left"
-                    title="Click to view this supplier in Vendor Hub"
-                  >
-                    <span>{matchedSupplier?.name || fabric.supplierName || 'Direct Mill / Weaving Cluster'}</span>
-                    <ExternalLink className="w-3 h-3 text-slate-400 group-hover:text-indigo-600 group-hover:translate-x-0.5 transition-transform" />
-                  </button>
+                  {(matchedSupplier?.name || fabric.supplierName) ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const sName = matchedSupplier?.name || fabric.supplierName;
+                        if (sName) {
+                          handleNavigateSafe('vendors', { subTab: 'suppliers', filter: sName });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 text-slate-900 hover:text-indigo-600 hover:underline cursor-pointer group text-left"
+                      title="Click to view this supplier in Vendor Hub"
+                    >
+                      <span>{matchedSupplier?.name || fabric.supplierName}</span>
+                      <ExternalLink className="w-3 h-3 text-slate-400 group-hover:text-indigo-600 group-hover:translate-x-0.5 transition-transform" />
+                    </button>
+                  ) : (
+                    <span className="text-slate-500 font-medium">Unassigned Supplier</span>
+                  )}
                 </div>
                 {matchedSupplier && (
                   <div className="text-[11px] text-slate-600 space-y-0.5 pt-0.5">
@@ -942,6 +1004,134 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
             </div>
           </div>
 
+          {/* SECTION 3B: COLOR / SIZE VARIANTS & MULTI-PRICE TIERS */}
+          {((fabric.variants && fabric.variants.length > 0) ||
+            (fabric.barcodePriceVariants && fabric.barcodePriceVariants.length > 0)) && (
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              <div className="bg-slate-100/80 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 uppercase tracking-wider">
+                  <Tag className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Color / Size Variants &amp; Multi-Price Tiers</span>
+                </div>
+                <span className="text-[11px] font-mono text-slate-600">
+                  {(fabric.variants?.length || 0)} Variants · {(fabric.barcodePriceVariants?.length || 0)} Price Tiers
+                </span>
+              </div>
+              <div className="p-3.5 space-y-3 bg-white">
+                {fabric.barcodePriceVariants && fabric.barcodePriceVariants.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-bold text-slate-600 uppercase">Barcode Tiers:</span>
+                    {fabric.barcodePriceVariants.map((bp) => (
+                      <span
+                        key={bp.id}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono tabular-nums"
+                      >
+                        <strong className="font-sans text-slate-800">{bp.label}:</strong>
+                        <span className="text-emerald-700 font-bold">
+                          R {currencySymbol}{Number(bp.retailPrice || 0).toFixed(2)}
+                        </span>
+                        {bp.wholesalePrice != null && (
+                          <span className="text-blue-700">
+                            · W {currencySymbol}{Number(bp.wholesalePrice).toFixed(2)}
+                          </span>
+                        )}
+                        {canSeeCostPrice && bp.costPrice != null && (
+                          <span className="text-slate-500">
+                            · C {currencySymbol}{Number(bp.costPrice).toFixed(2)}
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {fabric.variants && fabric.variants.length > 0 && (
+                  <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 text-[10.5px] text-slate-600 font-bold border-b border-slate-200">
+                          <th className="py-2 px-3">Color &amp; Size</th>
+                          <th className="py-2 px-3">SKU</th>
+                          <th className="py-2 px-3">Cost / WS / Retail &amp; Tiers</th>
+                          <th className="py-2 px-3">Branch Stock</th>
+                          <th className="py-2 px-3 text-right">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {fabric.variants.map((v) => {
+                          const vTotal = getVariantTotalStock(v, locations);
+                          return (
+                            <tr key={v.id} className="hover:bg-slate-50/50">
+                              <td className="py-2 px-3">
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className="w-3 h-3 rounded-full border border-slate-300 shrink-0"
+                                    style={{ backgroundColor: v.colorHex || fabric.colorHex }}
+                                  />
+                                  <span className="font-semibold text-slate-800">{v.color}</span>
+                                  <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 font-mono text-[10px]">
+                                    {v.size}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 font-mono text-[11px] text-slate-500">{v.sku || '—'}</td>
+                              <td className="py-2 px-3 font-mono text-[11px] tabular-nums">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {canSeeCostPrice && (
+                                    <span className="text-slate-500">
+                                      C:{currencySymbol}{Number(v.costPrice ?? fabric.costPrice ?? 0).toFixed(2)}
+                                    </span>
+                                  )}
+                                  <span className="text-blue-700">
+                                    W:{currencySymbol}{Number(v.wholesalePrice ?? fabric.wholesalePrice ?? 0).toFixed(2)}
+                                  </span>
+                                  <span className="font-bold text-slate-900">
+                                    R:{currencySymbol}{Number(v.retailPrice ?? fabric.retailPrice ?? 0).toFixed(2)}
+                                  </span>
+                                  {(v.priceOptions || []).map((po) => (
+                                    <span
+                                      key={po.id}
+                                      className="px-1.5 py-0.2 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px]"
+                                    >
+                                      {po.label}: {currencySymbol}{po.retailPrice.toFixed(2)}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3">
+                                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
+                                  {locations.map((loc) => {
+                                    const hasLoc = Object.prototype.hasOwnProperty.call(
+                                      v.stockByLocation || {},
+                                      loc.id
+                                    );
+                                    const qty = Number(v.stockByLocation?.[loc.id] || 0);
+                                    if (!hasLoc && qty === 0) return null;
+                                    return (
+                                      <span
+                                        key={loc.id}
+                                        className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold"
+                                      >
+                                        {loc.code}: {fabric.unit === 'pieces' ? Math.round(qty) : qty.toFixed(1)}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 tabular-nums">
+                                {fabric.unit === 'pieces' ? `${Math.round(vTotal)} pcs` : `${vTotal.toFixed(1)}m`}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* SECTION 4: SALES AUDIT HISTORY */}
           <div className="border border-slate-200 rounded-xl overflow-hidden">
             <div className="bg-slate-100/80 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
@@ -1243,6 +1433,93 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
                 </div>
               )}
             </div>
+
+            {/* IMMUTABLE STOCK LEDGER TRACEABILITY & AVCO COST HISTORY */}
+            {(() => {
+              const branchId = operationalLocation?.id || locations[0]?.id || 'loc_main';
+              const trace = explainSkuStock(fabric.id, branchId);
+              const branchWhNodes = warehouseLocations.filter((w) => w.branchId === branchId);
+              return (
+                <div className="mt-4 pt-4 border-t border-slate-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wider">
+                        Immutable Stock Movement Ledger &amp; AVCO Valuation ({operationalLocation?.name || branchId})
+                      </h4>
+                      <p className="text-[11px] text-slate-500">
+                        Reconciles why this SKU currently shows {trace.onHandQty.toFixed(2)} On-Hand units across warehouse locations
+                      </p>
+                    </div>
+                    <span className={`px-2 py-0.5 rounded font-mono font-bold text-[10px] ${
+                      trace.isReconciled ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'
+                    }`}>
+                      {trace.isReconciled ? 'LEDGER RECONCILED' : `MOVEMENT DELTA: ${(trace.onHandQty - trace.reconstructedQtyFromMovements).toFixed(2)}`}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
+                    <div className="p-2 bg-slate-50 border border-slate-200 rounded">
+                      <div className="text-[10px] font-sans text-slate-500 uppercase">On Hand</div>
+                      <div className="font-bold text-slate-900">{trace.onHandQty.toFixed(2)}</div>
+                    </div>
+                    <div className="p-2 bg-slate-50 border border-slate-200 rounded">
+                      <div className="text-[10px] font-sans text-slate-500 uppercase">Reserved</div>
+                      <div className="font-bold text-amber-700">{trace.reservedQty.toFixed(2)}</div>
+                    </div>
+                    <div className="p-2 bg-slate-50 border border-slate-200 rounded">
+                      <div className="text-[10px] font-sans text-slate-500 uppercase">In Transit</div>
+                      <div className="font-bold text-indigo-700">{trace.inTransitQty.toFixed(2)}</div>
+                    </div>
+                    <div className="p-2 bg-emerald-50 border border-emerald-200 rounded">
+                      <div className="text-[10px] font-sans text-emerald-700 uppercase">Available to Sell</div>
+                      <div className="font-bold text-emerald-800">{trace.availableQty.toFixed(2)}</div>
+                    </div>
+                    <div className="p-2 bg-slate-50 border border-slate-200 rounded">
+                      <div className="text-[10px] font-sans text-slate-500 uppercase">AVCO Unit Cost</div>
+                      <div className="font-bold text-slate-900">{currencySymbol}{trace.avgUnitCost.toFixed(2)}</div>
+                    </div>
+                  </div>
+
+                  {branchWhNodes.length > 0 && (
+                    <div className="text-[11px] text-slate-600 bg-slate-50 p-2 rounded border border-slate-200">
+                      <span className="font-semibold text-slate-800">Warehouse Hierarchy Nodes: </span>
+                      {branchWhNodes.slice(0, 4).map((n) => n.pathLabel).join(' • ')}
+                    </div>
+                  )}
+
+                  {trace.movements.length > 0 && (
+                    <div className="overflow-x-auto max-h-48 overflow-y-auto border border-slate-200 rounded">
+                      <table className="w-full text-left text-[11px] font-mono">
+                        <thead className="bg-slate-50 text-slate-600 uppercase border-b">
+                          <tr>
+                            <th className="px-2.5 py-1.5">Movement #</th>
+                            <th className="px-2.5 py-1.5 font-sans">Type</th>
+                            <th className="px-2.5 py-1.5 font-sans">Ref Doc</th>
+                            <th className="px-2.5 py-1.5 text-right">Delta</th>
+                            <th className="px-2.5 py-1.5 text-right">Bal After</th>
+                            <th className="px-2.5 py-1.5 text-right">AVCO Rate</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {trace.movements.slice(0, 15).map((m) => (
+                            <tr key={m.id}>
+                              <td className="px-2.5 py-1 text-indigo-700 font-bold">{m.movementNumber}</td>
+                              <td className="px-2.5 py-1 font-sans capitalize">{m.movementType.replace(/_/g, ' ')}</td>
+                              <td className="px-2.5 py-1 font-sans">{m.referenceNumber || m.referenceDocId}</td>
+                              <td className={`px-2.5 py-1 text-right font-bold ${m.deltaQty >= 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                {m.deltaQty >= 0 ? `+${m.deltaQty.toFixed(2)}` : m.deltaQty.toFixed(2)}
+                              </td>
+                              <td className="px-2.5 py-1 text-right">{m.runningBalance.toFixed(2)}</td>
+                              <td className="px-2.5 py-1 text-right">{currencySymbol}{m.unitCostAtEvent.toFixed(2)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* SIGNATURE & AUDIT CERTIFICATION LINE FOR PRINTED PDF */}
@@ -1256,7 +1533,7 @@ export const ProductDetailAuditModal: React.FC<ProductDetailAuditModalProps> = (
               <div className="text-right">
                 <p className="font-semibold text-slate-800">Official Store Stamp / Seal:</p>
                 <div className="mt-8 border-b border-slate-400 w-48 ml-auto"></div>
-                <p className="text-[10px] text-slate-500 mt-1">Royal Silk Mills & Textile Suite</p>
+                <p className="text-[10px] text-slate-500 mt-1">{storeSettings?.businessName || 'RAZT Store'}</p>
               </div>
             </div>
           </div>

@@ -38,6 +38,11 @@ import {
   getModuleFeatures,
   SETTINGS_TAB_CATALOG,
 } from '../../data/moduleFeatures';
+import {
+  INVENTORY_FORM_GROUPS,
+  InventoryFormGroupId,
+  getInventoryFieldDefinitions,
+} from '../../utils/inventoryFieldConfig';
 
 export const AVAILABLE_USER_MODULES: { tab: ActiveTab; label: string; desc: string }[] = [
   { tab: 'dashboard', label: 'Role Dashboard & Alerts', desc: 'KPI cards, alerts center, security anomalies & widgets' },
@@ -370,7 +375,8 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   const [selectedStatusFilter, setSelectedStatusFilter] = useState<'all' | 'active' | 'disabled'>('all');
   const [matrixViewRole, setMatrixViewRole] = useState<'all' | UserRole>('all');
   const [permSearch, setPermSearch] = useState('');
-  const [matrixMode, setMatrixMode] = useState<'module_features' | 'high_level'>('module_features');
+  const [matrixMode, setMatrixMode] = useState<'module_features' | 'high_level' | 'inventory_fields'>('module_features');
+  const [selectedFieldGroupFilter, setSelectedFieldGroupFilter] = useState<InventoryFormGroupId>('all');
   const [selectedModuleCategory, setSelectedModuleCategory] = useState<ActiveTab | 'all'>('dashboard');
   const [actionScopeFilter, setActionScopeFilter] = useState<'all' | 'view' | 'action' | 'admin'>('all');
   const [expandedUserModule, setExpandedUserModule] = useState<ActiveTab | null>('dashboard');
@@ -881,6 +887,18 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                 <Shield className="w-3.5 h-3.5" />
                 <span>Global System Permissions</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setMatrixMode('inventory_fields')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  matrixMode === 'inventory_fields'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-700 hover:text-indigo-900 hover:bg-slate-100'
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>Product Form Fields Access (42)</span>
+              </button>
             </div>
 
             <div className="relative min-w-[220px]">
@@ -1130,7 +1148,190 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
               </table>
             </div>
           </div>
-        ) : matrixViewRole === 'all' ? (
+        ) : matrixMode === 'inventory_fields' ? (() => {
+          const allFieldDefs = getInventoryFieldDefinitions(locations);
+          const roleFieldAccessMap = formSettings.roleInventoryFieldAccess || {};
+          const filteredFieldDefs = allFieldDefs.filter((f) => {
+            if (selectedFieldGroupFilter !== 'all' && f.group !== selectedFieldGroupFilter) return false;
+            if (!permSearch.trim()) return true;
+            const q = permSearch.toLowerCase();
+            return (
+              f.key.toLowerCase().includes(q) ||
+              f.label.toLowerCase().includes(q) ||
+              f.description.toLowerCase().includes(q)
+            );
+          });
+
+          const toggleGroupAccessForRole = (role: UserRole, groupId: string) => {
+            if (role === 'super_admin' || !canEditRbacMatrix) return;
+            setFormSettings((prev) => {
+              const curMap = prev.roleInventoryFieldAccess || {};
+              const roleEntry = curMap[role] || {};
+              const curGroups = roleEntry.allowedGroups || {};
+              const currentlyAllowed = curGroups[groupId] !== false;
+              return {
+                ...prev,
+                roleInventoryFieldAccess: {
+                  ...curMap,
+                  [role]: {
+                    ...roleEntry,
+                    allowedGroups: {
+                      ...curGroups,
+                      [groupId]: !currentlyAllowed,
+                    },
+                  },
+                },
+              };
+            });
+          };
+
+          const toggleFieldAccessForRole = (role: UserRole, fieldKey: string, required?: boolean) => {
+            if (role === 'super_admin' || !canEditRbacMatrix || required || fieldKey === 'Name') return;
+            setFormSettings((prev) => {
+              const curMap = prev.roleInventoryFieldAccess || {};
+              const roleEntry = curMap[role] || {};
+              const curDenied = roleEntry.deniedFields || {};
+              const nextDenied = { ...curDenied };
+              if (curDenied[fieldKey] === true) {
+                delete nextDenied[fieldKey];
+              } else {
+                nextDenied[fieldKey] = true;
+              }
+              return {
+                ...prev,
+                roleInventoryFieldAccess: {
+                  ...curMap,
+                  [role]: {
+                    ...roleEntry,
+                    deniedFields: nextDenied,
+                  },
+                },
+              };
+            });
+          };
+
+          const visibleRoles = ALL_SYSTEM_ROLES.filter(
+            (r) => matrixViewRole === 'all' || r.role === matrixViewRole
+          );
+
+          return (
+            <div>
+              {/* Group Tabs */}
+              <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center gap-1.5 overflow-x-auto">
+                <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mr-1 shrink-0">
+                  Group:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedFieldGroupFilter('all')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold shrink-0 cursor-pointer transition-colors ${
+                    selectedFieldGroupFilter === 'all'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
+                  }`}
+                >
+                  All ({allFieldDefs.length})
+                </button>
+                {INVENTORY_FORM_GROUPS.map((grp) => (
+                  <button
+                    key={grp.id}
+                    type="button"
+                    onClick={() => setSelectedFieldGroupFilter(grp.id)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold shrink-0 cursor-pointer transition-colors ${
+                      selectedFieldGroupFilter === grp.id
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
+                    }`}
+                  >
+                    {grp.shortLabel}
+                  </button>
+                ))}
+              </div>
+
+              {/* Group-Level Role Access Bar */}
+              <div className="overflow-x-auto border-b border-slate-200">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-slate-100/90 text-slate-700 font-semibold border-b border-slate-200">
+                      <th className="p-3 min-w-[260px]">
+                        Section Group Access (Tab Permission) &amp; Field Access
+                      </th>
+                      {visibleRoles.map((r) => (
+                        <th key={r.role} className="p-2.5 text-center min-w-[100px]">
+                          <div className="font-semibold whitespace-nowrap">{r.label}</div>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {INVENTORY_FORM_GROUPS.filter(
+                      (g) => selectedFieldGroupFilter === 'all' || g.id === selectedFieldGroupFilter
+                    ).map((grp) => (
+                      <tr key={grp.id} className="bg-indigo-50/40">
+                        <td className="p-2.5 px-3">
+                          <div className="font-semibold text-indigo-950">{grp.label}</div>
+                          <div className="text-[11px] text-slate-500">{grp.description}</div>
+                        </td>
+                        {visibleRoles.map((r) => {
+                          const grpAllowed =
+                            r.role === 'super_admin' ||
+                            roleFieldAccessMap[r.role]?.allowedGroups?.[grp.id] !== false;
+                          return (
+                            <td key={r.role} className="p-2.5 text-center">
+                              <input
+                                type="checkbox"
+                                checked={grpAllowed}
+                                disabled={r.role === 'super_admin' || !canEditRbacMatrix}
+                                onChange={() => toggleGroupAccessForRole(r.role, grp.id)}
+                                className="w-4 h-4 text-indigo-600 rounded border-slate-300 cursor-pointer disabled:opacity-50"
+                                title={`Allow ${r.label} access to ${grp.shortLabel} group`}
+                              />
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+
+                    {filteredFieldDefs.map((field) => {
+                      const isReq = Boolean(field.required || field.key === 'Name');
+                      return (
+                        <tr key={field.key} className="hover:bg-slate-50 transition-colors">
+                          <td className="p-2.5 px-3">
+                            <div className="font-medium text-slate-900">
+                              {field.label}{' '}
+                              <span className="font-mono text-[10px] text-slate-500">({field.key})</span>
+                            </div>
+                            <div className="text-[11px] text-slate-500">{field.description}</div>
+                          </td>
+                          {visibleRoles.map((r) => {
+                            const roleEntry = roleFieldAccessMap[r.role];
+                            const grpBlocked =
+                              r.role !== 'super_admin' && roleEntry?.allowedGroups?.[field.group] === false;
+                            const fieldAllowed =
+                              r.role === 'super_admin' ||
+                              isReq ||
+                              (!grpBlocked && roleEntry?.deniedFields?.[field.key] !== true);
+                            return (
+                              <td key={r.role} className="p-2.5 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={fieldAllowed}
+                                  disabled={r.role === 'super_admin' || !canEditRbacMatrix || isReq || grpBlocked}
+                                  onChange={() => toggleFieldAccessForRole(r.role, field.key, field.required)}
+                                  className="w-4 h-4 text-indigo-600 rounded border-slate-300 cursor-pointer disabled:opacity-45"
+                                />
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        })() : matrixViewRole === 'all' ? (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>

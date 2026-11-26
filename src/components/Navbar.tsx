@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { getOrgNameFontCssStyle } from '../utils/customFontManager';
 import { safeImageSrc } from '../utils/imageUtils';
+import { SYSTEM_MONOGRAM, SYSTEM_NAME, SYSTEM_VERSION, getOrgHeaderDisplay } from '../utils/systemBrand';
 import {
   Store,
   ShoppingCart,
@@ -305,20 +306,34 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
             />
           ) : (
             <div className="w-7 h-7 sm:w-8 sm:h-8 bg-indigo-500 rounded flex items-center justify-center font-bold text-white text-xs sm:text-sm tracking-tighter shadow-xs">
-              TX
+              {SYSTEM_MONOGRAM}
             </div>
           )}
           <div>
             <div className="flex items-center gap-1.5">
-              <span
-                className="font-semibold text-sm sm:text-base tracking-tight text-white whitespace-nowrap"
-                style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
-              >
-                {storeSettings.businessName ? storeSettings.businessName.split(' ')[0] + ' OS' : 'TEXTILE-OS'}
-              </span>
-              <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 hidden sm:inline-block">
-                v2.5
-              </span>
+              {(() => {
+                const { orgLabel, hasCustomOrg } = getOrgHeaderDisplay(storeSettings.businessName);
+                return (
+                  <>
+                    <span
+                      className="font-semibold text-sm sm:text-base tracking-tight text-white whitespace-nowrap max-w-[160px] sm:max-w-[220px] truncate"
+                      style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
+                      title={orgLabel}
+                    >
+                      {orgLabel}
+                    </span>
+                    <span
+                      className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 inline-flex items-center gap-1 tracking-wider shrink-0"
+                      title={`${SYSTEM_NAME} System (${SYSTEM_VERSION})`}
+                    >
+                      {hasCustomOrg && <span>{SYSTEM_NAME}</span>}
+                      <span className={hasCustomOrg ? 'hidden sm:inline opacity-75 font-normal' : ''}>
+                        {SYSTEM_VERSION}
+                      </span>
+                    </span>
+                  </>
+                );
+              })()}
               <button
                 type="button"
                 onClick={() => handleTabClick('settings', 'System Settings')}

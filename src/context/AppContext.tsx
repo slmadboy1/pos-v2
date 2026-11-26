@@ -104,6 +104,7 @@ import {
   fetchCashTransactionsFromFirestore,
   saveCashTransactionToFirestore,
   deleteCashTransactionFromFirestore,
+  clearAllCashTransactionsFromFirestore,
   fetchCustomersFromFirestore,
   saveCustomerToFirestore,
   deleteCustomerFromFirestore,
@@ -179,6 +180,9 @@ import {
   syncMySqlTerminalSession,
   clearMySqlTerminalSession,
   executeDirectMySqlMigration,
+  wipeMySqlOperationalTables,
+  loginWithMySqlServer,
+  requestMySqlOverrideToken,
 } from '../lib/mysqlAdapter';
 import {
   Location,
@@ -241,6 +245,28 @@ import {
   ReturnVoucherRedemption,
   SystemAlertRecord,
   SystemAlertStatus,
+  ChartOfAccount,
+  FiscalPeriod,
+  JournalEntry,
+  JournalLine,
+  WarehouseLocation,
+  StockBalance,
+  StockMovement,
+  InventoryCostSnapshot,
+  RfqRecord,
+  SupplierQuotation,
+  SupplierInvoice,
+  PaymentAllocation,
+  AuditEvent,
+  SyncIdempotencyRecord,
+  PricingRule,
+  ReplenishmentSuggestion,
+  StorefrontOrder,
+  IncomeStatementReport,
+  BalanceSheetReport,
+  TrialBalanceRow,
+  SubledgerReconciliationReport,
+  StockMovementType,
 } from '../types';
 import {
   idbGet,
@@ -254,6 +280,8 @@ import {
   migrateLocalStorageToIndexedDB,
   enqueueOfflineAction,
   getPendingOfflineQueue,
+  getAllOfflineQueue,
+  saveOfflineQueueState,
   markOfflineActionSynced,
   saveImageToIndexedDB,
   getImageFromIndexedDB,
@@ -266,6 +294,67 @@ import {
   sanitizeNumber,
 } from '../utils/securityUtils';
 import { injectCustomReceiptFonts } from '../utils/customFontManager';
+import {
+  buildDefaultChartOfAccounts,
+  buildDefaultFiscalPeriod,
+  computeTrialBalance,
+  computeIncomeStatementFromGl,
+  computeBalanceSheetFromGl,
+  buildPeriodClosingJournalInput,
+  postBalancedJournalEntry,
+  reconcileArApSubledgersWithGl,
+  CreatePostedJournalInput,
+} from '../erp/accountingEngine';
+import { buildDefaultWarehouseHierarchy } from '../erp/warehouseEngine';
+import {
+  explainSkuStockBalance,
+  getBranchStockSummary,
+} from '../erp/stockLedgerEngine';
+import {
+  normalizeLegacyPurchaseOrders,
+  buildPoFromQuotation,
+} from '../erp/purchasingEngine';
+import {
+  buildNonDestructiveErpBackfill,
+  generateCompleteErpSqlDump,
+} from '../erp/migrationBackfillEngine';
+import {
+  createOfflineQueueEnvelope,
+  processTransactionalOfflineQueue,
+  OfflineSyncHandlers,
+} from '../erp/offlineSyncEngine';
+import {
+  evaluatePromotionalPricing,
+  generateReplenishmentSuggestions,
+  buildStorefrontOrder,
+} from '../erp/pricingAndReplenishmentEngine';
+import {
+  buildImmutableAuditEvent,
+  hashSecretClientSafe,
+  verifySecretAgainstHash,
+} from '../erp/auditEngine';
+import {
+  ErpLedgerContextSnapshot,
+  ErpMutationDelta,
+  orchestrateSaleErpEffects,
+  orchestrateReturnErpEffects,
+  orchestrateGrnErpEffects,
+  orchestrateTransferDispatchErpEffects,
+  orchestrateTransferReceiptErpEffects,
+  orchestrateTailoringConsumptionErpEffects,
+  orchestrateManualStockAdjustmentErpEffects,
+  orchestrateCashExpenseErpEffects,
+  orchestrateCustomerPaymentErpEffects,
+  orchestrateChequeStatusErpEffects,
+  orchestrateSupplierInvoiceErpEffects,
+  orchestrateSupplierPaymentErpEffects,
+} from '../erp/erpOrchestrator';
+import {
+  fetchErpCollection,
+  bulkSaveErpRecords,
+  saveErpRecord,
+  callMySqlTransactionalEndpoint,
+} from '../lib/erpPersistence';
 import {
   generateStandardInvoiceNumber,
   generateReturnVoucherNumber,
@@ -709,6 +798,7 @@ interface AppContextType {
   cashTransactions: CashTransaction[];
   addCashTransaction: (tx: Omit<CashTransaction, 'id' | 'date'>) => { success: boolean; error?: string };
   deleteCashTransaction: (txId: string) => void;
+  clearAllCashTransactions: () => Promise<void>;
   updateCashTransaction: (txId: string, updates: Partial<CashTransaction>) => void;
 
   handExchanges: HandExchange[];
@@ -865,6 +955,75 @@ interface AppContextType {
   navigationTarget: NavigationTarget | null;
   navigateTo: (tab: ActiveTab, options?: Omit<NavigationTarget, 'tab'>) => void;
   clearNavigationTarget: () => void;
+
+  // ERP Core Ledger, Stock Ledger, Purchasing, Auth & P2 Extensions
+  chartOfAccounts: ChartOfAccount[];
+  fiscalPeriods: FiscalPeriod[];
+  journalEntries: JournalEntry[];
+  journalLines: JournalLine[];
+  warehouseLocations: WarehouseLocation[];
+  stockBalances: StockBalance[];
+  stockMovements: StockMovement[];
+  inventoryCostSnapshots: InventoryCostSnapshot[];
+  rfqs: RfqRecord[];
+  supplierQuotations: SupplierQuotation[];
+  supplierInvoices: SupplierInvoice[];
+  paymentAllocations: PaymentAllocation[];
+  auditEvents: AuditEvent[];
+  syncIdempotencyKeys: SyncIdempotencyRecord[];
+  pricingRules: PricingRule[];
+  storefrontOrders: StorefrontOrder[];
+  unifiedPurchaseOrders: InwardPurchaseOrder[];
+  loginWithServerVerification: (username: string, password?: string) => Promise<{ success: boolean; error?: string }>;
+  verifyManagerOverride: (params: {
+    usernameOrPin: string;
+    action: string;
+    branchId?: string;
+  }) => Promise<{ authorized: boolean; overrideToken?: string; approverName?: string; error?: string }>;
+  postBalancedJournal: (input: CreatePostedJournalInput) => { success: boolean; entry?: JournalEntry; error?: string };
+  closeFiscalPeriod: (periodId: string) => { success: boolean; error?: string };
+  reconcileArApWithGl: () => SubledgerReconciliationReport;
+  getTrialBalanceReport: (branchId?: string) => TrialBalanceRow[];
+  getGlIncomeStatement: (fromDate?: string, toDate?: string, branchId?: string) => IncomeStatementReport;
+  getGlBalanceSheet: (asOfDate?: string, branchId?: string) => BalanceSheetReport;
+  explainSkuStock: (fabricId: string, branchId?: string) => ReturnType<typeof explainSkuStockBalance>;
+  getBranchSkuStockSummary: (fabricId: string, branchId?: string) => ReturnType<typeof getBranchStockSummary>;
+  adjustStockWithLedger: (params: {
+    fabricId: string;
+    variantId?: string;
+    branchId?: string;
+    warehouseLocationId?: string;
+    deltaQty: number;
+    unitCost?: number;
+    movementType: StockMovementType;
+    reason: string;
+  }) => { success: boolean; error?: string };
+  addRfq: (rfq: Omit<RfqRecord, 'id' | 'rfqNumber'>) => RfqRecord;
+  addSupplierQuotation: (quote: Omit<SupplierQuotation, 'id' | 'quotationNumber'>) => SupplierQuotation;
+  convertQuotationToPo: (quotationId: string) => InwardPurchaseOrder | null;
+  postSupplierInvoice: (params: {
+    invoiceInput: Omit<SupplierInvoice, 'id' | 'invoiceNumber' | 'threeWayMatchStatus' | 'matchVarianceAmount' | 'createdAt' | 'createdBy' | 'journalEntryId'>;
+    approveOverride?: boolean;
+  }) => { invoice: SupplierInvoice; success: boolean };
+  addPricingRule: (rule: Omit<PricingRule, 'id'>) => PricingRule;
+  togglePricingRule: (id: string) => void;
+  createStorefrontOrder: (params: {
+    customerName: string;
+    customerPhone: string;
+    customerEmail?: string;
+    deliveryAddress?: string;
+    branchId: string;
+    paymentMethod: StorefrontOrder['paymentMethod'];
+    items: Array<{ fabric: FabricItem; variantId?: string; quantity: number; unitPrice?: number }>;
+  }) => StorefrontOrder;
+  updateStorefrontOrderStatus: (id: string, status: StorefrontOrder['status']) => void;
+  getReplenishmentSuggestions: (branchId?: string) => ReplenishmentSuggestion[];
+  evaluateCartLinePricing: (
+    fabric: FabricItem,
+    quantity: number,
+    baseUnitPrice: number,
+    branchId?: string
+  ) => ReturnType<typeof evaluatePromotionalPricing>;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -1191,6 +1350,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const saved = localStorage.getItem('textile_cash_tx');
     return saved ? JSON.parse(saved) : INITIAL_CASH_TRANSACTIONS;
   });
+  const cashTransactionsRef = useRef<CashTransaction[]>(cashTransactions);
+  cashTransactionsRef.current = cashTransactions;
 
   const [handExchanges, setHandExchanges] = useState<HandExchange[]>(() => {
     const saved = localStorage.getItem('textile_hand_exchanges');
@@ -1314,6 +1475,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const saved = localStorage.getItem('textile_shifts');
     return saved ? JSON.parse(saved) : [];
   });
+  const shiftsRef = useRef<PosShift[]>(shifts);
+  shiftsRef.current = shifts;
 
   const [currentShiftId, setCurrentShiftId] = useState<string | null>(() => {
     return localStorage.getItem('textile_current_shift_id') || null;
@@ -1468,6 +1631,152 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return saved ? JSON.parse(saved) : INITIAL_STOCK_TRANSFER_NOTES;
   });
 
+  // -------------------------------------------------------------
+  // ERP Core States: GL, Warehouse Hierarchy, Stock Ledger, Purchasing, Audit, P2
+  // -------------------------------------------------------------
+  const safeParseErpArray = <T,>(key: string, fallback: () => T[]): T[] => {
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {}
+    return fallback();
+  };
+
+  const [chartOfAccounts, setChartOfAccounts] = useState<ChartOfAccount[]>(() =>
+    safeParseErpArray('textile_erp_coa', buildDefaultChartOfAccounts)
+  );
+  const chartOfAccountsRef = useRef<ChartOfAccount[]>(chartOfAccounts);
+  chartOfAccountsRef.current = chartOfAccounts;
+
+  const [fiscalPeriods, setFiscalPeriods] = useState<FiscalPeriod[]>(() =>
+    safeParseErpArray('textile_erp_fiscal_periods', () => [buildDefaultFiscalPeriod()])
+  );
+  const fiscalPeriodsRef = useRef<FiscalPeriod[]>(fiscalPeriods);
+  fiscalPeriodsRef.current = fiscalPeriods;
+
+  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>(() =>
+    safeParseErpArray('textile_erp_journal_entries', () => [])
+  );
+  const journalEntriesRef = useRef<JournalEntry[]>(journalEntries);
+  journalEntriesRef.current = journalEntries;
+
+  const [journalLines, setJournalLines] = useState<JournalLine[]>(() =>
+    safeParseErpArray('textile_erp_journal_lines', () => [])
+  );
+  const journalLinesRef = useRef<JournalLine[]>(journalLines);
+  journalLinesRef.current = journalLines;
+
+  const [warehouseLocations, setWarehouseLocations] = useState<WarehouseLocation[]>(() =>
+    safeParseErpArray('textile_erp_warehouses', () =>
+      buildDefaultWarehouseHierarchy(storeSettings.businessName || 'RAZT Enterprise', locations)
+    )
+  );
+  const warehouseLocationsRef = useRef<WarehouseLocation[]>(warehouseLocations);
+  warehouseLocationsRef.current = warehouseLocations;
+
+  const [stockBalances, setStockBalances] = useState<StockBalance[]>(() =>
+    safeParseErpArray('textile_erp_stock_balances', () => [])
+  );
+  const stockBalancesRef = useRef<StockBalance[]>(stockBalances);
+  stockBalancesRef.current = stockBalances;
+
+  const [stockMovements, setStockMovements] = useState<StockMovement[]>(() =>
+    safeParseErpArray('textile_erp_stock_movements', () => [])
+  );
+  const stockMovementsRef = useRef<StockMovement[]>(stockMovements);
+  stockMovementsRef.current = stockMovements;
+
+  const [inventoryCostSnapshots, setInventoryCostSnapshots] = useState<InventoryCostSnapshot[]>(() =>
+    safeParseErpArray('textile_erp_cost_snapshots', () => [])
+  );
+  const inventoryCostSnapshotsRef = useRef<InventoryCostSnapshot[]>(inventoryCostSnapshots);
+  inventoryCostSnapshotsRef.current = inventoryCostSnapshots;
+
+  const [rfqs, setRfqs] = useState<RfqRecord[]>(() =>
+    safeParseErpArray('textile_erp_rfqs', () => [])
+  );
+  const [supplierQuotations, setSupplierQuotations] = useState<SupplierQuotation[]>(() =>
+    safeParseErpArray('textile_erp_supplier_quotations', () => [])
+  );
+  const [supplierInvoices, setSupplierInvoices] = useState<SupplierInvoice[]>(() =>
+    safeParseErpArray('textile_erp_supplier_invoices', () => [])
+  );
+  const supplierInvoicesRef = useRef<SupplierInvoice[]>(supplierInvoices);
+  supplierInvoicesRef.current = supplierInvoices;
+
+  const [paymentAllocations, setPaymentAllocations] = useState<PaymentAllocation[]>(() =>
+    safeParseErpArray('textile_erp_payment_allocations', () => [])
+  );
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>(() =>
+    safeParseErpArray('textile_erp_audit_events', () => [])
+  );
+  const auditEventsRef = useRef<AuditEvent[]>(auditEvents);
+  auditEventsRef.current = auditEvents;
+
+  const [syncIdempotencyKeys, setSyncIdempotencyKeys] = useState<SyncIdempotencyRecord[]>(() =>
+    safeParseErpArray('textile_erp_sync_idempotency', () => [])
+  );
+  const syncIdempotencyKeysRef = useRef<SyncIdempotencyRecord[]>(syncIdempotencyKeys);
+  syncIdempotencyKeysRef.current = syncIdempotencyKeys;
+
+  const [pricingRules, setPricingRules] = useState<PricingRule[]>(() =>
+    safeParseErpArray('textile_erp_pricing_rules', () => [])
+  );
+  const [storefrontOrders, setStorefrontOrders] = useState<StorefrontOrder[]>(() =>
+    safeParseErpArray('textile_erp_storefront_orders', () => [])
+  );
+
+  // Persist ERP state slices safely to localStorage & IndexedDB
+  useEffect(() => { safeLocalStorageSet('textile_erp_coa', JSON.stringify(chartOfAccounts)); }, [chartOfAccounts]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_fiscal_periods', JSON.stringify(fiscalPeriods)); }, [fiscalPeriods]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_journal_entries', JSON.stringify(journalEntries)); }, [journalEntries]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_journal_lines', JSON.stringify(journalLines)); }, [journalLines]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_warehouses', JSON.stringify(warehouseLocations)); }, [warehouseLocations]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_stock_balances', JSON.stringify(stockBalances)); }, [stockBalances]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_stock_movements', JSON.stringify(stockMovements)); }, [stockMovements]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_cost_snapshots', JSON.stringify(inventoryCostSnapshots)); }, [inventoryCostSnapshots]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_rfqs', JSON.stringify(rfqs)); }, [rfqs]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_supplier_quotations', JSON.stringify(supplierQuotations)); }, [supplierQuotations]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_supplier_invoices', JSON.stringify(supplierInvoices)); }, [supplierInvoices]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_payment_allocations', JSON.stringify(paymentAllocations)); }, [paymentAllocations]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_audit_events', JSON.stringify(auditEvents)); }, [auditEvents]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_sync_idempotency', JSON.stringify(syncIdempotencyKeys)); }, [syncIdempotencyKeys]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_pricing_rules', JSON.stringify(pricingRules)); }, [pricingRules]);
+  useEffect(() => { safeLocalStorageSet('textile_erp_storefront_orders', JSON.stringify(storefrontOrders)); }, [storefrontOrders]);
+
+  // Idempotent non-destructive backfill for existing historical transactions/inventory on boot
+  const hasRunErpBackfillRef = useRef(false);
+  useEffect(() => {
+    if (hasRunErpBackfillRef.current) return;
+    hasRunErpBackfillRef.current = true;
+    const backfill = buildNonDestructiveErpBackfill({
+      storeSettings,
+      locations,
+      fabrics,
+      bankAccounts,
+      cashTransactions,
+      creditAccounts: customerCreditAccounts,
+      suppliers,
+      existingCoa: chartOfAccountsRef.current,
+      existingPeriods: fiscalPeriodsRef.current,
+      existingWarehouses: warehouseLocationsRef.current,
+      existingBalances: stockBalancesRef.current,
+      existingMovements: stockMovementsRef.current,
+      existingJournalEntries: journalEntriesRef.current,
+      existingJournalLines: journalLinesRef.current,
+    });
+    if (backfill.chartOfAccounts.length > chartOfAccountsRef.current.length) setChartOfAccounts(backfill.chartOfAccounts);
+    if (backfill.fiscalPeriods.length > fiscalPeriodsRef.current.length) setFiscalPeriods(backfill.fiscalPeriods);
+    if (backfill.warehouseLocations.length > warehouseLocationsRef.current.length) setWarehouseLocations(backfill.warehouseLocations);
+    if (backfill.stockBalances.length > stockBalancesRef.current.length) setStockBalances(backfill.stockBalances);
+    if (backfill.stockMovements.length > stockMovementsRef.current.length) setStockMovements(backfill.stockMovements);
+    if (backfill.journalEntries.length > journalEntriesRef.current.length) setJournalEntries(backfill.journalEntries);
+    if (backfill.journalLines.length > journalLinesRef.current.length) setJournalLines(backfill.journalLines);
+  }, [locations.length, fabrics.length, sales.length]);
+
   // Active POS state
   const [cart, setCart] = useState<CartItem[]>([]);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
@@ -1536,19 +1845,106 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let synced = 0;
     let failed = 0;
     try {
-      const pending = await getPendingOfflineQueue();
-      for (const item of pending) {
-        try {
-          if (item.actionType === 'sale') {
-            await saveSaleToFirestore(item.payload);
+      const fullQueue = await getAllOfflineQueue();
+      const handlers: OfflineSyncHandlers = {
+        sale: async (payload) => {
+          if (isMySqlActive()) {
+            const res = await callMySqlTransactionalEndpoint('/api/erp/sales/post', { sale: payload });
+            return {
+              success: res.success,
+              status: res.conflict ? 'conflict' : res.success ? 'applied' : 'failed',
+              resultDocId: payload?.id,
+              error: res.error,
+              conflictReason: res.conflict ? res.error : undefined,
+            };
           }
-          await markOfflineActionSynced(item.id);
-          synced++;
-        } catch (err) {
-          console.warn(`[Offline Sync] Failed to sync item ${item.id}:`, err);
-          failed++;
-        }
+          await saveSaleToFirestore(payload);
+          return { success: true, status: 'applied', resultDocId: payload?.id };
+        },
+        return: async (payload) => {
+          if (isMySqlActive()) {
+            const res = await callMySqlTransactionalEndpoint('/api/erp/returns/post', { ret: payload });
+            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.id, error: res.error };
+          }
+          await saveReturnToFirestore(payload);
+          return { success: true, status: 'applied', resultDocId: payload?.id };
+        },
+        customer_credit_payment: async (payload) => {
+          if (isMySqlActive()) {
+            const res = await callMySqlTransactionalEndpoint('/api/erp/credit/payment', payload);
+            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.txId, error: res.error };
+          }
+          await executeAtomicCreditSettlement(payload);
+          return { success: true, status: 'applied', resultDocId: payload?.creditTxId };
+        },
+        stock_adjustment: async (payload) => {
+          if (isMySqlActive()) {
+            const res = await callMySqlTransactionalEndpoint('/api/erp/stock/adjust', payload);
+            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.id, error: res.error };
+          }
+          if (payload?.balance) await saveErpRecord('stockBalances', payload.balance);
+          if (payload?.movement) await saveErpRecord('stockMovements', payload.movement);
+          return { success: true, status: 'applied', resultDocId: payload?.movement?.id };
+        },
+        stock_transfer: async (payload) => {
+          if (isMySqlActive()) {
+            const ep = payload?.stage === 'receive' ? '/api/erp/transfers/receive' : '/api/erp/transfers/dispatch';
+            const res = await callMySqlTransactionalEndpoint(ep, payload);
+            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.stn?.id, error: res.error };
+          }
+          if (payload?.stn) await saveStockTransferNoteToFirestore(payload.stn);
+          return { success: true, status: 'applied', resultDocId: payload?.stn?.id };
+        },
+        po_receive: async (payload) => {
+          if (isMySqlActive()) {
+            const res = await callMySqlTransactionalEndpoint('/api/erp/purchasing/grn', { grn: payload });
+            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.id, error: res.error };
+          }
+          await saveGoodsReceivedNoteToFirestore(payload);
+          return { success: true, status: 'applied', resultDocId: payload?.id };
+        },
+        tailoring_consume: async (payload) => {
+          if (isMySqlActive()) {
+            const res = await callMySqlTransactionalEndpoint('/api/erp/tailoring/consume', { order: payload });
+            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.id, error: res.error };
+          }
+          await saveTailoringOrderToFirestore(payload);
+          return { success: true, status: 'applied', resultDocId: payload?.id };
+        },
+        cash_transaction: async (payload) => {
+          await saveCashTransactionToFirestore(payload);
+          return { success: true, status: 'applied', resultDocId: payload?.id };
+        },
+        customer_add: async (payload) => {
+          await saveCustomerToFirestore(payload);
+          return { success: true, status: 'applied', resultDocId: payload?.id };
+        },
+        general: async (payload) => {
+          if (payload?.id && payload?.collectionKey) {
+            await saveErpRecord(payload.collectionKey, payload);
+          }
+          return { success: true, status: 'applied', resultDocId: payload?.id };
+        },
+      };
+
+      const result = await processTransactionalOfflineQueue({
+        queue: fullQueue,
+        existingIdempotencyRecords: syncIdempotencyKeysRef.current,
+        handlers,
+      });
+
+      await saveOfflineQueueState(result.updatedQueue);
+      if (result.newIdempotencyRecords.length > 0) {
+        setSyncIdempotencyKeys((prev) => {
+          const merged = [...result.newIdempotencyRecords, ...prev].slice(0, 2000);
+          syncIdempotencyKeysRef.current = merged;
+          return merged;
+        });
+        bulkSaveErpRecords('syncIdempotencyKeys', result.newIdempotencyRecords, 'idempotencyKey').catch(() => {});
       }
+
+      synced = result.appliedCount + result.duplicateCount;
+      failed = result.failedCount + result.conflictCount;
       await refreshOfflineQueue();
       await refreshStorageEstimate();
     } finally {
@@ -2468,6 +2864,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               safeLocalStorageSet('textile_sales', JSON.stringify(saleList));
             }
           });
+          fetchErpCollection<ChartOfAccount>('chartOfAccounts').then((rows) => { if (isMounted && rows && rows.length > 0) setChartOfAccounts(rows); });
+          fetchErpCollection<FiscalPeriod>('fiscalPeriods').then((rows) => { if (isMounted && rows && rows.length > 0) setFiscalPeriods(rows); });
+          fetchErpCollection<JournalEntry>('journalEntries').then((rows) => { if (isMounted && rows && rows.length > 0) setJournalEntries(rows); });
+          fetchErpCollection<JournalLine>('journalLines').then((rows) => { if (isMounted && rows && rows.length > 0) setJournalLines(rows); });
+          fetchErpCollection<StockBalance>('stockBalances').then((rows) => { if (isMounted && rows && rows.length > 0) setStockBalances(rows); });
+          fetchErpCollection<StockMovement>('stockMovements').then((rows) => { if (isMounted && rows && rows.length > 0) setStockMovements(rows); });
+          fetchErpCollection<SupplierInvoice>('supplierInvoices').then((rows) => { if (isMounted && rows && rows.length > 0) setSupplierInvoices(rows); });
+          fetchErpCollection<RfqRecord>('rfqs').then((rows) => { if (isMounted && rows && rows.length > 0) setRfqs(rows); });
+          fetchErpCollection<SupplierQuotation>('supplierQuotations').then((rows) => { if (isMounted && rows && rows.length > 0) setSupplierQuotations(rows); });
+          fetchErpCollection<PricingRule>('pricingRules').then((rows) => { if (isMounted && rows && rows.length > 0) setPricingRules(rows); });
+          fetchErpCollection<StorefrontOrder>('storefrontOrders').then((rows) => { if (isMounted && rows && rows.length > 0) setStorefrontOrders(rows); });
         })();
       }
 
@@ -2533,14 +2940,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setLastCloudDbSyncTime(new Date().toLocaleTimeString());
     };
 
+    let hasReceivedLiveSettings = false;
+
     // 1. Immediately attach real-time Firestore listeners so all devices sync instantly
     unsubscribeSettings = subscribeStoreSettingsFromFirestore(
       (liveSettings) => {
         if (!isMounted || !liveSettings) return;
+        hasReceivedLiveSettings = true;
         applyCloudSettings(liveSettings);
       },
       () => {
-        if (isMounted) setCloudDbSyncState('offline');
+        if (isMounted && !hasReceivedLiveSettings) setCloudDbSyncState('offline');
       }
     );
 
@@ -2662,15 +3072,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     const syncFirestoreData = async () => {
-      // Direct store settings fetch to guarantee instant hydration
-      try {
-        setCloudDbSyncState('syncing');
-        const remoteSettings = await fetchStoreSettingsFromFirestore();
-        if (isMounted && remoteSettings && typeof remoteSettings === 'object' && Object.keys(remoteSettings).length > 0) {
-          applyCloudSettings(remoteSettings);
+      // Direct store settings fetch to guarantee instant hydration if snapshot hasn't delivered yet
+      if (!hasReceivedLiveSettings) {
+        try {
+          setCloudDbSyncState('syncing');
+          const remoteSettings = await fetchStoreSettingsFromFirestore();
+          if (isMounted && remoteSettings && typeof remoteSettings === 'object' && Object.keys(remoteSettings).length > 0) {
+            hasReceivedLiveSettings = true;
+            applyCloudSettings(remoteSettings);
+          }
+        } catch (err) {
+          console.warn('Firestore storeSettings initial fetch notice:', err);
         }
-      } catch (err) {
-        console.warn('Firestore storeSettings initial fetch notice:', err);
       }
 
       // 1b. Flush any pending local deletions in Cloud Firestore BEFORE fetching/backfilling
@@ -2809,12 +3222,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // 4. Sync POS Shifts from Firestore DB (multi-device synchronization)
       try {
         const remoteShifts = await fetchShiftsFromFirestore();
-        if (isMounted) {
-          if (remoteShifts && remoteShifts.length > 0) {
+        if (isMounted && remoteShifts !== null) {
+          if (remoteShifts.length > 0) {
             const sorted = [...remoteShifts].sort(
               (a, b) => new Date(b.startTime || 0).getTime() - new Date(a.startTime || 0).getTime()
             );
             setShifts(sorted);
+            shiftsRef.current = sorted;
             localStorage.setItem('textile_shifts', JSON.stringify(sorted));
 
             // Check if current user has an open shift across any device:
@@ -2828,6 +3242,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               setCurrentShiftId(null);
               localStorage.removeItem('textile_current_shift_id');
             }
+          } else {
+            // Reconcile empty remote shift collection so stale cached open shifts cannot keep inflating Cash Flow
+            setShifts([]);
+            shiftsRef.current = [];
+            setCurrentShiftId(null);
+            localStorage.removeItem('textile_shifts');
+            localStorage.removeItem('textile_current_shift_id');
+            idbDelete(STORES.KEYVAL, 'textile_shifts').catch(() => {});
           }
         }
       } catch (err) {
@@ -2902,9 +3324,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // 5e. Sync Cash Transactions from Firestore DB
       try {
         const remoteCashTxs = await fetchCashTransactionsFromFirestore();
-        if (isMounted && remoteCashTxs !== null && remoteCashTxs.length > 0) {
-          setCashTransactions(remoteCashTxs);
-          localStorage.setItem('textile_cash_tx', JSON.stringify(remoteCashTxs));
+        if (isMounted && remoteCashTxs !== null) {
+          if (remoteCashTxs.length > 0) {
+            setCashTransactions(remoteCashTxs);
+            cashTransactionsRef.current = remoteCashTxs;
+            localStorage.setItem('textile_cash_tx', JSON.stringify(remoteCashTxs));
+          } else {
+            // Clear stale cached cash register entries when remote ledger is empty
+            setCashTransactions([]);
+            cashTransactionsRef.current = [];
+            localStorage.setItem('textile_cash_tx', JSON.stringify([]));
+            idbDelete(STORES.KEYVAL, 'textile_cash_tx').catch(() => {});
+          }
         }
       } catch (err) {
         console.warn('Firestore cashTransactions sync:', err);
@@ -3311,6 +3742,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (err) {
         console.warn('Firestore systemAlerts sync:', err);
       }
+
+      // 5m. Sync ERP Core Collections from Cloud Firestore
+      try {
+        const [
+          remoteCoa,
+          remotePeriods,
+          remoteJe,
+          remoteJl,
+          remoteWh,
+          remoteBalances,
+          remoteMovements,
+          remoteRfqs,
+          remoteQuotes,
+          remoteInvoices,
+          remoteRules,
+          remoteWebOrders,
+        ] = await Promise.all([
+          fetchErpCollection<ChartOfAccount>('chartOfAccounts'),
+          fetchErpCollection<FiscalPeriod>('fiscalPeriods'),
+          fetchErpCollection<JournalEntry>('journalEntries'),
+          fetchErpCollection<JournalLine>('journalLines'),
+          fetchErpCollection<WarehouseLocation>('warehouseLocations'),
+          fetchErpCollection<StockBalance>('stockBalances'),
+          fetchErpCollection<StockMovement>('stockMovements'),
+          fetchErpCollection<RfqRecord>('rfqs'),
+          fetchErpCollection<SupplierQuotation>('supplierQuotations'),
+          fetchErpCollection<SupplierInvoice>('supplierInvoices'),
+          fetchErpCollection<PricingRule>('pricingRules'),
+          fetchErpCollection<StorefrontOrder>('storefrontOrders'),
+        ]);
+        if (!isMounted) return;
+        const mergeById = <T extends { id: string }>(local: T[], remote: T[] | null): T[] => {
+          if (!remote || remote.length === 0) return local;
+          const map = new Map<string, T>();
+          remote.forEach((r) => { if (r?.id) map.set(r.id, r); });
+          local.forEach((l) => { if (l?.id && !map.has(l.id)) map.set(l.id, l); });
+          return Array.from(map.values());
+        };
+        if (remoteCoa?.length) setChartOfAccounts((prev) => mergeById(prev, remoteCoa));
+        if (remotePeriods?.length) setFiscalPeriods((prev) => mergeById(prev, remotePeriods));
+        if (remoteJe?.length) setJournalEntries((prev) => mergeById(prev, remoteJe));
+        if (remoteJl?.length) setJournalLines((prev) => mergeById(prev, remoteJl));
+        if (remoteWh?.length) setWarehouseLocations((prev) => mergeById(prev, remoteWh));
+        if (remoteBalances?.length) setStockBalances((prev) => mergeById(prev, remoteBalances));
+        if (remoteMovements?.length) setStockMovements((prev) => mergeById(prev, remoteMovements));
+        if (remoteRfqs?.length) setRfqs((prev) => mergeById(prev, remoteRfqs));
+        if (remoteQuotes?.length) setSupplierQuotations((prev) => mergeById(prev, remoteQuotes));
+        if (remoteInvoices?.length) setSupplierInvoices((prev) => mergeById(prev, remoteInvoices));
+        if (remoteRules?.length) setPricingRules((prev) => mergeById(prev, remoteRules));
+        if (remoteWebOrders?.length) setStorefrontOrders((prev) => mergeById(prev, remoteWebOrders));
+      } catch (err) {
+        console.warn('Firestore ERP collections sync:', err);
+      }
     };
 
     syncFirestoreData();
@@ -3449,6 +3933,73 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     return { success: true };
+  };
+
+  /**
+   * Server-verified async login: uses Express /api/auth/login (scrypt/sha256 + signed session cookie/Bearer token)
+   * when MySQL is active, and falls back to salted SHA-256 hash verification + terminal session sync in local/Firestore mode.
+   */
+  const loginWithServerVerification = async (
+    username: string,
+    password?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const trimmed = (username || '').trim().toLowerCase();
+    const lockout = checkLoginLockout(trimmed);
+    if (lockout.isLocked) {
+      return {
+        success: false,
+        error: `Account access temporarily locked due to excessive failed attempts. Please try again in ${lockout.remainingSeconds} seconds.`,
+      };
+    }
+
+    if (isMySqlActive()) {
+      const serverAuth = await loginWithMySqlServer({
+        username: trimmed,
+        password,
+        pin: password,
+        userConfig: storeSettings.databaseConfig,
+      });
+      if (!serverAuth.success) {
+        recordFailedLogin(trimmed);
+        return { success: false, error: serverAuth.error || 'Server rejected credentials.' };
+      }
+      if (serverAuth.user) {
+        const matched = staffUsers.find((u) => u.id === serverAuth.user.id || u.username.toLowerCase() === trimmed);
+        if (matched) {
+          recordSuccessfulLogin(trimmed);
+          setCurrentUserId(matched.id);
+          setIsAuthenticated(true);
+          try {
+            localStorage.setItem('textile_auth_status', 'true');
+            localStorage.setItem('textile_current_user_id', matched.id);
+            localStorage.setItem('textile_current_view', 'pos');
+            localStorage.setItem('textile_session_timestamp', Date.now().toString());
+          } catch {}
+          syncActiveTerminalSession(matched);
+          return { success: true };
+        }
+      }
+    }
+
+    // Check hashed credentials if stored on user before synchronous fallback
+    const loginCandidates: StaffUser[] = [
+      ...staffUsers,
+      ...dummyStagedUsers.filter((su) => !staffUsers.some((u) => u.id === su.id)),
+    ];
+    const candidateUser = loginCandidates.find(
+      (u) =>
+        (u.username && u.username.toLowerCase() === trimmed) ||
+        (u.id && u.id.toLowerCase() === trimmed)
+    );
+    if (candidateUser && password && ((candidateUser as any).passwordHash || (candidateUser as any).pinHash)) {
+      const pwdOk = await verifySecretAgainstHash(password, (candidateUser as any).passwordHash);
+      const pinOk = await verifySecretAgainstHash(password, (candidateUser as any).pinHash);
+      if (pwdOk || pinOk) {
+        return login(username, candidateUser.password || candidateUser.pin || password);
+      }
+    }
+
+    return login(username, password);
   };
 
   const logout = () => {
@@ -4184,6 +4735,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       storefrontSessions,
       floatDiscrepancyAlerts,
       systemAlerts,
+      chartOfAccounts,
+      fiscalPeriods,
+      journalEntries,
+      journalLines,
+      warehouseLocations,
+      stockBalances,
+      stockMovements,
+      inventoryCostSnapshots,
+      rfqs,
+      supplierQuotations,
+      supplierInvoices,
+      paymentAllocations,
+      auditEvents,
+      pricingRules,
+      storefrontOrders,
     };
     return JSON.stringify(data, null, 2);
   };
@@ -4243,6 +4809,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (parsed.storefrontSessions && Array.isArray(parsed.storefrontSessions)) setStorefrontSessions(parsed.storefrontSessions);
       if (parsed.floatDiscrepancyAlerts && Array.isArray(parsed.floatDiscrepancyAlerts)) setFloatDiscrepancyAlerts(parsed.floatDiscrepancyAlerts);
       if (parsed.systemAlerts && Array.isArray(parsed.systemAlerts)) setSystemAlerts(parsed.systemAlerts);
+      if (parsed.chartOfAccounts && Array.isArray(parsed.chartOfAccounts)) setChartOfAccounts(parsed.chartOfAccounts);
+      if (parsed.fiscalPeriods && Array.isArray(parsed.fiscalPeriods)) setFiscalPeriods(parsed.fiscalPeriods);
+      if (parsed.journalEntries && Array.isArray(parsed.journalEntries)) setJournalEntries(parsed.journalEntries);
+      if (parsed.journalLines && Array.isArray(parsed.journalLines)) setJournalLines(parsed.journalLines);
+      if (parsed.warehouseLocations && Array.isArray(parsed.warehouseLocations)) setWarehouseLocations(parsed.warehouseLocations);
+      if (parsed.stockBalances && Array.isArray(parsed.stockBalances)) setStockBalances(parsed.stockBalances);
+      if (parsed.stockMovements && Array.isArray(parsed.stockMovements)) setStockMovements(parsed.stockMovements);
+      if (parsed.inventoryCostSnapshots && Array.isArray(parsed.inventoryCostSnapshots)) setInventoryCostSnapshots(parsed.inventoryCostSnapshots);
+      if (parsed.rfqs && Array.isArray(parsed.rfqs)) setRfqs(parsed.rfqs);
+      if (parsed.supplierQuotations && Array.isArray(parsed.supplierQuotations)) setSupplierQuotations(parsed.supplierQuotations);
+      if (parsed.supplierInvoices && Array.isArray(parsed.supplierInvoices)) setSupplierInvoices(parsed.supplierInvoices);
+      if (parsed.paymentAllocations && Array.isArray(parsed.paymentAllocations)) setPaymentAllocations(parsed.paymentAllocations);
+      if (parsed.auditEvents && Array.isArray(parsed.auditEvents)) setAuditEvents(parsed.auditEvents);
+      if (parsed.pricingRules && Array.isArray(parsed.pricingRules)) setPricingRules(parsed.pricingRules);
+      if (parsed.storefrontOrders && Array.isArray(parsed.storefrontOrders)) setStorefrontOrders(parsed.storefrontOrders);
       return true;
     } catch (e) {
       console.error('Failed to parse and import backup data:', e);
@@ -5277,6 +5858,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     }
 
+    // Reverse linked cash register entries for cash supplier payments
+    const matchedCashIds = cashTransactionsRef.current
+      .filter(
+        (c) =>
+          c.category === 'supplier_payment' &&
+          (c.referenceId === target.id ||
+            (target.referenceNumber && c.referenceId === target.referenceNumber))
+      )
+      .map((c) => c.id);
+    if (matchedCashIds.length > 0) {
+      setCashTransactions((prev) => {
+        const next = prev.filter((c) => !matchedCashIds.includes(c.id));
+        cashTransactionsRef.current = next;
+        safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
+        return next;
+      });
+      matchedCashIds.forEach((cid) => {
+        deleteCashTransactionFromFirestore(cid).catch(() => {});
+      });
+    }
+
     addActivityLog({
       actionType: 'supplier_deleted',
       summary: `Purchase / Vendor bill "${target.referenceNumber || target.id}" deleted`,
@@ -5290,6 +5892,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSupplierTransactions([]);
     localStorage.removeItem('textile_supplier_transactions');
     clearAllSupplierTransactionsFromFirestore().catch((e) => console.warn('Firestore clear supplier txs:', e));
+
+    // Also remove cash_transactions linked to supplier_payment so Cash Flow reflects cleared disbursements
+    const linkedSupplierCashIds = cashTransactionsRef.current
+      .filter((c) => c.category === 'supplier_payment')
+      .map((c) => c.id);
+    if (linkedSupplierCashIds.length > 0) {
+      setCashTransactions((prev) => {
+        const next = prev.filter((c) => c.category !== 'supplier_payment');
+        cashTransactionsRef.current = next;
+        safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
+        return next;
+      });
+      linkedSupplierCashIds.forEach((cid) => {
+        deleteCashTransactionFromFirestore(cid).catch(() => {});
+      });
+    }
 
     // Reset suppliers balances in state and Firestore
     setSuppliers((prev) =>
@@ -5469,6 +6087,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         refNum,
         false
       );
+    }
+
+    // 5. ERP Subledger Invoice Allocation + GL AP Settlement
+    const suppPayDelta = orchestrateSupplierPaymentErpEffects(getErpSnapshot(), {
+      txId,
+      supplier: targetSupplier,
+      locationId: operationalLocationId,
+      date: now,
+      amount,
+      paymentMethod,
+      referenceNumber: refNum,
+      existingInvoices: supplierInvoicesRef.current,
+    });
+    if (suppPayDelta.newAllocations.length > 0) {
+      setSupplierInvoices(suppPayDelta.updatedInvoices);
+      supplierInvoicesRef.current = suppPayDelta.updatedInvoices;
+      setPaymentAllocations((prev) => [...suppPayDelta.newAllocations, ...prev]);
+      bulkSaveErpRecords('supplierInvoices', suppPayDelta.updatedInvoices).catch(() => {});
+      bulkSaveErpRecords('paymentAllocations', suppPayDelta.newAllocations).catch(() => {});
+    }
+    commitErpDelta(suppPayDelta);
+    if (isMySqlActive()) {
+      callMySqlTransactionalEndpoint('/api/erp/purchasing/payment', {
+        tx: payTx,
+        supplierId,
+        amount,
+        paymentMethod,
+        locationId: operationalLocationId,
+      }).catch(() => {});
     }
 
     return { success: true };
@@ -6713,43 +7360,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return report;
   };
 
-  // Super Admin Log Deletion with Triple Confirmation Guard
+  // Append-Only Audit Log Enforcement: ERP compliance prohibits deletion or clearing of audit history
   const deleteActivityLog = (
     logId: string,
-    superAdminPin?: string
+    _superAdminPin?: string
   ): { success: boolean; error?: string } => {
-    const currentUser = staffUsers.find((u) => u.id === currentUserId);
-    const isSuperAdmin = currentUser?.role === 'super_admin' || currentUserId === 'usr_superadmin';
-    if (!isSuperAdmin) {
-      return { success: false, error: 'Access Denied: Only Super Administrators are authorized to delete audit logs.' };
-    }
-
-    const targetLog = activityLogs.find((l) => l.id === logId);
-    if (!targetLog) {
-      return { success: false, error: 'Activity log record not found.' };
-    }
-
-    // Filter out the selected log
-    const remaining = activityLogs.filter((l) => l.id !== logId);
-    setActivityLogs(remaining);
-    safeLocalStorageSet('textile_activity_logs', JSON.stringify(remaining));
-    deleteActivityLogFromFirestore(logId).catch((e) => console.warn('Firestore log delete:', e));
-    return { success: true };
+    const actor = staffUsers.find((u) => u.id === currentUserId) || rawCurrentUser;
+    const tamperAudit = buildImmutableAuditEvent({
+      actorId: actor?.id || currentUserId,
+      actorName: actor?.name || 'User',
+      actorRole: actor?.role || 'staff',
+      branchId: operationalLocationId,
+      action: 'AUDIT_LOG_DELETE_BLOCKED',
+      targetEntity: 'activityLogs',
+      targetId: logId,
+      reason: 'Attempted to delete append-only audit log record',
+    });
+    setAuditEvents((prev) => [tamperAudit, ...prev]);
+    saveErpRecord('auditEvents', tamperAudit).catch(() => {});
+    return {
+      success: false,
+      error: 'Audit logs are strictly append-only and cannot be deleted (ERP compliance control).',
+    };
   };
 
   const clearAllActivityLogs = (
-    superAdminPin?: string
+    _superAdminPin?: string
   ): { success: boolean; error?: string } => {
-    const currentUser = staffUsers.find((u) => u.id === currentUserId);
-    const isSuperAdmin = currentUser?.role === 'super_admin' || currentUserId === 'usr_superadmin';
-    if (!isSuperAdmin) {
-      return { success: false, error: 'Access Denied: Only Super Administrators are authorized to clear audit logs.' };
-    }
-
-    setActivityLogs([]);
-    localStorage.removeItem('textile_activity_logs');
-    clearAllActivityLogsFromFirestore().catch((e) => console.warn('Firestore clear logs:', e));
-    return { success: true };
+    const actor = staffUsers.find((u) => u.id === currentUserId) || rawCurrentUser;
+    const tamperAudit = buildImmutableAuditEvent({
+      actorId: actor?.id || currentUserId,
+      actorName: actor?.name || 'User',
+      actorRole: actor?.role || 'staff',
+      branchId: operationalLocationId,
+      action: 'AUDIT_LOG_CLEAR_BLOCKED',
+      targetEntity: 'activityLogs',
+      targetId: 'ALL',
+      reason: 'Attempted to clear append-only audit log ledger',
+    });
+    setAuditEvents((prev) => [tamperAudit, ...prev]);
+    saveErpRecord('auditEvents', tamperAudit).catch(() => {});
+    return {
+      success: false,
+      error: 'Audit logs are strictly append-only and cannot be cleared (ERP compliance control).',
+    };
   };
 
   // Shifts Management
@@ -7187,12 +7841,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const clearAllShifts = async (): Promise<void> => {
+    const clearedShiftIds = new Set(shiftsRef.current.map((s) => s.id));
     setShifts([]);
+    shiftsRef.current = [];
     setCurrentShiftId(null);
     setFloatDiscrepancyAlerts([]);
     localStorage.removeItem('textile_shifts');
     localStorage.removeItem('textile_current_shift_id');
     localStorage.removeItem('textile_float_discrepancy_alerts');
+    idbDelete(STORES.KEYVAL, 'textile_shifts').catch(() => {});
+    idbDelete(STORES.KEYVAL, 'textile_float_discrepancy_alerts').catch(() => {});
+
+    // Purge opening-float cash transactions spawned by those shifts so Cash Flow returns to 0.00
+    const floatCashIds = cashTransactionsRef.current
+      .filter(
+        (tx) =>
+          tx.id.startsWith('csh_flt_') ||
+          tx.id.startsWith('csh_float_') ||
+          (tx.shiftId && clearedShiftIds.has(tx.shiftId) && (tx.description || '').toLowerCase().includes('opening float')) ||
+          (tx.referenceId && clearedShiftIds.has(tx.referenceId) && (tx.description || '').toLowerCase().includes('opening float'))
+      )
+      .map((tx) => tx.id);
+
+    if (floatCashIds.length > 0) {
+      const floatIdSet = new Set(floatCashIds);
+      setCashTransactions((prev) => {
+        const next = prev.filter((tx) => !floatIdSet.has(tx.id));
+        cashTransactionsRef.current = next;
+        safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
+        return next;
+      });
+      await Promise.all(
+        floatCashIds.map((cid) => deleteCashTransactionFromFirestore(cid).catch(() => false))
+      );
+    }
+
     await clearAllShiftsFromFirestore();
   };
 
@@ -7568,7 +8251,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       console.warn('Firestore saveReturnToFirestore:', e)
     );
 
-    // 6. Add Activity Log
+    // 6. Add Activity Log & ERP Stock Ledger + GL Return Reversal
+    const origSaleForReturn = data.originalSaleId
+      ? sales.find((s) => s.id === data.originalSaleId)
+      : data.originalInvoiceNumber
+      ? sales.find((s) => s.invoiceNumber === data.originalInvoiceNumber)
+      : undefined;
+    const returnErpDelta = orchestrateReturnErpEffects(getErpSnapshot(), newRecord, origSaleForReturn);
+    commitErpDelta(returnErpDelta);
+    if (isMySqlActive()) {
+      callMySqlTransactionalEndpoint('/api/erp/returns/post', { ret: newRecord }).catch(() => {});
+    }
+
     addActivityLog({
       actionType: data.type === 'exchange' ? 'product_exchanged' : 'product_returned',
       summary: `${
@@ -8096,13 +8790,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const updatedStock = parseFloat(Math.max(0, currentLocStock + qtyToRestock).toFixed(2));
             restockedList.push(`${fab.name} (+${qtyToRestock.toFixed(1)}${fab.unit || 'm'})`);
 
-            const updatedFab = {
-              ...fab,
-              stockByLocation: {
-                ...fab.stockByLocation,
-                [locId]: updatedStock,
-              },
-            };
+            let workingFab: FabricItem = fab;
+            let anyVariantMatched = false;
+            matchedItems.forEach((it) => {
+              if (
+                it.selectedVariantId &&
+                workingFab.allowSingleBarcodeMultiVariant &&
+                Array.isArray(workingFab.variants) &&
+                workingFab.variants.some((v) => v.id === it.selectedVariantId)
+              ) {
+                const delta = it.isReturn ? -(it.quantity || 0) : (it.quantity || 0);
+                workingFab = applyVariantStockDelta(workingFab, it.selectedVariantId, locId, delta);
+                anyVariantMatched = true;
+              }
+            });
+
+            const updatedFab: FabricItem = anyVariantMatched
+              ? workingFab
+              : {
+                  ...fab,
+                  stockByLocation: {
+                    ...fab.stockByLocation,
+                    [locId]: updatedStock,
+                  },
+                };
             restockedFabricsToSync.push(updatedFab);
             return updatedFab;
           }
@@ -8117,11 +8828,69 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // 2. Remove sale from state and delete from Cloud Firestore
+    // 2. Remove linked Cash Flow transactions and reverse cash drawer counters on associated shift
+    const linkedCashTxs = cashTransactionsRef.current.filter(
+      (tx) =>
+        tx.referenceId === sale.invoiceNumber ||
+        tx.referenceId === sale.id
+    );
+    if (linkedCashTxs.length > 0) {
+      const removeIds = new Set(linkedCashTxs.map((t) => t.id));
+      setCashTransactions((prev) => {
+        const next = prev.filter((t) => !removeIds.has(t.id));
+        cashTransactionsRef.current = next;
+        safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
+        return next;
+      });
+      linkedCashTxs.forEach((t) => {
+        deleteCashTransactionFromFirestore(t.id).catch(() => {});
+      });
+    }
+
+    const saleCashAmt = Number(sale.payments?.cash || 0);
+    if (saleCashAmt !== 0) {
+      const linkedShiftId =
+        linkedCashTxs.find((t) => t.shiftId)?.shiftId ||
+        shiftsRef.current.find((s) => s.status === 'open' && s.locationId === locId)?.id;
+      if (linkedShiftId) {
+        setShifts((prev) =>
+          prev.map((s) => {
+            if (s.id !== linkedShiftId) return s;
+            const nextCashSales =
+              saleCashAmt > 0
+                ? Math.max(0, parseFloat(((s.cashSales || 0) - saleCashAmt).toFixed(2)))
+                : (s.cashSales || 0);
+            const nextCashRefunds =
+              saleCashAmt < 0
+                ? Math.max(0, parseFloat(((s.cashRefunds || 0) - Math.abs(saleCashAmt)).toFixed(2)))
+                : (s.cashRefunds || 0);
+            const nextExpected = parseFloat(
+              (
+                (s.openingFloat || 0) +
+                nextCashSales +
+                ((s as any).nonSaleCashIn || 0) -
+                nextCashRefunds -
+                (s.cashExpenses || 0)
+              ).toFixed(2)
+            );
+            const updatedShift: PosShift = {
+              ...s,
+              cashSales: nextCashSales,
+              cashRefunds: nextCashRefunds,
+              expectedCashAtClose: nextExpected,
+            };
+            saveShiftToFirestore(updatedShift).catch(() => {});
+            return updatedShift;
+          })
+        );
+      }
+    }
+
+    // 3. Remove sale from state and delete from Cloud Firestore
     setSales((prev) => prev.filter((s) => s.id !== saleId));
     deleteSaleFromFirestore(saleId).catch((e) => console.warn('Firestore sale delete:', e));
 
-    // 3. Log audit trail with restocking details
+    // 4. Log audit trail with restocking details
     const currSym = getCurrencySymbol(storeSettings);
     addActivityLog({
       actionType: 'sale_voided',
@@ -9270,222 +10039,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.clearInterval(timer);
   }, [isAuthenticated, effectiveAutoSyncMinutes]);
 
-  const generateDatabaseExport = (provider: string = 'mysql'): { json: string; sql: string } => {
-    const isPg = provider === 'postgresql';
-    const isSqlite = provider === 'sqlite';
-
-    const dump = {
-      meta: {
-        system: 'Textile POS & ERP Cloud Suite',
-        exportedAt: new Date().toISOString(),
-        businessName: storeSettings.businessName,
-        targetDatabase: provider,
-        totalSales: sales.length,
-        totalFabrics: fabrics.length,
-        totalStaff: staffUsers.length,
-        totalTailoring: tailoringOrders.length,
-        totalWholesale: wholesaleOrders.length,
-        totalZReports: dayClosingReports.length,
-        totalTransfers: stockTransferNotes.length,
-        totalSystemAlerts: systemAlerts.length,
-      },
-      locations,
-      fabrics,
-      customers,
-      staffUsers,
-      suppliers,
-      sales,
-      returns,
-      shifts,
-      cheques,
-      cashTransactions,
-      handExchanges,
-      tailoringOrders,
-      wholesaleOrders,
-      dayClosingReports,
-      stockTransferNotes,
-      customerCreditTxs,
-      floatDiscrepancyAlerts,
-      systemAlerts,
-      storeSettings,
-    };
-
-    const json = JSON.stringify(dump, null, 2);
-
-    const dtType = isPg ? 'TIMESTAMP WITH TIME ZONE' : isSqlite ? 'TEXT' : 'DATETIME';
-    const numType = isPg ? 'NUMERIC(12,2)' : isSqlite ? 'REAL' : 'DECIMAL(12,2)';
-    const boolType = isPg ? 'BOOLEAN' : isSqlite ? 'INTEGER' : 'TINYINT(1)';
-    const textJsonType = isPg ? 'JSONB' : isSqlite ? 'TEXT' : 'JSON';
-    const engineClause = !isPg && !isSqlite ? ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4' : '';
-
-    let sql = `-- ========================================================\n`;
-    sql += `-- Textile POS & ERP Enterprise Database Migration Dump\n`;
-    sql += `-- Target Engine: ${provider.toUpperCase()}\n`;
-    sql += `-- Export Date: ${new Date().toISOString()}\n`;
-    sql += `-- Total Records: ${sales.length} Sales | ${fabrics.length} Fabrics | ${staffUsers.length} Staff | ${tailoringOrders.length} Tailoring | ${wholesaleOrders.length} Wholesale\n`;
-    sql += `-- ========================================================\n\n`;
-
-    const insertVerb = isPg ? 'INSERT INTO' : isSqlite ? 'INSERT OR REPLACE INTO' : 'REPLACE INTO';
-    const onConflictPg = isPg ? ' ON CONFLICT (id) DO NOTHING' : '';
-
-    if (isPg) {
-      sql += `-- PostgreSQL Session Settings\nSET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n\n`;
-      sql += `-- Drop tables if existing for safe re-runs\n`;
-      sql += `DROP TABLE IF EXISTS sales CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS cash_transactions CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS returns CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS pos_shifts CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS tailoring_orders CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS wholesale_orders CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS day_closing_reports CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS stock_transfer_notes CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS fabrics CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS customers CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS staff_users CASCADE;\n`;
-      sql += `DROP TABLE IF EXISTS locations CASCADE;\n\n`;
-    } else if (!isSqlite) {
-      sql += `SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\n\n`;
-      sql += `-- Drop existing tables to allow safe re-runs without duplicate key errors\n`;
-      sql += `DROP TABLE IF EXISTS sales;\n`;
-      sql += `DROP TABLE IF EXISTS cash_transactions;\n`;
-      sql += `DROP TABLE IF EXISTS returns;\n`;
-      sql += `DROP TABLE IF EXISTS pos_shifts;\n`;
-      sql += `DROP TABLE IF EXISTS tailoring_orders;\n`;
-      sql += `DROP TABLE IF EXISTS wholesale_orders;\n`;
-      sql += `DROP TABLE IF EXISTS day_closing_reports;\n`;
-      sql += `DROP TABLE IF EXISTS stock_transfer_notes;\n`;
-      sql += `DROP TABLE IF EXISTS fabrics;\n`;
-      sql += `DROP TABLE IF EXISTS customers;\n`;
-      sql += `DROP TABLE IF EXISTS staff_users;\n`;
-      sql += `DROP TABLE IF EXISTS locations;\n\n`;
-    }
-
-    // 1. Locations
-    sql += `CREATE TABLE IF NOT EXISTS locations (\n  id VARCHAR(64) PRIMARY KEY,\n  name VARCHAR(255) NOT NULL,\n  code VARCHAR(32) NOT NULL,\n  type VARCHAR(32),\n  phone VARCHAR(64),\n  taxNumber VARCHAR(64)\n)${engineClause};\n\n`;
-
-    // 2. Fabrics
-    sql += `CREATE TABLE IF NOT EXISTS fabrics (\n  id VARCHAR(64) PRIMARY KEY,\n  code VARCHAR(64) NOT NULL,\n  barcode VARCHAR(64),\n  name VARCHAR(255) NOT NULL,\n  category VARCHAR(64),\n  weave VARCHAR(64),\n  color VARCHAR(64),\n  costPrice ${numType},\n  retailPrice ${numType},\n  wholesalePrice ${numType},\n  taxRatePercent ${numType},\n  hsnCode VARCHAR(32)\n)${engineClause};\n\n`;
-
-    // 3. Customers
-    sql += `CREATE TABLE IF NOT EXISTS customers (\n  id VARCHAR(64) PRIMARY KEY,\n  name VARCHAR(255) NOT NULL,\n  phone VARCHAR(64),\n  loyaltyPoints INT,\n  totalPurchases ${numType}\n)${engineClause};\n\n`;
-
-    // 4. Staff Users
-    sql += `CREATE TABLE IF NOT EXISTS staff_users (\n  id VARCHAR(64) PRIMARY KEY,\n  name VARCHAR(255) NOT NULL,\n  username VARCHAR(64) NOT NULL,\n  role VARCHAR(64) NOT NULL,\n  pin VARCHAR(16),\n  assignedLocationId VARCHAR(64),\n  phone VARCHAR(64),\n  active ${boolType},\n  customPermissions ${textJsonType}\n)${engineClause};\n\n`;
-
-    // 5. Sales
-    sql += `CREATE TABLE IF NOT EXISTS sales (\n  id VARCHAR(64) PRIMARY KEY,\n  invoiceNumber VARCHAR(64) UNIQUE NOT NULL,\n  locationId VARCHAR(64),\n  customerName VARCHAR(255),\n  customerPhone VARCHAR(64),\n  date ${dtType},\n  subtotal ${numType},\n  discountTotal ${numType},\n  taxTotal ${numType},\n  grandTotal ${numType},\n  paymentStatus VARCHAR(32),\n  cashierName VARCHAR(128),\n  items ${textJsonType}\n)${engineClause};\n\n`;
-
-    // 6. Cash Transactions
-    sql += `CREATE TABLE IF NOT EXISTS cash_transactions (\n  id VARCHAR(64) PRIMARY KEY,\n  date ${dtType} NOT NULL,\n  type VARCHAR(32) NOT NULL,\n  amount ${numType} NOT NULL,\n  category VARCHAR(64),\n  referenceId VARCHAR(64),\n  description TEXT,\n  handledBy VARCHAR(128),\n  locationId VARCHAR(64)\n)${engineClause};\n\n`;
-
-    // 7. Returns
-    sql += `CREATE TABLE IF NOT EXISTS returns (\n  id VARCHAR(64) PRIMARY KEY,\n  returnNumber VARCHAR(64) UNIQUE NOT NULL,\n  originalInvoiceNumber VARCHAR(64),\n  date ${dtType},\n  type VARCHAR(32),\n  totalRefundValue ${numType},\n  differenceAmount ${numType},\n  settlementMethod VARCHAR(32)\n)${engineClause};\n\n`;
-
-    // 8. POS Shifts
-    sql += `CREATE TABLE IF NOT EXISTS pos_shifts (\n  id VARCHAR(64) PRIMARY KEY,\n  shiftNumber VARCHAR(64) NOT NULL,\n  operatorName VARCHAR(128),\n  startTime ${dtType},\n  endTime ${dtType},\n  status VARCHAR(32),\n  openingFloat ${numType},\n  actualCashAtClose ${numType}\n)${engineClause};\n\n`;
-
-    // 9. Tailoring Orders
-    sql += `CREATE TABLE IF NOT EXISTS tailoring_orders (\n  id VARCHAR(64) PRIMARY KEY,\n  orderNumber VARCHAR(64) UNIQUE NOT NULL,\n  customerName VARCHAR(255),\n  customerPhone VARCHAR(64),\n  garmentType VARCHAR(128),\n  bookingDate ${dtType},\n  deliveryDate ${dtType},\n  status VARCHAR(64),\n  assignedTailorName VARCHAR(128),\n  totalAmount ${numType},\n  advancePaid ${numType},\n  balanceDue ${numType}\n)${engineClause};\n\n`;
-
-    // 10. Wholesale Orders
-    sql += `CREATE TABLE IF NOT EXISTS wholesale_orders (\n  id VARCHAR(64) PRIMARY KEY,\n  orderNumber VARCHAR(64) UNIQUE NOT NULL,\n  buyerName VARCHAR(255),\n  companyName VARCHAR(255),\n  orderDate ${dtType},\n  status VARCHAR(64),\n  totalAmount ${numType},\n  paidAmount ${numType},\n  trackingNumber VARCHAR(128)\n)${engineClause};\n\n`;
-
-    // 11. Day Closing Z-Reports
-    sql += `CREATE TABLE IF NOT EXISTS day_closing_reports (\n  id VARCHAR(64) PRIMARY KEY,\n  reportNumber VARCHAR(64) UNIQUE NOT NULL,\n  locationId VARCHAR(64),\n  locationName VARCHAR(255),\n  closedDate VARCHAR(32),\n  cashierName VARCHAR(128),\n  managerName VARCHAR(128),\n  grossSales ${numType},\n  taxCollected ${numType},\n  actualCountedCash ${numType},\n  cashVariance ${numType},\n  status VARCHAR(32)\n)${engineClause};\n\n`;
-
-    // 12. Stock Transfer Notes
-    sql += `CREATE TABLE IF NOT EXISTS stock_transfer_notes (\n  id VARCHAR(64) PRIMARY KEY,\n  stnNumber VARCHAR(64) UNIQUE NOT NULL,\n  fromLocationName VARCHAR(255),\n  toLocationName VARCHAR(255),\n  dispatchDate ${dtType},\n  totalMeters ${numType},\n  status VARCHAR(64),\n  dispatchedBy VARCHAR(128)\n)${engineClause};\n\n`;
-
-    // INSERTS
-    locations.forEach((loc) => {
-      const escName = (loc.name || '').replace(/'/g, "''");
-      sql += `${insertVerb} locations (id, name, code, type, phone, taxNumber) VALUES ('${loc.id}', '${escName}', '${loc.code}', '${loc.type}', '${loc.phone || ''}', '${loc.taxNumber || ''}')${onConflictPg};\n`;
-    });
-
-    fabrics.forEach((f) => {
-      const escName = f.name.replace(/'/g, "''");
-      sql += `${insertVerb} fabrics (id, code, barcode, name, category, weave, color, costPrice, retailPrice, wholesalePrice, taxRatePercent, hsnCode) VALUES ('${f.id}', '${f.code}', '${f.barcode}', '${escName}', '${f.category}', '${f.weave}', '${f.color}', ${f.costPrice || 0}, ${f.retailPrice || 0}, ${f.wholesalePrice || 0}, ${f.taxRatePercent || 5}, '${f.hsnCode || '5007'}')${onConflictPg};\n`;
-    });
-
-    customers.forEach((c) => {
-      const escName = (c.name || '').replace(/'/g, "''");
-      sql += `${insertVerb} customers (id, name, phone, loyaltyPoints, totalPurchases) VALUES ('${c.id}', '${escName}', '${c.phone || ''}', ${c.loyaltyPoints || 0}, ${c.totalPurchases || 0})${onConflictPg};\n`;
-    });
-
-    staffUsers.forEach((u) => {
-      const escName = (u.name || '').replace(/'/g, "''");
-      const activeVal = isSqlite ? (u.active ? 1 : 0) : isPg ? (u.active ? 'TRUE' : 'FALSE') : (u.active ? 1 : 0);
-      const permsJson = (u.customPermissions ? JSON.stringify(u.customPermissions) : '{}').replace(/'/g, "''");
-      sql += `${insertVerb} staff_users (id, name, username, role, pin, assignedLocationId, phone, active, customPermissions) VALUES ('${u.id}', '${escName}', '${u.username}', '${u.role}', '${u.pin || '1234'}', '${u.assignedLocationId || 'all'}', '${u.phone || ''}', ${activeVal}, '${permsJson}')${onConflictPg};\n`;
-    });
-
-    sales.slice(0, 100).forEach((s) => {
-      const escCust = (s.customerName || '').replace(/'/g, "''");
-      const itemsJson = JSON.stringify((s.items || []).map((i) => ({ code: i.fabric?.code, qty: i.quantity, price: i.unitPrice }))).replace(/'/g, "''");
-      sql += `${insertVerb} sales (id, invoiceNumber, locationId, customerName, customerPhone, date, subtotal, discountTotal, taxTotal, grandTotal, paymentStatus, cashierName, items) VALUES ('${s.id}', '${s.invoiceNumber}', '${s.locationId || ''}', '${escCust}', '${s.customerPhone || ''}', '${s.date}', ${s.subtotal || 0}, ${s.discountTotal || 0}, ${s.taxTotal || 0}, ${s.grandTotal || 0}, '${s.paymentStatus}', '${(s.cashierName || 'Cashier').replace(/'/g, "''")}', '${itemsJson}')${onConflictPg};\n`;
-    });
-
-    cashTransactions.slice(0, 100).forEach((tx) => {
-      const escDesc = (tx.description || '').replace(/'/g, "''");
-      const escCat = (tx.category || '').replace(/'/g, "''");
-      const escHandled = (tx.handledBy || '').replace(/'/g, "''");
-      sql += `${insertVerb} cash_transactions (id, date, type, amount, category, referenceId, description, handledBy, locationId) VALUES ('${tx.id}', '${tx.date}', '${tx.type}', ${tx.amount || 0}, '${escCat}', '${tx.referenceId || ''}', '${escDesc}', '${escHandled}', '${tx.locationId || ''}')${onConflictPg};\n`;
-    });
-
-    returns.slice(0, 100).forEach((ret) => {
-      sql += `${insertVerb} returns (id, returnNumber, originalInvoiceNumber, date, type, totalRefundValue, differenceAmount, settlementMethod) VALUES ('${ret.id}', '${ret.returnNumber}', '${ret.originalInvoiceNumber || ''}', '${ret.date}', '${ret.type || 'direct_refund'}', ${ret.totalRefundValue || 0}, ${ret.differenceAmount || 0}, '${ret.settlementMethod || 'cash'}')${onConflictPg};\n`;
-    });
-
-    shifts.slice(0, 100).forEach((s) => {
-      const escOp = (s.operatorName || '').replace(/'/g, "''");
-      sql += `${insertVerb} pos_shifts (id, shiftNumber, operatorName, startTime, endTime, status, openingFloat, actualCashAtClose) VALUES ('${s.id}', '${s.shiftNumber}', '${escOp}', '${s.startTime}', '${s.endTime || ''}', '${s.status}', ${s.openingFloat || 0}, ${s.actualCashAtClose || 0})${onConflictPg};\n`;
-    });
-
-    tailoringOrders.slice(0, 100).forEach((t) => {
-      const escCust = (t.customerName || '').replace(/'/g, "''");
-      const escGarment = (t.garmentType || '').replace(/'/g, "''");
-      const escTailor = (t.assignedTailorName || '').replace(/'/g, "''");
-      sql += `${insertVerb} tailoring_orders (id, orderNumber, customerName, customerPhone, garmentType, bookingDate, deliveryDate, status, assignedTailorName, totalAmount, advancePaid, balanceDue) VALUES ('${t.id}', '${t.orderNumber}', '${escCust}', '${t.customerPhone || ''}', '${escGarment}', '${t.bookingDate}', '${t.deliveryDate || ''}', '${t.status}', '${escTailor}', ${t.totalAmount || 0}, ${t.advancePaid || 0}, ${t.balanceDue || 0})${onConflictPg};\n`;
-    });
-
-    wholesaleOrders.slice(0, 100).forEach((w) => {
-      const escBuyer = (w.buyerName || '').replace(/'/g, "''");
-      const escComp = (w.companyName || '').replace(/'/g, "''");
-      sql += `${insertVerb} wholesale_orders (id, orderNumber, buyerName, companyName, orderDate, status, totalAmount, paidAmount, trackingNumber) VALUES ('${w.id}', '${w.orderNumber}', '${escBuyer}', '${escComp}', '${w.orderDate}', '${w.status}', ${w.totalAmount || 0}, ${w.paidAmount || 0}, '${w.trackingNumber || ''}')${onConflictPg};\n`;
-    });
-
-    dayClosingReports.slice(0, 100).forEach((z) => {
-      const escLoc = (z.locationName || '').replace(/'/g, "''");
-      const escCashier = (z.cashierName || '').replace(/'/g, "''");
-      const escManager = (z.managerName || '').replace(/'/g, "''");
-      sql += `${insertVerb} day_closing_reports (id, reportNumber, locationId, locationName, closedDate, cashierName, managerName, grossSales, taxCollected, actualCountedCash, cashVariance, status) VALUES ('${z.id}', '${z.reportNumber}', '${z.locationId || ''}', '${escLoc}', '${z.closedDate}', '${escCashier}', '${escManager}', ${z.grossSales || 0}, ${z.taxCollected || 0}, ${z.actualCountedCash || 0}, ${z.cashVariance || 0}, '${z.status || 'verified'}')${onConflictPg};\n`;
-    });
-
-    stockTransferNotes.slice(0, 100).forEach((stn) => {
-      const escFrom = (stn.fromLocationName || '').replace(/'/g, "''");
-      const escTo = (stn.toLocationName || '').replace(/'/g, "''");
-      const escDisp = (stn.dispatchedBy || '').replace(/'/g, "''");
-      sql += `${insertVerb} stock_transfer_notes (id, stnNumber, fromLocationName, toLocationName, dispatchDate, totalMeters, status, dispatchedBy) VALUES ('${stn.id}', '${stn.stnNumber}', '${escFrom}', '${escTo}', '${stn.dispatchDate}', ${stn.totalMeters || 0}, '${stn.status}', '${escDisp}')${onConflictPg};\n`;
-    });
-
-    // 13. System Alerts Audit Database
-    sql += `CREATE TABLE IF NOT EXISTS system_alerts (\n  id VARCHAR(128) PRIMARY KEY,\n  sourceType VARCHAR(32) NOT NULL,\n  category VARCHAR(64) NOT NULL,\n  severity VARCHAR(24) NOT NULL,\n  status VARCHAR(24) NOT NULL,\n  title VARCHAR(255) NOT NULL,\n  summary TEXT,\n  locationId VARCHAR(64),\n  locationName VARCHAR(128),\n  operatorName VARCHAR(128),\n  referenceId VARCHAR(128),\n  metricPrimary VARCHAR(128),\n  createdAt ${dtType},\n  updatedAt ${dtType},\n  resolvedBy VARCHAR(128),\n  resolutionNotes TEXT\n)${engineClause};\n\n`;
-
-    systemAlerts.slice(0, 500).forEach((al) => {
-      const escTitle = (al.title || '').replace(/'/g, "''");
-      const escSum = (al.summary || '').replace(/'/g, "''");
-      const escLoc = (al.locationName || '').replace(/'/g, "''");
-      const escOp = (al.operatorName || '').replace(/'/g, "''");
-      const escResBy = (al.resolvedBy || '').replace(/'/g, "''");
-      const escNotes = (al.resolutionNotes || '').replace(/'/g, "''");
-      sql += `${insertVerb} system_alerts (id, sourceType, category, severity, status, title, summary, locationId, locationName, operatorName, referenceId, metricPrimary, createdAt, updatedAt, resolvedBy, resolutionNotes) VALUES ('${al.id}', '${al.sourceType}', '${al.category}', '${al.severity}', '${al.status}', '${escTitle}', '${escSum}', '${al.locationId || 'all'}', '${escLoc}', '${escOp}', '${al.referenceId || ''}', '${(al.metricPrimary || '').replace(/'/g, "''")}', '${al.createdAt}', '${al.updatedAt}', '${escResBy}', '${escNotes}')${onConflictPg};\n`;
-    });
-
-    if (!isPg && !isSqlite) {
-      sql += `\nSET FOREIGN_KEY_CHECKS = 1;\n`;
-    }
-
-    return { json, sql };
+  const generateDatabaseExport = (provider: string = 'mysql'): { json: string; sql: string; tableCount?: number; totalRows?: number } => {
+    return generateCompleteErpSqlDump(
+      {
+        storeSettings,
+        locations,
+        warehouseLocations,
+        fabrics,
+        customers,
+        suppliers,
+        staffUsers,
+        sales,
+        returns,
+        returnVouchers,
+        shifts,
+        cashTransactions,
+        tailoringOrders,
+        wholesaleOrders,
+        dayClosingReports,
+        stockTransferNotes,
+        inwardPurchaseOrders,
+        goodsReceivedNotes,
+        supplierInvoices,
+        supplierTransactions,
+        paymentAllocations,
+        customerCreditAccounts,
+        customerCreditTxs,
+        bankAccounts,
+        chartOfAccounts,
+        fiscalPeriods,
+        journalEntries,
+        journalLines,
+        stockBalances,
+        stockMovements,
+        auditEvents,
+        syncIdempotencyKeys,
+        systemAlerts,
+        activityLogs,
+      }
+    );
   };
 
   // Complete Sale
@@ -9985,6 +10577,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       false
     );
 
+    const erpSaleDelta = orchestrateSaleErpEffects(getErpSnapshot(), newSale);
+    const enrichedSale = erpSaleDelta.updatedSale;
+    commitErpDelta(erpSaleDelta);
+
     const referencedInvoicesUpper = new Set<string>(inlineReturnGroups.keys());
     setSales((prev) => {
       const nextExisting =
@@ -9995,7 +10591,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               if (!referencedInvoicesUpper.has(invUpper)) return orig;
               const postStatus = computeSaleReturnStatus({
                 sale: orig,
-                allSales: [newSale, ...prev],
+                allSales: [enrichedSale, ...prev],
                 returns,
                 returnVouchers: returnVouchersRef.current,
                 locations,
@@ -10007,7 +10603,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               saveSaleToFirestore(updatedOrig).catch(() => {});
               return updatedOrig;
             });
-      return [newSale, ...nextExisting];
+      return [enrichedSale, ...nextExisting];
     });
 
     // Check if any item in this completed sale had effective net price strictly below cost price
@@ -10020,47 +10616,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       logBelowCostViolations(belowCostLines, `POS Bill #${invoiceNumber} by ${cashierName}`);
     }
     if (!isOnline) {
-      enqueueOfflineAction({
+      const offlineEnvelope = createOfflineQueueEnvelope({
         actionType: 'sale',
-        referenceId: newSale.invoiceNumber,
-        summary: `Sale ${newSale.invoiceNumber} • ${newSale.customerName} (${currSym} ${newSale.grandTotal.toFixed(2)})`,
-        payload: newSale,
-        locationId: newSale.locationId,
-        cashierName: newSale.cashierName,
+        referenceId: enrichedSale.invoiceNumber,
+        summary: `Sale ${enrichedSale.invoiceNumber} • ${enrichedSale.customerName} (${currSym} ${enrichedSale.grandTotal.toFixed(2)})`,
+        payload: enrichedSale,
+      });
+      enqueueOfflineAction({
+        ...offlineEnvelope,
+        locationId: enrichedSale.locationId,
+        cashierName: enrichedSale.cashierName,
       }).then(() => refreshOfflineQueue());
     } else if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
-      // Live sync to MySQL database
-      const mysqlItemsJson = (newSale.items || []).map((i) => ({ code: i.fabric?.code, qty: i.quantity, price: i.unitPrice }));
-      dispatchMySqlMutation(
-        'sales',
-        'INSERT',
-        {
-          id: newSale.id,
-          invoiceNumber: newSale.invoiceNumber,
-          locationId: newSale.locationId || '',
-          customerName: newSale.customerName || 'Walk-in Customer',
-          customerPhone: newSale.customerPhone || '',
-          date: newSale.date,
-          subtotal: newSale.subtotal || 0,
-          discountTotal: newSale.discountTotal || 0,
-          taxTotal: newSale.taxTotal || 0,
-          grandTotal: newSale.grandTotal || 0,
-          paymentStatus: newSale.paymentStatus,
-          cashierName: newSale.cashierName || 'Cashier',
-          items: mysqlItemsJson,
-        },
-        storeSettings.databaseConfig
-      );
+      // Live ACID transactional sync to MySQL backend (sales + stock ledger + AVCO + GL journal)
+      callMySqlTransactionalEndpoint('/api/erp/sales/post', { sale: enrichedSale }).then((res) => {
+        if (!res.success && !res.conflict) {
+          const offlineEnvelope = createOfflineQueueEnvelope({
+            actionType: 'sale',
+            referenceId: enrichedSale.invoiceNumber,
+            summary: `Sale ${enrichedSale.invoiceNumber} • ${enrichedSale.customerName} (${currSym} ${enrichedSale.grandTotal.toFixed(2)})`,
+            payload: enrichedSale,
+          });
+          enqueueOfflineAction({
+            ...offlineEnvelope,
+            locationId: enrichedSale.locationId,
+            cashierName: enrichedSale.cashierName,
+          }).then(() => refreshOfflineQueue());
+        }
+      });
     } else {
-      saveSaleToFirestore(newSale).catch((e) => {
+      saveSaleToFirestore(enrichedSale).catch((e) => {
         console.warn('Firestore sale save failed, enqueuing to offline cache:', e);
         enqueueOfflineAction({
           actionType: 'sale',
-          referenceId: newSale.invoiceNumber,
-          summary: `Sale ${newSale.invoiceNumber} • ${newSale.customerName} (${currSym} ${newSale.grandTotal.toFixed(2)})`,
-          payload: newSale,
-          locationId: newSale.locationId,
-          cashierName: newSale.cashierName,
+          referenceId: enrichedSale.invoiceNumber,
+          summary: `Sale ${enrichedSale.invoiceNumber} • ${enrichedSale.customerName} (${currSym} ${enrichedSale.grandTotal.toFixed(2)})`,
+          payload: enrichedSale,
+          locationId: enrichedSale.locationId,
+          cashierName: enrichedSale.cashierName,
         }).then(() => refreshOfflineQueue());
       });
     }
@@ -10111,7 +10704,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     clearCart();
-    return newSale;
+    return enrichedSale;
   };
 
   // Sync/Link POS Loyalty Customer into Vendor Directory under 'Customer' category
@@ -10451,6 +11044,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     applyChequeAccountingPlan(plan, 'update');
+    commitErpDelta(orchestrateChequeStatusErpEffects(getErpSnapshot(), targeted, status));
 
     const partyCust = customersRef.current.find(
       (c) => c.id === targeted.partyId || c.name.toLowerCase() === targeted.partyName.toLowerCase()
@@ -10683,44 +11277,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     }
 
+    commitErpDelta(orchestrateCashExpenseErpEffects(getErpSnapshot(), newTx));
     return { success: true };
   };
 
-  // Hand Exchanges
+  // Hand Exchanges & Cash Flow Deletes
   const deleteCashTransaction = (txId: string) => {
-    const tx = cashTransactions.find((t) => t.id === txId);
-    setCashTransactions((prev) => prev.filter((t) => t.id !== txId));
+    const tx = cashTransactionsRef.current.find((t) => t.id === txId);
+    setCashTransactions((prev) => {
+      const next = prev.filter((t) => t.id !== txId);
+      cashTransactionsRef.current = next;
+      safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
+      return next;
+    });
     deleteCashTransactionFromFirestore(txId).catch((e) => console.warn('Firestore cashTransaction delete:', e));
 
-    // Reverse effect on open shift if it was a non-sale cash entry
-    if (tx && tx.category !== 'sale') {
-      const targetShiftId = tx.shiftId || currentShiftId;
+    // Zero shift opening float or reverse shift cash accumulator so Cash Flow computes 0.00 cleanly
+    if (tx) {
+      const isOpeningFloatTx =
+        tx.id.startsWith('csh_flt_') ||
+        tx.id.startsWith('csh_float_') ||
+        (tx.description || '').toLowerCase().includes('opening float');
+      const targetShiftId =
+        tx.shiftId ||
+        (isOpeningFloatTx ? tx.referenceId : undefined) ||
+        currentShiftId;
+
       if (targetShiftId) {
         setShifts((prev) =>
           prev.map((s) => {
             if (s.id !== targetShiftId) return s;
-            if (tx.type === 'cash_out') {
-              const nextExpenses = Math.max(0, parseFloat(((s.cashExpenses || 0) - tx.amount).toFixed(2)));
-              const nextExpected = parseFloat(
-                ((s.openingFloat || 0) + (s.cashSales || 0) + ((s as any).nonSaleCashIn || 0) - (s.cashRefunds || 0) - nextExpenses).toFixed(2)
-              );
-              return {
-                ...s,
-                cashExpenses: nextExpenses,
-                expectedCashAtClose: nextExpected,
-              };
+            let nextOpeningFloat = s.openingFloat || 0;
+            let nextCashSales = s.cashSales || 0;
+            let nextCashRefunds = s.cashRefunds || 0;
+            let nextCashExpenses = s.cashExpenses || 0;
+            let nextNonSaleCashIn = (s as any).nonSaleCashIn || 0;
+
+            if (isOpeningFloatTx) {
+              nextOpeningFloat = 0;
+            } else if (tx.category === 'sale') {
+              if (tx.type === 'cash_in') {
+                nextCashSales = Math.max(0, parseFloat((nextCashSales - tx.amount).toFixed(2)));
+              } else {
+                nextCashRefunds = Math.max(0, parseFloat((nextCashRefunds - tx.amount).toFixed(2)));
+              }
+            } else if (tx.type === 'cash_out') {
+              nextCashExpenses = Math.max(0, parseFloat((nextCashExpenses - tx.amount).toFixed(2)));
             } else if (tx.type === 'cash_in') {
-              const nextCashIn = Math.max(0, parseFloat((((s as any).nonSaleCashIn || 0) - tx.amount).toFixed(2)));
-              const nextExpected = parseFloat(
-                ((s.openingFloat || 0) + (s.cashSales || 0) + nextCashIn - (s.cashRefunds || 0) - (s.cashExpenses || 0)).toFixed(2)
-              );
-              return {
-                ...s,
-                nonSaleCashIn: nextCashIn,
-                expectedCashAtClose: nextExpected,
-              };
+              nextNonSaleCashIn = Math.max(0, parseFloat((nextNonSaleCashIn - tx.amount).toFixed(2)));
             }
-            return s;
+
+            const nextExpected = parseFloat(
+              (nextOpeningFloat + nextCashSales + nextNonSaleCashIn - nextCashRefunds - nextCashExpenses).toFixed(2)
+            );
+            const updatedShift: PosShift = {
+              ...s,
+              openingFloat: nextOpeningFloat,
+              cashSales: nextCashSales,
+              cashRefunds: nextCashRefunds,
+              cashExpenses: nextCashExpenses,
+              expectedCashAtClose: nextExpected,
+              ...({ nonSaleCashIn: nextNonSaleCashIn } as any),
+            };
+            saveShiftToFirestore(updatedShift).catch(() => {});
+            return updatedShift;
           })
         );
       }
@@ -10731,6 +11351,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       summary: `Cash entry removed (${tx?.type === 'cash_out' ? 'Expense' : 'Receipt'})`,
       details: `Amount: ${getCurrencySymbol(storeSettings)}${tx?.amount.toFixed(2) || '0.00'} • Ref: ${tx?.referenceId || txId}`,
       referenceId: txId,
+      isDeletedAction: true,
+    });
+  };
+
+  const clearAllCashTransactions = async (): Promise<void> => {
+    setCashTransactions([]);
+    cashTransactionsRef.current = [];
+    localStorage.setItem('textile_cash_tx', JSON.stringify([]));
+    localStorage.removeItem('textile_cash_transactions');
+    idbDelete(STORES.KEYVAL, 'textile_cash_tx').catch(() => {});
+
+    // Zero openingFloat and cash accumulators across shifts so Cash Register Balance resets strictly to 0.00
+    setShifts((prev) =>
+      prev.map((s) => {
+        const zeroed: PosShift = {
+          ...s,
+          openingFloat: 0,
+          cashSales: 0,
+          cashRefunds: 0,
+          cashExpenses: 0,
+          expectedCashAtClose: 0,
+          ...({ nonSaleCashIn: 0 } as any),
+        };
+        saveShiftToFirestore(zeroed).catch(() => {});
+        return zeroed;
+      })
+    );
+
+    await clearAllCashTransactionsFromFirestore();
+
+    addActivityLog({
+      actionType: 'petty_cash_expense',
+      summary: 'Cash Flow register cleared & drawer balances zeroed',
+      details: 'All cash ledger entries purged and open shift float carryovers reset to 0.00',
+      isDeletedAction: true,
     });
   };
 
@@ -10855,6 +11510,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deleteHandExchangeFromFirestore(id).catch((err) =>
       console.warn('Firestore deleteHandExchange error:', err)
     );
+
+    // Purge linked cash transactions (initial float/advance + settlement repayment entries)
+    const linkedHexCashIds = cashTransactionsRef.current
+      .filter((c) => c.category === 'hand_exchange' && c.referenceId === id)
+      .map((c) => c.id);
+    if (linkedHexCashIds.length > 0) {
+      const idSet = new Set(linkedHexCashIds);
+      setCashTransactions((prev) => {
+        const next = prev.filter((c) => !idSet.has(c.id));
+        cashTransactionsRef.current = next;
+        safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
+        return next;
+      });
+      linkedHexCashIds.forEach((cid) => {
+        deleteCashTransactionFromFirestore(cid).catch(() => {});
+      });
+    }
+
     addActivityLog({
       actionType: 'petty_cash_expense',
       summary: `Hand exchange deleted (${targeted?.partyName || id})`,
@@ -12047,6 +12720,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }).catch((err) => {
       console.warn('[Firestore Transaction] Atomic credit payment notice:', err);
     });
+
+    commitErpDelta(
+      orchestrateCustomerPaymentErpEffects(getErpSnapshot(), {
+        txId,
+        customerId,
+        customerName: customer?.name || 'Customer',
+        locationId: operationalLocationId,
+        date: dateStr,
+        amount,
+        paymentMode,
+        referenceNumber: recNo,
+      })
+    );
+    if (isMySqlActive()) {
+      callMySqlTransactionalEndpoint('/api/erp/credit/payment', {
+        txId,
+        customerId,
+        customerName: customer?.name || 'Customer',
+        locationId: operationalLocationId,
+        date: dateStr,
+        amount,
+        paymentMode,
+        referenceNumber: recNo,
+      }).catch(() => {});
+    }
   };
 
   // -------------------------------------------------------------
@@ -12154,15 +12852,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // 3. Update PO status if linked
+    // 3. Update PO received meters & status if linked
     if (grnData.purchaseOrderId) {
       setInwardPurchaseOrders((prev) =>
         prev.map((po) => {
           if (po.id !== grnData.purchaseOrderId) return po;
-          const totalOrdered = po.items.reduce((s, i) => s + i.orderedMeters, 0);
-          const totalReceived = grnData.items.reduce((s, i) => s + i.actualMetersReceived, 0);
+          const updatedPoItems = po.items.map((pi) => {
+            const matchGrn = grnData.items.find(
+              (gi) => gi.poItemId === pi.id || (gi.fabricIdTarget && gi.fabricIdTarget === pi.fabricId) || (gi.fabricCode && gi.fabricCode === pi.fabricCode)
+            );
+            if (!matchGrn) return pi;
+            return {
+              ...pi,
+              receivedMeters: Number(((pi.receivedMeters || 0) + (matchGrn.actualMetersReceived || 0)).toFixed(4)),
+            };
+          });
+          const totalOrdered = updatedPoItems.reduce((s, i) => s + i.orderedMeters, 0);
+          const totalReceived = updatedPoItems.reduce((s, i) => s + (i.receivedMeters || 0), 0);
           const nextStatus = totalReceived >= totalOrdered ? 'fully_received' : 'partially_received';
-          return { ...po, status: nextStatus };
+          const updatedPo = { ...po, items: updatedPoItems, status: nextStatus as InwardPurchaseOrder['status'] };
+          saveInwardPurchaseOrderToFirestore(updatedPo).catch(() => {});
+          return updatedPo;
         })
       );
     }
@@ -12174,6 +12884,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       date: dateStr,
       generatedRtvId,
     };
+
+    const grnDelta = orchestrateGrnErpEffects(getErpSnapshot(), newGrn);
+    commitErpDelta(grnDelta);
+    if (isMySqlActive()) {
+      callMySqlTransactionalEndpoint('/api/erp/purchasing/grn', { grn: newGrn }).catch(() => {});
+    }
 
     setGoodsReceivedNotes((prev) => {
       const updated = [newGrn, ...prev];
@@ -12193,21 +12909,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const yr = new Date().getFullYear();
     const count = tailoringOrders.length + 1;
     const orderNumber = `TLR-${yr.toString().slice(-2)}${String(count).padStart(3, '0')}`;
-    const newOrder: TailoringOrder = {
+    const draftOrder: TailoringOrder = {
       ...orderData,
       id: `tlr_${Date.now()}`,
       orderNumber,
       bookingDate: new Date().toISOString().slice(0, 10),
     };
+
+    // P2 Tailoring Inventory Integration: consume linked fabric meters at AVCO cost & post WIP GL entry
+    let finalOrder = draftOrder;
+    const consumedMeters = Number(draftOrder.fabricMetersConsumed ?? draftOrder.storeFabricMeters ?? 0);
+    if (draftOrder.linkedFabricId && consumedMeters > 0) {
+      const tlrDelta = orchestrateTailoringConsumptionErpEffects(getErpSnapshot(), draftOrder);
+      finalOrder = tlrDelta.updatedOrder;
+      commitErpDelta(tlrDelta);
+
+      const fab = fabricsRef.current.find((f) => f.id === draftOrder.linkedFabricId);
+      if (fab) {
+        const curQty = fab.stockByLocation?.[draftOrder.locationId] || 0;
+        const nextQty = Math.max(0, Number((curQty - consumedMeters).toFixed(4)));
+        updateFabric(
+          fab.id,
+          { stockByLocation: { ...fab.stockByLocation, [draftOrder.locationId]: nextQty } },
+          { skipStockAlert: true }
+        );
+      }
+      if (isMySqlActive()) {
+        callMySqlTransactionalEndpoint('/api/erp/tailoring/consume', { order: finalOrder }).catch(() => {});
+      }
+    }
+
     setTailoringOrders((prev) => {
-      const updated = [newOrder, ...prev];
+      const updated = [finalOrder, ...prev];
       localStorage.setItem('textile_tailoring_orders', JSON.stringify(updated));
       return updated;
     });
-    saveTailoringOrderToFirestore(newOrder).catch((err) =>
+    saveTailoringOrderToFirestore(finalOrder).catch((err) =>
       console.warn('Firestore addTailoringOrder error:', err)
     );
-    return newOrder;
+    return finalOrder;
   };
 
   const updateTailoringOrderStatus = (id: string, status: TailoringOrderStatus) => {
@@ -12419,9 +13159,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       vehicleNumber: details?.vehicleNumber || stn.vehicleNumber,
     };
 
+    let dispatchedStnForErp: StockTransferNote | null = null;
     setStockTransferNotes((prev) => {
       const updatedList = prev.map((s) => {
         if (s.id !== id) return s;
+        const shouldDispatchInTransit =
+          (newStage === 'loaded_to_vehicle' || newStage === 'on_the_way') && !s.inTransitDispatched;
         const updated: StockTransferNote = {
           ...s,
           status: newStage,
@@ -12430,6 +13173,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           vehicleNumber: details?.vehicleNumber || s.vehicleNumber,
           notes: details?.notes ? `${s.notes ? s.notes + ' | ' : ''}[${newStage}]: ${details.notes}` : s.notes,
           timeline: [...(s.timeline || []), event],
+          ...(shouldDispatchInTransit ? { inTransitDispatched: true } : {}),
         };
 
         if (newStage === 'packed') {
@@ -12444,6 +13188,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           updated.handingOverDate = dateStr;
           updated.handedOverBy = opName;
         }
+        if (shouldDispatchInTransit) {
+          dispatchedStnForErp = updated;
+        }
         saveStockTransferNoteToFirestore(updated).catch((err) =>
           console.warn('Firestore updateStockTransferStage error:', err)
         );
@@ -12452,6 +13199,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('textile_stock_transfer_notes', JSON.stringify(updatedList));
       return updatedList;
     });
+
+    if (dispatchedStnForErp) {
+      commitErpDelta(orchestrateTransferDispatchErpEffects(getErpSnapshot(), dispatchedStnForErp));
+      if (isMySqlActive()) {
+        callMySqlTransactionalEndpoint('/api/erp/transfers/dispatch', { stn: dispatchedStnForErp }).catch(() => {});
+      }
+    }
 
     addActivityLog({
       actionType: 'stock_transfer',
@@ -12550,6 +13304,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updatedList;
     });
 
+    commitErpDelta(orchestrateTransferReceiptErpEffects(getErpSnapshot(), stn, verifiedItems));
+    if (isMySqlActive()) {
+      callMySqlTransactionalEndpoint('/api/erp/transfers/receive', { stn, verifiedItems }).catch(() => {});
+    }
+
     addActivityLog({
       actionType: 'stock_transfer',
       operatorId: currentUser.id,
@@ -12621,6 +13380,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'textile_web_active_inquiry_id',
       'textile_web_cust_name',
       'textile_web_cust_phone',
+      'textile_erp_stock_balances',
+      'textile_erp_rfqs',
+      'textile_erp_supplier_quotations',
+      'textile_erp_supplier_invoices',
+      'textile_erp_pricing_rules',
+      'textile_erp_storefront_orders',
       TOMBSTONES_STORAGE_KEY,
     ];
     try {
@@ -12689,6 +13454,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     returnVouchersRef.current = [];
     systemAlertsRef.current = [];
     customerCreditAccountsRef.current = [];
+    cashTransactionsRef.current = [];
+    shiftsRef.current = [];
     lastOperationalSyncKeyRef.current = '';
 
     // Reset all React state to clean empty datasets while keeping storeSettings & locations intact
@@ -12742,17 +13509,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setShifts([]);
     setCurrentShiftId(null);
     setActivityLogs([]);
+    setStockBalances([]);
+    stockBalancesRef.current = [];
+    setRfqs([]);
+    setSupplierQuotations([]);
+    setSupplierInvoices([]);
+    supplierInvoicesRef.current = [];
+    setPricingRules([]);
+    setStorefrontOrders([]);
 
-    // Permanently wipe all transactional collections from Firestore (with staff + terminal session verified)
+    // Permanently wipe all transactional collections from Firestore (and MySQL if active)
+    let deletedCount = 0;
+    const errors: string[] = [];
+    let success = true;
+
     try {
       await saveStaffUserToFirestore(activeSuperUser).catch(() => {});
       await syncActiveTerminalSession(activeSuperUser);
       await saveStoreSettingsToFirestore(cleanedSettings).catch(() => {});
-      const result = await wipeFirestoreCollectionsExceptSettings(activeSuperUser.id);
-      return result;
+      const fsResult = await wipeFirestoreCollectionsExceptSettings(activeSuperUser.id);
+      deletedCount += fsResult.deletedCount;
+      if (!fsResult.success) {
+        success = false;
+        errors.push(...fsResult.errors);
+      }
+
+      if (isMySqlActive()) {
+        const mySqlResult = await wipeMySqlOperationalTables(
+          activeSuperUser.id,
+          cleanedSettings.databaseConfig
+        );
+        deletedCount += mySqlResult.deletedCount || 0;
+        if (!mySqlResult.success) {
+          success = false;
+          if (mySqlResult.errors?.length) errors.push(...mySqlResult.errors);
+        }
+      }
+
+      return { success, deletedCount, errors };
     } catch (err: any) {
-      console.warn('wipeFirestoreCollectionsExceptSettings failed:', err);
-      return { success: false, deletedCount: 0, errors: [err?.message || String(err)] };
+      console.warn('wipeAllDataExceptSettings remote wipe failed:', err);
+      return { success: false, deletedCount, errors: [err?.message || String(err)] };
     }
   };
 
@@ -12772,6 +13569,490 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       storeSettings,
     });
   };
+
+  // -------------------------------------------------------------
+  // ERP Core Ledger, Stock Ledger, Purchasing, Override & P2 Helpers
+  // -------------------------------------------------------------
+  function getErpSnapshot(): ErpLedgerContextSnapshot {
+    return {
+      coa: chartOfAccountsRef.current,
+      fiscalPeriods: fiscalPeriodsRef.current,
+      journalEntries: journalEntriesRef.current,
+      stockBalances: stockBalancesRef.current,
+      stockMovements: stockMovementsRef.current,
+      fabrics: fabricsRef.current,
+      actorId: currentUser?.id || currentUserId || 'system',
+      actorName: currentUser?.name || 'System',
+      actorRole: currentUser?.role || 'staff',
+    };
+  }
+
+  function commitErpDelta(delta: ErpMutationDelta): void {
+    if (delta.newBalances.length > 0) {
+      setStockBalances((prev) => {
+        const map = new Map<string, StockBalance>(prev.map((b) => [b.id, b]));
+        delta.newBalances.forEach((b) => map.set(b.id, b));
+        const next = Array.from(map.values());
+        stockBalancesRef.current = next;
+        return next;
+      });
+      bulkSaveErpRecords('stockBalances', delta.newBalances).catch(() => {});
+    }
+    if (delta.newMovements.length > 0) {
+      setStockMovements((prev) => {
+        const next = [...delta.newMovements, ...prev];
+        stockMovementsRef.current = next;
+        return next;
+      });
+      bulkSaveErpRecords('stockMovements', delta.newMovements).catch(() => {});
+    }
+    if (delta.newCostSnapshots.length > 0) {
+      setInventoryCostSnapshots((prev) => {
+        const next = [...delta.newCostSnapshots, ...prev];
+        inventoryCostSnapshotsRef.current = next;
+        return next;
+      });
+      bulkSaveErpRecords('inventoryCostSnapshots', delta.newCostSnapshots).catch(() => {});
+    }
+    if (delta.newJournalEntries.length > 0) {
+      setJournalEntries((prev) => {
+        const next = [...delta.newJournalEntries, ...prev];
+        journalEntriesRef.current = next;
+        return next;
+      });
+      bulkSaveErpRecords('journalEntries', delta.newJournalEntries).catch(() => {});
+    }
+    if (delta.newJournalLines.length > 0) {
+      setJournalLines((prev) => {
+        const next = [...delta.newJournalLines, ...prev];
+        journalLinesRef.current = next;
+        return next;
+      });
+      bulkSaveErpRecords('journalLines', delta.newJournalLines).catch(() => {});
+    }
+    if (delta.newAuditEvents.length > 0) {
+      setAuditEvents((prev) => {
+        const next = [...delta.newAuditEvents, ...prev];
+        auditEventsRef.current = next;
+        return next;
+      });
+      bulkSaveErpRecords('auditEvents', delta.newAuditEvents).catch(() => {});
+    }
+  }
+
+  const unifiedPurchaseOrders = useMemo(
+    () => normalizeLegacyPurchaseOrders(inwardPurchaseOrders, purchaseOrders),
+    [inwardPurchaseOrders, purchaseOrders]
+  );
+
+  const verifyManagerOverride = async (params: {
+    usernameOrPin: string;
+    action: string;
+    branchId?: string;
+  }): Promise<{ authorized: boolean; overrideToken?: string; approverName?: string; error?: string }> => {
+    const branchId = params.branchId || operationalLocationId;
+    if (isMySqlActive()) {
+      const serverRes = await requestMySqlOverrideToken({
+        staffIdOrUsername: params.usernameOrPin,
+        pin: params.usernameOrPin,
+        password: params.usernameOrPin,
+        action: params.action,
+        branchId,
+        userConfig: storeSettings.databaseConfig,
+      });
+      if (serverRes.success && serverRes.overrideToken) {
+        return {
+          authorized: true,
+          overrideToken: serverRes.overrideToken,
+          approverName: serverRes.approver?.name,
+        };
+      }
+      return { authorized: false, error: serverRes.error || 'Server denied override.' };
+    }
+
+    const input = (params.usernameOrPin || '').trim();
+    const approver = staffUsers.find(
+      (u) =>
+        u.active &&
+        (u.role === 'super_admin' || u.role === 'branch_manager' || u.role === 'accountant') &&
+        (u.assignedLocationId === 'all' || u.assignedLocationId === branchId || u.role === 'super_admin') &&
+        ((u.pin && u.pin === input) || (u.password && u.password === input))
+    );
+    if (!approver) {
+      return { authorized: false, error: 'Invalid manager credentials or insufficient branch authority.' };
+    }
+    const audit = buildImmutableAuditEvent({
+      actorId: currentUser.id,
+      actorName: currentUser.name,
+      actorRole: currentUser.role,
+      branchId,
+      action: `MANAGER_OVERRIDE_${params.action.toUpperCase()}`,
+      targetEntity: 'security_overrides',
+      targetId: `${Date.now()}`,
+      approvedById: approver.id,
+      approvedByName: approver.name,
+      reason: `Authorized override for ${params.action}`,
+    });
+    commitErpDelta({
+      newBalances: [],
+      newMovements: [],
+      newCostSnapshots: [],
+      newJournalEntries: [],
+      newJournalLines: [],
+      newAuditEvents: [audit],
+    });
+    return { authorized: true, approverName: approver.name };
+  };
+
+  const postBalancedJournal = (
+    input: CreatePostedJournalInput
+  ): { success: boolean; entry?: JournalEntry; error?: string } => {
+    try {
+      const res = postBalancedJournalEntry({
+        coa: chartOfAccountsRef.current,
+        fiscalPeriods: fiscalPeriodsRef.current,
+        existingEntries: journalEntriesRef.current,
+        input,
+      });
+      if (!res.isDuplicate) {
+        const audit = buildImmutableAuditEvent({
+          actorId: currentUser.id,
+          actorName: currentUser.name,
+          actorRole: currentUser.role,
+          branchId: input.locationId,
+          action: 'JOURNAL_ENTRY_POSTED',
+          targetEntity: 'journalEntries',
+          targetId: res.entry.id,
+          newValue: { entryNumber: res.entry.entryNumber, totalDebit: res.entry.totalDebit },
+          referenceTxId: res.entry.entryNumber,
+        });
+        commitErpDelta({
+          newBalances: [],
+          newMovements: [],
+          newCostSnapshots: [],
+          newJournalEntries: [res.entry],
+          newJournalLines: res.lines,
+          newAuditEvents: [audit],
+        });
+      }
+      return { success: true, entry: res.entry };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Journal posting failed' };
+    }
+  };
+
+  const closeFiscalPeriod = (periodId: string): { success: boolean; error?: string } => {
+    const period = fiscalPeriodsRef.current.find((p) => p.id === periodId);
+    if (!period) return { success: false, error: 'Fiscal period not found.' };
+    if (period.status === 'closed') return { success: false, error: 'Period is already closed.' };
+
+    try {
+      const closingRes = buildPeriodClosingJournalInput({
+        fiscalPeriod: period,
+        coa: chartOfAccountsRef.current,
+        entries: journalEntriesRef.current,
+        lines: journalLinesRef.current,
+        locationId: operationalLocationId,
+        closedBy: currentUser.name,
+      });
+
+      let closingEntryId: string | undefined;
+      if (closingRes.journalInput) {
+        const posted = postBalancedJournalEntry({
+          coa: chartOfAccountsRef.current,
+          fiscalPeriods: fiscalPeriodsRef.current,
+          existingEntries: journalEntriesRef.current,
+          input: closingRes.journalInput,
+        });
+        closingEntryId = posted.entry.id;
+        commitErpDelta({
+          newBalances: [],
+          newMovements: [],
+          newCostSnapshots: [],
+          newJournalEntries: posted.isDuplicate ? [] : [posted.entry],
+          newJournalLines: posted.isDuplicate ? [] : posted.lines,
+          newAuditEvents: [],
+        });
+      }
+
+      const closedPeriod: FiscalPeriod = {
+        ...period,
+        status: 'closed',
+        closedAt: new Date().toISOString(),
+        closedBy: currentUser.name,
+        closingJournalEntryId: closingEntryId,
+      };
+      setFiscalPeriods((prev) => {
+        const next = prev.map((p) => (p.id === periodId ? closedPeriod : p));
+        fiscalPeriodsRef.current = next;
+        return next;
+      });
+      saveErpRecord('fiscalPeriods', closedPeriod).catch(() => {});
+      const audit = buildImmutableAuditEvent({
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: currentUser.role,
+        branchId: operationalLocationId,
+        action: 'FISCAL_PERIOD_CLOSED',
+        targetEntity: 'fiscalPeriods',
+        targetId: periodId,
+        previousValue: { status: period.status },
+        newValue: { status: 'closed', closingEntryId },
+      });
+      commitErpDelta({
+        newBalances: [],
+        newMovements: [],
+        newCostSnapshots: [],
+        newJournalEntries: [],
+        newJournalLines: [],
+        newAuditEvents: [audit],
+      });
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to close fiscal period' };
+    }
+  };
+
+  const reconcileArApWithGl = (): SubledgerReconciliationReport => {
+    return reconcileArApSubledgersWithGl({
+      coa: chartOfAccountsRef.current,
+      entries: journalEntriesRef.current,
+      lines: journalLinesRef.current,
+      creditAccounts: customerCreditAccounts,
+      customers,
+      suppliers,
+    });
+  };
+
+  const getTrialBalanceReport = (branchId?: string): TrialBalanceRow[] =>
+    computeTrialBalance(chartOfAccountsRef.current, journalEntriesRef.current, journalLinesRef.current, {
+      locationId: branchId,
+    });
+
+  const getGlIncomeStatement = (fromDate?: string, toDate?: string, branchId?: string): IncomeStatementReport =>
+    computeIncomeStatementFromGl(chartOfAccountsRef.current, journalEntriesRef.current, journalLinesRef.current, {
+      fromDate,
+      toDate,
+      locationId: branchId,
+    });
+
+  const getGlBalanceSheet = (asOfDate?: string, branchId?: string): BalanceSheetReport =>
+    computeBalanceSheetFromGl(chartOfAccountsRef.current, journalEntriesRef.current, journalLinesRef.current, {
+      asOfDate,
+      locationId: branchId,
+    });
+
+  const explainSkuStock = (fabricId: string, branchId?: string) => {
+    const fab = fabricsRef.current.find((f) => f.id === fabricId) || {
+      id: fabricId,
+      costPrice: 0,
+      stockByLocation: {},
+    };
+    return explainSkuStockBalance(
+      fab,
+      branchId || operationalLocationId,
+      stockBalancesRef.current,
+      stockMovementsRef.current
+    );
+  };
+
+  const getBranchSkuStockSummary = (fabricId: string, branchId?: string) =>
+    getBranchStockSummary(stockBalancesRef.current, fabricId, branchId || operationalLocationId);
+
+  const adjustStockWithLedger = (params: {
+    fabricId: string;
+    variantId?: string;
+    branchId?: string;
+    warehouseLocationId?: string;
+    deltaQty: number;
+    unitCost?: number;
+    movementType: StockMovementType;
+    reason: string;
+  }): { success: boolean; error?: string } => {
+    try {
+      const targetBranch = params.branchId || operationalLocationId;
+      const delta = orchestrateManualStockAdjustmentErpEffects(getErpSnapshot(), {
+        ...params,
+        branchId: targetBranch,
+      });
+      commitErpDelta(delta);
+
+      const fab = fabricsRef.current.find((f) => f.id === params.fabricId);
+      if (fab) {
+        const curQty = Number(fab.stockByLocation?.[targetBranch] || 0);
+        const nextQty = Math.max(0, Number((curQty + params.deltaQty).toFixed(4)));
+        updateFabric(fab.id, { stockByLocation: { ...fab.stockByLocation, [targetBranch]: nextQty } }, { skipStockAlert: true });
+      }
+      if (isMySqlActive() && delta.newMovements[0]) {
+        callMySqlTransactionalEndpoint('/api/erp/stock/adjust', {
+          movement: delta.newMovements[0],
+          balance: delta.newBalances[0],
+        }).catch(() => {});
+      }
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Stock adjustment failed' };
+    }
+  };
+
+  const addRfq = (rfqData: Omit<RfqRecord, 'id' | 'rfqNumber'>): RfqRecord => {
+    const rfqNumber = `RFQ-${new Date().getFullYear().toString().slice(-2)}-${String(rfqs.length + 1).padStart(4, '0')}`;
+    const newRfq: RfqRecord = {
+      ...rfqData,
+      id: `rfq_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      rfqNumber,
+    };
+    setRfqs((prev) => [newRfq, ...prev]);
+    saveErpRecord('rfqs', newRfq).catch(() => {});
+    return newRfq;
+  };
+
+  const addSupplierQuotation = (quoteData: Omit<SupplierQuotation, 'id' | 'quotationNumber'>): SupplierQuotation => {
+    const quotationNumber = `SQ-${new Date().getFullYear().toString().slice(-2)}-${String(supplierQuotations.length + 1).padStart(4, '0')}`;
+    const newQuote: SupplierQuotation = {
+      ...quoteData,
+      id: `sq_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      quotationNumber,
+    };
+    setSupplierQuotations((prev) => [newQuote, ...prev]);
+    saveErpRecord('supplierQuotations', newQuote).catch(() => {});
+    if (newQuote.rfqId) {
+      setRfqs((prev) => prev.map((r) => (r.id === newQuote.rfqId ? { ...r, status: 'quoted' } : r)));
+    }
+    return newQuote;
+  };
+
+  const convertQuotationToPo = (quotationId: string): InwardPurchaseOrder | null => {
+    const quote = supplierQuotations.find((q) => q.id === quotationId);
+    if (!quote) return null;
+    const rfq = quote.rfqId ? rfqs.find((r) => r.id === quote.rfqId) : undefined;
+    const poPayload = buildPoFromQuotation({
+      quotation: quote,
+      rfq,
+      createdBy: currentUser.name,
+    });
+    const createdPo = addInwardPurchaseOrder(poPayload);
+    setSupplierQuotations((prev) =>
+      prev.map((q) =>
+        q.id === quotationId ? { ...q, status: 'converted_to_po', linkedPoId: createdPo.id } : q
+      )
+    );
+    if (rfq) {
+      setRfqs((prev) => prev.map((r) => (r.id === rfq.id ? { ...r, status: 'converted_to_po' } : r)));
+    }
+    return createdPo;
+  };
+
+  const postSupplierInvoice = (params: {
+    invoiceInput: Omit<SupplierInvoice, 'id' | 'invoiceNumber' | 'threeWayMatchStatus' | 'matchVarianceAmount' | 'createdAt' | 'createdBy' | 'journalEntryId'>;
+    approveOverride?: boolean;
+  }): { invoice: SupplierInvoice; success: boolean } => {
+    const po = params.invoiceInput.purchaseOrderId
+      ? unifiedPurchaseOrders.find((p) => p.id === params.invoiceInput.purchaseOrderId)
+      : undefined;
+    const grn = params.invoiceInput.grnId
+      ? goodsReceivedNotes.find((g) => g.id === params.invoiceInput.grnId)
+      : undefined;
+
+    const invDelta = orchestrateSupplierInvoiceErpEffects(getErpSnapshot(), {
+      invoiceInput: params.invoiceInput,
+      existingCount: supplierInvoicesRef.current.length,
+      po,
+      grn,
+      approveOverride: params.approveOverride,
+    });
+
+    setSupplierInvoices((prev) => {
+      const next = [invDelta.invoice, ...prev];
+      supplierInvoicesRef.current = next;
+      return next;
+    });
+    saveErpRecord('supplierInvoices', invDelta.invoice).catch(() => {});
+    commitErpDelta(invDelta);
+
+    // If posted & supplier payable not already booked via GRN, reflect supplier balance
+    if (invDelta.invoice.status === 'posted') {
+      if (isMySqlActive()) {
+        callMySqlTransactionalEndpoint('/api/erp/purchasing/invoice', { invoice: invDelta.invoice }).catch(() => {});
+      }
+    }
+    return { invoice: invDelta.invoice, success: true };
+  };
+
+  const addPricingRule = (ruleData: Omit<PricingRule, 'id'>): PricingRule => {
+    const newRule: PricingRule = {
+      ...ruleData,
+      id: `prule_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+    };
+    setPricingRules((prev) => [newRule, ...prev]);
+    saveErpRecord('pricingRules', newRule).catch(() => {});
+    return newRule;
+  };
+
+  const togglePricingRule = (id: string) => {
+    setPricingRules((prev) =>
+      prev.map((r) => {
+        if (r.id !== id) return r;
+        const updated = { ...r, active: !r.active };
+        saveErpRecord('pricingRules', updated).catch(() => {});
+        return updated;
+      })
+    );
+  };
+
+  const createStorefrontOrder = (params: {
+    customerName: string;
+    customerPhone: string;
+    customerEmail?: string;
+    deliveryAddress?: string;
+    branchId: string;
+    paymentMethod: StorefrontOrder['paymentMethod'];
+    items: Array<{ fabric: FabricItem; variantId?: string; quantity: number; unitPrice?: number }>;
+  }): StorefrontOrder => {
+    const order = buildStorefrontOrder(params);
+    setStorefrontOrders((prev) => [order, ...prev]);
+    saveErpRecord('storefrontOrders', order).catch(() => {});
+    addActivityLog({
+      actionType: 'sale_completed',
+      summary: `Web Storefront Order ${order.orderNumber} placed by ${order.customerName}`,
+      details: `${order.items.length} item(s) • Total: ${getCurrencySymbol(storeSettings)} ${order.grandTotal.toFixed(2)} (${order.paymentMethod})`,
+      referenceId: order.orderNumber,
+    });
+    return order;
+  };
+
+  const updateStorefrontOrderStatus = (id: string, status: StorefrontOrder['status']) => {
+    setStorefrontOrders((prev) =>
+      prev.map((o) => {
+        if (o.id !== id) return o;
+        const updated = { ...o, status };
+        saveErpRecord('storefrontOrders', updated).catch(() => {});
+        return updated;
+      })
+    );
+  };
+
+  const getReplenishmentSuggestions = (branchId?: string): ReplenishmentSuggestion[] =>
+    generateReplenishmentSuggestions({
+      fabrics: fabricsRef.current,
+      stockBalances: stockBalancesRef.current,
+      suppliers: suppliersRef.current,
+      branchId: branchId || operationalLocationId,
+    });
+
+  const evaluateCartLinePricing = (
+    fabric: FabricItem,
+    quantity: number,
+    baseUnitPrice: number,
+    branchId?: string
+  ) =>
+    evaluatePromotionalPricing({
+      fabric,
+      quantity,
+      baseUnitPrice,
+      branchId: branchId || operationalLocationId,
+      rules: pricingRules,
+    });
 
   return (
     <AppContext.Provider
@@ -12802,6 +14083,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Authentication & RBAC
         isAuthenticated,
         login,
+        loginWithServerVerification,
         logout,
         staffUsers: effectiveStaffUsers,
         currentUserId,
@@ -12982,6 +14264,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         allCashTransactions: cashTransactions,
         addCashTransaction,
         deleteCashTransaction,
+        clearAllCashTransactions,
         updateCashTransaction,
         handExchanges: visibleHandExchanges,
         addHandExchange,
@@ -13063,6 +14346,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         navigationTarget,
         navigateTo,
         clearNavigationTarget,
+
+        // ERP Core Ledger, Stock Ledger, Purchasing, Auth & P2 Extensions
+        chartOfAccounts,
+        fiscalPeriods,
+        journalEntries,
+        journalLines,
+        warehouseLocations,
+        stockBalances,
+        stockMovements,
+        inventoryCostSnapshots,
+        rfqs,
+        supplierQuotations,
+        supplierInvoices,
+        paymentAllocations,
+        auditEvents,
+        syncIdempotencyKeys,
+        pricingRules,
+        storefrontOrders,
+        unifiedPurchaseOrders,
+        verifyManagerOverride,
+        postBalancedJournal,
+        closeFiscalPeriod,
+        reconcileArApWithGl,
+        getTrialBalanceReport,
+        getGlIncomeStatement,
+        getGlBalanceSheet,
+        explainSkuStock,
+        getBranchSkuStockSummary,
+        adjustStockWithLedger,
+        addRfq,
+        addSupplierQuotation,
+        convertQuotationToPo,
+        postSupplierInvoice,
+        addPricingRule,
+        togglePricingRule,
+        createStorefrontOrder,
+        updateStorefrontOrderStatus,
+        getReplenishmentSuggestions,
+        evaluateCartLinePricing,
       }}
     >
       {children}

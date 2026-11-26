@@ -76,6 +76,7 @@ import { BranchChatManagementSettings } from '../chat/BranchChatManagementSettin
 import { OfflineStorageManagerTab } from './OfflineStorageManagerTab';
 import { BranchCustomSettingsTab } from './BranchCustomSettingsTab';
 import { InterBranchSettlementTab } from './InterBranchSettlementTab';
+import { InventoryVisibilitySettingsTab } from './InventoryVisibilitySettingsTab';
 import { resolveFontFamilyCss, getOrgNameFontCssStyle } from '../../utils/customFontManager';
 import { extractCleanBranchCode } from '../../utils/invoiceNumberUtils';
 import { PosTerminalsSettingsTab } from './PosTerminalsSettingsTab';
@@ -94,6 +95,7 @@ type SettingsTab =
   | 'loyalty'
   | 'logos'
   | 'categories'
+  | 'inventory_fields'
   | 'access_control'
   | 'dummy_admin'
   | 'printers'
@@ -1078,6 +1080,16 @@ export const SettingsManager: React.FC = () => {
       keywords: 'master catalogue categories weaves tax slabs units billing counters fabrics cuts grades finishes masters',
     },
     {
+      id: 'inventory_fields',
+      htmlId: 'settings-tab-inventory-fields',
+      group: 'catalogs_finance',
+      title: 'Product Form Visibility',
+      subtitle: '42 Headers & Default Fields',
+      icon: Columns,
+      isVisible: canAccessSettingsTab('inventory_fields'),
+      keywords: 'product form visibility 42 headers columns manual add fields show hide branch stock',
+    },
+    {
       id: 'banks',
       group: 'catalogs_finance',
       title: 'Bank Accounts & Ledger',
@@ -1980,6 +1992,16 @@ export const SettingsManager: React.FC = () => {
               onSave={handleSaveSettings}
               triggerSuccess={triggerSuccess}
               initialCatalogFilter={navigationTarget?.tab === 'settings' ? navigationTarget.filter : undefined}
+            />
+          )}
+
+          {/* TAB: PRODUCT FORM FIELD VISIBILITY (42 HEADERS) */}
+          {activeTab === 'inventory_fields' && (
+            <InventoryVisibilitySettingsTab
+              formSettings={formSettings}
+              setFormSettings={setFormSettings}
+              onSave={handleSaveSettings}
+              triggerSuccess={triggerSuccess}
             />
           )}
 
@@ -2892,12 +2914,12 @@ export const SettingsManager: React.FC = () => {
                         <tr className="hover:bg-slate-50">
                           {(formSettings.receiptColumns?.showName ?? true) && (
                             <td className="p-1.5 text-left border-r border-slate-200 font-semibold">
-                              Pure Mulberry Silk Gown Fabric
+                              Sample Item
                             </td>
                           )}
                           {(formSettings.receiptColumns?.showCode ?? false) && (
                             <td className="p-1.5 text-left border-r border-slate-200 text-slate-500">
-                              KAN-8812
+                              ITEM-001
                             </td>
                           )}
                           {(formSettings.receiptColumns?.showQty ?? true) && (

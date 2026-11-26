@@ -401,4 +401,32 @@ describe('Persistent System Alerts DB Engine', () => {
     expect('details' in (activeClean || {})).toBe(false);
     expect('daysDelta' in (activeClean || {})).toBe(false);
   });
+
+  it('decodes Firestore REST v1 document values cleanly for timeout fallback', async () => {
+    const { decodeFirestoreRestValue } = await import('../lib/firebase');
+    const decoded = decodeFirestoreRestValue({
+      mapValue: {
+        fields: {
+          businessName: { stringValue: 'Royal Silk House' },
+          isTaxEnabled: { booleanValue: true },
+          taxRate: { doubleValue: 5.5 },
+          defaultCreditPeriodDays: { integerValue: '30' },
+          notes: { nullValue: null },
+          tags: {
+            arrayValue: {
+              values: [{ stringValue: 'silk' }, { integerValue: '2' }],
+            },
+          },
+        },
+      },
+    });
+    expect(decoded).toEqual({
+      businessName: 'Royal Silk House',
+      isTaxEnabled: true,
+      taxRate: 5.5,
+      defaultCreditPeriodDays: 30,
+      notes: null,
+      tags: ['silk', 2],
+    });
+  });
 });

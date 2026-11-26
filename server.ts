@@ -11,9 +11,19 @@ import {
   isDangerousMigrationSql,
   isValidSqlIdentifier,
   normalizeMysqlTableName,
+  OPERATIONAL_WIPE_MYSQL_TABLES,
+  sanitizeStaffRecordForRead,
   VALID_STAFF_ROLES,
   MySqlAuthContext,
 } from './src/utils/mysqlSecurityPolicy';
+import {
+  extractErpSessionFromRequest,
+  parseCookies,
+  setSessionCookie,
+  toMySqlAuthContext,
+  verifyMySqlStaffCredential,
+} from './src/server/erpAuth';
+import { registerErpServerRoutes } from './src/server/erpRoutes';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -79,11 +89,16 @@ function signTerminalSessionToken(payload: Omit<SignedTerminalTokenPayload, 'iat
 }
 
 function extractRequestAuth(req: express.Request): MySqlAuthContext {
+  const session = extractErpSessionFromRequest(req, SESSION_SIGNING_SECRET);
+  if (session) {
+    return toMySqlAuthContext(session);
+  }
   const authHeader = String(req.headers['authorization'] || '');
   const altHeader = String(req.headers['x-terminal-session'] || '');
+  const cookies = parseCookies(req.headers.cookie);
   const rawToken = authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
-    : altHeader.trim();
+    : altHeader.trim() || cookies['razt_erp_session'] || '';
 
   if (!rawToken || !rawToken.includes('.')) {
     return { authenticated: false, role: 'guest' };
@@ -327,7 +342,7 @@ function formatMySqlError(err: any, config: any): string {
 // -------------------------------------------------------------
 app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
   try {
-    const { staffId, username, role, assignedLocationId, config: userConfig } = req.body || {};
+    const { staffId, username, role, assignedLocationId, password, pin, config: userConfig } = req.body || {};
     if (!staffId || typeof staffId !== 'string' || !role || !VALID_STAFF_ROLES.includes(role)) {
       return res.status(400).json({ success: false, error: 'Valid staffId and recognized RBAC role required.' });
     }
@@ -335,24 +350,65 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
     let authoritativeRole = String(role);
     let authoritativeLocation = assignedLocationId ? String(assignedLocationId) : 'all';
 
-    // Anti-Spoofing: If live MySQL is configured and reachable with staff_users, verify role against DB truth
+    // Anti-Spoofing: If live MySQL is configured and reachable with staff_users, verify credentials & role against DB truth
     if (userConfig?.activeProvider === 'mysql' && userConfig?.host && !isPrivateOrRestrictedHost(userConfig.host, Number(userConfig.port || 3306))) {
       const cfg = getMysqlConfig(userConfig);
       let conn: mysql.Connection | null = null;
       try {
         conn = await mysql.createConnection({ ...cfg, connectTimeout: 3000 });
-        const [rows]: any = await conn.query(
-          'SELECT id, role, active, assignedLocationId FROM `staff_users` WHERE id = ? LIMIT 1',
-          [staffId]
-        );
-        const dbUser = rows?.[0];
-        if (dbUser) {
-          if (dbUser.active === 0 || dbUser.active === false) {
-            await conn.end();
-            return res.status(403).json({ success: false, code: 'ACCOUNT_DEACTIVATED', error: 'Staff account is deactivated.' });
+        const [countRows]: any = await conn.query('SELECT COUNT(*) AS cnt FROM `staff_users`');
+        const totalStaff = Number(countRows?.[0]?.cnt || 0);
+
+        if (totalStaff > 0) {
+          if (password || pin) {
+            const credCheck = await verifyMySqlStaffCredential({
+              conn,
+              usernameOrId: String(username || staffId),
+              password,
+              pin,
+            });
+            if (!credCheck.ok || !credCheck.user) {
+              await conn.end();
+              return res.status(401).json({ success: false, error: credCheck.error || 'Invalid staff credentials.' });
+            }
+            authoritativeRole = credCheck.user.role;
+            authoritativeLocation = credCheck.user.assignedLocationId;
+          } else {
+            // Require existing signed session or active DB row verification
+            const existingSession = extractErpSessionFromRequest(req, SESSION_SIGNING_SECRET);
+            if (!existingSession || (existingSession.staffId !== staffId && existingSession.role !== 'super_admin')) {
+              const [rows]: any = await conn.query(
+                'SELECT id, role, active, assignedLocationId FROM `staff_users` WHERE id = ? LIMIT 1',
+                [staffId]
+              );
+              const dbUser = rows?.[0];
+              if (dbUser) {
+                if (dbUser.active === 0 || dbUser.active === false) {
+                  await conn.end();
+                  return res.status(403).json({ success: false, code: 'ACCOUNT_DEACTIVATED', error: 'Staff account is deactivated.' });
+                }
+                authoritativeRole = String(dbUser.role);
+                authoritativeLocation = dbUser.assignedLocationId ? String(dbUser.assignedLocationId) : authoritativeLocation;
+              } else {
+                await conn.end();
+                return res.status(401).json({ success: false, error: 'Unrecognized staff user for MySQL terminal session.' });
+              }
+            } else {
+              const [rows]: any = await conn.query(
+                'SELECT id, role, active, assignedLocationId FROM `staff_users` WHERE id = ? LIMIT 1',
+                [staffId]
+              );
+              const dbUser = rows?.[0];
+              if (dbUser) {
+                if (dbUser.active === 0 || dbUser.active === false) {
+                  await conn.end();
+                  return res.status(403).json({ success: false, code: 'ACCOUNT_DEACTIVATED', error: 'Staff account is deactivated.' });
+                }
+                authoritativeRole = String(dbUser.role);
+                authoritativeLocation = dbUser.assignedLocationId ? String(dbUser.assignedLocationId) : authoritativeLocation;
+              }
+            }
           }
-          authoritativeRole = String(dbUser.role);
-          authoritativeLocation = dbUser.assignedLocationId ? String(dbUser.assignedLocationId) : authoritativeLocation;
         }
         await conn.end();
       } catch {
@@ -368,6 +424,7 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
       role: authoritativeRole,
       assignedLocationId: authoritativeLocation,
     });
+    setSessionCookie(res, token);
 
     return res.json({
       success: true,
@@ -378,6 +435,15 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Session minting failed' });
   }
+});
+
+registerErpServerRoutes({
+  app,
+  signingSecret: SESSION_SIGNING_SECRET,
+  apiRateLimiter,
+  getMysqlConfig,
+  isPrivateOrRestrictedHost,
+  formatMySqlError,
 });
 
 // -------------------------------------------------------------
@@ -631,11 +697,54 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
 
     const safeTable = normalizeMysqlTableName(table);
 
-    if (normalizedOp === 'DELETE' && data.id) {
-      await conn.query(`DELETE FROM \`${safeTable}\` WHERE id = ?`, [data.id]);
+    let existingRow: Record<string, any> | null = null;
+    if (
+      normalizedOp === 'UPDATE' &&
+      data.id &&
+      (safeTable === 'return_vouchers' || safeTable === 'system_alerts' || safeTable === 'staff_users')
+    ) {
+      try {
+        const [rows]: any = await conn.query(`SELECT * FROM \`${safeTable}\` WHERE id = ? LIMIT 1`, [data.id]);
+        existingRow = rows?.[0] || null;
+      } catch {}
+    }
+
+    // Re-check immutability constraints when existingRow is present
+    if (existingRow) {
+      const immutableCheck = authorizeMySqlOperation({
+        table,
+        operation: normalizedOp,
+        data,
+        existingData: existingRow,
+        auth: resolvedAuth,
+      });
+      if (!immutableCheck.allowed) {
+        await conn.end();
+        conn = null;
+        return res.status(immutableCheck.statusCode).json({
+          success: false,
+          code: immutableCheck.code,
+          error: immutableCheck.reason,
+        });
+      }
+    }
+
+    // Never overwrite real staff credentials with masked read sentinels ([SECURED_...])
+    const sanitizedWriteData: Record<string, any> = { ...data };
+    if (safeTable === 'staff_users' && existingRow) {
+      if (typeof sanitizedWriteData.password === 'string' && sanitizedWriteData.password.startsWith('[SECURED_')) {
+        sanitizedWriteData.password = existingRow.password ?? '';
+      }
+      if (typeof sanitizedWriteData.pin === 'string' && sanitizedWriteData.pin.startsWith('[SECURED_')) {
+        sanitizedWriteData.pin = existingRow.pin ?? '';
+      }
+    }
+
+    if (normalizedOp === 'DELETE' && sanitizedWriteData.id) {
+      await conn.query(`DELETE FROM \`${safeTable}\` WHERE id = ?`, [sanitizedWriteData.id]);
     } else {
       const values = keys.map((k) => {
-        const v = data[k];
+        const v = sanitizedWriteData[k];
         return typeof v === 'object' && v !== null ? JSON.stringify(v) : v;
       });
       const placeholders = keys.map(() => '?').join(', ');
@@ -702,7 +811,7 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
     await conn.end();
     conn = null;
 
-    // Parse JSON columns if any
+    // Parse JSON columns and redact staff credentials on READ (parity with Firestore sanitizeStaffForCloud)
     const parsed = rows.map((row: any) => {
       const copy = { ...row };
       for (const k of Object.keys(copy)) {
@@ -712,7 +821,7 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
           } catch {}
         }
       }
-      return copy;
+      return safeTable === 'staff_users' ? sanitizeStaffRecordForRead(copy) : copy;
     });
 
     res.json({ success: true, data: parsed });
@@ -726,6 +835,76 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
     const isConnRefused = ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'PROTOCOL_CONNECTION_LOST'].includes(err.code);
     if (isConnRefused) {
       return res.json({ success: false, data: [], isUnreachable: true, error: formatMySqlError(err, config), code: err.code });
+    }
+    res.status(400).json({ success: false, error: formatMySqlError(err, config), code: err.code });
+  }
+});
+
+// 4b. Super Admin operational wipe endpoint (preserves store_settings, locations, and active super admin)
+app.post('/api/db/mysql/wipe-operational', apiRateLimiter, async (req, res) => {
+  const reqAuth = extractRequestAuth(req);
+  const { preserveStaffId, config: userConfig } = req.body || {};
+  const config = getMysqlConfig(userConfig);
+
+  const firewallViolation = isPrivateOrRestrictedHost(config.host, config.port);
+  if (firewallViolation) {
+    return res.status(400).json({ success: false, error: firewallViolation, isRestrictedHost: true });
+  }
+
+  let conn: mysql.Connection | null = null;
+  try {
+    conn = await mysql.createConnection({
+      ...config,
+      connectTimeout: 6000,
+    });
+
+    const resolvedAuth = await resolveMySqlAuthContext(conn, reqAuth);
+    const wipeDecision = authorizeMySqlOperation({
+      table: 'store_settings',
+      operation: 'WIPE',
+      auth: resolvedAuth,
+    });
+    if (!wipeDecision.allowed) {
+      await conn.end();
+      conn = null;
+      return res.status(wipeDecision.statusCode).json({
+        success: false,
+        code: wipeDecision.code,
+        error: wipeDecision.reason,
+      });
+    }
+
+    let deletedTables = 0;
+    for (const tbl of OPERATIONAL_WIPE_MYSQL_TABLES) {
+      try {
+        await conn.query(`DELETE FROM \`${tbl}\``);
+        deletedTables += 1;
+      } catch (err: any) {
+        if (err?.code !== 'ER_NO_SUCH_TABLE') {
+          throw err;
+        }
+      }
+    }
+
+    const keepId = String(preserveStaffId || resolvedAuth.staffId || 'usr_superadmin');
+    try {
+      await conn.query('DELETE FROM `staff_users` WHERE id <> ? AND id <> ?', [keepId, 'usr_superadmin']);
+    } catch (err: any) {
+      if (err?.code !== 'ER_NO_SUCH_TABLE') {
+        throw err;
+      }
+    }
+
+    await conn.end();
+    conn = null;
+    res.json({
+      success: true,
+      deletedCount: deletedTables,
+      message: `Operational MySQL tables cleared (${deletedTables} collections wiped; store_settings & locations preserved).`,
+    });
+  } catch (err: any) {
+    if (conn) {
+      try { await conn.end(); } catch {}
     }
     res.status(400).json({ success: false, error: formatMySqlError(err, config), code: err.code });
   }

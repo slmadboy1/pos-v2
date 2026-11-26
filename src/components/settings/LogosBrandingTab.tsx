@@ -23,6 +23,7 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { useApp } from '../../context/AppContext';
 import { optimizeLogoImage } from '../../utils/imageOptimizer';
 import { resolveFontFamilyCss, getOrgNameFontCssStyle } from '../../utils/customFontManager';
+import { SYSTEM_MONOGRAM, SYSTEM_NAME, getOrgHeaderDisplay } from '../../utils/systemBrand';
 import { safeImageSrc } from '../../utils/imageUtils';
 
 interface LogosBrandingTabProps {
@@ -335,15 +336,27 @@ export const LogosBrandingTab: React.FC<LogosBrandingTabProps> = ({
                   />
                 ) : (
                   <div className="w-8 h-8 bg-indigo-500 rounded flex items-center justify-center font-bold text-white text-xs tracking-tighter">
-                    TX
+                    {SYSTEM_MONOGRAM}
                   </div>
                 )}
-                <div
-                  className="text-white font-bold text-xs tracking-tight"
-                  style={getOrgNameFontCssStyle(formSettings, { includeSize: false })}
-                >
-                  {formSettings.businessName ? formSettings.businessName.split(' ')[0] + ' OS' : 'TEXTILE-OS'}
-                </div>
+                {(() => {
+                  const { orgLabel, hasCustomOrg } = getOrgHeaderDisplay(formSettings.businessName);
+                  return (
+                    <div className="flex items-center gap-1.5">
+                      <div
+                        className="text-white font-bold text-xs tracking-tight max-w-[180px] truncate"
+                        style={getOrgNameFontCssStyle(formSettings, { includeSize: false })}
+                      >
+                        {orgLabel}
+                      </div>
+                      {hasCustomOrg && (
+                        <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 tracking-wider">
+                          {SYSTEM_NAME}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
               <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300">
                 POS LIVE

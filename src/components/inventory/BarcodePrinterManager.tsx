@@ -8,7 +8,10 @@ import {
   executePrintBarcodes,
   generateBarcodeSvg,
   encodePriceToCipher,
+  generateZplScript,
+  generateTsplScript,
 } from '../../utils/printBarcodes';
+import { sendRawLabelPrinterCommand } from '../../utils/hardwareBridge';
 import { PrePrintAdjusterModal } from './PrePrintAdjusterModal';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
@@ -265,24 +268,52 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
           )}
 
           {canPrintTags && (
-            <button
-              type="button"
-              id="btn-adjust-and-print-stickers"
-              onClick={() => {
-                setPrePrintInitialTab('sides');
-                setShowPrePrintModal(true);
-              }}
-              disabled={totalLabelCount === 0}
-              className={`px-4 py-2.5 font-black rounded-lg text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all border ${
-                totalLabelCount > 0
-                  ? 'bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white border-emerald-500 shadow-emerald-700/20 ring-2 ring-emerald-400/25 cursor-pointer'
-                  : 'bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed'
-              }`}
-              title="Adjust sticker count, layout, and preview before printing"
-            >
-              <Printer className="w-4 h-4 text-emerald-100" />
-              <span>ADJUST & PREVIEW ({totalLabelCount} STICKERS)</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={async () => {
+                  const script = generateZplScript(itemsToPrint, storeSettings, printOptions);
+                  const res = await sendRawLabelPrinterCommand(script);
+                  triggerNotice(res.message, res.success ? 'success' : 'warning');
+                }}
+                disabled={totalLabelCount === 0}
+                className="px-3 py-2.5 font-bold rounded-lg text-xs border bg-white hover:bg-slate-50 text-slate-700 border-slate-300 disabled:opacity-50"
+                title="Transmit raw Zebra ZPL commands via paired WebUSB/WebSerial printer"
+              >
+                Send ZPL
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const script = generateTsplScript(itemsToPrint, storeSettings, printOptions);
+                  const res = await sendRawLabelPrinterCommand(script);
+                  triggerNotice(res.message, res.success ? 'success' : 'warning');
+                }}
+                disabled={totalLabelCount === 0}
+                className="px-3 py-2.5 font-bold rounded-lg text-xs border bg-white hover:bg-slate-50 text-slate-700 border-slate-300 disabled:opacity-50"
+                title="Transmit raw TSC TSPL commands via paired WebUSB/WebSerial printer"
+              >
+                Send TSPL
+              </button>
+              <button
+                type="button"
+                id="btn-adjust-and-print-stickers"
+                onClick={() => {
+                  setPrePrintInitialTab('sides');
+                  setShowPrePrintModal(true);
+                }}
+                disabled={totalLabelCount === 0}
+                className={`px-4 py-2.5 font-black rounded-lg text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all border ${
+                  totalLabelCount > 0
+                    ? 'bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white border-emerald-500 shadow-emerald-700/20 ring-2 ring-emerald-400/25 cursor-pointer'
+                    : 'bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed'
+                }`}
+                title="Adjust sticker count, layout, and preview before printing"
+              >
+                <Printer className="w-4 h-4 text-emerald-100" />
+                <span>ADJUST & PREVIEW ({totalLabelCount} STICKERS)</span>
+              </button>
+            </>
           )}
         </div>
       </div>

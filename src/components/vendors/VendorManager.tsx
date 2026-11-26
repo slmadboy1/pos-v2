@@ -2917,7 +2917,7 @@ export const VendorManager: React.FC = () => {
                   <input
                     type="text"
                     required
-                    placeholder="e.g. Prestige Textile Mills"
+                    placeholder="e.g. Sample Supplier"
                     value={newSupplier.name}
                     onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })}
                     className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"
@@ -3055,7 +3055,7 @@ export const VendorManager: React.FC = () => {
                     <label className="text-slate-600 block mb-0.5 text-[10px]">Account Holder</label>
                     <input
                       type="text"
-                      placeholder="Prestige Mills Ltd"
+                      placeholder="e.g. Account Holder Name"
                       value={newSupplier.accountHolder}
                       onChange={(e) => setNewSupplier({ ...newSupplier, accountHolder: e.target.value })}
                       className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-none"
@@ -3156,7 +3156,7 @@ export const VendorManager: React.FC = () => {
                       type="text"
                       required
                       maxLength={150}
-                      placeholder="e.g. Prestige Textile Mills"
+                      placeholder="e.g. Sample Supplier"
                       value={editSupplierForm.name}
                       onChange={(e) => setEditSupplierForm({ ...editSupplierForm, name: e.target.value })}
                       className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:bg-white"

@@ -642,7 +642,7 @@ export const InvoiceHeaderCustomizer: React.FC<InvoiceHeaderCustomizerProps> = (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
               {[
                 { key: 'showLogo', label: 'Store Brand Logo', desc: 'Prints logo if uploaded' },
-                { key: 'showBusinessName', label: 'Business Name', desc: 'Royal Silk Mills' },
+                { key: 'showBusinessName', label: 'Business Name', desc: 'Store / Company Name' },
                 { key: 'showTagline', label: 'Tagline / Subtitle', desc: 'Textile specialty description' },
                 { key: 'showBranchAddress', label: 'Branch / Showroom Address', desc: 'Current store location' },
                 { key: 'showPhone', label: 'Phone Numbers', desc: 'Showroom customer care' },
@@ -933,15 +933,15 @@ export const InvoiceHeaderCustomizer: React.FC<InvoiceHeaderCustomizerProps> = (
                   <tbody>
                     <tr className="border-b border-dotted border-slate-300">
                       <td className="py-1">
-                        <div className="font-bold">Pure Mulberry Silk</div>
-                        <div className="text-[9px] text-slate-600">[FAB-001] • 6.0m @ {currency}45.00/m</div>
+                        <div className="font-bold">Sample Item 1</div>
+                        <div className="text-[9px] text-slate-600">[ITEM-001] • 6.0m @ {currency}45.00/m</div>
                       </td>
                       <td className="text-right font-bold py-1">{currency}270.00</td>
                     </tr>
                     <tr>
                       <td className="py-1">
-                        <div className="font-bold">Silk Floral Damask</div>
-                        <div className="text-[9px] text-slate-600">[FAB-009] • 3.5m @ {currency}22.00/m</div>
+                        <div className="font-bold">Sample Item 2</div>
+                        <div className="text-[9px] text-slate-600">[ITEM-002] • 3.5m @ {currency}22.00/m</div>
                       </td>
                       <td className="text-right font-bold py-1">{currency}77.00</td>
                     </tr>

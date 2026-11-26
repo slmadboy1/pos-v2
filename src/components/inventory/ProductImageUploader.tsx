@@ -10,23 +10,23 @@ interface ProductImageUploaderProps {
 
 const FABRIC_SAMPLE_SWATCHES = [
   {
-    name: 'Mulberry Silk',
+    name: 'Sample Swatch 1',
     url: 'https://images.unsplash.com/photo-1610030469983-98e550d6193c?auto=format&fit=crop&w=600&q=80',
   },
   {
-    name: 'Organic Cotton',
+    name: 'Sample Swatch 2',
     url: 'https://images.unsplash.com/photo-1598033129183-c4f50c736f10?auto=format&fit=crop&w=600&q=80',
   },
   {
-    name: 'Belgian Linen',
+    name: 'Sample Swatch 3',
     url: 'https://images.unsplash.com/photo-1584917865442-de89df76afd3?auto=format&fit=crop&w=600&q=80',
   },
   {
-    name: 'Brocade Jacquard',
+    name: 'Sample Swatch 4',
     url: 'https://images.unsplash.com/photo-1528458876861-544fd1761a91?auto=format&fit=crop&w=600&q=80',
   },
   {
-    name: 'Royal Velvet',
+    name: 'Sample Swatch 5',
     url: 'https://images.unsplash.com/photo-1607083206968-13611e3d76db?auto=format&fit=crop&w=600&q=80',
   },
 ];

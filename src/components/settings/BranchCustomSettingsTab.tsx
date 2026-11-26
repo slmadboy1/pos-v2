@@ -789,13 +789,13 @@ export const BranchCustomSettingsTab: React.FC<BranchCustomSettingsTabProps> = (
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         <tr>
-                          <td className="py-1">Mulberry Silk</td>
+                          <td className="py-1">Sample Item 1</td>
                           <td className="text-right">3.0m</td>
                           <td className="text-right">{currency} 48.00</td>
                           <td className="text-right font-bold">{currency} 144.00</td>
                         </tr>
                         <tr>
-                          <td className="py-1">Brocade Jacquard</td>
+                          <td className="py-1">Sample Item 2</td>
                           <td className="text-right">2.0m</td>
                           <td className="text-right">{currency} 65.00</td>
                           <td className="text-right font-bold">{currency} 130.00</td>

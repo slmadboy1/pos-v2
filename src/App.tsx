@@ -8,6 +8,7 @@ import { LoginScreen } from './components/auth/LoginScreen';
 import { RoleDashboard } from './components/dashboard/RoleDashboard';
 import { ModuleErrorBoundary } from './components/common/ModuleErrorBoundary';
 import { lazyWithRetry } from './utils/lazyWithRetry';
+import { formatDocumentTitle } from './utils/systemBrand';
 
 // Code-split secondary ERP modules so POS & Storefront load fast (with dynamic-import retry recovery)
 const InventoryManager = lazyWithRetry(() =>
@@ -401,6 +402,15 @@ function RootAppRouter() {
     storeSettings?.websiteLogoUrl,
     storeSettings?.dashboardLogoUrl,
   ]);
+
+  // Dynamic Browser Tab Title Sync (keeps org name dynamic when changed, paired with RAZT system name)
+  useEffect(() => {
+    const activeOrgName =
+      currentView === 'website'
+        ? storeSettings?.webCustomizer?.headerTitle || storeSettings?.businessName
+        : storeSettings?.businessName;
+    document.title = formatDocumentTitle(activeOrgName);
+  }, [storeSettings?.businessName, storeSettings?.webCustomizer?.headerTitle, currentView]);
 
   useEffect(() => {
     const handleUrlChange = () => {

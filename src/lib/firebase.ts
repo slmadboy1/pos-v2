@@ -7,6 +7,8 @@ import {
   getDocs,
   getDocsFromServer,
   getDoc,
+  getDocFromServer,
+  getDocFromCache,
   setDoc,
   deleteDoc,
   writeBatch,
@@ -64,14 +66,14 @@ setLogLevel('silent');
 // Initialize Firebase App
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-// Initialize Firestore with specific database ID and robust HTTP long-polling for proxy/iframe environments
+// Initialize Firestore with specific database ID and auto-detected long-polling for proxy/iframe environments
 function initFirestore() {
   const rawId = (firebaseConfig as any).firestoreDatabaseId;
   const databaseId = rawId && rawId !== '(default)' ? rawId : undefined;
   try {
     return databaseId
-      ? initializeFirestore(app, { experimentalForceLongPolling: true }, databaseId)
-      : initializeFirestore(app, { experimentalForceLongPolling: true });
+      ? initializeFirestore(app, { experimentalAutoDetectLongPolling: true }, databaseId)
+      : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
   } catch (_err) {
     try {
       return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
@@ -82,6 +84,26 @@ function initFirestore() {
 }
 
 export const db = initFirestore();
+
+// Startup connectivity verification per Firestore SDK validation pattern
+export async function testConnection(): Promise<void> {
+  if (typeof window === 'undefined' || !isFirestoreActive()) return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+
+const isVitestRuntime =
+  (typeof process !== 'undefined' && Boolean(process.env?.VITEST)) ||
+  Boolean((import.meta as any)?.vitest);
+
+if (typeof window !== 'undefined' && !isVitestRuntime && isFirestoreActive()) {
+  void testConnection();
+}
 
 // Initialize Firebase Auth for secure authenticated rules verification
 export const auth = getAuth(app);
@@ -103,8 +125,10 @@ export function ensureAuthReady(): Promise<any> {
   return authInitPromise;
 }
 
-// Trigger initial anonymous auth immediately
-ensureAuthReady();
+// Trigger initial anonymous auth immediately (skip inside Vitest unit runs)
+if (!isVitestRuntime) {
+  ensureAuthReady();
+}
 
 export const TERMINAL_SESSIONS_COLLECTION = 'terminalSessions';
 
@@ -185,8 +209,8 @@ const STOREFRONT_SESSIONS_COLLECTION = 'storefrontSessions';
 const RETURN_VOUCHERS_COLLECTION = 'returnVouchers';
 const SYSTEM_ALERTS_COLLECTION = 'systemAlerts';
 
-// Timeout helper for graceful offline fallback (4s timeout) with Single-DB Isolation Guard
-function withTimeout<T>(promise: Promise<T>, timeoutMs = 4000): Promise<T> {
+// Timeout helper for graceful offline fallback (12s default) with Single-DB Isolation Guard
+function withTimeout<T>(promise: Promise<T>, timeoutMs = 12000): Promise<T> {
   if (!isFirestoreActive()) {
     recordBlockedCrossDatabaseAttempt('firestore');
     return Promise.reject(
@@ -285,8 +309,10 @@ export async function seedFabricsToFirestore(fabrics: FabricItem[]): Promise<boo
  */
 export async function fetchStaffUsersFromFirestore(): Promise<StaffUser[] | null> {
   try {
+    await ensureAuthReady();
+    await waitForTerminalSessionReady();
     const colRef = collection(db, STAFF_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef));
+    const snap = await withTimeout(getDocs(colRef), 12000);
     if (snap.empty) return [];
     const users: StaffUser[] = [];
     snap.forEach((docSnap) => {
@@ -369,42 +395,162 @@ export function sanitizeFirestorePayload<T>(obj: T): T {
   }
 }
 
+export function decodeFirestoreRestValue(val: any): any {
+  if (!val || typeof val !== 'object') return val;
+  if ('nullValue' in val) return null;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('stringValue' in val) return String(val.stringValue);
+  if ('timestampValue' in val) return String(val.timestampValue);
+  if ('referenceValue' in val) return String(val.referenceValue);
+  if ('bytesValue' in val) return String(val.bytesValue);
+  if ('arrayValue' in val) {
+    const values = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return values.map(decodeFirestoreRestValue);
+  }
+  if ('mapValue' in val) {
+    const fields = val.mapValue?.fields || {};
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreRestValue(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+async function fetchPublicDocViaFirestoreRest<T>(collectionName: string, docId: string, timeoutMs = 10000): Promise<T | null> {
+  if (typeof fetch !== 'function' || !firebaseConfig.projectId) return null;
+  const rawDb = (firebaseConfig as any).firestoreDatabaseId;
+  const dbName = rawDb && rawDb.trim() ? rawDb.trim() : '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbName)}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    if (!json || !json.fields || typeof json.fields !== 'object') return null;
+    const decoded: Record<string, any> = {};
+    for (const [k, v] of Object.entries(json.fields)) {
+      decoded[k] = decodeFirestoreRestValue(v);
+    }
+    return decoded as T;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function mergeBrandingAssetsIntoSettings(
+  settings: StoreSettings,
+  brandingData?: Partial<StoreSettings> | null
+): StoreSettings {
+  if (!brandingData) return settings;
+  if (brandingData.dashboardLogoUrl && !settings.dashboardLogoUrl) {
+    settings.dashboardLogoUrl = brandingData.dashboardLogoUrl;
+  }
+  if (brandingData.printerLogoUrl && !settings.printerLogoUrl) {
+    settings.printerLogoUrl = brandingData.printerLogoUrl;
+  }
+  if (brandingData.websiteLogoUrl && !settings.websiteLogoUrl) {
+    settings.websiteLogoUrl = brandingData.websiteLogoUrl;
+  }
+  if (brandingData.faviconUrl && !settings.faviconUrl) {
+    settings.faviconUrl = brandingData.faviconUrl;
+  }
+  return settings;
+}
+
 /**
- * Fetch store settings from Firestore DB
+ * Fetch store settings from Firestore DB with cache + REST fallback for large configs / slow proxies
  */
 export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings | null> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return null;
+  }
+
+  const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
   try {
-    const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
-    const snap = await withTimeout(getDoc(docRef), 8000);
+    const snap = await withTimeout(getDoc(docRef), 15000);
     if (!snap.exists()) return null;
     const settings = snap.data() as StoreSettings;
 
     // Check if dedicated branding assets doc has newer or extra logos
     try {
       const brandingDocRef = doc(db, SETTINGS_COLLECTION, 'branding_assets');
-      const brandingSnap = await withTimeout(getDoc(brandingDocRef), 3000);
+      const brandingSnap = await withTimeout(getDoc(brandingDocRef), 6000);
       if (brandingSnap.exists()) {
-        const brandingData = brandingSnap.data() as Partial<StoreSettings>;
-        if (brandingData.dashboardLogoUrl && !settings.dashboardLogoUrl) {
-          settings.dashboardLogoUrl = brandingData.dashboardLogoUrl;
-        }
-        if (brandingData.printerLogoUrl && !settings.printerLogoUrl) {
-          settings.printerLogoUrl = brandingData.printerLogoUrl;
-        }
-        if (brandingData.websiteLogoUrl && !settings.websiteLogoUrl) {
-          settings.websiteLogoUrl = brandingData.websiteLogoUrl;
-        }
-        if (brandingData.faviconUrl && !settings.faviconUrl) {
-          settings.faviconUrl = brandingData.faviconUrl;
-        }
+        mergeBrandingAssetsIntoSettings(settings, brandingSnap.data() as Partial<StoreSettings>);
       }
     } catch {
       // Non-critical supplementary check
     }
 
     return settings;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to fetch settings from DB:', err);
+  } catch (err: any) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const errCode = typeof err === 'object' && err !== null ? String(err.code || '') : '';
+    const isPermDenied =
+      errCode.includes('permission-denied') ||
+      errMsg.toLowerCase().includes('permission') ||
+      errMsg.toLowerCase().includes('insufficient');
+
+    if (isPermDenied) {
+      const errInfo: FirestoreErrorInfo = {
+        error: errMsg,
+        operationType: OperationType.GET,
+        path: `${SETTINGS_COLLECTION}/global_config`,
+        authInfo: {
+          userId: auth.currentUser?.uid || null,
+          email: auth.currentUser?.email || null,
+          emailVerified: auth.currentUser?.emailVerified ?? null,
+          isAnonymous: auth.currentUser?.isAnonymous ?? null,
+          tenantId: auth.currentUser?.tenantId || null,
+          providerInfo:
+            auth.currentUser?.providerData?.map((provider) => ({
+              providerId: provider.providerId,
+              email: provider.email,
+            })) || [],
+        },
+      };
+      console.warn('[Firestore DB] storeSettings permission diagnostic:', JSON.stringify(errInfo));
+      return null;
+    }
+
+    // Fallback 1: check Firestore SDK local cache if already hydrated by listener
+    try {
+      const cachedSnap = await getDocFromCache(docRef);
+      if (cachedSnap.exists()) {
+        return cachedSnap.data() as StoreSettings;
+      }
+    } catch {
+      // Cache miss
+    }
+
+    // Fallback 2: direct Firestore REST fetch when WebChannel/long-polling stalls on large payloads
+    const restSettings = await fetchPublicDocViaFirestoreRest<StoreSettings>(
+      SETTINGS_COLLECTION,
+      'global_config',
+      10000
+    );
+    if (restSettings && Object.keys(restSettings).length > 0) {
+      const restBranding = await fetchPublicDocViaFirestoreRest<Partial<StoreSettings>>(
+        SETTINGS_COLLECTION,
+        'branding_assets',
+        5000
+      );
+      return mergeBrandingAssetsIntoSettings(restSettings, restBranding);
+    }
+
+    console.info('[Firestore DB] Using local storeSettings cache (cloud fetch unavailable):', errMsg);
     return null;
   }
 }
@@ -560,24 +706,19 @@ export async function testFirestoreConnection(): Promise<{ success: boolean; lat
   }
 
   // Attempt anonymous sign-in if not authenticated yet
-  if (!auth.currentUser) {
-    try {
-      await signInAnonymously(auth);
-    } catch (_authErr) {
-      // Continue, will report permission or auth error below if blocked
-    }
-  }
+  await ensureAuthReady();
 
   const start = Date.now();
   try {
-    const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
-    await withTimeout(getDoc(docRef), 3500);
+    // Probe a lightweight document path in storeSettings to measure true server latency without downloading heavy logos
+    const probeRef = doc(db, SETTINGS_COLLECTION, '_connection_probe');
+    await withTimeout(getDocFromServer(probeRef), 10000);
     return { success: true, latencyMs: Date.now() - start };
   } catch (err: any) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     let friendlyError = rawMsg;
     if (rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('insufficient')) {
-      friendlyError = `Missing or insufficient permissions: Firestore rejected access because Security Rules on project "${firebaseConfig.projectId}" are currently blocking reads/writes.\n\nQuick Fix:\n1. Open Firebase Console: https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/rules\n2. In the "Rules" tab, set:\n   rules_version = '2';\n   service cloud.firestore {\n     match /databases/{database}/documents {\n       match /{document=**} {\n         allow read, write: if true;\n       }\n     }\n   }\n3. Click "Publish".\n4. Enable "Anonymous" under Authentication → Sign-in method.`;
+      friendlyError = `Missing or insufficient permissions: Firestore rejected access because Security Rules on project "${firebaseConfig.projectId}" are currently blocking reads/writes. Please deploy firestore.rules and enable Anonymous Authentication.`;
     }
     return {
       success: false,
@@ -670,24 +811,39 @@ export function subscribeShiftsFromFirestore(
     recordBlockedCrossDatabaseAttempt('firestore');
     return () => {};
   }
-  try {
-    const colRef = collection(db, SHIFTS_COLLECTION);
-    const unsubscribe = onSnapshot(
-      colRef,
-      (snapshot) => {
-        const shifts = snapshot.docs.map((d) => d.data() as PosShift);
-        onUpdate(shifts);
-      },
-      (error) => {
-        if (onError) onError(error);
-        console.warn('[Firestore DB] Real-time shifts listener notice:', error);
-      }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.warn('[Firestore DB] Subscribe shifts error:', err);
-    return () => {};
-  }
+  let disposed = false;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  (async () => {
+    try {
+      await ensureAuthReady();
+      await waitForTerminalSessionReady();
+      if (disposed) return;
+      const colRef = collection(db, SHIFTS_COLLECTION);
+      unsubscribeSnapshot = onSnapshot(
+        colRef,
+        (snapshot) => {
+          const shifts = snapshot.docs.map((d) => d.data() as PosShift);
+          onUpdate(shifts);
+        },
+        (error) => {
+          if (onError) onError(error);
+          console.warn('[Firestore DB] Real-time shifts listener notice:', error);
+        }
+      );
+    } catch (err) {
+      if (onError) onError(err);
+      console.warn('[Firestore DB] Subscribe shifts error:', err);
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (unsubscribeSnapshot) {
+      unsubscribeSnapshot();
+      unsubscribeSnapshot = null;
+    }
+  };
 }
 
 /**
@@ -709,16 +865,18 @@ export async function deleteShiftFromFirestore(id: string): Promise<boolean> {
  */
 export async function clearAllShiftsFromFirestore(): Promise<boolean> {
   try {
-    const shiftsRef = collection(db, SHIFTS_COLLECTION);
-    const snap = await withTimeout(getDocs(shiftsRef), 4000);
-    const batch = writeBatch(db);
-    snap.docs.forEach((d) => batch.delete(d.ref));
-
-    const alertsRef = collection(db, DISCREPANCY_ALERTS_COLLECTION);
-    const alertSnap = await withTimeout(getDocs(alertsRef), 4000);
-    alertSnap.docs.forEach((d) => batch.delete(d.ref));
-
-    await withTimeout(batch.commit(), 5000);
+    const deleteColChunked = async (colName: string) => {
+      const colRef = collection(db, colName);
+      const snap = await withTimeout(getDocs(colRef), 6000);
+      for (let i = 0; i < snap.docs.length; i += 450) {
+        const chunk = snap.docs.slice(i, i + 450);
+        const batch = writeBatch(db);
+        chunk.forEach((d) => batch.delete(d.ref));
+        await withTimeout(batch.commit(), 8000);
+      }
+    };
+    await deleteColChunked(SHIFTS_COLLECTION);
+    await deleteColChunked(DISCREPANCY_ALERTS_COLLECTION);
     return true;
   } catch (err) {
     console.warn('[Firestore DB] Failed to clear all shifts from DB:', err);
@@ -781,24 +939,39 @@ export function subscribeFloatDiscrepancyAlertsFromFirestore(
     recordBlockedCrossDatabaseAttempt('firestore');
     return () => {};
   }
-  try {
-    const colRef = collection(db, DISCREPANCY_ALERTS_COLLECTION);
-    const unsubscribe = onSnapshot(
-      colRef,
-      (snapshot) => {
-        const alerts = snapshot.docs.map((d) => d.data() as FloatDiscrepancyAlert);
-        onUpdate(alerts);
-      },
-      (error) => {
-        if (onError) onError(error);
-        console.warn('[Firestore DB] Real-time discrepancy alerts listener notice:', error);
-      }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.warn('[Firestore DB] Subscribe discrepancy alerts error:', err);
-    return () => {};
-  }
+  let disposed = false;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  (async () => {
+    try {
+      await ensureAuthReady();
+      await waitForTerminalSessionReady();
+      if (disposed) return;
+      const colRef = collection(db, DISCREPANCY_ALERTS_COLLECTION);
+      unsubscribeSnapshot = onSnapshot(
+        colRef,
+        (snapshot) => {
+          const alerts = snapshot.docs.map((d) => d.data() as FloatDiscrepancyAlert);
+          onUpdate(alerts);
+        },
+        (error) => {
+          if (onError) onError(error);
+          console.warn('[Firestore DB] Real-time discrepancy alerts listener notice:', error);
+        }
+      );
+    } catch (err) {
+      if (onError) onError(err);
+      console.warn('[Firestore DB] Subscribe discrepancy alerts error:', err);
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (unsubscribeSnapshot) {
+      unsubscribeSnapshot();
+      unsubscribeSnapshot = null;
+    }
+  };
 }
 
 // ============================================================================
@@ -1561,6 +1734,26 @@ export async function deleteCashTransactionFromFirestore(txId: string): Promise<
   }
 }
 
+/**
+ * Clear all cash transactions from Firestore DB
+ */
+export async function clearAllCashTransactionsFromFirestore(): Promise<boolean> {
+  try {
+    const colRef = collection(db, CASH_TRANSACTIONS_COLLECTION);
+    const snap = await withTimeout(getDocs(colRef), 6000);
+    for (let i = 0; i < snap.docs.length; i += 450) {
+      const chunk = snap.docs.slice(i, i + 450);
+      const batch = writeBatch(db);
+      chunk.forEach((d) => batch.delete(d.ref));
+      await withTimeout(batch.commit(), 8000);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Firestore DB] Failed to clear all cashTransactions:', err);
+    return false;
+  }
+}
+
 // ============================================================================
 // CUSTOMERS & SUPPLIERS
 // ============================================================================
@@ -2136,23 +2329,39 @@ export function subscribeReturnVouchersFromFirestore(
     recordBlockedCrossDatabaseAttempt('firestore');
     return () => {};
   }
-  try {
-    const colRef = collection(db, RETURN_VOUCHERS_COLLECTION);
-    return onSnapshot(
-      colRef,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => d.data() as ReturnVoucher);
-        onUpdate(list);
-      },
-      (error) => {
-        if (onError) onError(error);
-        console.warn('[Firestore DB] Real-time returnVouchers listener notice:', error);
-      }
-    );
-  } catch (err) {
-    console.warn('[Firestore DB] Subscribe returnVouchers error:', err);
-    return () => {};
-  }
+  let disposed = false;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  (async () => {
+    try {
+      await ensureAuthReady();
+      await waitForTerminalSessionReady();
+      if (disposed) return;
+      const colRef = collection(db, RETURN_VOUCHERS_COLLECTION);
+      unsubscribeSnapshot = onSnapshot(
+        colRef,
+        (snapshot) => {
+          const list = snapshot.docs.map((d) => d.data() as ReturnVoucher);
+          onUpdate(list);
+        },
+        (error) => {
+          if (onError) onError(error);
+          console.warn('[Firestore DB] Real-time returnVouchers listener notice:', error);
+        }
+      );
+    } catch (err) {
+      if (onError) onError(err);
+      console.warn('[Firestore DB] Subscribe returnVouchers error:', err);
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (unsubscribeSnapshot) {
+      unsubscribeSnapshot();
+      unsubscribeSnapshot = null;
+    }
+  };
 }
 
 export async function fetchDayClosingReportsFromFirestore(): Promise<DayClosingZReport[] | null> {
@@ -2670,10 +2879,15 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
     RETURNS_COLLECTION,
     INTER_BRANCH_COLLECTION,
     SUPPLIER_TXS_COLLECTION,
-    ACTIVITY_LOGS_COLLECTION,
+    // ACTIVITY_LOGS_COLLECTION & auditEvents remain strictly append-only per ERP integrity rules
     STOREFRONT_SESSIONS_COLLECTION,
     RETURN_VOUCHERS_COLLECTION,
     SYSTEM_ALERTS_COLLECTION,
+    'stockBalances',
+    'rfqs',
+    'supplierQuotations',
+    'supplierInvoices',
+    'storefrontOrders',
   ];
 
   let deletedCount = 0;

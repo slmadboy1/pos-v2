@@ -324,12 +324,13 @@ describe('Auto-Sync Custom Interval & Rebuilt RBAC Catalog', () => {
     expect(formatSyncIntervalLabel(0)).toBe('Disabled (Manual Only)');
   });
 
-  it('includes Dashboard Controls, actionKind scopes, and all 23 Settings tabs in RBAC matrix', () => {
+  it('includes Dashboard Controls, actionKind scopes, and all 24 Settings tabs in RBAC matrix', () => {
     const dashboardGroup = MODULE_FEATURE_GROUPS.find((g) => g.moduleId === 'dashboard');
     const settingsGroup = MODULE_FEATURE_GROUPS.find((g) => g.moduleId === 'settings');
     expect(dashboardGroup).toBeDefined();
     expect(dashboardGroup?.features.some((f) => f.key === 'dashboard:alerts_security')).toBe(true);
-    expect(SETTINGS_TAB_CATALOG).toHaveLength(23);
+    expect(SETTINGS_TAB_CATALOG).toHaveLength(24);
+    expect(SETTINGS_TAB_CATALOG.some((t) => t.key === 'inventory_fields')).toBe(true);
     for (const tab of SETTINGS_TAB_CATALOG) {
       expect(settingsGroup?.features.some((f) => f.key === `settings:tab_${tab.key}`)).toBe(true);
     }

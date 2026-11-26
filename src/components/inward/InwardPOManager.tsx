@@ -4,6 +4,7 @@ import { InwardPurchaseOrder, GoodsReceivedNote, GoodsReceivedNoteItem } from '.
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { requestPrintPreview } from '../../utils/printReceipt';
 import { generateGrnHtml } from '../../utils/printDocumentGenerators';
+import { buildGrnItemsFromPo } from '../../erp/purchasingEngine';
 import {
   FileCheck,
   Plus,
@@ -20,15 +21,27 @@ import {
   Building2,
   ArrowDownToLine,
   ExternalLink,
+  ClipboardCheck,
+  Receipt,
 } from 'lucide-react';
 
 export const InwardPOManager: React.FC = () => {
   const {
     inwardPurchaseOrders,
+    unifiedPurchaseOrders,
     addInwardPurchaseOrder,
     updateInwardPurchaseOrderStatus,
     goodsReceivedNotes,
     createGoodsReceivedNote,
+    rfqs,
+    supplierQuotations,
+    supplierInvoices,
+    paymentAllocations,
+    addRfq,
+    addSupplierQuotation,
+    convertQuotationToPo,
+    postSupplierInvoice,
+    verifyManagerOverride,
     suppliers,
     fabrics,
     currentLocation,
@@ -40,7 +53,7 @@ export const InwardPOManager: React.FC = () => {
 
   const currency = getCurrencySymbol(storeSettings);
 
-  const [activeSection, setActiveSection] = useState<'po' | 'grn'>('po');
+  const [activeSection, setActiveSection] = useState<'rfq' | 'po' | 'grn' | 'invoices'>('po');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Handle incoming navigation from audit modal or external deep-links
@@ -67,10 +80,12 @@ export const InwardPOManager: React.FC = () => {
     }
   }, [navigationTarget, goodsReceivedNotes, clearNavigationTarget]);
 
+  const effectivePos = unifiedPurchaseOrders.length > 0 ? unifiedPurchaseOrders : inwardPurchaseOrders;
+
   const filteredInwardPOs = React.useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return inwardPurchaseOrders;
-    return inwardPurchaseOrders.filter(
+    if (!q) return effectivePos;
+    return effectivePos.filter(
       (po) =>
         (po.poNumber || '').toLowerCase().includes(q) ||
         (po.supplierName || '').toLowerCase().includes(q) ||
@@ -81,7 +96,7 @@ export const InwardPOManager: React.FC = () => {
             (i.fabricCode || '').toLowerCase().includes(q)
         )
     );
-  }, [inwardPurchaseOrders, searchQuery]);
+  }, [effectivePos, searchQuery]);
 
   const filteredGrns = React.useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -122,6 +137,65 @@ export const InwardPOManager: React.FC = () => {
   const [grnTransporter, setGrnTransporter] = useState('');
   const [grnLrNumber, setGrnLrNumber] = useState('');
   const [grnItems, setGrnItems] = useState<GoodsReceivedNoteItem[]>([]);
+
+  // RFQ / Quotation / Invoice Modals
+  const [isCreateRfqOpen, setIsCreateRfqOpen] = useState(false);
+  const [rfqSupplierIds, setRfqSupplierIds] = useState<string[]>([]);
+  const [rfqNotes, setRfqNotes] = useState('');
+  const [rfqFabricId, setRfqFabricId] = useState(fabrics[0]?.id || '');
+  const [rfqQty, setRfqQty] = useState(50);
+
+  const [isAddQuoteOpen, setIsAddQuoteOpen] = useState(false);
+  const [quoteRfqId, setQuoteRfqId] = useState('');
+  const [quoteSupplierId, setQuoteSupplierId] = useState(suppliers[0]?.id || '');
+  const [quoteFabricId, setQuoteFabricId] = useState(fabrics[0]?.id || '');
+  const [quoteQty, setQuoteQty] = useState(50);
+  const [quotePrice, setQuotePrice] = useState(fabrics[0]?.costPrice || 100);
+
+  const [isPostInvoiceOpen, setIsPostInvoiceOpen] = useState(false);
+  const [invPoId, setInvPoId] = useState('');
+  const [invGrnId, setInvGrnId] = useState('');
+  const [invVendorBillNo, setInvVendorBillNo] = useState('');
+  const [invBilledQty, setInvBilledQty] = useState(0);
+  const [invBilledRate, setInvBilledRate] = useState(0);
+  const [invOverridePin, setInvOverridePin] = useState('');
+  const [invError, setInvError] = useState<string | null>(null);
+
+  const populateGrnFromPo = (po: InwardPurchaseOrder) => {
+    const built = buildGrnItemsFromPo(po);
+    setGrnSupplierId(po.supplierId);
+    setGrnPoNumber(po.poNumber);
+    setGrnItems(built);
+    setIsCreateGrnOpen(true);
+  };
+
+  const handleAddManualGrnItem = () => {
+    const fab = fabrics[0];
+    if (!fab) return;
+    setGrnItems((prev) => [
+      ...prev,
+      {
+        id: `grni_man_${Date.now()}_${prev.length}`,
+        fabricId: fab.id,
+        fabricIdTarget: fab.id,
+        fabricName: fab.name,
+        fabricCode: fab.code,
+        barcode: fab.barcode,
+        billedMeters: 25,
+        actualMetersReceived: 25,
+        shortageMeters: 0,
+        rejectedMeters: 0,
+        acceptedMeters: 25,
+        orderedQuantity: 25,
+        receivedQuantity: 25,
+        acceptedQuantity: 25,
+        unitCostRate: fab.costPrice || 0,
+        unitCostPrice: fab.costPrice || 0,
+        shortageDebitAmount: 0,
+        lineAcceptedAmount: 25 * (fab.costPrice || 0),
+      },
+    ]);
+  };
 
   // PO creation helpers
   const handleAddPoItem = () => {
@@ -231,8 +305,26 @@ export const InwardPOManager: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          {activeSection === 'po' ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {activeSection === 'rfq' && (
+            <>
+              <button
+                onClick={() => setIsCreateRfqOpen(true)}
+                className="flex items-center gap-2 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-xs shadow-xs"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Create RFQ</span>
+              </button>
+              <button
+                onClick={() => setIsAddQuoteOpen(true)}
+                className="flex items-center gap-2 px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-medium text-xs shadow-xs"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Log Supplier Quotation</span>
+              </button>
+            </>
+          )}
+          {activeSection === 'po' && (
             <button
               onClick={() => setIsCreatePoOpen(true)}
               className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm transition-all shadow-xs"
@@ -240,13 +332,44 @@ export const InwardPOManager: React.FC = () => {
               <Plus className="w-4 h-4" />
               <span>Issue Purchase Order</span>
             </button>
-          ) : (
+          )}
+          {activeSection === 'grn' && (
             <button
-              onClick={() => setIsCreateGrnOpen(true)}
+              onClick={() => {
+                if (grnItems.length === 0) {
+                  const firstOpenPo = effectivePos.find((p) => p.status !== 'fully_received' && p.status !== 'cancelled');
+                  if (firstOpenPo) {
+                    populateGrnFromPo(firstOpenPo);
+                    return;
+                  }
+                  handleAddManualGrnItem();
+                }
+                setIsCreateGrnOpen(true);
+              }}
               className="flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-medium text-sm transition-all shadow-xs"
             >
               <ArrowDownToLine className="w-4 h-4" />
               <span>Inward GRN Inspection</span>
+            </button>
+          )}
+          {activeSection === 'invoices' && (
+            <button
+              onClick={() => {
+                const defaultGrn = goodsReceivedNotes[0];
+                if (defaultGrn) {
+                  setInvGrnId(defaultGrn.id);
+                  setInvPoId(defaultGrn.purchaseOrderId || '');
+                  setInvVendorBillNo(defaultGrn.vendorInvoiceNumber || '');
+                  setInvBilledQty(defaultGrn.totalAcceptedMeters || 0);
+                  setInvBilledRate(defaultGrn.items?.[0]?.unitCostRate || 0);
+                }
+                setInvError(null);
+                setIsPostInvoiceOpen(true);
+              }}
+              className="flex items-center gap-2 px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-medium text-sm transition-all shadow-xs"
+            >
+              <Receipt className="w-4 h-4" />
+              <span>Post Supplier Invoice (3-Way Match)</span>
             </button>
           )}
         </div>
@@ -260,34 +383,64 @@ export const InwardPOManager: React.FC = () => {
       )}
 
       {/* Navigation Sub-Tabs */}
-      <div className="flex border-b border-slate-200 gap-6 text-sm font-semibold">
+      <div className="flex overflow-x-auto border-b border-slate-200 gap-6 text-sm font-semibold">
+        <button
+          onClick={() => setActiveSection('rfq')}
+          className={`pb-3 flex items-center gap-2 transition-colors border-b-2 whitespace-nowrap ${
+            activeSection === 'rfq'
+              ? 'border-indigo-600 text-indigo-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <ClipboardCheck className="w-4 h-4" />
+          <span>RFQs & Quotations</span>
+          <span className="px-2 py-0.5 bg-slate-100 rounded-full text-xs font-mono text-slate-600">
+            {rfqs.length} / {supplierQuotations.length}
+          </span>
+        </button>
+
         <button
           onClick={() => setActiveSection('po')}
-          className={`pb-3 flex items-center gap-2 transition-colors border-b-2 ${
+          className={`pb-3 flex items-center gap-2 transition-colors border-b-2 whitespace-nowrap ${
             activeSection === 'po'
               ? 'border-indigo-600 text-indigo-600'
               : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
           <FileText className="w-4 h-4" />
-          <span>Purchase Orders (PO)</span>
+          <span>Unified Purchase Orders (PO)</span>
           <span className="px-2 py-0.5 bg-slate-100 rounded-full text-xs font-mono text-slate-600">
-            {inwardPurchaseOrders.length}
+            {effectivePos.length}
           </span>
         </button>
 
         <button
           onClick={() => setActiveSection('grn')}
-          className={`pb-3 flex items-center gap-2 transition-colors border-b-2 ${
+          className={`pb-3 flex items-center gap-2 transition-colors border-b-2 whitespace-nowrap ${
             activeSection === 'grn'
               ? 'border-emerald-600 text-emerald-600'
               : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
           <CheckCircle2 className="w-4 h-4" />
-          <span>Goods Received Notes (GRN) & Shortage Audits</span>
+          <span>Goods Received Notes (GRN)</span>
           <span className="px-2 py-0.5 bg-slate-100 rounded-full text-xs font-mono text-slate-600">
             {goodsReceivedNotes.length}
+          </span>
+        </button>
+
+        <button
+          onClick={() => setActiveSection('invoices')}
+          className={`pb-3 flex items-center gap-2 transition-colors border-b-2 whitespace-nowrap ${
+            activeSection === 'invoices'
+              ? 'border-amber-600 text-amber-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <Receipt className="w-4 h-4" />
+          <span>Supplier Bills & 3-Way Match</span>
+          <span className="px-2 py-0.5 bg-slate-100 rounded-full text-xs font-mono text-slate-600">
+            {supplierInvoices.length}
           </span>
         </button>
       </div>
@@ -320,6 +473,70 @@ export const InwardPOManager: React.FC = () => {
         )}
       </div>
 
+      {/* RFQ & Supplier Quotations Content */}
+      {activeSection === 'rfq' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-4 space-y-3">
+            <h3 className="font-bold text-slate-900 text-sm">Requests for Quotation (RFQs)</h3>
+            {rfqs.length === 0 ? (
+              <p className="text-xs text-slate-400 py-6 text-center">No RFQs issued yet.</p>
+            ) : (
+              <div className="space-y-2">
+                {rfqs.map((r) => (
+                  <div key={r.id} className="p-3 rounded-lg border border-slate-200 bg-slate-50 text-xs flex justify-between items-center">
+                    <div>
+                      <div className="font-mono font-bold text-indigo-700">{r.rfqNumber}</div>
+                      <div className="text-slate-600">{r.items.map((i) => `${i.fabricName} (${i.requestedQty}m)`).join(', ')}</div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-semibold uppercase text-[10px]">
+                      {r.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-4 space-y-3">
+            <h3 className="font-bold text-slate-900 text-sm">Supplier Quotations</h3>
+            {supplierQuotations.length === 0 ? (
+              <p className="text-xs text-slate-400 py-6 text-center">No supplier quotations logged yet.</p>
+            ) : (
+              <div className="space-y-2">
+                {supplierQuotations.map((sq) => (
+                  <div key={sq.id} className="p-3 rounded-lg border border-slate-200 bg-slate-50 text-xs flex justify-between items-center gap-2">
+                    <div>
+                      <div className="font-mono font-bold text-slate-800">{sq.quotationNumber} — {sq.supplierName}</div>
+                      <div className="text-slate-500">Grand Total: {currency}{sq.grandTotal.toFixed(2)}</div>
+                    </div>
+                    {sq.status !== 'converted_to_po' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const po = convertQuotationToPo(sq.id);
+                          if (po) {
+                            setActionSuccess(`Converted ${sq.quotationNumber} into Purchase Order ${po.poNumber}!`);
+                            setActiveSection('po');
+                            setTimeout(() => setActionSuccess(null), 4000);
+                          }
+                        }}
+                        className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded font-semibold text-[11px]"
+                      >
+                        Convert to PO
+                      </button>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold text-[10px]">
+                        PO Issued
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* PO Tab Content */}
       {activeSection === 'po' && (
         <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
@@ -331,22 +548,26 @@ export const InwardPOManager: React.FC = () => {
                   <th className="px-5 py-3.5">Supplier</th>
                   <th className="px-5 py-3.5">Date Issued</th>
                   <th className="px-5 py-3.5">Expected Date</th>
-                  <th className="px-5 py-3.5 text-right">Total Meters</th>
+                  <th className="px-5 py-3.5 text-right">Received / Ordered</th>
                   <th className="px-5 py-3.5 text-right">Est. Cost</th>
                   <th className="px-5 py-3.5 text-center">Status</th>
+                  <th className="px-5 py-3.5 text-right">Receive GRN</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredInwardPOs.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="text-center py-12 text-slate-400">
+                    <td colSpan={8} className="text-center py-12 text-slate-400">
                       {searchQuery.trim()
                         ? `No inward purchase orders matching "${searchQuery}".`
                         : 'No purchase orders recorded yet.'}
                     </td>
                   </tr>
                 ) : (
-                  filteredInwardPOs.map((po) => (
+                  filteredInwardPOs.map((po) => {
+                    const orderedSum = po.totalOrderedMeters ?? po.items?.reduce((s, i) => s + (i.orderedMeters || 0), 0) ?? 0;
+                    const receivedSum = po.items?.reduce((s, i) => s + (i.receivedMeters || 0), 0) ?? 0;
+                    return (
                     <tr key={po.id} className="hover:bg-slate-50/70 transition-colors">
                       <td className="px-5 py-3.5 font-mono text-xs font-bold text-indigo-700">
                         {po.poNumber}
@@ -357,8 +578,8 @@ export const InwardPOManager: React.FC = () => {
                       </td>
                       <td className="px-5 py-3.5 text-xs text-slate-500">{po.date}</td>
                       <td className="px-5 py-3.5 text-xs text-slate-500">{po.expectedDeliveryDate || 'N/A'}</td>
-                      <td className="px-5 py-3.5 text-right font-semibold text-slate-900">
-                        {po.totalOrderedMeters ?? po.items?.reduce((s, i) => s + (i.orderedMeters || 0), 0) ?? 0} m
+                      <td className="px-5 py-3.5 text-right font-semibold text-slate-900 font-mono text-xs">
+                        {receivedSum.toFixed(1)} / {orderedSum.toFixed(1)} m
                       </td>
                       <td className="px-5 py-3.5 text-right font-bold text-slate-900 font-mono">
                         {currency}
@@ -377,12 +598,93 @@ export const InwardPOManager: React.FC = () => {
                           {po.status.replace('_', ' ').toUpperCase()}
                         </span>
                       </td>
+                      <td className="px-5 py-3.5 text-right">
+                        {po.status !== 'fully_received' && po.status !== 'cancelled' && (
+                          <button
+                            type="button"
+                            onClick={() => populateGrnFromPo(po)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-semibold"
+                          >
+                            <ArrowDownToLine className="w-3.5 h-3.5" />
+                            <span>Receive</span>
+                          </button>
+                        )}
+                      </td>
                     </tr>
-                  ))
+                  );})
                 )}
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* Supplier Invoices & 3-Way Matching Content */}
+      {activeSection === 'invoices' && (
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-600">
+                <thead className="bg-slate-50 text-slate-700 font-semibold uppercase border-b border-slate-200">
+                  <tr>
+                    <th className="px-4 py-3">Invoice #</th>
+                    <th className="px-4 py-3">Vendor Bill #</th>
+                    <th className="px-4 py-3">Supplier</th>
+                    <th className="px-4 py-3 text-right">Grand Total</th>
+                    <th className="px-4 py-3 text-right">Paid / Balance</th>
+                    <th className="px-4 py-3 text-center">3-Way Match</th>
+                    <th className="px-4 py-3 text-center">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {supplierInvoices.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="text-center py-10 text-slate-400">
+                        No supplier invoices posted yet. Click &ldquo;Post Supplier Invoice&rdquo; to perform 3-way PO/GRN/Bill matching.
+                      </td>
+                    </tr>
+                  ) : (
+                    supplierInvoices.map((inv) => (
+                      <tr key={inv.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-3 font-mono font-bold text-indigo-700">{inv.invoiceNumber}</td>
+                        <td className="px-4 py-3 font-mono">{inv.vendorBillNumber}</td>
+                        <td className="px-4 py-3 font-semibold text-slate-800">{inv.supplierName}</td>
+                        <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">{currency}{inv.grandTotal.toFixed(2)}</td>
+                        <td className="px-4 py-3 text-right font-mono">
+                          {currency}{inv.paidAmount.toFixed(2)} / <span className="text-rose-600 font-bold">{currency}{inv.balanceDue.toFixed(2)}</span>
+                        </td>
+                        <td className="px-4 py-3 text-center">
+                          <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                            inv.threeWayMatchStatus === 'matched' || inv.threeWayMatchStatus === 'override_approved'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-rose-50 text-rose-700 border border-rose-200'
+                          }`}>
+                            {inv.threeWayMatchStatus.replace('_', ' ').toUpperCase()}
+                            {inv.matchVarianceAmount > 0 ? ` (${currency}${inv.matchVarianceAmount.toFixed(2)})` : ''}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-center uppercase font-semibold">{inv.status.replace('_', ' ')}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {paymentAllocations.length > 0 && (
+            <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
+              <h4 className="font-bold text-slate-800 text-xs uppercase">Payment Allocations ({paymentAllocations.length})</h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+                {paymentAllocations.slice(0, 8).map((alloc) => (
+                  <div key={alloc.id} className="p-2 bg-slate-50 border border-slate-200 rounded flex justify-between font-mono">
+                    <span>Inv: {alloc.supplierInvoiceId}</span>
+                    <span className="font-bold text-emerald-700">{currency}{alloc.allocatedAmount.toFixed(2)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -658,7 +960,33 @@ export const InwardPOManager: React.FC = () => {
             </div>
 
             <form onSubmit={handleCreateGrnSubmit} className="space-y-4 overflow-y-auto flex-1 pr-1">
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">Link Purchase Order</label>
+                  <select
+                    value={grnPoNumber}
+                    onChange={(e) => {
+                      const poNum = e.target.value;
+                      setGrnPoNumber(poNum);
+                      const matched = effectivePos.find((p) => p.poNumber === poNum);
+                      if (matched) {
+                        setGrnSupplierId(matched.supplierId);
+                        setGrnItems(buildGrnItemsFromPo(matched));
+                      }
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
+                  >
+                    <option value="">-- Direct Inward (No PO) --</option>
+                    {effectivePos
+                      .filter((p) => p.status !== 'fully_received' && p.status !== 'cancelled')
+                      .map((p) => (
+                        <option key={p.id} value={p.poNumber}>
+                          {p.poNumber} ({p.supplierName})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">Supplier</label>
                   <select
@@ -712,7 +1040,16 @@ export const InwardPOManager: React.FC = () => {
 
               {/* GRN Item Inspection Row */}
               <div className="space-y-3 pt-2">
-                <label className="text-xs font-semibold text-slate-700 uppercase">Roll Physical Measurement</label>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-slate-700 uppercase">Roll Physical Measurement ({grnItems.length} lines)</label>
+                  <button
+                    type="button"
+                    onClick={handleAddManualGrnItem}
+                    className="text-xs text-emerald-700 hover:text-emerald-900 font-semibold"
+                  >
+                    + Add Fabric Row
+                  </button>
+                </div>
                 {grnItems.map((item, idx) => (
                   <div key={idx} className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3">
                     <div className="grid grid-cols-12 gap-3 items-center">
@@ -929,6 +1266,257 @@ export const InwardPOManager: React.FC = () => {
                 Print GRN
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create RFQ Modal */}
+      {isCreateRfqOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center justify-between border-b pb-2">
+              <h3 className="font-bold text-slate-900 text-sm">Create Request for Quotation (RFQ)</h3>
+              <button onClick={() => setIsCreateRfqOpen(false)} className="text-slate-400 hover:text-slate-600">✕</button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const fab = fabrics.find((f) => f.id === rfqFabricId);
+                if (!fab) return;
+                const created = addRfq({
+                  date: new Date().toISOString().slice(0, 10),
+                  branchId: currentLocation.id,
+                  supplierIds: rfqSupplierIds.length > 0 ? rfqSupplierIds : suppliers.slice(0, 1).map((s) => s.id),
+                  status: 'sent',
+                  items: [{ fabricId: fab.id, fabricName: fab.name, fabricCode: fab.code, requestedQty: rfqQty }],
+                  notes: rfqNotes,
+                  createdBy: currentUser.name,
+                });
+                setIsCreateRfqOpen(false);
+                setActionSuccess(`RFQ ${created.rfqNumber} created!`);
+                setTimeout(() => setActionSuccess(null), 4000);
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Fabric Item</label>
+                <select value={rfqFabricId} onChange={(e) => setRfqFabricId(e.target.value)} className="w-full px-3 py-2 border rounded-lg bg-white">
+                  {fabrics.map((f) => <option key={f.id} value={f.id}>{f.name} ({f.code})</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Requested Quantity (m)</label>
+                <input type="number" min="1" value={rfqQty} onChange={(e) => setRfqQty(Number(e.target.value) || 1)} className="w-full px-3 py-2 border rounded-lg" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Notes</label>
+                <input type="text" value={rfqNotes} onChange={(e) => setRfqNotes(e.target.value)} className="w-full px-3 py-2 border rounded-lg" />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setIsCreateRfqOpen(false)} className="px-3 py-1.5 border rounded">Cancel</button>
+                <button type="submit" className="px-4 py-1.5 bg-indigo-600 text-white rounded font-semibold">Create RFQ</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add Supplier Quotation Modal */}
+      {isAddQuoteOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center justify-between border-b pb-2">
+              <h3 className="font-bold text-slate-900 text-sm">Log Supplier Quotation</h3>
+              <button onClick={() => setIsAddQuoteOpen(false)} className="text-slate-400 hover:text-slate-600">✕</button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const sup = suppliers.find((s) => s.id === quoteSupplierId);
+                const fab = fabrics.find((f) => f.id === quoteFabricId);
+                if (!sup || !fab) return;
+                const lineTotal = Math.round(quoteQty * quotePrice * 100) / 100;
+                const sq = addSupplierQuotation({
+                  rfqId: quoteRfqId || undefined,
+                  supplierId: sup.id,
+                  supplierName: sup.name,
+                  branchId: currentLocation.id,
+                  quoteDate: new Date().toISOString().slice(0, 10),
+                  status: 'received',
+                  items: [{ fabricId: fab.id, fabricName: fab.name, fabricCode: fab.code, quotedQty: quoteQty, quotedUnitPrice: quotePrice, taxPercent: 0, lineTotal }],
+                  subtotal: lineTotal,
+                  taxTotal: 0,
+                  grandTotal: lineTotal,
+                });
+                setIsAddQuoteOpen(false);
+                setActionSuccess(`Supplier Quotation ${sq.quotationNumber} recorded!`);
+                setTimeout(() => setActionSuccess(null), 4000);
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Supplier</label>
+                <select value={quoteSupplierId} onChange={(e) => setQuoteSupplierId(e.target.value)} className="w-full px-3 py-2 border rounded-lg bg-white">
+                  {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">RFQ (Optional)</label>
+                <select value={quoteRfqId} onChange={(e) => setQuoteRfqId(e.target.value)} className="w-full px-3 py-2 border rounded-lg bg-white">
+                  <option value="">-- Standalone Quote --</option>
+                  {rfqs.map((r) => <option key={r.id} value={r.id}>{r.rfqNumber}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Fabric</label>
+                <select value={quoteFabricId} onChange={(e) => setQuoteFabricId(e.target.value)} className="w-full px-3 py-2 border rounded-lg bg-white">
+                  {fabrics.map((f) => <option key={f.id} value={f.id}>{f.name} ({f.code})</option>)}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Quoted Qty (m)</label>
+                  <input type="number" min="1" value={quoteQty} onChange={(e) => setQuoteQty(Number(e.target.value) || 1)} className="w-full px-3 py-2 border rounded-lg" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Quoted Rate</label>
+                  <input type="number" min="0" step="0.01" value={quotePrice} onChange={(e) => setQuotePrice(Number(e.target.value) || 0)} className="w-full px-3 py-2 border rounded-lg" />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setIsAddQuoteOpen(false)} className="px-3 py-1.5 border rounded">Cancel</button>
+                <button type="submit" className="px-4 py-1.5 bg-slate-800 text-white rounded font-semibold">Save Quotation</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Post Supplier Invoice & 3-Way Match Modal */}
+      {isPostInvoiceOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center justify-between border-b pb-2">
+              <h3 className="font-bold text-slate-900 text-sm">Post Supplier Bill (3-Way Matching & GL AP)</h3>
+              <button onClick={() => setIsPostInvoiceOpen(false)} className="text-slate-400 hover:text-slate-600">✕</button>
+            </div>
+            {invError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-200 rounded text-xs text-rose-700 font-semibold">{invError}</div>
+            )}
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setInvError(null);
+                const grn = goodsReceivedNotes.find((g) => g.id === invGrnId);
+                const po = effectivePos.find((p) => p.id === (invPoId || grn?.purchaseOrderId));
+                if (!grn) {
+                  setInvError('Please select a verified Goods Received Note (GRN) to match against.');
+                  return;
+                }
+                const firstItem = grn.items[0];
+                const lineQty = invBilledQty > 0 ? invBilledQty : firstItem?.acceptedMeters || 0;
+                const lineRate = invBilledRate > 0 ? invBilledRate : firstItem?.unitCostRate || 0;
+                const subtotal = Math.round(lineQty * lineRate * 100) / 100;
+
+                let approveOverride = false;
+                if (invOverridePin.trim()) {
+                  const auth = await verifyManagerOverride(invOverridePin.trim(), 'SUPPLIER_BILL_VARIANCE_OVERRIDE');
+                  if (!auth.authorized) {
+                    setInvError(auth.error || 'Manager override PIN rejected.');
+                    return;
+                  }
+                  approveOverride = true;
+                }
+
+                const res = postSupplierInvoice({
+                  invoiceInput: {
+                    vendorBillNumber: invVendorBillNo || grn.vendorInvoiceNumber || `VB-${Date.now()}`,
+                    supplierId: grn.supplierId,
+                    supplierName: grn.supplierName,
+                    branchId: grn.locationId || currentLocation.id,
+                    purchaseOrderId: po?.id,
+                    grnId: grn.id,
+                    invoiceDate: new Date().toISOString().slice(0, 10),
+                    dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+                    items: [{
+                      id: `sil_${Date.now()}`,
+                      poItemId: firstItem?.poItemId,
+                      grnItemId: firstItem?.id,
+                      fabricId: firstItem?.fabricIdTarget || firstItem?.fabricId || '',
+                      fabricName: firstItem?.fabricName || 'Fabric Line',
+                      fabricCode: firstItem?.fabricCode,
+                      billedQty: lineQty,
+                      billedUnitCost: lineRate,
+                      taxPercent: 0,
+                      lineTotal: subtotal,
+                    }],
+                    subtotal,
+                    taxTotal: 0,
+                    grandTotal: subtotal,
+                    paidAmount: 0,
+                    balanceDue: subtotal,
+                    status: 'open',
+                  },
+                  approveOverride,
+                });
+
+                setIsPostInvoiceOpen(false);
+                setInvOverridePin('');
+                setActionSuccess(
+                  res.invoice.threeWayMatchStatus === 'variance_hold'
+                    ? `Invoice ${res.invoice.invoiceNumber} placed on 3-Way Match VARIANCE HOLD (${currency}${res.invoice.matchVarianceAmount.toFixed(2)} variance).`
+                    : `Supplier Invoice ${res.invoice.invoiceNumber} matched & posted to GL Accounts Payable!`
+                );
+                setTimeout(() => setActionSuccess(null), 5000);
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Goods Received Note (GRN)</label>
+                <select
+                  value={invGrnId}
+                  onChange={(e) => {
+                    const g = goodsReceivedNotes.find((x) => x.id === e.target.value);
+                    setInvGrnId(e.target.value);
+                    if (g) {
+                      setInvPoId(g.purchaseOrderId || '');
+                      setInvVendorBillNo(g.vendorInvoiceNumber || '');
+                      setInvBilledQty(g.totalAcceptedMeters || 0);
+                      setInvBilledRate(g.items?.[0]?.unitCostRate || 0);
+                    }
+                  }}
+                  className="w-full px-3 py-2 border rounded-lg bg-white"
+                  required
+                >
+                  <option value="">-- Select GRN --</option>
+                  {goodsReceivedNotes.map((g) => (
+                    <option key={g.id} value={g.id}>{g.grnNumber} — {g.supplierName} ({g.totalAcceptedMeters}m)</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Vendor Bill Number</label>
+                <input type="text" value={invVendorBillNo} onChange={(e) => setInvVendorBillNo(e.target.value)} className="w-full px-3 py-2 border rounded-lg" required />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Billed Qty (m)</label>
+                  <input type="number" step="0.01" value={invBilledQty} onChange={(e) => setInvBilledQty(Number(e.target.value) || 0)} className="w-full px-3 py-2 border rounded-lg" required />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Billed Unit Cost</label>
+                  <input type="number" step="0.01" value={invBilledRate} onChange={(e) => setInvBilledRate(Number(e.target.value) || 0)} className="w-full px-3 py-2 border rounded-lg" required />
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Manager Override PIN (Optional if variance)</label>
+                <input type="password" value={invOverridePin} onChange={(e) => setInvOverridePin(e.target.value)} placeholder="Leave empty to auto-hold on variance" className="w-full px-3 py-2 border rounded-lg" />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setIsPostInvoiceOpen(false)} className="px-3 py-1.5 border rounded">Cancel</button>
+                <button type="submit" className="px-4 py-1.5 bg-amber-600 text-white rounded font-semibold">Run 3-Way Match & Post</button>
+              </div>
+            </form>
           </div>
         </div>
       )}

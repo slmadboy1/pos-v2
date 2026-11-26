@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { ActiveTab, RolePermissions } from '../../types';
 import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
+import { SYSTEM_MONOGRAM, SYSTEM_NAME } from '../../utils/systemBrand';
 import {
   X,
   Search,
@@ -394,16 +395,16 @@ export const MobileNavDrawer: React.FC<MobileNavDrawerProps> = ({
         <div className="p-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center font-black text-white text-sm shadow-sm">
-              TX
+              {SYSTEM_MONOGRAM}
             </div>
             <div>
               <div
                 className="font-bold text-sm text-white leading-tight"
                 style={getOrgNameFontCssStyle(storeSettings, { includeSize: false })}
               >
-                {storeSettings.posHeading || storeSettings.businessName || 'Textile OS'}
+                {storeSettings.posHeading || storeSettings.businessName || SYSTEM_NAME}
               </div>
-              <div className="text-[10px] text-slate-400">Mobile Navigation & Hub</div>
+              <div className="text-[10px] text-slate-400">{SYSTEM_NAME} · Mobile Navigation & Hub</div>
             </div>
           </div>
           <button

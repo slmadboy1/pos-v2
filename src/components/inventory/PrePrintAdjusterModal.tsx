@@ -273,8 +273,8 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
 
   // Representative sample product for preview
   const firstItem = itemsToPrint[0]?.fabric;
-  const productName = firstItem ? firstItem.name : 'Signature Pure Silk Bolt';
-  const productCode = firstItem ? (firstItem.barcode || firstItem.code) : '26905016';
+  const productName = firstItem ? firstItem.name : 'Sample Item';
+  const productCode = firstItem ? (firstItem.barcode || firstItem.code) : '10000001';
   const productPrice = firstItem ? firstItem.retailPrice : 5295;
   const currency = storeSettings.currencySymbol || 'Rs.';
 

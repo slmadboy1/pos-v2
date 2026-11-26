@@ -1,15 +1,22 @@
 import { describe, it, expect } from 'vitest';
 import {
+  getEssentialCsvColumnKeys,
   getLocationReceiptShortCode,
   getProductCsvColumnSpecs,
   getTransferCsvColumnSpecs,
+  groupUploadedCsvHeaders,
   generateProductsCsvTemplate,
   generateProductsCsvExport,
   generateTransfersCsvTemplate,
   parseCsvText,
 } from '../utils/csvHelpers';
+import {
+  getFabricPriceSummary,
+  getVariantTotalStock,
+  groupItemsBySharedBarcode,
+} from '../utils/productInventoryUtils';
 import { INITIAL_LOCATIONS, INITIAL_SUPPLIERS, INITIAL_FABRICS } from '../data/initialData';
-import { Location } from '../types';
+import { FabricItem, Location } from '../types';
 
 describe('Bulk CSV Schema, Guide Parity & Receipt Short-Code Location Headers', () => {
   it('derives Stock_<ShortCode> headers strictly from configured Branch Code (ignoring stale branchInvoicePrefix)', () => {
@@ -82,12 +89,8 @@ describe('Bulk CSV Schema, Guide Parity & Receipt Short-Code Location Headers', 
     expect(parsedTemplate.headers).toContain('Stock_MSB');
     expect(parsedTemplate.headers).toContain('Stock_WMO');
 
-    // Verify all sample rows parse cleanly without shifted columns
-    expect(parsedTemplate.rows.length).toBe(3);
-    expect(parsedTemplate.rows[0].Quantity).toBe('45.0');
-    expect(parsedTemplate.rows[0].Stock_MFS).toBe('45.0');
-    expect(parsedTemplate.rows[0].Unit).toBe('yards');
-    expect(parsedTemplate.rows[0].RollId).toBe('ROL-90481');
+    // Headers-only template must contain 0 hardcoded sample rows
+    expect(parsedTemplate.rows.length).toBe(0);
 
     // Verify catalog export uses the exact same header columns and preserves MFD/EXP dates
     const exportCsv = generateProductsCsvExport(
@@ -136,7 +139,104 @@ describe('Bulk CSV Schema, Guide Parity & Receipt Short-Code Location Headers', 
     const parsed = parseCsvText(csv);
 
     expect(parsed.headers).toEqual(specs.map((s) => s.key));
-    expect(parsed.rows[0].FromLocation).toBe('MSB');
-    expect(parsed.rows[0].ToLocation).toBe('MFS');
+    expect(parsed.rows.length).toBe(0);
+  });
+
+  it('builds Essentials-only required headers across all system branches and smart-groups uploaded headers', () => {
+    const essentialKeys = getEssentialCsvColumnKeys(INITIAL_LOCATIONS);
+    expect(essentialKeys).toEqual([
+      'Name',
+      'Barcode',
+      'Stock_MFS',
+      'Stock_CLW',
+      'Stock_MSB',
+      'Stock_WMO',
+      'CostPrice',
+      'RetailPrice',
+      'SourceType',
+      'PaymentStatus',
+    ]);
+
+    const grouped = groupUploadedCsvHeaders(
+      ['Name', 'Barcode', 'Color', 'Size', 'Stock_MFS', 'Stock_CLW', 'CostPrice', 'RetailPrice', 'SourceType', 'PaymentStatus'],
+      INITIAL_LOCATIONS
+    );
+
+    const byId = Object.fromEntries(grouped.map((g) => [g.id, g.headers]));
+    expect(byId.identity).toEqual(['Name', 'Barcode']);
+    expect(byId.variants_specs).toEqual(['Color', 'Size']);
+    expect(byId.branch_stock).toEqual(['Stock_MFS', 'Stock_CLW']);
+    expect(byId.pricing).toEqual(['CostPrice', 'RetailPrice']);
+    expect(byId.sourcing_payment).toEqual(['SourceType', 'PaymentStatus']);
+  });
+
+  it('groups shared-barcode items for storefront sliding cards, inventory view, and variant price summaries', () => {
+    const items = [
+      { id: '1', barcode: '8901234567890', name: 'Silk Crimson' },
+      { id: '2', barcode: '8909999999999', name: 'Cotton Ivory' },
+      { id: '3', barcode: '8901234567890', name: 'Silk Emerald' },
+    ];
+    const groups = groupItemsBySharedBarcode(items);
+    expect(groups.length).toBe(2);
+    expect(groups[0].isSharedGroup).toBe(true);
+    expect(groups[0].items.map((i) => i.id)).toEqual(['1', '3']);
+    expect(groups[1].isSharedGroup).toBe(false);
+    expect(groups[1].items.map((i) => i.id)).toEqual(['2']);
+
+    const sampleFabric: FabricItem = {
+      id: 'fab_v1',
+      code: 'F-V1',
+      barcode: '8901234567890',
+      name: 'Silk Kurti',
+      category: 'Silk',
+      weave: 'Plain',
+      color: 'Crimson',
+      colorHex: '#991B1B',
+      widthInches: 0,
+      gsm: 140,
+      rollId: 'ROL-1',
+      batchNumber: 'BT-1',
+      unit: 'pieces',
+      stockByLocation: { loc_main: 12, loc_warehouse: 8 },
+      costPrice: 500,
+      retailPrice: 1200,
+      wholesalePrice: 900,
+      minWholesaleQty: 5,
+      minStockAlert: 3,
+      taxRatePercent: 5,
+      hsnCode: '6206',
+      featuredImage: '',
+      description: '',
+      addedDate: '2026-04-01',
+      variants: [
+        {
+          id: 'v1',
+          color: 'Crimson',
+          colorHex: '#991B1B',
+          size: 'M',
+          retailPrice: 1200,
+          costPrice: 500,
+          wholesalePrice: 900,
+          stockByLocation: { loc_main: 7, loc_warehouse: 5 },
+          priceOptions: [{ id: 'po1', label: 'Export Grade', retailPrice: 1550 }],
+        },
+        {
+          id: 'v2',
+          color: 'Emerald',
+          colorHex: '#047857',
+          size: 'L',
+          retailPrice: 1300,
+          stockByLocation: { loc_main: 5, loc_warehouse: 3 },
+        },
+      ],
+    };
+
+    expect(getVariantTotalStock(sampleFabric.variants![0], INITIAL_LOCATIONS)).toBe(12);
+    const summary = getFabricPriceSummary(sampleFabric);
+    expect(summary.minRetail).toBe(1200);
+    expect(summary.maxRetail).toBe(1550);
+    expect(summary.hasMultiplePrices).toBe(true);
+    expect(summary.totalVariantCount).toBe(2);
+    expect(summary.priceOptionCount).toBe(1);
   });
 });

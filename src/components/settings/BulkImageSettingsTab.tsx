@@ -39,7 +39,7 @@ export const BulkImageSettingsTab: React.FC = () => {
   const [showUploaderModal, setShowUploaderModal] = useState(false);
 
   // Live sandbox test state
-  const [testFilename, setTestFilename] = useState('Pure Mulberry Silk.jpg');
+  const [testFilename, setTestFilename] = useState('Sample Item.jpg');
 
   const handleSave = () => {
     updateStoreSettings({
@@ -373,7 +373,7 @@ export const BulkImageSettingsTab: React.FC = () => {
                   type="text"
                   value={testFilename}
                   onChange={(e) => setTestFilename(e.target.value)}
-                  placeholder="e.g. Pure Mulberry Silk.jpg"
+                  placeholder="e.g. Sample Item.jpg"
                   className="w-full p-2.5 bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 rounded-lg text-xs font-mono font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -467,16 +467,16 @@ export const BulkImageSettingsTab: React.FC = () => {
             </h4>
             <ul className="text-xs text-slate-600 dark:text-slate-400 space-y-2 list-disc list-inside leading-relaxed">
               <li>
-                <strong>Option A (Product Name):</strong> Name your photos with the fabric title, e.g.{' '}
+                <strong>Option A (Product Name):</strong> Name your photos with the item title, e.g.{' '}
                 <span className="font-mono text-indigo-600 dark:text-indigo-400 font-semibold">
-                  Pure Mulberry Silk.jpg
+                  Sample Item.jpg
                 </span>
                 .
               </li>
               <li>
                 <strong>Option B (SKU / Code):</strong> Name photos with your product code, e.g.{' '}
                 <span className="font-mono text-indigo-600 dark:text-indigo-400 font-semibold">
-                  SLK-KAN-01.png
+                  ITEM-001.png
                 </span>
                 .
               </li>

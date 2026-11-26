@@ -10,6 +10,7 @@ import {
   computePartyPendingChequeTotals,
   isChequeAvailableForThirdPartyEndorsement,
 } from '../../utils/chequeAccountingUtils';
+import { aggregateAuthoritativeTaxSchedule } from '../../erp/taxEngine';
 import {
   Banknote,
   Users,
@@ -215,6 +216,7 @@ export const AccountingDashboard: React.FC = () => {
     cashTransactions,
     addCashTransaction,
     deleteCashTransaction,
+    clearAllCashTransactions,
     updateCashTransaction,
     handExchanges,
     addHandExchange,
@@ -244,7 +246,19 @@ export const AccountingDashboard: React.FC = () => {
     clearNavigationTarget,
     checkPermission,
     checkModuleFeature,
+    currentUser,
+    chartOfAccounts,
+    fiscalPeriods,
+    journalEntries,
+    journalLines,
+    getTrialBalanceReport,
+    getGlIncomeStatement,
+    getGlBalanceSheet,
+    reconcileArApWithGl,
+    closeFiscalPeriod,
   } = useApp();
+
+  const [showClearCashConfirmModal, setShowClearCashConfirmModal] = useState(false);
 
   const currency = storeSettings.currencySymbol || "Rs";
 
@@ -253,8 +267,9 @@ export const AccountingDashboard: React.FC = () => {
   const canAccessPettyCash = checkPermission('canAccessPettyCash') && checkModuleFeature('accounting', 'petty_cash');
 
   const [activeTab, setActiveTab] = useState<
-    'customers' | 'sales' | 'purchases' | 'cheques' | 'cashflow' | 'expenses' | 'handexchange' | 'reports'
+    'customers' | 'sales' | 'purchases' | 'cheques' | 'cashflow' | 'expenses' | 'handexchange' | 'reports' | 'gl'
   >('customers');
+  const [glActionNotice, setGlActionNotice] = useState<string | null>(null);
 
   // Auto fallback if activeTab is restricted
   React.useEffect(() => {
@@ -1926,7 +1941,18 @@ export const AccountingDashboard: React.FC = () => {
               : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
-          Financial Reports (P&L, GST)
+          Financial Reports (P&L, Tax)
+        </button>
+
+        <button
+          onClick={() => setActiveTab('gl')}
+          className={`pb-2 px-3 text-xs font-semibold transition-all border-b-2 whitespace-nowrap ${
+            activeTab === 'gl'
+              ? 'border-indigo-600 text-indigo-700'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          General Ledger &amp; COA ({journalEntries.length})
         </button>
       </div>
 
@@ -3228,33 +3254,49 @@ export const AccountingDashboard: React.FC = () => {
               </div>
             </div>
 
-            <button
-              onClick={() => {
-                setCashTxError(null);
-                setNewCashTx({
-                  type: 'cash_out',
-                  category: 'petty_cash',
-                  categoryOption: 'Tea, Coffee & Staff Refreshments',
-                  amount: 0,
-                  description: '',
-                  handledBy: 'Cashier / Supervisor',
-                  fromType: 'cash_drawer',
-                  fromDetails: 'POS Drawer',
-                  toType: 'expense',
-                  toDetails: '',
-                  bankAccountId: '',
-                  customerId: '',
-                  supplierId: '',
-                  locationId: operationalLocation.id,
-                  applyLedgerCalculation: true,
-                });
-                setShowAddCashTxModal(true);
-              }}
-              className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-md text-xs flex items-center gap-1 shadow-xs transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Record Cash Entry (From ➔ To)</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {cashTransactions.length > 0 &&
+                (currentUser?.role === 'super_admin' ||
+                  currentUser?.role === 'branch_admin' ||
+                  currentUser?.role === 'store_manager') && (
+                  <button
+                    type="button"
+                    onClick={() => setShowClearCashConfirmModal(true)}
+                    className="px-2.5 py-1.5 border border-rose-200 text-rose-700 hover:bg-rose-50 font-semibold rounded-md text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear Cash Ledger</span>
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => {
+                  setCashTxError(null);
+                  setNewCashTx({
+                    type: 'cash_out',
+                    category: 'petty_cash',
+                    categoryOption: 'Tea, Coffee & Staff Refreshments',
+                    amount: 0,
+                    description: '',
+                    handledBy: 'Cashier / Supervisor',
+                    fromType: 'cash_drawer',
+                    fromDetails: 'POS Drawer',
+                    toType: 'expense',
+                    toDetails: '',
+                    bankAccountId: '',
+                    customerId: '',
+                    supplierId: '',
+                    locationId: operationalLocation.id,
+                    applyLedgerCalculation: true,
+                  });
+                  setShowAddCashTxModal(true);
+                }}
+                className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-md text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Record Cash Entry (From ➔ To)</span>
+              </button>
+            </div>
           </div>
 
           <div className="bg-white rounded-lg border border-slate-200 shadow-xs overflow-hidden">
@@ -3896,52 +3938,259 @@ export const AccountingDashboard: React.FC = () => {
             </div>
           </div>
 
-          {/* Row 2: Automated Tax Filing & GST/VAT Report */}
-          <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2.5">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-              <div>
-                <h3 className="font-bold text-slate-900 text-xs uppercase tracking-wider">AUTOMATED TEXTILE GST / VAT SCHEDULE</h3>
-                <p className="text-[11px] text-slate-500">Statutory tax return schedule with HSN split & CGST/SGST distribution</p>
+          {/* Row 2: Authoritative Line-Level Tax Schedule (Replaces hardcoded 45%/55% split) */}
+          {(() => {
+            const taxSchedule = aggregateAuthoritativeTaxSchedule(
+              sales,
+              returns,
+              isGlobalLocation ? 'all' : currentLocation.id
+            );
+            return (
+              <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2.5">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                  <div>
+                    <h3 className="font-bold text-slate-900 text-xs uppercase tracking-wider">AUTHORITATIVE TAX &amp; GST / VAT SCHEDULE</h3>
+                    <p className="text-[11px] text-slate-500">Aggregated directly from persisted POS invoice taxBreakdown &amp; return tax adjustments</p>
+                  </div>
+                  <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+                  {taxSchedule.slabs.length === 0 ? (
+                    <div className="md:col-span-2 bg-slate-50 p-3 rounded-lg border border-slate-200 text-slate-500 flex items-center">
+                      No taxable line items recorded yet for the active branch filter.
+                    </div>
+                  ) : (
+                    taxSchedule.slabs.map((slab) => (
+                      <div key={slab.taxRate} className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                        <span className="text-slate-500 block mb-1 text-[11px] font-medium">
+                          {slab.label} ({slab.transactionCount} lines)
+                        </span>
+                        <span className="text-lg font-bold font-mono text-slate-900">
+                          {currency} {slab.taxableAmount.toFixed(2)}
+                        </span>
+                        <div className="text-[11px] font-mono text-slate-600 mt-1.5 space-y-0.5">
+                          <div>Total Output Tax: {currency} {slab.taxAmount.toFixed(2)}</div>
+                          <div>CGST ({(slab.taxRate / 2).toFixed(2)}%): {currency} {slab.cgstAmount.toFixed(2)}</div>
+                          <div>SGST ({(slab.taxRate / 2).toFixed(2)}%): {currency} {slab.sgstAmount.toFixed(2)}</div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+
+                  <div className="bg-indigo-50/70 p-2.5 rounded-lg border border-indigo-200">
+                    <span className="text-indigo-800 font-bold block mb-1 text-[11px]">Authoritative Net Tax Liability</span>
+                    <span className="text-xl font-bold font-mono text-indigo-900">
+                      {currency} {taxSchedule.netTaxLiabilityToRemit.toFixed(2)}
+                    </span>
+                    <div className="text-[10px] font-mono text-indigo-700 mt-1 space-y-0.5">
+                      <div>Taxable Turnover: {currency} {taxSchedule.totalTaxableAmount.toFixed(2)}</div>
+                      {taxSchedule.totalReturnTaxAdjustment > 0 && (
+                        <div>Return Reversals: -{currency} {taxSchedule.totalReturnTaxAdjustment.toFixed(2)}</div>
+                      )}
+                    </div>
+                  </div>
+                </div>
               </div>
-              <ShieldCheck className="w-4 h-4 text-indigo-600" />
+            );
+          })()}
+        </div>
+      )}
+
+      {/* 6. GENERAL LEDGER, COA, TRIAL BALANCE, FISCAL PERIODS & SUBLEDGER RECONCILIATION */}
+      {activeTab === 'gl' && (() => {
+        const branchScope = isGlobalLocation ? 'all' : currentLocation.id;
+        const tbRows = getTrialBalanceReport(branchScope);
+        const glPnl = getGlIncomeStatement(undefined, undefined, branchScope);
+        const glBs = getGlBalanceSheet(undefined, branchScope);
+        const arApRecon = reconcileArApWithGl();
+        const totalTbDebit = tbRows.reduce((s, r) => s + r.totalDebit, 0);
+        const totalTbCredit = tbRows.reduce((s, r) => s + r.totalCredit, 0);
+
+        return (
+          <div className="space-y-4">
+            {glActionNotice && (
+              <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-lg text-xs text-indigo-900 font-semibold flex items-center justify-between">
+                <span>{glActionNotice}</span>
+                <button onClick={() => setGlActionNotice(null)} className="text-indigo-600 hover:text-indigo-900">✕</button>
+              </div>
+            )}
+
+            {/* AR/AP Subledger Control Reconciliation & Fiscal Periods */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2.5 text-xs">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                  <h3 className="font-bold text-slate-900 uppercase tracking-wider">AR &amp; AP Subledger → GL Control Reconciliation</h3>
+                  <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                    arApRecon.arReconciled && arApRecon.apReconciled
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                  }`}>
+                    {arApRecon.arReconciled && arApRecon.apReconciled ? 'RECONCILED' : 'VARIANCE DETECTED'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-3 font-mono">
+                  <div className="p-2.5 bg-slate-50 rounded border border-slate-200 space-y-1">
+                    <div className="font-sans font-bold text-slate-700">Accounts Receivable (1120)</div>
+                    <div>GL Control: <strong>{currency} {arApRecon.arGlControlBalance.toFixed(2)}</strong></div>
+                    <div>Customer Subledger: <strong>{currency} {arApRecon.arSubledgerBalance.toFixed(2)}</strong></div>
+                    <div className={arApRecon.arReconciled ? 'text-emerald-700' : 'text-rose-600'}>
+                      Diff: {currency} {arApRecon.arVariance.toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 bg-slate-50 rounded border border-slate-200 space-y-1">
+                    <div className="font-sans font-bold text-slate-700">Accounts Payable (2100)</div>
+                    <div>GL Control: <strong>{currency} {arApRecon.apGlControlBalance.toFixed(2)}</strong></div>
+                    <div>Supplier Subledger: <strong>{currency} {arApRecon.apSubledgerBalance.toFixed(2)}</strong></div>
+                    <div className={arApRecon.apReconciled ? 'text-emerald-700' : 'text-rose-600'}>
+                      Diff: {currency} {arApRecon.apVariance.toFixed(2)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2.5 text-xs">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                  <h3 className="font-bold text-slate-900 uppercase tracking-wider">Fiscal Periods &amp; Retained Earnings Close</h3>
+                  <span className="text-[11px] text-slate-500">{fiscalPeriods.length} Periods</span>
+                </div>
+                <div className="space-y-2 max-h-40 overflow-y-auto">
+                  {fiscalPeriods.map((fp) => (
+                    <div key={fp.id} className="p-2 bg-slate-50 rounded border border-slate-200 flex items-center justify-between">
+                      <div>
+                        <span className="font-bold text-slate-900">{fp.name}</span>
+                        <span className="text-[11px] font-mono text-slate-500 ml-2">({fp.startDate} → {fp.endDate})</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          fp.status === 'closed' ? 'bg-slate-200 text-slate-700' : 'bg-emerald-100 text-emerald-800'
+                        }`}>
+                          {fp.status}
+                        </span>
+                        {fp.status === 'open' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const res = closeFiscalPeriod(fp.id);
+                              setGlActionNotice(
+                                res.success
+                                  ? `Fiscal Period ${fp.name} closed and net profit transferred to Retained Earnings.`
+                                  : res.error || 'Unable to close period.'
+                              );
+                            }}
+                            className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[11px] font-semibold"
+                          >
+                            Close Period
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-              <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
-                <span className="text-slate-500 block mb-1 text-[11px] font-medium">Standard Fabric 5% Slab</span>
-                <span className="text-lg font-bold font-mono text-slate-900">
-                  {currency} {(Number(financialSummary.totalSalesRevenue || 0) * 0.45).toFixed(2)}
-                </span>
-                <div className="text-[11px] font-mono text-slate-600 mt-1.5 space-y-0.5">
-                  <div>CGST (2.5%): {currency} {(Number(financialSummary.totalSalesRevenue || 0) * 0.45 * 0.025).toFixed(2)}</div>
-                  <div>SGST (2.5%): {currency} {(Number(financialSummary.totalSalesRevenue || 0) * 0.45 * 0.025).toFixed(2)}</div>
+            {/* GL-Derived Income Statement & Balance Sheet */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2 text-xs">
+                <h3 className="font-bold text-slate-900 uppercase tracking-wider border-b pb-2">GL Income Statement (Double-Entry Verified)</h3>
+                <div className="space-y-1 font-mono">
+                  <div className="flex justify-between"><span>Gross Revenue:</span><span>{currency} {glPnl.grossRevenue.toFixed(2)}</span></div>
+                  <div className="flex justify-between text-rose-600"><span>Discounts &amp; Returns:</span><span>-{currency} {(glPnl.salesDiscounts + glPnl.salesReturns).toFixed(2)}</span></div>
+                  <div className="flex justify-between font-bold bg-slate-50 px-1.5 py-1 rounded"><span>Net Revenue:</span><span>{currency} {glPnl.netRevenue.toFixed(2)}</span></div>
+                  <div className="flex justify-between text-amber-700"><span>COGS (AVCO Cost at Sale):</span><span>-{currency} {glPnl.cogs.toFixed(2)}</span></div>
+                  <div className="flex justify-between text-amber-700"><span>Tailoring Material WIP/Cost:</span><span>-{currency} {glPnl.tailoringCost.toFixed(2)}</span></div>
+                  <div className="flex justify-between font-bold text-emerald-700"><span>Gross Profit:</span><span>{currency} {glPnl.grossProfit.toFixed(2)}</span></div>
+                  <div className="flex justify-between text-rose-600"><span>Expenses &amp; Shrinkage:</span><span>-{currency} {(glPnl.operatingExpenses + glPnl.shrinkageAndDamage).toFixed(2)}</span></div>
+                  <div className="flex justify-between font-bold border-t pt-1 text-indigo-800"><span>GL Net Profit:</span><span>{currency} {glPnl.netProfit.toFixed(2)}</span></div>
                 </div>
               </div>
 
-              <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
-                <span className="text-slate-500 block mb-1 text-[11px] font-medium">Luxury Silk / Brocade 12% Slab</span>
-                <span className="text-lg font-bold font-mono text-slate-900">
-                  {currency} {(Number(financialSummary.totalSalesRevenue || 0) * 0.55).toFixed(2)}
-                </span>
-                <div className="text-[11px] font-mono text-slate-600 mt-1.5 space-y-0.5">
-                  <div>CGST (6.0%): {currency} {(Number(financialSummary.totalSalesRevenue || 0) * 0.55 * 0.06).toFixed(2)}</div>
-                  <div>SGST (6.0%): {currency} {(Number(financialSummary.totalSalesRevenue || 0) * 0.55 * 0.06).toFixed(2)}</div>
+              <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2 text-xs">
+                <div className="flex items-center justify-between border-b pb-2">
+                  <h3 className="font-bold text-slate-900 uppercase tracking-wider">GL Balance Sheet</h3>
+                  <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                    glBs.isBalanced ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
+                  }`}>
+                    {glBs.isBalanced ? 'A = L + E BALANCED' : 'OUT OF BALANCE'}
+                  </span>
+                </div>
+                <div className="space-y-1 font-mono">
+                  <div className="flex justify-between font-bold text-emerald-800"><span>Total Assets:</span><span>{currency} {glBs.totalAssets.toFixed(2)}</span></div>
+                  <div className="flex justify-between font-bold text-rose-800"><span>Total Liabilities:</span><span>{currency} {glBs.totalLiabilities.toFixed(2)}</span></div>
+                  <div className="flex justify-between font-bold text-indigo-800"><span>Total Equity (incl. Current Net Profit):</span><span>{currency} {glBs.totalEquity.toFixed(2)}</span></div>
+                  <div className="flex justify-between text-slate-500 pt-1 border-t"><span>Current Period Net Profit:</span><span>{currency} {glBs.currentPeriodNetProfit.toFixed(2)}</span></div>
                 </div>
               </div>
+            </div>
 
-              <div className="bg-indigo-50/70 p-2.5 rounded-lg border border-indigo-200">
-                <span className="text-indigo-800 font-bold block mb-1 text-[11px]">Total Tax Liability to Remit</span>
-                <span className="text-xl font-bold font-mono text-indigo-900">
-                  {currency} {Number(financialSummary.totalTaxCollected || 0).toFixed(2)}
+            {/* Trial Balance & Chart of Accounts */}
+            <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2.5 text-xs">
+              <div className="flex items-center justify-between border-b pb-2">
+                <h3 className="font-bold text-slate-900 uppercase tracking-wider">Trial Balance ({tbRows.length} Active Accounts / {chartOfAccounts.length} COA)</h3>
+                <span className="font-mono text-[11px] font-bold text-slate-700">
+                  DR {currency}{totalTbDebit.toFixed(2)} = CR {currency}{totalTbCredit.toFixed(2)}
                 </span>
-                <p className="text-[10px] text-indigo-700 mt-1">
-                  Auto-calculated across POS invoices & wholesale dispatch records.
-                </p>
+              </div>
+              <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                <table className="w-full text-left font-mono text-[11px]">
+                  <thead className="bg-slate-50 text-slate-600 uppercase border-b">
+                    <tr>
+                      <th className="px-3 py-2">Code</th>
+                      <th className="px-3 py-2 font-sans">Account Name</th>
+                      <th className="px-3 py-2 font-sans">Class</th>
+                      <th className="px-3 py-2 text-right">Debit</th>
+                      <th className="px-3 py-2 text-right">Credit</th>
+                      <th className="px-3 py-2 text-right">Net Balance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {tbRows.map((row) => (
+                      <tr key={row.accountId} className="hover:bg-slate-50">
+                        <td className="px-3 py-1.5 font-bold text-indigo-700">{row.accountCode}</td>
+                        <td className="px-3 py-1.5 font-sans font-medium text-slate-800">{row.accountName}</td>
+                        <td className="px-3 py-1.5 font-sans uppercase text-[10px] text-slate-500">{row.classification}</td>
+                        <td className="px-3 py-1.5 text-right">{currency} {row.totalDebit.toFixed(2)}</td>
+                        <td className="px-3 py-1.5 text-right">{currency} {row.totalCredit.toFixed(2)}</td>
+                        <td className="px-3 py-1.5 text-right font-bold">{currency} {row.netBalance.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Recent Journal Entries */}
+            <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2.5 text-xs">
+              <h3 className="font-bold text-slate-900 uppercase tracking-wider border-b pb-2">
+                Posted General Ledger Journal Entries (Latest 20 of {journalEntries.length})
+              </h3>
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {journalEntries.slice(0, 20).map((je) => {
+                  const jeLines = journalLines.filter((l) => l.journalEntryId === je.id);
+                  return (
+                    <div key={je.id} className="p-2.5 rounded border border-slate-200 bg-slate-50 space-y-1">
+                      <div className="flex justify-between font-mono text-[11px]">
+                        <span className="font-bold text-indigo-700">{je.entryNumber} — {je.sourceModule} ({je.sourceReference || je.sourceDocumentId})</span>
+                        <span className="text-slate-500">{je.postingDate} | DR {currency}{je.totalDebit.toFixed(2)} / CR {currency}{je.totalCredit.toFixed(2)}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-700">{je.description}</div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-1 pt-1 font-mono text-[10px] text-slate-600">
+                        {jeLines.map((l) => (
+                          <div key={l.id} className="flex justify-between bg-white px-2 py-0.5 rounded border border-slate-100">
+                            <span>{l.accountCode} {l.accountName}</span>
+                            <span>{l.debit > 0 ? `DR ${currency}${l.debit.toFixed(2)}` : `CR ${currency}${l.credit.toFixed(2)}`}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODAL: ADD / REGISTER / DISTRIBUTE CHEQUE RECORD */}
       {showAddChequeModal && (
@@ -6314,6 +6563,42 @@ export const AccountingDashboard: React.FC = () => {
                 className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
               >
                 Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CLEAR ALL CASH LEDGER CONFIRMATION */}
+      {showClearCashConfirmModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-lg max-w-sm w-full p-4 border border-slate-200 space-y-3">
+            <div className="flex items-center gap-2 text-rose-700 border-b border-slate-200 pb-2.5">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 className="font-semibold text-slate-900 text-sm">Clear Entire Cash Flow Ledger?</h3>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              This will delete all {cashTransactions.length} cash register transactions across local &amp; cloud storage and zero out active shift cash carryovers so Physical Cash Drawer balances read <strong className="font-mono tabular-nums text-slate-900">{currency} 0.00</strong>.
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setShowClearCashConfirmModal(false)}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded text-xs hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await clearAllCashTransactions();
+                  setShowClearCashConfirmModal(false);
+                  setAccountingPrintToast('Cash Flow Ledger cleared and balances zeroed');
+                  setTimeout(() => setAccountingPrintToast(null), 2500);
+                }}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded text-xs cursor-pointer"
+              >
+                Confirm Clear All
               </button>
             </div>
           </div>

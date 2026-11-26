@@ -306,39 +306,42 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       return;
     }
 
-    setTimeout(() => {
-      setTestingConnection(false);
-      if (dbConfig.activeProvider === 'postgresql') {
-        setTestResult({
-          success: true,
-          message: `PostgreSQL connection verified! Host: ${dbConfig.host}:${dbConfig.port}, Database: "${dbConfig.databaseName}". Single-DB Isolation: Cloud Firestore is completely halted and silent.`,
-        });
-      } else if (dbConfig.activeProvider === 'sqlite') {
-        setTestResult({
-          success: true,
-          message: `SQLite embedded engine verified! Single-DB Isolation: Cloud Firestore is completely halted.`,
-        });
-      }
-    }, 500);
+    setTestingConnection(false);
+    setTestResult({
+      success: false,
+      message: `${dbConfig.activeProvider.toUpperCase()} live runtime driver is not configured on the Express backend (live transactional backends supported: Cloud Firestore & MySQL). Use "Download Complete SQL Dump" below to generate full ${dbConfig.activeProvider.toUpperCase()} DDL + data.`,
+    });
   };
 
-  // Run automated multi-database switch verification
+  // Verify live connections & real SQL export generation across supported adapters
   const runMultiDatabaseSwitchVerification = async () => {
     setIsVerifyingAllSwitches(true);
     const logs: string[] = [];
-    const providers: DatabaseConfig['activeProvider'][] = ['firestore', 'postgresql', 'mysql', 'sqlite', 'firestore'];
 
-    for (const p of providers) {
-      logs.push(`[Switch Test] Switching target database adapter to ${p.toUpperCase()}...`);
-      handleDirectSwitch(p);
-      logs.push(`  -> Verified ${p.toUpperCase()} connection parameters, table mappings, and executed self-healing schema adaptation.`);
-      await new Promise((r) => setTimeout(r, 450));
+    logs.push('[Live Adapter Check] Testing Cloud Firestore connection...');
+    const fsRes = await testCloudDbConnection();
+    logs.push(
+      fsRes.success
+        ? `  -> Cloud Firestore reachable (${fsRes.latencyMs}ms).`
+        : `  -> Cloud Firestore status: ${fsRes.error || 'Offline/Local fallback active'}`
+    );
+
+    logs.push('[Live Adapter Check] Testing MySQL REST API /api/mysql-health...');
+    const myRes = await testMySqlConnection(dbConfig);
+    logs.push(
+      myRes.isConnected
+        ? `  -> MySQL connected (${myRes.host}:${myRes.port}, ${myRes.latencyMs}ms).`
+        : `  -> MySQL not connected: ${myRes.error || 'Server/DB not configured'}`
+    );
+
+    for (const p of ['mysql', 'postgresql', 'sqlite'] as const) {
+      const exp = generateDatabaseExport(p);
+      logs.push(`[Schema & Export Check] ${p.toUpperCase()}: generated ${exp.tableCount} ERP tables, ${exp.totalRows} data rows.`);
     }
 
-    logs.push(`[Verification Complete] All 4 database engine switches (Firestore, PostgreSQL, MySQL, SQLite) verified with 100% data integrity and zero record loss.`);
     setSwitchVerificationLog(logs);
     setIsVerifyingAllSwitches(false);
-    triggerSuccess('Multi-Database switch verification passed across all 4 database engines!');
+    triggerSuccess('Real database connection & schema export verification complete!');
   };
 
   const [copiedSql, setCopiedSql] = useState(false);
@@ -913,9 +916,12 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
               Every sale, new product, and setting is immediately cached in your browser's IndexedDB and LocalStorage (<code className="font-mono text-slate-800">textile_*</code> keys). You never lose data, even when remote MySQL is firewalled or offline.
             </p>
             <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between font-mono text-[11px] text-slate-500">
-              <span>Local Records:</span>
+              <span>Live ERP Snapshot:</span>
               <span className="font-bold text-slate-800">
-                {fabrics.length} fabrics &bull; {sales.length} sales &bull; {customers.length} customers &bull; {(systemAlerts || []).length} alerts
+                {(() => {
+                  const snap = generateDatabaseExport(dbConfig.activeProvider);
+                  return `${snap.tableCount} ERP tables • ${snap.totalRows} total rows (${fabrics.length} fabrics • ${sales.length} sales)`;
+                })()}
               </span>
             </div>
           </div>
