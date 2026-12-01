@@ -68,6 +68,7 @@ export const TailoringManager: React.FC = () => {
   const [isNewOrderModalOpen, setIsNewOrderModalOpen] = useState(false);
   const [selectedOrderForJobCard, setSelectedOrderForJobCard] = useState<TailoringOrder | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Cancellation State
   const [orderToCancel, setOrderToCancel] = useState<TailoringOrder | null>(null);
@@ -132,45 +133,51 @@ export const TailoringManager: React.FC = () => {
   const readyForDeliveryCount = tailoringOrders.filter((o) => o.status === 'ready_for_delivery').length;
   const cancelledOrdersCount = tailoringOrders.filter((o) => o.status === 'cancelled').length;
 
-  const handleCreateOrderSubmit = (e: React.FormEvent) => {
+  const handleCreateOrderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setActionError(null);
     const total = stitchingCharge + fabricCharge + liningCharge;
     const balance = Math.max(0, total - advancePaid);
 
-    const newOrder = addTailoringOrder({
-      customerName,
-      customerPhone,
-      garmentType,
-      status: 'order_placed',
-      assignedTailorName: masterTailor,
-      trialDate,
-      deliveryDate,
-      stitchingCharge,
-      fabricCharge,
-      liningCharge,
-      totalAmount: total,
-      advancePaid,
-      balanceDue: balance,
-      measurements,
-      specialInstructions,
-      linkedFabricId: linkedFabricId || undefined,
-      storeFabricId: linkedFabricId || undefined,
-      fabricMetersConsumed: linkedFabricId && fabricMetersConsumed > 0 ? fabricMetersConsumed : undefined,
-      storeFabricMeters: linkedFabricId && fabricMetersConsumed > 0 ? fabricMetersConsumed : undefined,
-      actualMaterialCost: linkedFabricId && fabricMetersConsumed > 0 ? estimatedMaterialAvcoCost : undefined,
-    });
+    try {
+      const newOrder = await addTailoringOrder({
+        customerName,
+        customerPhone,
+        garmentType,
+        status: 'order_placed',
+        assignedTailorName: masterTailor,
+        trialDate,
+        deliveryDate,
+        stitchingCharge,
+        fabricCharge,
+        liningCharge,
+        totalAmount: total,
+        advancePaid,
+        balanceDue: balance,
+        measurements,
+        specialInstructions,
+        linkedFabricId: linkedFabricId || undefined,
+        storeFabricId: linkedFabricId || undefined,
+        fabricMetersConsumed: linkedFabricId && fabricMetersConsumed > 0 ? fabricMetersConsumed : undefined,
+        storeFabricMeters: linkedFabricId && fabricMetersConsumed > 0 ? fabricMetersConsumed : undefined,
+        actualMaterialCost: linkedFabricId && fabricMetersConsumed > 0 ? estimatedMaterialAvcoCost : undefined,
+      });
 
-    setIsNewOrderModalOpen(false);
-    setLinkedFabricId('');
-    setFabricMetersConsumed(0);
-    setFabricCharge(0);
-    setActionSuccess(`Tailoring Order ${newOrder.orderNumber} successfully booked for ${customerName}!`);
-    setTimeout(() => setActionSuccess(null), 4000);
+      setIsNewOrderModalOpen(false);
+      setLinkedFabricId('');
+      setFabricMetersConsumed(0);
+      setFabricCharge(0);
+      setActionSuccess(`Tailoring Order ${newOrder.orderNumber} successfully booked for ${customerName}!`);
+      setTimeout(() => setActionSuccess(null), 4000);
 
-    // Optional WhatsApp initial confirmation
-    if (customerPhone) {
-      const msg = `Dear ${customerName}, your tailoring order (${newOrder.orderNumber}) for ${garmentType} is confirmed at ${storeSettings.businessName || storeSettings.posHeading || 'our store'}. Trial: ${trialDate}, Delivery: ${deliveryDate}. Advance: ${storeSettings.currencySymbol}${advancePaid}, Balance: ${storeSettings.currencySymbol}${balance}. Thank you!`;
-      sendWhatsAppNotification(customerName, customerPhone, 'receipt', msg, newOrder.orderNumber, false);
+      // Optional WhatsApp initial confirmation
+      if (customerPhone) {
+        const msg = `Dear ${customerName}, your tailoring order (${newOrder.orderNumber}) for ${garmentType} is confirmed at ${storeSettings.businessName || storeSettings.posHeading || 'our store'}. Trial: ${trialDate}, Delivery: ${deliveryDate}. Advance: ${storeSettings.currencySymbol}${advancePaid}, Balance: ${storeSettings.currencySymbol}${balance}. Thank you!`;
+        sendWhatsAppNotification(customerName, customerPhone, 'receipt', msg, newOrder.orderNumber, false);
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to book tailoring order. Stock was not deducted.');
+      setTimeout(() => setActionError(null), 7000);
     }
   };
 
@@ -221,6 +228,13 @@ export const TailoringManager: React.FC = () => {
         <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-3 text-emerald-800 text-sm animate-fade-in">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
           <span>{actionSuccess}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-3 text-rose-800 text-sm animate-fade-in">
+          <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+          <span>{actionError}</span>
         </div>
       )}
 

@@ -180,40 +180,32 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
     expect(hasValidVoidAudit({ status: 'VOIDED', voidReason: 'x', authorizedBy: 'u_admin' })).toBe(false);
     expect(hasValidVoidAudit({ status: 'VOIDED', voidReason: 'Customer cancelled bill', authorizedBy: 'u_admin' })).toBe(true);
 
-    expect(
-      authorizeMySqlOperation({
-        table: 'sales',
-        operation: 'UPDATE',
-        data: { status: 'VOIDED' },
-        auth: cashier,
-      }).allowed
-    ).toBe(false);
+    // Generic mutate endpoint MUST block all direct sales & cash_transactions writes even with voidReason
+    const genericSaleVoid = authorizeMySqlOperation({
+      table: 'sales',
+      operation: 'UPDATE',
+      data: {
+        status: 'VOIDED',
+        voidReason: 'Duplicate bill entry',
+        authorizedBy: 'u_admin',
+        grandTotal: 1500,
+      },
+      auth: cashier,
+    });
+    expect(genericSaleVoid.allowed).toBe(false);
+    expect(genericSaleVoid.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
-    expect(
-      authorizeMySqlOperation({
-        table: 'sales',
-        operation: 'UPDATE',
-        data: {
-          status: 'VOIDED',
-          voidReason: 'Duplicate bill entry',
-          authorizedBy: 'u_admin',
-          grandTotal: 1500,
-        },
-        auth: cashier,
-      }).allowed
-    ).toBe(true);
-
-    expect(
-      authorizeMySqlOperation({
-        table: 'cash_transactions',
-        operation: 'UPDATE',
-        data: { status: 'VOIDED', voidReason: 'Misentry', authorizedBy: 'u_mgr' },
-        auth: cashier,
-      }).allowed
-    ).toBe(false);
+    const genericCashVoid = authorizeMySqlOperation({
+      table: 'cash_transactions',
+      operation: 'UPDATE',
+      data: { status: 'VOIDED', voidReason: 'Misentry', authorizedBy: 'u_mgr' },
+      auth: superAdmin,
+    });
+    expect(genericCashVoid.allowed).toBe(false);
+    expect(genericCashVoid.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
   });
 
-  it('validates prices and restricts bank accounts & sensitive deletions by role', () => {
+  it('validates prices, blocks direct stockByLocation writes on fabrics, and restricts master deletions by role', () => {
     const cashier = { authenticated: true, role: 'cashier', staffId: 'u_cashier' };
     const manager = { authenticated: true, role: 'store_manager', staffId: 'u_mgr' };
     const superAdmin = { authenticated: true, role: 'super_admin', staffId: 'u_admin' };
@@ -226,6 +218,15 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
         auth: cashier,
       }).allowed
     ).toBe(false);
+
+    const directStockUpdate = authorizeMySqlOperation({
+      table: 'fabrics',
+      operation: 'UPDATE',
+      data: { name: 'Silk', retailPrice: 500, stockByLocation: { loc_main: 999 } },
+      auth: superAdmin,
+    });
+    expect(directStockUpdate.allowed).toBe(false);
+    expect(directStockUpdate.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
     expect(
       authorizeMySqlOperation({
@@ -245,8 +246,7 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
       }).allowed
     ).toBe(true);
 
-    expect(authorizeMySqlOperation({ table: 'sales', operation: 'DELETE', data: { id: 's1' }, auth: manager }).allowed).toBe(false);
-    expect(authorizeMySqlOperation({ table: 'sales', operation: 'DELETE', data: { id: 's1' }, auth: superAdmin }).allowed).toBe(true);
+    expect(authorizeMySqlOperation({ table: 'sales', operation: 'DELETE', data: { id: 's1' }, auth: superAdmin }).allowed).toBe(false);
     expect(authorizeMySqlOperation({ table: 'fabrics', operation: 'DELETE', data: { id: 'f1' }, auth: cashier }).allowed).toBe(false);
     expect(authorizeMySqlOperation({ table: 'fabrics', operation: 'DELETE', data: { id: 'f1' }, auth: manager }).allowed).toBe(true);
   });

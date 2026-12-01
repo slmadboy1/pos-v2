@@ -94,6 +94,7 @@ export interface JournalLine {
   partyId?: string;
   taxRateCode?: string;
   memo?: string;
+  idempotencyKey?: string;
 }
 
 export interface JournalEntry {
@@ -229,6 +230,7 @@ export interface StockBalance {
   avgUnitCost: number;
   totalValuation: number;
   updatedAt: string;
+  lastIdempotencyKey?: string;
 }
 
 export interface StockMovement {
@@ -264,6 +266,7 @@ export interface InventoryCostSnapshot {
   newAvgCost: number;
   onHandAfter: number;
   triggerMovementId: string;
+  idempotencyKey?: string;
 }
 
 // -------------------------------------------------------------
@@ -374,6 +377,7 @@ export interface PaymentAllocation {
   allocatedAmount: number;
   allocatedDate: string;
   createdBy: string;
+  idempotencyKey?: string;
 }
 
 // -------------------------------------------------------------
@@ -396,6 +400,7 @@ export interface AuditEvent {
   approvedByName?: string;
   referenceTxId?: string;
   immutable: true;
+  idempotencyKey?: string;
 }
 
 export interface SyncIdempotencyRecord {

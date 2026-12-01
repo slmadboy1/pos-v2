@@ -258,7 +258,7 @@ export const CustomerCreditLedger: React.FC = () => {
   };
 
   // Submit Payment
-  const handlePaymentSubmit = (e: React.FormEvent) => {
+  const handlePaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!paymentModalAccount || paymentAmount <= 0) return;
     setActionError(null);
@@ -322,7 +322,7 @@ export const CustomerCreditLedger: React.FC = () => {
       return;
     }
 
-    recordCustomerCreditPayment(
+    const payRes = await recordCustomerCreditPayment(
       paymentModalAccount.customerId,
       paymentAmount,
       paymentMode,
@@ -333,6 +333,11 @@ export const CustomerCreditLedger: React.FC = () => {
       fromDetails,
       toDetails
     );
+
+    if (!payRes.success) {
+      setActionError(payRes.error || 'Unable to record customer credit payment.');
+      return;
+    }
 
     if (sendWhatsAppReceipt && paymentModalAccount.customerPhone) {
       const remaining = Math.max(0, paymentModalAccount.outstandingBalance - paymentAmount);

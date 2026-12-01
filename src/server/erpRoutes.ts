@@ -2,91 +2,208 @@ import express from 'express';
 import mysql from 'mysql2/promise';
 import {
   clearSessionCookie,
-  consumeOverrideToken,
+  consumeOverrideTokenPersistent,
+  ErpOverrideClaims,
+  ErpSessionUser,
   extractErpSessionFromRequest,
   issueOverrideToken,
   issueSessionTokenForUser,
+  markOverrideConsumedInMemory,
+  resolveMySqlLiveStaff,
   rolePermitsAction,
   SensitiveActionType,
   setSessionCookie,
   userHasBranchAccess,
+  verifyErpToken,
   verifyMySqlStaffCredential,
-  ErpSessionUser,
 } from './erpAuth';
 import {
+  isProductionNodeEnv,
+  resolveAuthoritativeBackendConstraint,
+} from './runtimeConfig';
+import {
+  buildCashExpenseJournalInput,
+  buildCustomerPaymentJournalInput,
   buildDefaultChartOfAccounts,
+  buildGrnJournalInput,
+  buildPeriodClosingJournalInput,
   buildPosSaleJournalInput,
   buildReturnJournalInput,
-  buildGrnJournalInput,
-  buildSupplierInvoiceJournalInput,
-  buildSupplierPaymentJournalInput,
+  buildSaleVoidJournalInput,
   buildStockTransferDispatchJournalInput,
   buildStockTransferReceiptJournalInput,
+  buildSupplierInvoiceJournalInput,
+  buildSupplierPaymentJournalInput,
   buildTailoringConsumptionJournalInput,
-  buildPeriodClosingJournalInput,
   CreatePostedJournalInput,
   findAccountByControl,
   validateJournalBalance,
 } from '../erp/accountingEngine';
 import { buildImmutableAuditEvent } from '../erp/auditEngine';
+import {
+  normalizeGrnLineItem,
+  normalizeSaleLineItem,
+  normalizeTailoringOrderConsumption,
+  normalizeTransferLineItem,
+  validateSalePayloadPreLedger,
+} from '../erp/canonicalContracts';
+import { ErpMutationDelta } from '../erp/erpOrchestrator';
+import { runErpIntegrityCheck } from '../erp/integrityChecker';
+import { allocatePaymentAcrossSupplierInvoices, evaluateThreeWayMatch } from '../erp/purchasingEngine';
+import { getDefaultWarehouseId } from '../erp/warehouseEngine';
+import {
+  AuditEvent,
+  InventoryCostSnapshot,
+  JournalEntry,
+  JournalLine,
+  StockBalance,
+  StockMovement,
+  StockMovementType,
+} from '../types';
+import {
+  getAdminAuth,
+  getAdminFirestore,
+  isFirestoreAdminPermissionError,
+} from './firebaseAdmin';
+import {
+  FirebaseAdminAuthLike,
+  FirestoreAdminLike,
+  resolveFirestoreLiveStaff,
+  syncFirestoreTerminalSessionDoc,
+  verifyFirestoreStaffCredential,
+} from './firestoreAuth';
+import {
+  AdminErpTxResult,
+  executeAdminFirestoreAuditEvent,
+  executeAdminFirestoreCashExpense,
+  executeAdminFirestoreChequeStatus,
+  executeAdminFirestoreCustomerPayment,
+  executeAdminFirestoreGrn,
+  executeAdminFirestoreManualJournal,
+  executeAdminFirestorePeriodClose,
+  executeAdminFirestoreReturn,
+  executeAdminFirestoreSale,
+  executeAdminFirestoreSaleVoid,
+  executeAdminFirestoreStockAdjust,
+  executeAdminFirestoreSupplierInvoice,
+  executeAdminFirestoreSupplierPayment,
+  executeAdminFirestoreTailoringConsume,
+  executeAdminFirestoreTransferDispatch,
+  executeAdminFirestoreTransferReceipt,
+  executeFirestoreOperationalBatch,
+  runAdminFirestoreIntegrityCheck,
+} from './firestoreErpEngine';
 
 export interface ErpRouteDependencies {
   app: express.Express;
   signingSecret: string;
   apiRateLimiter: express.RequestHandler;
-  getMysqlConfig: (bodyConfig: any) => any;
+  getMysqlConfig: (bodyConfig: any, opts?: { authRole?: string; isBootstrap?: boolean }) => any;
+  resolveMysqlConfig?: (
+    bodyConfig: any,
+    opts?: { authRole?: string; isBootstrap?: boolean }
+  ) => { allowed: boolean; config?: any; statusCode?: number; code?: string; error?: string };
   isPrivateOrRestrictedHost: (host: string, port: number) => string | null;
+  validateMysqlDestination?: (
+    host: string,
+    port: number,
+    opts?: { allowPrivateServerHost?: boolean }
+  ) => Promise<{ allowed: boolean; pinnedIp?: string; originalHost?: string; port?: number; error?: string; code?: string }>;
   formatMySqlError: (err: any, config: any) => string;
+  createConnection?: (config: any) => Promise<mysql.Connection>;
+  firestoreAdmin?: {
+    db: FirestoreAdminLike;
+    auth?: FirebaseAdminAuthLike;
+  };
 }
 
-async function openMySqlConnection(config: any): Promise<mysql.Connection> {
-  return mysql.createConnection({
-    ...config,
-    connectTimeout: 6000,
-  });
+function roundMoney(n: number): number {
+  return Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 }
 
-async function checkIdempotency(
-  conn: mysql.Connection,
-  idempotencyKey: string
-): Promise<{ alreadyProcessed: boolean; resultDocId?: string }> {
-  if (!idempotencyKey) return { alreadyProcessed: false };
-  try {
-    const [rows]: any = await conn.query(
-      'SELECT idempotencyKey, status, resultDocId FROM `sync_idempotency_keys` WHERE idempotencyKey = ? LIMIT 1',
-      [idempotencyKey]
-    );
-    const existing = rows?.[0];
-    if (existing && (existing.status === 'applied' || existing.status === 'duplicate_ignored')) {
-      return { alreadyProcessed: true, resultDocId: existing.resultDocId };
-    }
-  } catch (err: any) {
-    if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+function roundQty(n: number): number {
+  return Math.round((Number(n || 0) + Number.EPSILON) * 10000) / 10000;
+}
+
+function createEmptyDelta(): ErpMutationDelta {
+  return {
+    newBalances: [],
+    newMovements: [],
+    newCostSnapshots: [],
+    newJournalEntries: [],
+    newJournalLines: [],
+    newAuditEvents: [],
+  };
+}
+
+function mergeBalanceIntoDelta(delta: ErpMutationDelta, bal: StockBalance) {
+  const idx = delta.newBalances.findIndex((b) => b.id === bal.id);
+  if (idx >= 0) {
+    delta.newBalances[idx] = bal;
+  } else {
+    delta.newBalances.push(bal);
   }
-  return { alreadyProcessed: false };
 }
 
-async function recordIdempotency(
+async function safeUpsertRow(
   conn: mysql.Connection,
-  idempotencyKey: string,
-  operationType: string,
-  resultDocId: string
+  table: string,
+  record: Record<string, any> | undefined | null
 ): Promise<void> {
-  if (!idempotencyKey) return;
+  if (!record || typeof record !== 'object') return;
+  const keys = Object.keys(record).filter(
+    (k) => record[k] !== undefined && /^[a-zA-Z0-9_]+$/.test(k)
+  );
+  if (keys.length === 0) return;
+  const values = keys.map((k) => {
+    const v = record[k];
+    if (v === null) return null;
+    if (typeof v === 'object') return JSON.stringify(v);
+    return v;
+  });
+  const placeholders = keys.map(() => '?').join(', ');
   try {
     await conn.query(
-      'INSERT INTO `sync_idempotency_keys` (idempotencyKey, operationType, status, resultDocId, processedAt) VALUES (?, ?, ?, ?, ?)',
-      [idempotencyKey, operationType, 'applied', resultDocId, new Date().toISOString()]
+      `REPLACE INTO \`${table}\` (\`${keys.join('`, `')}\`) VALUES (${placeholders})`,
+      values
     );
   } catch (err: any) {
-    if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+    if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') {
+      return;
+    }
+    throw err;
   }
 }
 
-async function insertAuditEventSql(conn: mysql.Connection, event: ReturnType<typeof buildImmutableAuditEvent>): Promise<void> {
+async function safeSelectTable(conn: mysql.Connection, table: string): Promise<any[]> {
+  try {
+    const [rows]: any = await conn.query(`SELECT * FROM \`${table}\``);
+    return Array.isArray(rows)
+      ? rows.map((row: any) => {
+          const copy = { ...row };
+          for (const k of Object.keys(copy)) {
+            if (typeof copy[k] === 'string' && (copy[k].startsWith('{') || copy[k].startsWith('['))) {
+              try {
+                copy[k] = JSON.parse(copy[k]);
+              } catch {}
+            }
+          }
+          return copy;
+        })
+      : [];
+  } catch (err: any) {
+    if (err?.code === 'ER_NO_SUCH_TABLE') return [];
+    throw err;
+  }
+}
+
+async function insertAuditEventSql(
+  conn: mysql.Connection,
+  event: AuditEvent
+): Promise<AuditEvent> {
   try {
     await conn.query(
-      'INSERT INTO `audit_events` (`id`, `timestamp`, `actorId`, `actorName`, `actorRole`, `branchId`, `action`, `targetEntity`, `targetId`, `previousValue`, `newValue`, `reason`, `approvedById`, `approvedByName`, `referenceTxId`, `immutable`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)',
+      'INSERT INTO `audit_events` (`id`, `timestamp`, `actorId`, `actorName`, `actorRole`, `branchId`, `action`, `targetEntity`, `targetId`, `previousValue`, `newValue`, `reason`, `approvedById`, `approvedByName`, `referenceTxId`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         event.id,
         event.timestamp,
@@ -108,16 +225,81 @@ async function insertAuditEventSql(conn: mysql.Connection, event: ReturnType<typ
   } catch (err: any) {
     if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
   }
+  return event;
+}
+
+async function resolveBranchExistingAvgCostSql(
+  conn: mysql.Connection,
+  fabricId: string,
+  variantId: string,
+  branchId: string
+): Promise<number | undefined> {
+  const candidates = [
+    `${fabricId}__${variantId}__${getDefaultWarehouseId(branchId, 'showroom')}`,
+    `${fabricId}__${variantId}__${getDefaultWarehouseId(branchId, 'returns')}`,
+    `${fabricId}__${variantId}__${getDefaultWarehouseId(branchId, 'back_store')}`,
+  ];
+  for (const id of candidates) {
+    const [rows]: any = await conn.query(
+      'SELECT avgUnitCost FROM `stock_balances` WHERE id = ? LIMIT 1 FOR UPDATE',
+      [id]
+    );
+    if (rows?.[0] && Number.isFinite(Number(rows[0].avgUnitCost)) && Number(rows[0].avgUnitCost) > 0) {
+      return Number(rows[0].avgUnitCost);
+    }
+  }
+  const [fallbackRows]: any = await conn.query(
+    'SELECT avgUnitCost FROM `stock_balances` WHERE fabricId = ? AND branchId = ? LIMIT 1 FOR UPDATE',
+    [fabricId, branchId]
+  );
+  if (
+    fallbackRows?.[0] &&
+    Number.isFinite(Number(fallbackRows[0].avgUnitCost)) &&
+    Number(fallbackRows[0].avgUnitCost) > 0
+  ) {
+    return Number(fallbackRows[0].avgUnitCost);
+  }
+  return undefined;
+}
+
+async function upsertUniqueChequeSql(
+  conn: mysql.Connection,
+  chequeRecord: Record<string, any> | undefined | null
+): Promise<void> {
+  if (!chequeRecord || !chequeRecord.id) return;
+  if (chequeRecord.chequeNumber) {
+    try {
+      const [dupRows]: any = await conn.query(
+        'SELECT id, chequeNumber FROM `cheques` WHERE chequeNumber = ? AND id <> ? LIMIT 1 FOR UPDATE',
+        [chequeRecord.chequeNumber, chequeRecord.id]
+      );
+      if (dupRows?.[0]) {
+        throw new Error(
+          `DUPLICATE_CHEQUE: Cheque #${chequeRecord.chequeNumber} is already recorded (ID: ${dupRows[0].id}).`
+        );
+      }
+    } catch (err: any) {
+      if (String(err?.message || '').startsWith('DUPLICATE_CHEQUE:')) throw err;
+      if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    }
+  }
+  await safeUpsertRow(conn, 'cheques', chequeRecord);
 }
 
 async function insertJournalAndLinesSql(
   conn: mysql.Connection,
   input: CreatePostedJournalInput
-): Promise<{ journalEntryId: string; totalDebit: number; totalCredit: number }> {
+): Promise<{
+  journalEntryId: string;
+  totalDebit: number;
+  totalCredit: number;
+  entry: JournalEntry;
+  lines: JournalLine[];
+}> {
   const coa = buildDefaultChartOfAccounts();
   const postingDate = (input.postingDate || new Date().toISOString()).slice(0, 10);
 
-  // Check closed fiscal period if table exists
+  // Enforce closed fiscal period gate inside transaction
   try {
     const [fpRows]: any = await conn.query(
       'SELECT id, status, name, code FROM `fiscal_periods` WHERE ? BETWEEN startDate AND endDate LIMIT 1',
@@ -134,7 +316,7 @@ async function insertJournalAndLinesSql(
   }
 
   const nonZeroLines = input.lines.filter(
-    (l) => Number(l.debit || 0) > 0 || Number(l.credit || 0) > 0
+    (l) => roundMoney(l.debit || 0) > 0 || roundMoney(l.credit || 0) > 0
   );
   const check = validateJournalBalance(
     nonZeroLines.map((l) => ({ debit: Number(l.debit || 0), credit: Number(l.credit || 0) }))
@@ -144,32 +326,54 @@ async function insertJournalAndLinesSql(
   }
 
   const journalEntryId = `je_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const entryNumber = `JE-${postingDate.slice(0, 7).replace('-', '')}-${Math.floor(1000 + Math.random() * 9000)}`;
+  const entryNumber = `JE-${postingDate.slice(0, 7).replace('-', '')}-${Math.floor(
+    1000 + Math.random() * 9000
+  )}`;
   const fiscalPeriodId = `fp_${postingDate.slice(0, 7)}`;
   const now = new Date().toISOString();
+
+  const entry: JournalEntry = {
+    id: journalEntryId,
+    entryNumber,
+    postingDate,
+    fiscalPeriodId,
+    locationId: input.locationId || 'loc_main',
+    sourceModule: input.sourceModule,
+    sourceDocumentId: input.sourceDocumentId,
+    ...(input.sourceReference ? { sourceReference: input.sourceReference } : {}),
+    description: input.description,
+    status: 'posted',
+    idempotencyKey: input.idempotencyKey,
+    createdBy: input.createdBy,
+    createdAt: now,
+    totalDebit: check.totalDebit,
+    totalCredit: check.totalCredit,
+    linesCount: nonZeroLines.length,
+  };
 
   await conn.query(
     'INSERT INTO `journal_entries` (`id`, `entryNumber`, `postingDate`, `fiscalPeriodId`, `locationId`, `sourceModule`, `sourceDocumentId`, `sourceReference`, `description`, `status`, `idempotencyKey`, `createdBy`, `createdAt`, `totalDebit`, `totalCredit`, `linesCount`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     [
-      journalEntryId,
-      entryNumber,
-      postingDate,
-      fiscalPeriodId,
-      input.locationId || 'loc_main',
-      input.sourceModule,
-      input.sourceDocumentId,
-      input.sourceReference || null,
-      input.description,
-      'posted',
-      input.idempotencyKey,
-      input.createdBy,
-      now,
-      check.totalDebit,
-      check.totalCredit,
-      nonZeroLines.length,
+      entry.id,
+      entry.entryNumber,
+      entry.postingDate,
+      entry.fiscalPeriodId,
+      entry.locationId,
+      entry.sourceModule,
+      entry.sourceDocumentId,
+      entry.sourceReference || null,
+      entry.description,
+      entry.status,
+      entry.idempotencyKey,
+      entry.createdBy,
+      entry.createdAt,
+      entry.totalDebit,
+      entry.totalCredit,
+      entry.linesCount,
     ]
   );
 
+  const builtLines: JournalLine[] = [];
   for (let i = 0; i < nonZeroLines.length; i += 1) {
     const l = nonZeroLines[i];
     const acct = l.accountId
@@ -180,27 +384,115 @@ async function insertJournalAndLinesSql(
     if (!acct) {
       throw new Error(`Unable to resolve Chart of Account for journal line #${i + 1}`);
     }
+    const lineObj: JournalLine = {
+      id: `jl_${journalEntryId}_${i + 1}`,
+      journalEntryId,
+      lineNumber: i + 1,
+      accountId: acct.id,
+      accountCode: acct.code,
+      accountName: acct.name,
+      debit: roundMoney(l.debit || 0),
+      credit: roundMoney(l.credit || 0),
+      locationId: l.locationId || input.locationId || 'loc_main',
+      ...(l.partyType ? { partyType: l.partyType } : {}),
+      ...(l.partyId ? { partyId: l.partyId } : {}),
+      ...(l.taxRateCode ? { taxRateCode: l.taxRateCode } : {}),
+      ...(l.memo ? { memo: l.memo } : {}),
+    };
     await conn.query(
       'INSERT INTO `journal_lines` (`id`, `journalEntryId`, `lineNumber`, `accountId`, `accountCode`, `accountName`, `debit`, `credit`, `locationId`, `partyType`, `partyId`, `taxRateCode`, `memo`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
-        `jl_${journalEntryId}_${i + 1}`,
-        journalEntryId,
-        i + 1,
-        acct.id,
-        acct.code,
-        acct.name,
-        Number(l.debit || 0),
-        Number(l.credit || 0),
-        l.locationId || input.locationId || 'loc_main',
-        l.partyType || null,
-        l.partyId || null,
-        l.taxRateCode || null,
-        l.memo || null,
+        lineObj.id,
+        lineObj.journalEntryId,
+        lineObj.lineNumber,
+        lineObj.accountId,
+        lineObj.accountCode,
+        lineObj.accountName,
+        lineObj.debit,
+        lineObj.credit,
+        lineObj.locationId,
+        lineObj.partyType || null,
+        lineObj.partyId || null,
+        lineObj.taxRateCode || null,
+        lineObj.memo || null,
       ]
     );
+    builtLines.push(lineObj);
   }
 
-  return { journalEntryId, totalDebit: check.totalDebit, totalCredit: check.totalCredit };
+  return {
+    journalEntryId,
+    totalDebit: check.totalDebit,
+    totalCredit: check.totalCredit,
+    entry,
+    lines: builtLines,
+  };
+}
+
+async function mirrorFabricBranchStockSql(
+  conn: mysql.Connection,
+  fabricId: string,
+  variantId: string,
+  branchId: string,
+  nextOnHandQty: number
+): Promise<void> {
+  try {
+    const [fabRows]: any = await conn.query(
+      'SELECT id, stockByLocation, variants FROM `fabrics` WHERE id = ? LIMIT 1 FOR UPDATE',
+      [fabricId]
+    );
+    const fab = fabRows?.[0];
+    if (!fab) return;
+    const stockByLoc =
+      typeof fab.stockByLocation === 'string'
+        ? JSON.parse(fab.stockByLocation || '{}')
+        : { ...(fab.stockByLocation || {}) };
+
+    // Recompute branch sum across all warehouses for this fabric in stock_balances
+    let branchSum = roundQty(nextOnHandQty);
+    try {
+      const [balRows]: any = await conn.query(
+        'SELECT COALESCE(SUM(onHandQty), 0) AS totalQty FROM `stock_balances` WHERE fabricId = ? AND branchId = ?',
+        [fabricId, branchId]
+      );
+      if (balRows?.[0]?.totalQty !== undefined) {
+        branchSum = roundQty(Number(balRows[0].totalQty));
+      }
+    } catch {}
+    stockByLoc[branchId] = branchSum;
+
+    let nextVariants = fab.variants;
+    if (variantId && variantId !== 'base' && fab.variants) {
+      const parsedVars =
+        typeof fab.variants === 'string' ? JSON.parse(fab.variants) : fab.variants;
+      if (Array.isArray(parsedVars)) {
+        nextVariants = JSON.stringify(
+          parsedVars.map((v: any) =>
+            v.id === variantId
+              ? {
+                  ...v,
+                  stockByLocation: {
+                    ...(v.stockByLocation || {}),
+                    [branchId]: roundQty(nextOnHandQty),
+                  },
+                }
+              : v
+          )
+        );
+      }
+    } else if (typeof nextVariants === 'object' && nextVariants !== null) {
+      nextVariants = JSON.stringify(nextVariants);
+    }
+
+    await conn.query(
+      'UPDATE `fabrics` SET `stockByLocation` = ?, `variants` = ? WHERE `id` = ?',
+      [JSON.stringify(stockByLoc), nextVariants || null, fabricId]
+    );
+  } catch (err: any) {
+    if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') {
+      throw err;
+    }
+  }
 }
 
 async function applyStockMovementSql(
@@ -212,7 +504,7 @@ async function applyStockMovementSql(
     warehouseLocationId: string;
     deltaQty: number;
     unitCostIncoming?: number;
-    movementType: string;
+    movementType: StockMovementType | string;
     referenceDocType: string;
     referenceDocId: string;
     referenceNumber?: string;
@@ -220,37 +512,104 @@ async function applyStockMovementSql(
     actorId: string;
     actorName: string;
     idempotencyKey: string;
+    lineIndex?: number;
     allowNegative?: boolean;
+    allowUninitializedBalance?: boolean;
     deltaReserved?: number;
     deltaInTransit?: number;
   }
-): Promise<{ unitCostAtEvent: number; totalCostImpact: number; balanceAfter: number }> {
-  const balanceId = `${params.fabricId}__${params.variantId || 'base'}__${params.warehouseLocationId}`;
+): Promise<{
+  unitCostAtEvent: number;
+  totalCostImpact: number;
+  balanceAfter: number;
+  balance: StockBalance;
+  movement: StockMovement | null;
+  costSnapshot?: InventoryCostSnapshot;
+}> {
+  const variantId = params.variantId || 'base';
+  const balanceId = `${params.fabricId}__${variantId}__${params.warehouseLocationId}`;
   const [rows]: any = await conn.query(
     'SELECT * FROM `stock_balances` WHERE id = ? LIMIT 1 FOR UPDATE',
     [balanceId]
   );
-  const existing = rows?.[0] || {
+  const existingRow = rows?.[0] || null;
+
+  if (!existingRow && params.deltaQty < 0 && !params.allowUninitializedBalance) {
+    throw new Error(
+      `MISSING_STOCK_BALANCE: Stock balance not initialized for ${params.fabricId} (${variantId}) at ${params.warehouseLocationId}. Run ERP opening backfill or GRN first.`
+    );
+  }
+
+  const isOpeningOrMigration =
+    params.movementType === 'opening_stock' ||
+    params.referenceDocType === 'erp_migration' ||
+    params.referenceDocType === 'opening_backfill' ||
+    params.referenceDocType === 'initial_stock_seeding';
+  const hasExplicitIncomingCost =
+    params.unitCostIncoming !== undefined &&
+    Number.isFinite(Number(params.unitCostIncoming)) &&
+    Number(params.unitCostIncoming) >= 0;
+  const hasExplicitPositiveIncomingCost =
+    params.unitCostIncoming !== undefined &&
+    Number.isFinite(Number(params.unitCostIncoming)) &&
+    Number(params.unitCostIncoming) > 0;
+
+  if (!existingRow && !hasExplicitIncomingCost && !isOpeningOrMigration) {
+    throw new Error(
+      `MISSING_COST_DATA: Authoritative inventory cost is unavailable for ${params.fabricId} (${variantId}) at ${params.warehouseLocationId}.`
+    );
+  }
+
+  const isNormalCostedMovement =
+    params.movementType === 'sale' ||
+    params.movementType === 'return' ||
+    params.movementType === 'transfer_out' ||
+    params.movementType === 'transfer_in' ||
+    params.movementType === 'stock_adjustment' ||
+    params.movementType === 'damage' ||
+    params.movementType === 'tailoring_consumption';
+
+  if (isNormalCostedMovement && !isOpeningOrMigration) {
+    const existingPositiveAvg = Boolean(existingRow && Number(existingRow.avgUnitCost || 0) > 0);
+    if (params.deltaQty < 0 && !existingPositiveAvg) {
+      throw new Error(
+        `MISSING_COST_DATA: Authoritative inventory cost is unavailable (avgUnitCost <= 0) for ${params.fabricId} (${variantId}) at ${params.warehouseLocationId}.`
+      );
+    }
+    if (params.deltaQty > 0 && !hasExplicitPositiveIncomingCost && !existingPositiveAvg) {
+      throw new Error(
+        `MISSING_COST_DATA: Authoritative incoming unit cost (> 0) is unavailable for ${params.movementType} on ${params.fabricId} (${variantId}) at ${params.warehouseLocationId}.`
+      );
+    }
+  }
+
+  const now = new Date().toISOString();
+  const seededCost = hasExplicitIncomingCost ? Math.max(0, Number(params.unitCostIncoming)) : 0;
+  const existing = existingRow || {
     id: balanceId,
     fabricId: params.fabricId,
-    variantId: params.variantId || 'base',
+    variantId,
     branchId: params.branchId,
     warehouseLocationId: params.warehouseLocationId,
     onHandQty: 0,
     reservedQty: 0,
     inTransitQty: 0,
     availableQty: 0,
-    avgUnitCost: Number(params.unitCostIncoming || 0),
+    avgUnitCost: seededCost,
     totalValuation: 0,
+    updatedAt: now,
   };
 
-  const prevOnHand = Number(existing.onHandQty || 0);
-  const prevReserved = Number(existing.reservedQty || 0);
-  const prevInTransit = Number(existing.inTransitQty || 0);
-  const prevAvg = Number(existing.avgUnitCost || params.unitCostIncoming || 0);
+  const prevOnHand = roundQty(Number(existing.onHandQty || 0));
+  const prevReserved = roundQty(Number(existing.reservedQty || 0));
+  const prevInTransit = roundQty(Number(existing.inTransitQty || 0));
+  // Strict: when balance row exists, NEVER substitute incoming/fallback cost
+  const prevAvg = existingRow
+    ? Math.max(0, Number(existingRow.avgUnitCost ?? 0))
+    : seededCost;
 
   if (!params.allowNegative && params.deltaQty < 0) {
-    const available = prevOnHand - prevReserved;
+    const available = roundQty(prevOnHand - prevReserved);
     if (available + params.deltaQty < -0.0001) {
       throw new Error(
         `INSUFFICIENT_AVAILABLE_STOCK: SKU ${params.fabricId} has ${available.toFixed(2)} available at ${params.warehouseLocationId}, requested ${Math.abs(params.deltaQty)}.`
@@ -258,198 +617,644 @@ async function applyStockMovementSql(
     }
   }
 
-  const nextOnHand = Math.max(0, Number((prevOnHand + params.deltaQty).toFixed(4)));
-  const nextReserved = Math.max(0, Number((prevReserved + (params.deltaReserved || 0)).toFixed(4)));
-  const nextInTransit = Math.max(0, Number((prevInTransit + (params.deltaInTransit || 0)).toFixed(4)));
-  const nextAvailable = Number((nextOnHand - nextReserved).toFixed(4));
+  const deltaInTransit = roundQty(Number(params.deltaInTransit || 0));
+  if (deltaInTransit < 0 && prevInTransit + deltaInTransit < -0.0001) {
+    throw new Error(
+      `INSUFFICIENT_IN_TRANSIT: SKU ${params.fabricId} has ${prevInTransit.toFixed(2)} in transit at ${params.warehouseLocationId}, attempted to clear ${Math.abs(deltaInTransit)}.`
+    );
+  }
+
+  // Signed balance when allowNegative is true (no silent clamp to 0)
+  const nextOnHand = roundQty(prevOnHand + params.deltaQty);
+  const nextReserved = Math.max(0, roundQty(prevReserved + Number(params.deltaReserved || 0)));
+  const nextInTransit = Math.max(0, roundQty(prevInTransit + deltaInTransit));
+  const nextAvailable = roundQty(Math.max(0, nextOnHand - nextReserved));
 
   let unitCostAtEvent = prevAvg;
   let nextAvgCost = prevAvg;
 
   if (params.deltaQty > 0 && params.unitCostIncoming !== undefined) {
-    unitCostAtEvent = Number(params.unitCostIncoming);
+    unitCostAtEvent = Math.max(0, Number(params.unitCostIncoming));
     const totalQty = prevOnHand + params.deltaQty;
-    nextAvgCost =
-      totalQty > 0
-        ? Number(((prevOnHand * prevAvg + params.deltaQty * unitCostAtEvent) / totalQty).toFixed(4))
-        : unitCostAtEvent;
+    if (prevOnHand > 0 && totalQty > 0) {
+      nextAvgCost = roundQty(
+        (prevOnHand * prevAvg + params.deltaQty * unitCostAtEvent) / totalQty
+      );
+    } else {
+      nextAvgCost = unitCostAtEvent;
+    }
   }
 
-  const totalCostImpact = Number((Math.abs(params.deltaQty) * unitCostAtEvent).toFixed(2));
-  const nextValuation = Number((nextOnHand * nextAvgCost).toFixed(2));
-  const now = new Date().toISOString();
+  const totalCostImpact = roundMoney(Math.abs(params.deltaQty) * unitCostAtEvent);
+  const nextValuation = roundMoney(Math.max(0, nextOnHand) * nextAvgCost);
+
+  const balance: StockBalance = {
+    id: balanceId,
+    fabricId: params.fabricId,
+    variantId,
+    branchId: params.branchId,
+    warehouseLocationId: params.warehouseLocationId,
+    onHandQty: nextOnHand,
+    reservedQty: nextReserved,
+    inTransitQty: nextInTransit,
+    availableQty: nextAvailable,
+    avgUnitCost: nextAvgCost,
+    totalValuation: nextValuation,
+    updatedAt: now,
+  };
 
   await conn.query(
     'REPLACE INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     [
-      balanceId,
-      params.fabricId,
-      params.variantId || 'base',
-      params.branchId,
-      params.warehouseLocationId,
-      nextOnHand,
-      nextReserved,
-      nextInTransit,
-      nextAvailable,
-      nextAvgCost,
-      nextValuation,
-      now,
+      balance.id,
+      balance.fabricId,
+      balance.variantId,
+      balance.branchId,
+      balance.warehouseLocationId,
+      balance.onHandQty,
+      balance.reservedQty,
+      balance.inTransitQty,
+      balance.availableQty,
+      balance.avgUnitCost,
+      balance.totalValuation,
+      balance.updatedAt,
     ]
   );
 
-  const movId = `mov_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  await conn.query(
-    'INSERT INTO `stock_movements` (`id`, `movementNumber`, `timestamp`, `fabricId`, `variantId`, `branchId`, `fromWarehouseLocationId`, `toWarehouseLocationId`, `deltaQty`, `balanceAfter`, `movementType`, `unitCostAtEvent`, `totalCostImpact`, `referenceDocType`, `referenceDocId`, `referenceNumber`, `reason`, `actorId`, `actorName`, `idempotencyKey`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    [
-      movId,
-      `MOV-${Date.now().toString().slice(-6)}`,
-      now,
-      params.fabricId,
-      params.variantId || 'base',
-      params.branchId,
-      params.deltaQty < 0 ? params.warehouseLocationId : null,
-      params.deltaQty > 0 ? params.warehouseLocationId : null,
-      params.deltaQty,
-      nextOnHand,
-      params.movementType,
+  let movement: StockMovement | null = null;
+  let costSnapshot: InventoryCostSnapshot | undefined;
+
+  if (Math.abs(params.deltaQty) > 0.00001) {
+    const movId = `mov_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const movNum = `MOV-${Date.now().toString().slice(-6)}-${Math.random()
+      .toString(36)
+      .slice(2, 5)
+      .toUpperCase()}`;
+    const lineSuffix = params.lineIndex !== undefined ? `__l${params.lineIndex}` : '';
+    const movIdemKey = `${params.idempotencyKey}__${params.fabricId}__${variantId}${lineSuffix}`;
+    const signedCostImpact = roundMoney(params.deltaQty * unitCostAtEvent);
+
+    movement = {
+      id: movId,
+      movementNumber: movNum,
+      timestamp: now,
+      fabricId: params.fabricId,
+      variantId,
+      branchId: params.branchId,
+      ...(params.deltaQty < 0 ? { fromWarehouseLocationId: params.warehouseLocationId } : {}),
+      ...(params.deltaQty > 0 ? { toWarehouseLocationId: params.warehouseLocationId } : {}),
+      deltaQty: roundQty(params.deltaQty),
+      balanceAfter: nextOnHand,
+      movementType: params.movementType as StockMovementType,
       unitCostAtEvent,
-      totalCostImpact,
-      params.referenceDocType,
-      params.referenceDocId,
-      params.referenceNumber || null,
-      params.reason || null,
-      params.actorId,
-      params.actorName,
-      `${params.idempotencyKey}__${params.fabricId}__${params.variantId || 'base'}`,
-    ]
-  );
+      totalCostImpact: signedCostImpact,
+      referenceDocType: params.referenceDocType,
+      referenceDocId: params.referenceDocId,
+      ...(params.referenceNumber ? { referenceNumber: params.referenceNumber } : {}),
+      ...(params.reason ? { reason: params.reason } : {}),
+      actorId: params.actorId,
+      actorName: params.actorName,
+      idempotencyKey: movIdemKey,
+    };
 
-  return { unitCostAtEvent, totalCostImpact, balanceAfter: nextOnHand };
+    await conn.query(
+      'INSERT INTO `stock_movements` (`id`, `movementNumber`, `timestamp`, `fabricId`, `variantId`, `branchId`, `fromWarehouseLocationId`, `toWarehouseLocationId`, `deltaQty`, `balanceAfter`, `movementType`, `unitCostAtEvent`, `totalCostImpact`, `referenceDocType`, `referenceDocId`, `referenceNumber`, `reason`, `actorId`, `actorName`, `idempotencyKey`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        movement.id,
+        movement.movementNumber,
+        movement.timestamp,
+        movement.fabricId,
+        movement.variantId,
+        movement.branchId,
+        movement.fromWarehouseLocationId || null,
+        movement.toWarehouseLocationId || null,
+        movement.deltaQty,
+        movement.balanceAfter,
+        movement.movementType,
+        movement.unitCostAtEvent,
+        movement.totalCostImpact,
+        movement.referenceDocType,
+        movement.referenceDocId,
+        movement.referenceNumber || null,
+        movement.reason || null,
+        movement.actorId,
+        movement.actorName,
+        movement.idempotencyKey,
+      ]
+    );
+
+    if (Math.abs(nextAvgCost - prevAvg) > 0.001 || params.movementType === 'opening_stock') {
+      costSnapshot = {
+        id: `csnap_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: now,
+        fabricId: params.fabricId,
+        variantId,
+        branchId: params.branchId,
+        previousAvgCost: prevAvg,
+        newAvgCost: nextAvgCost,
+        onHandAfter: nextOnHand,
+        triggerMovementId: movement.id,
+      };
+      try {
+        await conn.query(
+          'INSERT INTO `inventory_cost_snapshots` (`id`, `timestamp`, `fabricId`, `variantId`, `branchId`, `previousAvgCost`, `newAvgCost`, `onHandAfter`, `triggerMovementId`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            costSnapshot.id,
+            costSnapshot.timestamp,
+            costSnapshot.fabricId,
+            costSnapshot.variantId,
+            costSnapshot.branchId,
+            costSnapshot.previousAvgCost,
+            costSnapshot.newAvgCost,
+            costSnapshot.onHandAfter,
+            costSnapshot.triggerMovementId,
+          ]
+        );
+      } catch (err: any) {
+        if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+      }
+    }
+
+    await mirrorFabricBranchStockSql(conn, params.fabricId, variantId, params.branchId, nextOnHand);
+  }
+
+  return {
+    unitCostAtEvent,
+    totalCostImpact,
+    balanceAfter: nextOnHand,
+    balance,
+    movement,
+    costSnapshot,
+  };
+}
+
+async function resolveStoreAllowsNegativeStock(conn: mysql.Connection): Promise<boolean> {
+  try {
+    const [rows]: any = await conn.query('SELECT featureModules FROM `store_settings` LIMIT 1');
+    const raw = rows?.[0]?.featureModules;
+    if (!raw) return false;
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return parsed?.negativeStockAllowed === true;
+  } catch {
+    return false;
+  }
 }
 
 export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
-  const { app, signingSecret, apiRateLimiter, getMysqlConfig, isPrivateOrRestrictedHost, formatMySqlError } = deps;
+  const {
+    app,
+    signingSecret,
+    apiRateLimiter,
+    getMysqlConfig,
+    isPrivateOrRestrictedHost,
+    formatMySqlError,
+    createConnection,
+    firestoreAdmin,
+  } = deps;
 
-  function requireErpSession(
+  function resolveAuthoritativeProvider(
     req: express.Request,
-    res: express.Response,
-    action?: SensitiveActionType,
-    branchId?: string
-  ): ErpSessionUser | null {
-    const session = extractErpSessionFromRequest(req, signingSecret);
-    if (!session) {
-      res.status(401).json({ success: false, code: 'UNAUTHORIZED', error: 'Verified ERP staff session required.' });
-      return null;
-    }
-    if (branchId && !userHasBranchAccess(session, branchId)) {
-      res.status(403).json({
+    res: express.Response
+  ): 'firestore' | 'mysql' | null {
+    if (isProductionNodeEnv() && (!signingSecret || signingSecret.length < 32)) {
+      res.status(503).json({
         success: false,
-        code: 'BRANCH_SCOPE_DENIED',
-        error: `User is assigned to branch "${session.assignedLocationId}" and cannot mutate branch "${branchId}".`,
+        code: 'PRODUCTION_CONFIG_ERROR',
+        error: 'Server SESSION_SECRET is not safely configured for production.',
       });
       return null;
     }
-    if (action && !rolePermitsAction(session.role, action)) {
-      const overrideToken = String(req.headers['x-erp-override'] || req.body?.overrideToken || '');
-      if (!overrideToken) {
+
+    const rawExplicit =
+      req.body?.config?.activeProvider ??
+      (typeof req.query?.provider === 'string' ? req.query.provider : undefined);
+    const explicit =
+      typeof rawExplicit === 'string' && rawExplicit.trim().length > 0
+        ? rawExplicit.trim().toLowerCase()
+        : undefined;
+
+    if (explicit !== undefined && explicit !== 'firestore' && explicit !== 'mysql') {
+      res.status(400).json({
+        success: false,
+        code: 'UNSUPPORTED_AUTHORITATIVE_PROVIDER',
+        error: `Database provider "${explicit}" cannot run live authoritative ERP transactions. Select either "mysql" or "firestore" exclusively.`,
+      });
+      return null;
+    }
+
+    const lock = resolveAuthoritativeBackendConstraint();
+    if (lock.error) {
+      res.status(503).json({
+        success: false,
+        code: 'PRODUCTION_CONFIG_ERROR',
+        error: lock.error,
+      });
+      return null;
+    }
+    if (lock.backend) {
+      if (explicit && explicit !== lock.backend) {
+        res.status(409).json({
+          success: false,
+          code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+          error: `Server authoritative backend is locked to "${lock.backend}". Requests targeting "${explicit}" are rejected to guarantee mutual exclusivity.`,
+        });
+        return null;
+      }
+      return lock.backend;
+    }
+
+    if (explicit === 'firestore') return 'firestore';
+    if (explicit === 'mysql') return 'mysql';
+    if (firestoreAdmin) return 'firestore';
+    if (createConnection) return 'mysql';
+    return 'firestore';
+  }
+
+  function getFirestoreDb(): FirestoreAdminLike {
+    return firestoreAdmin?.db || (getAdminFirestore() as unknown as FirestoreAdminLike);
+  }
+
+  function getFirebaseAuth(): FirebaseAdminAuthLike {
+    return firestoreAdmin?.auth || (getAdminAuth() as unknown as FirebaseAdminAuthLike);
+  }
+
+  function resolveEffectiveMysqlConfig(
+    req: express.Request,
+    res: express.Response,
+    authRole?: string
+  ): any | null {
+    if (deps.resolveMysqlConfig) {
+      const resolved = deps.resolveMysqlConfig(req.body?.config, { authRole });
+      if (!resolved.allowed || !resolved.config) {
+        res.status(resolved.statusCode || 403).json({
+          success: false,
+          code: resolved.code || 'CLIENT_MYSQL_CONFIG_FORBIDDEN',
+          error: resolved.error || 'MySQL configuration rejected by server security policy.',
+        });
+        return null;
+      }
+      return resolved.config;
+    }
+    try {
+      return getMysqlConfig(req.body?.config, { authRole });
+    } catch (err: any) {
+      res.status(err?.statusCode || 403).json({
+        success: false,
+        code: err?.code || 'CLIENT_MYSQL_CONFIG_FORBIDDEN',
+        error: err?.message || 'MySQL configuration rejected by server security policy.',
+      });
+      return null;
+    }
+  }
+
+  async function openMySqlConnection(config: any): Promise<mysql.Connection> {
+    if (createConnection) {
+      return createConnection(config);
+    }
+    if (deps.validateMysqlDestination) {
+      const allowPriv =
+        config?.source === 'server_env' && process.env.MYSQL_ALLOW_PRIVATE_SERVER_HOST === 'true';
+      const dest = await deps.validateMysqlDestination(config.host, Number(config.port || 3306), {
+        allowPrivateServerHost: allowPriv,
+      });
+      if (!dest.allowed || !dest.pinnedIp) {
+        const err = new Error(dest.error || 'Blocked MySQL host.') as Error & { code: string };
+        err.code = dest.code || 'SSRF_BLOCKED';
+        throw err;
+      }
+      const originalHost = dest.originalHost || config.host;
+      return mysql.createConnection({
+        ...config,
+        host: dest.pinnedIp,
+        ...(config.ssl && originalHost !== dest.pinnedIp
+          ? { ssl: { ...config.ssl, servername: originalHost } }
+          : {}),
+        connectTimeout: 6000,
+      });
+    }
+    return mysql.createConnection({
+      ...config,
+      connectTimeout: 6000,
+    });
+  }
+
+  function extractIdentityAndOverride(
+    req: express.Request,
+    res: express.Response
+  ): {
+    session: ErpSessionUser;
+    rawOverrideToken?: string;
+  } | null {
+    const session = extractErpSessionFromRequest(req, signingSecret);
+    if (!session) {
+      res.status(401).json({
+        success: false,
+        code: 'UNAUTHORIZED',
+        error: 'Verified ERP staff session required.',
+      });
+      return null;
+    }
+    const rawOverrideToken = String(
+      req.headers['x-erp-override'] || req.body?.overrideToken || ''
+    ).trim();
+    return {
+      session,
+      ...(rawOverrideToken ? { rawOverrideToken } : {}),
+    };
+  }
+
+  function verifyLiveAuthorization(
+    res: express.Response,
+    liveSession: ErpSessionUser,
+    action: SensitiveActionType | undefined,
+    branchId: string,
+    rawOverrideToken?: string
+  ): { overrideToken?: string; overrideAction?: SensitiveActionType } | null {
+    if (branchId && !userHasBranchAccess(liveSession, branchId)) {
+      res.status(403).json({
+        success: false,
+        code: 'BRANCH_SCOPE_DENIED',
+        error: `User is assigned to branch "${liveSession.assignedLocationId}" and cannot mutate branch "${branchId}".`,
+      });
+      return null;
+    }
+
+    if (action && !rolePermitsAction(liveSession.role, action)) {
+      if (!rawOverrideToken) {
         res.status(403).json({
           success: false,
           code: 'OVERRIDE_REQUIRED',
-          error: `Role "${session.role}" requires Manager/Admin override authorization for "${action}".`,
+          error: `Role "${liveSession.role}" requires Manager/Admin override authorization for "${action}".`,
         });
         return null;
       }
-      const ovrCheck = consumeOverrideToken(overrideToken, action, branchId || session.assignedLocationId, signingSecret);
-      if (!ovrCheck.valid) {
+      const claims = verifyErpToken<ErpOverrideClaims>(rawOverrideToken, signingSecret);
+      if (!claims || !claims.overrideId) {
         res.status(403).json({
           success: false,
           code: 'INVALID_OVERRIDE',
-          error: ovrCheck.reason || 'Manager override verification failed.',
+          error: 'Invalid or expired manager override token.',
         });
         return null;
       }
+      return { overrideToken: rawOverrideToken, overrideAction: action };
     }
-    return session;
+
+    return rawOverrideToken ? { overrideToken: rawOverrideToken, overrideAction: action } : {};
   }
 
   // -------------------------------------------------------------
   // 1. Server-Verified Credential Login & Single-Use Override Tokens
   // -------------------------------------------------------------
   app.post('/api/auth/login', apiRateLimiter, async (req, res) => {
-    const { username, password, pin, config: userConfig } = req.body || {};
+    const { username, password, pin, firebaseIdToken, config: userConfig } = req.body || {};
     if (!username || (!password && !pin)) {
-      return res.status(400).json({ success: false, error: 'Username and password or PIN are required.' });
+      return res
+        .status(400)
+        .json({ success: false, error: 'Username and password or PIN are required.' });
     }
 
-    const cfg = getMysqlConfig(userConfig);
-    if (userConfig?.activeProvider === 'mysql' && cfg.host && !isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306))) {
-      let conn: mysql.Connection | null = null;
-      try {
-        conn = await openMySqlConnection(cfg);
-        const result = await verifyMySqlStaffCredential({ conn, usernameOrId: String(username), password, pin });
-        await conn.end();
-        conn = null;
-        if (!result.ok || !result.user) {
-          return res.status(401).json({ success: false, error: result.error || 'Authentication failed.' });
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'mysql') {
+      const cfg = resolveEffectiveMysqlConfig(req, res);
+      if (!cfg) return;
+      if (
+        (userConfig?.activeProvider === 'mysql' || createConnection) &&
+        cfg.host &&
+        !isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306))
+      ) {
+        let conn: mysql.Connection | null = null;
+        try {
+          conn = await openMySqlConnection(cfg);
+          const result = await verifyMySqlStaffCredential({
+            conn,
+            usernameOrId: String(username),
+            password,
+            pin,
+          });
+          await conn.end();
+          conn = null;
+          if (!result.ok || !result.user) {
+            return res
+              .status(401)
+              .json({ success: false, error: result.error || 'Authentication failed.' });
+          }
+          const token = issueSessionTokenForUser(result.user, signingSecret);
+          setSessionCookie(res, token);
+          return res.json({ success: true, token, user: result.user });
+        } catch (err: any) {
+          if (conn) try { await conn.end(); } catch {}
+          return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
         }
-        const token = issueSessionTokenForUser(result.user, signingSecret);
-        setSessionCookie(res, token);
-        return res.json({ success: true, token, user: result.user });
-      } catch (err: any) {
-        if (conn) try { await conn.end(); } catch {}
-        return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
       }
+
+      return res.status(400).json({
+        success: false,
+        error: 'MySQL credential login endpoint requires valid MySQL database configuration.',
+      });
     }
 
-    return res.status(400).json({
-      success: false,
-      error: 'MySQL credential login endpoint requires MySQL database configuration.',
-    });
+    try {
+      const fsDb = getFirestoreDb();
+      const result = await verifyFirestoreStaffCredential({
+        db: fsDb,
+        usernameOrId: String(username),
+        password,
+        pin,
+      });
+      if (!result.ok || !result.user) {
+        return res
+          .status(401)
+          .json({ success: false, error: result.error || 'Authentication failed.' });
+      }
+      let terminalSessionSynced = false;
+      if (firebaseIdToken && typeof firebaseIdToken === 'string') {
+        const syncRes = await syncFirestoreTerminalSessionDoc({
+          db: fsDb,
+          adminAuth: getFirebaseAuth(),
+          firebaseIdToken,
+          user: result.user,
+        });
+        terminalSessionSynced = syncRes.synced;
+      }
+      const token = issueSessionTokenForUser(result.user, signingSecret);
+      setSessionCookie(res, token);
+      return res.json({ success: true, token, user: result.user, terminalSessionSynced });
+    } catch (err: any) {
+      if (isFirestoreAdminPermissionError(err)) {
+        return res.status(503).json({
+          success: false,
+          code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+          error:
+            'Backend Firestore access requires Cloud IAM permission (roles/datastore.user) on the runtime service account.',
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Firestore login verification failed.',
+      });
+    }
   });
 
   app.post('/api/auth/verify-override', apiRateLimiter, async (req, res) => {
-    const { staffIdOrUsername, pin, password, action, branchId, config: userConfig } = req.body || {};
+    const { staffIdOrUsername, pin, password, action, branchId, config: userConfig } =
+      req.body || {};
     if (!staffIdOrUsername || (!pin && !password) || !action) {
-      return res.status(400).json({ success: false, error: 'Approver credentials, PIN/password, and action are required.' });
+      return res.status(400).json({
+        success: false,
+        error: 'Approver credentials, PIN/password, and action are required.',
+      });
     }
-    const cfg = getMysqlConfig(userConfig);
-    if (userConfig?.activeProvider === 'mysql' && cfg.host && !isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306))) {
-      let conn: mysql.Connection | null = null;
-      try {
-        conn = await openMySqlConnection(cfg);
-        const resAuth = await verifyMySqlStaffCredential({
-          conn,
-          usernameOrId: String(staffIdOrUsername),
-          password,
-          pin,
-        });
-        await conn.end();
-        conn = null;
-        if (!resAuth.ok || !resAuth.user) {
-          return res.status(401).json({ success: false, error: resAuth.error || 'Approver verification failed.' });
-        }
-        if (!rolePermitsAction(resAuth.user.role, action as SensitiveActionType)) {
-          return res.status(403).json({
-            success: false,
-            error: `Approver "${resAuth.user.name}" (${resAuth.user.role}) is not authorized for "${action}".`,
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'mysql') {
+      const cfg = resolveEffectiveMysqlConfig(req, res);
+      if (!cfg) return;
+      if (
+        (userConfig?.activeProvider === 'mysql' || createConnection) &&
+        cfg.host &&
+        !isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306))
+      ) {
+        let conn: mysql.Connection | null = null;
+        try {
+          conn = await openMySqlConnection(cfg);
+          const resAuth = await verifyMySqlStaffCredential({
+            conn,
+            usernameOrId: String(staffIdOrUsername),
+            password,
+            pin,
           });
+          await conn.end();
+          conn = null;
+          if (!resAuth.ok || !resAuth.user) {
+            return res.status(401).json({
+              success: false,
+              error: resAuth.error || 'Approver verification failed.',
+            });
+          }
+          if (!rolePermitsAction(resAuth.user.role, action as SensitiveActionType)) {
+            return res.status(403).json({
+              success: false,
+              error: `Approver "${resAuth.user.name}" (${resAuth.user.role}) is not authorized for "${action}".`,
+            });
+          }
+          if (
+            branchId &&
+            branchId !== 'all' &&
+            !userHasBranchAccess(
+              {
+                staffId: resAuth.user.id,
+                username: resAuth.user.username,
+                role: resAuth.user.role,
+                assignedLocationId: resAuth.user.assignedLocationId,
+                iat: 0,
+                exp: 0,
+              },
+              String(branchId)
+            )
+          ) {
+            return res.status(403).json({
+              success: false,
+              error: `Approver "${resAuth.user.name}" lacks authority for branch "${branchId}".`,
+            });
+          }
+          const overrideToken = issueOverrideToken(
+            resAuth.user,
+            action,
+            branchId || 'all',
+            signingSecret
+          );
+          return res.json({
+            success: true,
+            overrideToken,
+            approver: {
+              id: resAuth.user.id,
+              name: resAuth.user.name,
+              role: resAuth.user.role,
+            },
+          });
+        } catch (err: any) {
+          if (conn) try { await conn.end(); } catch {}
+          return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
         }
-        const overrideToken = issueOverrideToken(resAuth.user, action, branchId || 'all', signingSecret);
-        return res.json({
-          success: true,
-          overrideToken,
-          approver: {
-            id: resAuth.user.id,
-            name: resAuth.user.name,
-            role: resAuth.user.role,
-          },
-        });
-      } catch (err: any) {
-        if (conn) try { await conn.end(); } catch {}
-        return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
       }
+      return res
+        .status(400)
+        .json({ success: false, error: 'Override verification requires active MySQL connection.' });
     }
-    return res.status(400).json({ success: false, error: 'Override verification requires active MySQL connection.' });
+
+    try {
+      const fsDb = getFirestoreDb();
+      const resAuth = await verifyFirestoreStaffCredential({
+        db: fsDb,
+        usernameOrId: String(staffIdOrUsername),
+        password,
+        pin,
+      });
+      if (!resAuth.ok || !resAuth.user) {
+        return res.status(401).json({
+          success: false,
+          error: resAuth.error || 'Approver verification failed.',
+        });
+      }
+      if (!rolePermitsAction(resAuth.user.role, action as SensitiveActionType)) {
+        return res.status(403).json({
+          success: false,
+          error: `Approver "${resAuth.user.name}" (${resAuth.user.role}) is not authorized for "${action}".`,
+        });
+      }
+      if (
+        branchId &&
+        branchId !== 'all' &&
+        !userHasBranchAccess(
+          {
+            staffId: resAuth.user.id,
+            username: resAuth.user.username,
+            role: resAuth.user.role,
+            assignedLocationId: resAuth.user.assignedLocationId,
+            iat: 0,
+            exp: 0,
+          },
+          String(branchId)
+        )
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: `Approver "${resAuth.user.name}" lacks authority for branch "${branchId}".`,
+        });
+      }
+      const overrideToken = issueOverrideToken(
+        resAuth.user,
+        action,
+        branchId || 'all',
+        signingSecret
+      );
+      return res.json({
+        success: true,
+        overrideToken,
+        approver: {
+          id: resAuth.user.id,
+          name: resAuth.user.name,
+          role: resAuth.user.role,
+        },
+      });
+    } catch (err: any) {
+      if (isFirestoreAdminPermissionError(err)) {
+        return res.status(503).json({
+          success: false,
+          code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+          error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Firestore override verification failed.',
+      });
+    }
   });
 
   app.post('/api/auth/logout', (_req, res) => {
@@ -457,16 +1262,189 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     return res.json({ success: true });
   });
 
-  app.get('/api/auth/session', (req, res) => {
+  app.get('/api/auth/session', async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
     const session = extractErpSessionFromRequest(req, signingSecret);
     if (!session) {
       return res.status(401).json({ authenticated: false });
     }
-    return res.json({ authenticated: true, session });
+    if (provider === 'firestore') {
+      try {
+        const fsDb = getFirestoreDb();
+        const liveStaff = await resolveFirestoreLiveStaff(fsDb, session.staffId);
+        if (!liveStaff) {
+          return res.status(403).json({ authenticated: false, code: 'ACCOUNT_INVALID_OR_DEACTIVATED' });
+        }
+        if (Number(session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
+          return res.status(401).json({ authenticated: false, code: 'SESSION_REVOKED' });
+        }
+        return res.json({
+          authenticated: true,
+          session: {
+            ...session,
+            role: liveStaff.role,
+            assignedLocationId: liveStaff.assignedLocationId,
+            sessionVersion: liveStaff.sessionVersion,
+          },
+        });
+      } catch (err: any) {
+        return res.status(503).json({
+          authenticated: false,
+          code: isFirestoreAdminPermissionError(err) ? 'FIRESTORE_ADMIN_IAM_REQUIRED' : 'AUTH_DB_UNAVAILABLE',
+          error: err?.message || 'Unable to verify staff session with Firestore.',
+        });
+      }
+    }
+    const cfg = resolveEffectiveMysqlConfig(req, res, session.role);
+    if (!cfg) return;
+    if (cfg?.host && (!isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306)) || createConnection)) {
+      let conn: mysql.Connection | null = null;
+      try {
+        conn = await openMySqlConnection(cfg);
+        const liveCheck = await resolveMySqlLiveStaff(conn, session.staffId, session);
+        await conn.end();
+        conn = null;
+        if (!liveCheck.ok || !liveCheck.user) {
+          return res.status(liveCheck.statusCode || 401).json({
+            authenticated: false,
+            code: liveCheck.code || 'SESSION_REVOKED',
+          });
+        }
+        return res.json({
+          authenticated: true,
+          session: {
+            ...session,
+            role: liveCheck.user.role,
+            assignedLocationId: liveCheck.user.assignedLocationId,
+            sessionVersion: liveCheck.user.sessionVersion,
+          },
+        });
+      } catch (err: any) {
+        if (conn) try { await conn.end(); } catch {}
+        return res.status(503).json({
+          authenticated: false,
+          code: 'AUTH_DB_UNAVAILABLE',
+          error: formatMySqlError(err, cfg),
+        });
+      }
+    }
+    return res.status(503).json({
+      authenticated: false,
+      code: 'AUTH_DB_UNAVAILABLE',
+      error: 'MySQL session verification requires an accessible server-configured MySQL database.',
+    });
   });
 
+  async function runFirestoreErpTx(
+    req: express.Request,
+    res: express.Response,
+    action: SensitiveActionType | undefined,
+    branchId: string,
+    fn: (args: {
+      db: FirestoreAdminLike;
+      session: ErpSessionUser;
+      overrideToken?: string;
+    }) => Promise<AdminErpTxResult>
+  ) {
+    const authCtx = extractIdentityAndOverride(req, res);
+    if (!authCtx) return;
+
+    try {
+      const fsDb = getFirestoreDb();
+      const liveStaff = await resolveFirestoreLiveStaff(fsDb, authCtx.session.staffId);
+      if (!liveStaff) {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: 'Staff account no longer exists or has been deactivated.',
+        });
+      }
+      if (Number(authCtx.session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
+        return res.status(401).json({
+          success: false,
+          code: 'SESSION_REVOKED',
+          error: 'Session has been invalidated due to a credential, role, branch, or security update. Please sign in again.',
+        });
+      }
+      const liveSession: ErpSessionUser = {
+        ...authCtx.session,
+        staffId: liveStaff.id,
+        username: liveStaff.username,
+        name: liveStaff.name,
+        role: liveStaff.role,
+        assignedLocationId: liveStaff.assignedLocationId,
+        sessionVersion: liveStaff.sessionVersion,
+      };
+      const authz = verifyLiveAuthorization(res, liveSession, action, branchId, authCtx.rawOverrideToken);
+      if (!authz) return;
+
+      const txRes = await fn({
+        db: fsDb,
+        session: liveSession,
+        overrideToken: authz.overrideToken,
+      });
+
+      return res.json({
+        ...txRes.extra,
+        success: true,
+        status: txRes.status,
+        resultDocId: txRes.resultDocId,
+      });
+    } catch (err: any) {
+      if (isFirestoreAdminPermissionError(err)) {
+        return res.status(503).json({
+          success: false,
+          code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+          error:
+            'Backend Firestore access requires Cloud IAM permission (roles/datastore.user) on the runtime service account.',
+        });
+      }
+      const message = String(err?.message || 'Transactional Firestore ERP operation failed');
+      const isServiceUnavailable =
+        err?.code === 14 ||
+        err?.code === 10 ||
+        err?.code === 4 ||
+        message.startsWith('UNAVAILABLE') ||
+        message.startsWith('ABORTED');
+      if (isServiceUnavailable) {
+        return res.status(503).json({
+          success: false,
+          code: 'FIRESTORE_UNAVAILABLE',
+          error: message,
+        });
+      }
+      const status =
+        message.startsWith('OVERRIDE_REQUIRED') ||
+        message.startsWith('INVALID_OVERRIDE') ||
+        message.startsWith('BRANCH_SCOPE_DENIED') ||
+        message.startsWith('RBAC_FORBIDDEN')
+          ? 403
+          : message.startsWith('INSUFFICIENT_') ||
+            message.startsWith('UNBALANCED_') ||
+            message.startsWith('ALREADY_') ||
+            message.startsWith('DUPLICATE_') ||
+            message.startsWith('CREDIT_LIMIT_') ||
+            message.startsWith('OVER_RECEIPT_') ||
+            message.startsWith('MISSING_STOCK_BALANCE') ||
+            message.startsWith('MISSING_COST_DATA') ||
+            message.startsWith('VARIANCE_HOLD') ||
+            message.startsWith('IDEMPOTENCY_IN_FLIGHT') ||
+            message.startsWith('FISCAL_PERIOD_')
+          ? 409
+          : 400;
+      const codeMatch = message.match(/^([A-Z0-9_]+):/);
+      return res.status(status).json({
+        success: false,
+        error: message,
+        ...(codeMatch ? { code: codeMatch[1] } : {}),
+      });
+    }
+  }
+
   // -------------------------------------------------------------
-  // 2. Transactional ACID ERP Endpoints (MySQL Multi-Table Locks)
+  // 2. Transactional ACID ERP Endpoints (Atomic Idempotency Lock)
   // -------------------------------------------------------------
   async function runMySqlErpTx(
     req: express.Request,
@@ -475,12 +1453,19 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     branchId: string,
     idempotencyKey: string,
     operationType: string,
-    work: (conn: mysql.Connection, session: ErpSessionUser) => Promise<{ docId: string; extra?: Record<string, any> }>
+    work: (
+      conn: mysql.Connection,
+      session: ErpSessionUser,
+      overrideClaims?: ErpOverrideClaims
+    ) => Promise<{ docId: string; extra?: Record<string, any> }>
   ) {
-    const session = requireErpSession(req, res, action, branchId);
-    if (!session) return;
+    const authCtx = extractIdentityAndOverride(req, res);
+    if (!authCtx) return;
 
-    const cfg = getMysqlConfig(req.body?.config);
+    const { session: tokenSession, rawOverrideToken } = authCtx;
+    const cfg = resolveEffectiveMysqlConfig(req, res, tokenSession.role);
+    if (!cfg) return;
+
     const firewallViolation = isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306));
     if (firewallViolation) {
       return res.status(400).json({ success: false, error: firewallViolation });
@@ -489,159 +1474,856 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     let conn: mysql.Connection | null = null;
     try {
       conn = await openMySqlConnection(cfg);
-      await conn.beginTransaction();
 
-      const dup = await checkIdempotency(conn, idempotencyKey);
-      if (dup.alreadyProcessed) {
-        await conn.commit();
+      // Authoritative live staff re-resolution from MySQL before EVERY ERP transaction:
+      // Signed token proves identity only; live role, branch, active state, and sessionVersion come from MySQL.
+      const liveCheck = await resolveMySqlLiveStaff(conn, tokenSession.staffId, tokenSession);
+      if (!liveCheck.ok || !liveCheck.user) {
         await conn.end();
-        return res.json({
-          success: true,
-          status: 'duplicate_ignored',
-          resultDocId: dup.resultDocId,
-          message: 'Operation already applied (idempotent replay).',
+        conn = null;
+        return res.status(liveCheck.statusCode || 403).json({
+          success: false,
+          code: liveCheck.code || 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: liveCheck.error || 'Staff account invalid, disabled, or session revoked.',
         });
       }
 
-      const result = await work(conn, session);
-      await recordIdempotency(conn, idempotencyKey, operationType, result.docId);
-      await conn.commit();
-      await conn.end();
-      conn = null;
+      const session: ErpSessionUser = {
+        ...tokenSession,
+        staffId: liveCheck.user.id,
+        username: liveCheck.user.username,
+        name: liveCheck.user.name,
+        role: liveCheck.user.role,
+        assignedLocationId: liveCheck.user.assignedLocationId,
+        sessionVersion: liveCheck.user.sessionVersion,
+      };
 
-      return res.json({
+      const authz = verifyLiveAuthorization(res, session, action, branchId, rawOverrideToken);
+      if (!authz) {
+        await conn.end();
+        conn = null;
+        return;
+      }
+      const { overrideToken, overrideAction } = authz;
+
+      await conn.beginTransaction();
+
+      // Consume single-use override token inside the ACID SQL transaction whenever provided
+      let overrideClaims: ErpOverrideClaims | undefined;
+      if (overrideToken && overrideAction) {
+        const ovrCheck = await consumeOverrideTokenPersistent(
+          conn,
+          overrideToken,
+          overrideAction,
+          branchId || session.assignedLocationId,
+          signingSecret
+        );
+        if (!ovrCheck.valid || !ovrCheck.claims) {
+          await conn.rollback();
+          await conn.end();
+          conn = null;
+          return res.status(403).json({
+            success: false,
+            code: 'INVALID_OVERRIDE',
+            error: ovrCheck.reason || 'Manager override verification failed.',
+          });
+        }
+        overrideClaims = ovrCheck.claims;
+      }
+
+      // Atomic upfront idempotency lock inside BEGIN ... COMMIT (prevents simultaneous-terminal race)
+      if (idempotencyKey) {
+        try {
+          await conn.query(
+            'INSERT INTO `sync_idempotency_keys` (`idempotencyKey`, `operationType`, `status`, `resultDocId`, `processedAt`) VALUES (?, ?, ?, ?, ?)',
+            [idempotencyKey, operationType, 'processing', '', new Date().toISOString()]
+          );
+        } catch (lockErr: any) {
+          if (lockErr?.code === 'ER_DUP_ENTRY') {
+            let existing: any = null;
+            try {
+              const [dupRows]: any = await conn.query(
+                'SELECT status, resultDocId, resultPayload FROM `sync_idempotency_keys` WHERE idempotencyKey = ? LIMIT 1 FOR UPDATE',
+                [idempotencyKey]
+              );
+              existing = dupRows?.[0] || null;
+            } catch (selErr: any) {
+              if (selErr?.code === 'ER_BAD_FIELD_ERROR') {
+                const [dupRows]: any = await conn.query(
+                  'SELECT status, resultDocId FROM `sync_idempotency_keys` WHERE idempotencyKey = ? LIMIT 1 FOR UPDATE',
+                  [idempotencyKey]
+                );
+                existing = dupRows?.[0] || null;
+              } else {
+                throw selErr;
+              }
+            }
+
+            if (
+              existing &&
+              (existing.status === 'applied' || existing.status === 'duplicate_ignored')
+            ) {
+              await conn.commit();
+              await conn.end();
+              conn = null;
+              let cachedExtra: Record<string, any> = {};
+              if (existing.resultPayload) {
+                try {
+                  cachedExtra =
+                    typeof existing.resultPayload === 'string'
+                      ? JSON.parse(existing.resultPayload)
+                      : existing.resultPayload;
+                } catch {}
+              }
+              return res.json({
+                ...cachedExtra,
+                success: true,
+                status: 'duplicate_ignored',
+                resultDocId: existing.resultDocId,
+                message: 'Operation already applied (idempotent replay).',
+              });
+            }
+
+            await conn.rollback();
+            await conn.end();
+            conn = null;
+            return res.status(409).json({
+              success: false,
+              code: 'IDEMPOTENCY_IN_FLIGHT',
+              error: 'Concurrent duplicate request in progress for this idempotency key.',
+            });
+          } else if (lockErr?.code !== 'ER_NO_SUCH_TABLE') {
+            throw lockErr;
+          }
+        }
+      }
+
+      const result = await work(conn, session, overrideClaims);
+      const responseBody = {
         success: true,
         status: 'applied',
         resultDocId: result.docId,
         ...(result.extra || {}),
-      });
+      };
+
+      if (idempotencyKey) {
+        const nowIso = new Date().toISOString();
+        try {
+          await conn.query(
+            'UPDATE `sync_idempotency_keys` SET `status` = ?, `resultDocId` = ?, `resultPayload` = ?, `processedAt` = ? WHERE `idempotencyKey` = ?',
+            ['applied', result.docId, JSON.stringify(responseBody), nowIso, idempotencyKey]
+          );
+        } catch (err: any) {
+          if (err?.code === 'ER_BAD_FIELD_ERROR') {
+            await conn.query(
+              'UPDATE `sync_idempotency_keys` SET `status` = ?, `resultDocId` = ?, `processedAt` = ? WHERE `idempotencyKey` = ?',
+              ['applied', result.docId, nowIso, idempotencyKey]
+            );
+          } else if (err?.code !== 'ER_NO_SUCH_TABLE') {
+            throw err;
+          }
+        }
+      }
+
+      await conn.commit();
+      await conn.end();
+      conn = null;
+
+      if (overrideClaims?.overrideId) {
+        markOverrideConsumedInMemory(overrideClaims.overrideId);
+      }
+
+      return res.json(responseBody);
     } catch (err: any) {
       if (conn) {
         try { await conn.rollback(); } catch {}
         try { await conn.end(); } catch {}
       }
       const message = err?.message || 'Transactional ERP operation failed';
-      const status = message.startsWith('INSUFFICIENT_') || message.startsWith('UNBALANCED_') ? 409 : 400;
+      const status =
+        message.startsWith('INSUFFICIENT_') ||
+        message.startsWith('UNBALANCED_') ||
+        message.startsWith('ALREADY_') ||
+        message.startsWith('DUPLICATE_') ||
+        message.startsWith('CREDIT_LIMIT_') ||
+        message.startsWith('OVER_RECEIPT_') ||
+        message.startsWith('MISSING_STOCK_BALANCE') ||
+        message.startsWith('MISSING_COST_DATA') ||
+        message.startsWith('VARIANCE_HOLD') ||
+        err?.code === 'ER_DUP_ENTRY'
+          ? 409
+          : 400;
       return res.status(status).json({ success: false, error: message, code: err?.code });
     }
   }
 
+  // POST /api/erp/sales/post
   app.post('/api/erp/sales/post', apiRateLimiter, async (req, res) => {
-    const { sale, idempotencyKey } = req.body || {};
-    if (!sale || !sale.id || !sale.locationId) {
-      return res.status(400).json({ success: false, error: 'Valid sale payload required.' });
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    const {
+      sale,
+      idempotencyKey,
+      allowNegativeOverride,
+      overrideReason,
+      cashTx,
+      activeShift,
+      customerUpdate,
+      creditAccountUpdate,
+      customerCreditTx,
+      redeemedVouchers,
+      chequeRecord,
+      interBranchSettlements,
+      updatedOrigSales,
+    } = req.body || {};
+
+    let validatedSale;
+    try {
+      validatedSale = validateSalePayloadPreLedger(sale);
+    } catch (valErr: any) {
+      return res.status(400).json({ success: false, error: valErr?.message || 'Invalid sale payload.' });
     }
-    const requiresOverride = Number(sale.discountAmount || 0) > 0;
+
+    const requiresDiscountOverride =
+      Number(sale.discountTotal || sale.discountAmount || 0) > 0;
+    const actionRequired: SensitiveActionType | undefined = allowNegativeOverride
+      ? 'stock_adjustment'
+      : requiresDiscountOverride
+      ? 'discount_override'
+      : undefined;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        actionRequired,
+        validatedSale.locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreSale({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
+    }
+
     await runMySqlErpTx(
       req,
       res,
-      requiresOverride ? 'discount_override' : undefined,
-      sale.locationId,
-      idempotencyKey || sale.idempotencyKey || `sale_${sale.id}`,
+      actionRequired,
+      validatedSale.locationId,
+      idempotencyKey || sale.idempotencyKey || `sale_${validatedSale.saleId}`,
       'sale',
-      async (conn, session) => {
-        const lines: Array<{ fabricId: string; variantId: string; qty: number; warehouseLocationId: string }> =
-          (sale.items || []).map((item: any) => ({
-            fabricId: item.fabricId,
-            variantId: item.variantId || 'base',
-            qty: Number(item.quantity || 0),
-            warehouseLocationId: item.warehouseLocationId || `wh_${sale.locationId}_showroom`,
-          }));
+      async (conn, session, overrideClaims) => {
+        const delta = createEmptyDelta();
+        const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
+        const canOverrideNegative = Boolean(
+          allowNegativeOverride &&
+            (rolePermitsAction(session.role, 'stock_adjustment') || overrideClaims)
+        );
+        const allowNegative = storeAllowsNegative || canOverrideNegative;
 
         let totalCogs = 0;
-        for (const line of lines) {
+        const enrichedItems: any[] = [];
+        for (let idx = 0; idx < validatedSale.lines.length; idx += 1) {
+          const norm = validatedSale.lines[idx];
+          const whId = getDefaultWarehouseId(
+            validatedSale.locationId,
+            norm.isReturn ? 'returns' : 'showroom'
+          );
+          let returnCost: number | undefined;
+          if (norm.isReturn) {
+            if (norm.costAtSale !== undefined && Number.isFinite(Number(norm.costAtSale))) {
+              returnCost = Number(norm.costAtSale);
+            } else {
+              returnCost = await resolveBranchExistingAvgCostSql(
+                conn,
+                norm.fabricId,
+                norm.variantId,
+                validatedSale.locationId
+              );
+            }
+            if (returnCost === undefined) {
+              throw new Error(
+                `MISSING_COST_DATA: Missing original costAtSale and StockBalance.avgUnitCost for returned SKU ${norm.fabricId}.`
+              );
+            }
+          }
           const mov = await applyStockMovementSql(conn, {
-            fabricId: line.fabricId,
-            variantId: line.variantId,
-            branchId: sale.locationId,
-            warehouseLocationId: line.warehouseLocationId,
-            deltaQty: -Math.abs(line.qty),
-            movementType: 'sale',
+            fabricId: norm.fabricId,
+            variantId: norm.variantId,
+            branchId: validatedSale.locationId,
+            warehouseLocationId: norm.raw?.warehouseLocationId || whId,
+            deltaQty: norm.isReturn ? norm.quantity : -norm.quantity,
+            unitCostIncoming: norm.isReturn ? returnCost : undefined,
+            movementType: norm.isReturn ? 'return' : 'sale',
             referenceDocType: 'sale',
-            referenceDocId: sale.id,
-            referenceNumber: sale.invoiceNumber,
+            referenceDocId: validatedSale.saleId,
+            referenceNumber: validatedSale.invoiceNumber,
             actorId: session.staffId,
             actorName: session.name || session.username,
-            idempotencyKey: idempotencyKey || sale.id,
+            idempotencyKey: idempotencyKey || validatedSale.saleId,
+            lineIndex: idx,
+            allowNegative,
+            allowUninitializedBalance: norm.isReturn,
           });
-          totalCogs += mov.totalCostImpact;
+          mergeBalanceIntoDelta(delta, mov.balance);
+          if (mov.movement) delta.newMovements.push(mov.movement);
+          if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
+
+          if (norm.isReturn) {
+            totalCogs = roundMoney(totalCogs - mov.totalCostImpact);
+          } else {
+            totalCogs = roundMoney(totalCogs + mov.totalCostImpact);
+          }
+          enrichedItems.push({
+            ...norm.raw,
+            costAtSale: mov.unitCostAtEvent,
+          });
         }
+
+        const finalCogs = Math.max(0, roundMoney(totalCogs));
+        const resolvedIdem = idempotencyKey || sale.idempotencyKey || `sale_${validatedSale.saleId}`;
+        const stampedSale = {
+          ...sale,
+          items: enrichedItems,
+          costOfGoodsSold: finalCogs,
+          idempotencyKey: resolvedIdem,
+          cashierName: session.name || session.username,
+        };
 
         const journalInput = buildPosSaleJournalInput(
           {
-            ...sale,
-            costOfGoodsSold: totalCogs,
-            idempotencyKey: idempotencyKey || sale.idempotencyKey || `je_sale_${sale.id}`,
+            ...stampedSale,
+            idempotencyKey: `je_sale_${validatedSale.saleId}`,
           },
-          totalCogs,
+          finalCogs,
           session.name || session.username
         );
         const je = await insertJournalAndLinesSql(conn, journalInput);
+        delta.newJournalEntries.push(je.entry);
+        delta.newJournalLines.push(...je.lines);
+        stampedSale.journalEntryId = je.journalEntryId;
 
         await conn.query(
-          'REPLACE INTO `sales` (`id`, `invoiceNumber`, `date`, `locationId`, `customerId`, `customerName`, `subtotal`, `discountAmount`, `taxTotal`, `grandTotal`, `paymentMethod`, `paymentStatus`, `costOfGoodsSold`, `journalEntryId`, `items`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'REPLACE INTO `sales` (`id`, `invoiceNumber`, `locationId`, `customerId`, `customerName`, `customerPhone`, `date`, `subtotal`, `discountTotal`, `taxTotal`, `grandTotal`, `costOfGoodsSold`, `paymentStatus`, `journalEntryId`, `idempotencyKey`, `cashierName`, `items`, `taxBreakdown`, `payments`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [
-            sale.id,
-            sale.invoiceNumber,
-            sale.date,
-            sale.locationId,
-            sale.customerId || null,
-            sale.customerName || 'Walk-in',
-            Number(sale.subtotal || 0),
-            Number(sale.discountAmount || 0),
-            Number(sale.taxTotal || 0),
-            Number(sale.grandTotal || 0),
-            sale.paymentMethod || 'cash',
-            sale.paymentStatus || 'paid',
-            totalCogs,
+            stampedSale.id,
+            stampedSale.invoiceNumber,
+            stampedSale.locationId,
+            stampedSale.customerId || null,
+            stampedSale.customerName || 'Walk-in',
+            stampedSale.customerPhone || null,
+            stampedSale.date,
+            Number(stampedSale.subtotal || 0),
+            Number(stampedSale.discountTotal ?? stampedSale.discountAmount ?? 0),
+            Number(stampedSale.taxTotal || 0),
+            Number(stampedSale.grandTotal || 0),
+            finalCogs,
+            stampedSale.paymentStatus || 'paid',
             je.journalEntryId,
-            JSON.stringify(sale.items || []),
+            resolvedIdem,
+            stampedSale.cashierName,
+            JSON.stringify(stampedSale.items || []),
+            JSON.stringify(stampedSale.taxBreakdown || []),
+            JSON.stringify(stampedSale.payments || {}),
           ]
         );
 
-        await insertAuditEventSql(
+        const creditAmt = roundMoney(Number(stampedSale.payments?.creditHandExchange || 0));
+        let serverCreditBalanceAfter: number | undefined;
+        if (stampedSale.customerId) {
+          const ptsDelta =
+            Number(stampedSale.loyaltyPointsEarned || 0) -
+            Number(stampedSale.loyaltyPointsUsed || 0);
+          let liveCustomerRow: any = null;
+          try {
+            const [cRows]: any = await conn.query(
+              'SELECT * FROM `customers` WHERE id = ? LIMIT 1 FOR UPDATE',
+              [stampedSale.customerId]
+            );
+            liveCustomerRow = cRows?.[0] || null;
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+
+          if (creditAmt > 0) {
+            let liveAccRow: any = null;
+            try {
+              const [accRows]: any = await conn.query(
+                'SELECT * FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE',
+                [stampedSale.customerId]
+              );
+              liveAccRow = accRows?.[0] || null;
+            } catch (err: any) {
+              if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+            }
+
+            if (liveAccRow && (liveAccRow.isBlocked === 1 || liveAccRow.isBlocked === true)) {
+              throw new Error(
+                `CREDIT_LIMIT_BLOCKED: Customer credit account for "${stampedSale.customerId}" is blocked.`
+              );
+            }
+            const prevAccBal = roundMoney(
+              Number(
+                liveAccRow?.outstandingBalance ??
+                  liveCustomerRow?.outstandingBalance ??
+                  0
+              )
+            );
+            const effectiveLimit = Number(
+              liveAccRow?.creditLimit ?? liveCustomerRow?.creditLimit ?? 0
+            );
+            const nextAccBal = roundMoney(prevAccBal + creditAmt);
+            if (
+              effectiveLimit > 0 &&
+              nextAccBal > effectiveLimit + 0.01 &&
+              !overrideClaims &&
+              !rolePermitsAction(session.role, 'credit_limit_change')
+            ) {
+              throw new Error(
+                `CREDIT_LIMIT_EXCEEDED: Credit total ${nextAccBal.toFixed(2)} exceeds limit ${effectiveLimit.toFixed(2)} for customer ${stampedSale.customerId}.`
+              );
+            }
+            serverCreditBalanceAfter = nextAccBal;
+
+            if (liveAccRow) {
+              try {
+                await conn.query(
+                  'UPDATE `customer_credit_accounts` SET `totalCreditSales` = COALESCE(`totalCreditSales`, 0) + ?, `outstandingBalance` = ? WHERE `customerId` = ?',
+                  [creditAmt, nextAccBal, stampedSale.customerId]
+                );
+              } catch (err: any) {
+                if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+              }
+            } else if (creditAccountUpdate) {
+              await safeUpsertRow(conn, 'customer_credit_accounts', {
+                ...creditAccountUpdate,
+                customerId: stampedSale.customerId,
+                totalCreditSales: roundMoney(Number(creditAccountUpdate.totalCreditSales || 0) || creditAmt),
+                outstandingBalance: nextAccBal,
+              });
+            }
+          }
+
+          if (liveCustomerRow) {
+            const nextCustOut = roundMoney(Number(liveCustomerRow.outstandingBalance || 0) + creditAmt);
+            const nextCustTotal = roundMoney(
+              Number(liveCustomerRow.totalPurchases || 0) + Number(stampedSale.grandTotal || 0)
+            );
+            const nextPts = Math.max(0, Number(liveCustomerRow.loyaltyPoints || 0) + ptsDelta);
+            await conn.query(
+              'UPDATE `customers` SET `outstandingBalance` = ?, `totalPurchases` = ?, `loyaltyPoints` = ? WHERE `id` = ?',
+              [nextCustOut, nextCustTotal, nextPts, stampedSale.customerId]
+            );
+          } else if (customerUpdate) {
+            await safeUpsertRow(conn, 'customers', customerUpdate);
+          }
+
+          if (customerCreditTx) {
+            await safeUpsertRow(conn, 'customer_credit_txs', {
+              ...customerCreditTx,
+              ...(serverCreditBalanceAfter !== undefined
+                ? { balanceAfter: serverCreditBalanceAfter }
+                : {}),
+            });
+          }
+        }
+
+        if (activeShift) {
+          await safeUpsertRow(conn, 'pos_shifts', activeShift);
+        }
+        if (cashTx) {
+          await safeUpsertRow(conn, 'cash_transactions', cashTx);
+        }
+        if (chequeRecord) {
+          await upsertUniqueChequeSql(conn, chequeRecord);
+        }
+        if (Array.isArray(redeemedVouchers)) {
+          for (const rv of redeemedVouchers) {
+            await safeUpsertRow(conn, 'return_vouchers', rv);
+          }
+        }
+        if (Array.isArray(interBranchSettlements)) {
+          for (const ibs of interBranchSettlements) {
+            await safeUpsertRow(conn, 'inter_branch_settlements', ibs);
+          }
+        }
+        if (Array.isArray(updatedOrigSales)) {
+          for (const origUpd of updatedOrigSales) {
+            if (origUpd?.id && origUpd?.returnStatus) {
+              try {
+                await conn.query(
+                  'UPDATE `sales` SET `returnStatus` = ? WHERE `id` = ?',
+                  [origUpd.returnStatus, origUpd.id]
+                );
+              } catch (err: any) {
+                if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') {
+                  throw err;
+                }
+              }
+            }
+          }
+        }
+
+        const audit = await insertAuditEventSql(
           conn,
           buildImmutableAuditEvent({
             actorId: session.staffId,
             actorName: session.name || session.username,
             actorRole: session.role,
-            branchId: sale.locationId,
-            action: 'SALE_POSTED',
+            branchId: stampedSale.locationId,
+            action: canOverrideNegative ? 'SALE_NEGATIVE_STOCK_OVERRIDE' : 'SALE_POSTED',
             targetEntity: 'sales',
-            targetId: sale.id,
-            newValue: { grandTotal: sale.grandTotal, cogs: totalCogs, journalEntryId: je.journalEntryId },
-            referenceTxId: sale.invoiceNumber,
+            targetId: stampedSale.id,
+            newValue: {
+              grandTotal: stampedSale.grandTotal,
+              cogs: finalCogs,
+              journalEntryId: je.journalEntryId,
+              negativeStockOverride: canOverrideNegative,
+            },
+            reason: overrideReason || (canOverrideNegative ? 'Manager negative stock override' : undefined),
+            approvedById:
+              overrideClaims?.approverId || (canOverrideNegative ? session.staffId : undefined),
+            approvedByName:
+              overrideClaims?.approverName ||
+              (canOverrideNegative ? session.name || session.username : undefined),
+            referenceTxId: stampedSale.invoiceNumber,
           })
         );
+        delta.newAuditEvents.push(audit);
 
-        return { docId: sale.id, extra: { costOfGoodsSold: totalCogs, journalEntryId: je.journalEntryId } };
+        return {
+          docId: stampedSale.id,
+          extra: {
+            sale: stampedSale,
+            costOfGoodsSold: finalCogs,
+            journalEntryId: je.journalEntryId,
+            delta,
+          },
+        };
       }
     );
   });
 
+  // POST /api/erp/sales/void (Authoritative Sale Void + Restock + Reversing GL)
+  app.post('/api/erp/sales/void', apiRateLimiter, async (req, res) => {
+    const { saleId, reason, locationId, idempotencyKey } = req.body || {};
+    const cleanReason = String(reason || '').trim();
+    if (!saleId || cleanReason.length < 3) {
+      return res.status(400).json({
+        success: false,
+        error: 'saleId and a void reason (minimum 3 characters) are required.',
+      });
+    }
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'sale_void',
+        String(locationId || 'all'),
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreSaleVoid({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
+    }
+
+    await runMySqlErpTx(
+      req,
+      res,
+      'sale_void',
+      String(locationId || 'all'),
+      idempotencyKey || `void_sale_${saleId}`,
+      'sale_void',
+      async (conn, session, overrideClaims) => {
+        const [saleRows]: any = await conn.query(
+          'SELECT * FROM `sales` WHERE id = ? LIMIT 1 FOR UPDATE',
+          [saleId]
+        );
+        const rawSale = saleRows?.[0];
+        if (!rawSale) {
+          throw new Error(`Sale "${saleId}" not found.`);
+        }
+        const parsedSale: any = {
+          ...rawSale,
+          items: typeof rawSale.items === 'string' ? JSON.parse(rawSale.items) : rawSale.items || [],
+          taxBreakdown:
+            typeof rawSale.taxBreakdown === 'string'
+              ? JSON.parse(rawSale.taxBreakdown)
+              : rawSale.taxBreakdown || [],
+          payments:
+            typeof rawSale.payments === 'string'
+              ? JSON.parse(rawSale.payments)
+              : rawSale.payments || {},
+        };
+        if (parsedSale.status === 'VOIDED' || parsedSale.paymentStatus === 'VOIDED') {
+          throw new Error(`ALREADY_VOIDED: Sale ${parsedSale.invoiceNumber || saleId} is already voided.`);
+        }
+        if (!userHasBranchAccess(session, parsedSale.locationId)) {
+          throw new Error(
+            `BRANCH_SCOPE_DENIED: Operator lacks permission to void sales in branch ${parsedSale.locationId}.`
+          );
+        }
+
+        const delta = createEmptyDelta();
+        for (let idx = 0; idx < (parsedSale.items || []).length; idx += 1) {
+          const norm = normalizeSaleLineItem(parsedSale.items[idx]);
+          if (!norm.fabricId || norm.quantity <= 0) continue;
+          const whId = getDefaultWarehouseId(
+            parsedSale.locationId,
+            norm.isReturn ? 'returns' : 'showroom'
+          );
+          let resolvedCost =
+            norm.costAtSale !== undefined && Number.isFinite(Number(norm.costAtSale))
+              ? Number(norm.costAtSale)
+              : await resolveBranchExistingAvgCostSql(
+                  conn,
+                  norm.fabricId,
+                  norm.variantId,
+                  parsedSale.locationId
+                );
+          if (resolvedCost === undefined) {
+            throw new Error(
+              `MISSING_COST_DATA: Cannot void sale ${parsedSale.invoiceNumber || saleId}; missing costAtSale and StockBalance.avgUnitCost for SKU ${norm.fabricId}.`
+            );
+          }
+          const mov = await applyStockMovementSql(conn, {
+            fabricId: norm.fabricId,
+            variantId: norm.variantId,
+            branchId: parsedSale.locationId,
+            warehouseLocationId: norm.raw?.warehouseLocationId || whId,
+            deltaQty: norm.isReturn ? -norm.quantity : norm.quantity,
+            unitCostIncoming: norm.isReturn ? undefined : resolvedCost,
+            movementType: norm.isReturn ? 'stock_adjustment' : 'return',
+            referenceDocType: 'sale_void',
+            referenceDocId: parsedSale.id,
+            referenceNumber: parsedSale.invoiceNumber,
+            reason: `Void ${parsedSale.invoiceNumber}: ${cleanReason}`,
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            idempotencyKey: idempotencyKey || `void_${parsedSale.id}`,
+            lineIndex: idx,
+            allowNegative: true,
+            allowUninitializedBalance: !norm.isReturn,
+          });
+          mergeBalanceIntoDelta(delta, mov.balance);
+          if (mov.movement) delta.newMovements.push(mov.movement);
+          if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
+        }
+
+        const jeInput = buildSaleVoidJournalInput(
+          parsedSale,
+          session.name || session.username,
+          cleanReason
+        );
+        let jeId: string | undefined;
+        if (jeInput) {
+          const je = await insertJournalAndLinesSql(conn, jeInput);
+          delta.newJournalEntries.push(je.entry);
+          delta.newJournalLines.push(...je.lines);
+          jeId = je.journalEntryId;
+        }
+
+        const nowIso = new Date().toISOString();
+        const approverName =
+          overrideClaims?.approverName || session.name || session.username;
+        const voidedSale = {
+          ...parsedSale,
+          status: 'VOIDED',
+          paymentStatus: 'VOIDED',
+          voidReason: cleanReason,
+          authorizedBy: approverName,
+          voidedAt: nowIso,
+        };
+
+        try {
+          await conn.query(
+            'UPDATE `sales` SET `status` = ?, `paymentStatus` = ?, `voidReason` = ?, `authorizedBy` = ?, `voidedAt` = ? WHERE `id` = ?',
+            ['VOIDED', 'VOIDED', cleanReason, approverName, nowIso, parsedSale.id]
+          );
+        } catch (err: any) {
+          if (err?.code === 'ER_BAD_FIELD_ERROR') {
+            await conn.query(
+              'UPDATE `sales` SET `paymentStatus` = ? WHERE `id` = ?',
+              ['VOIDED', parsedSale.id]
+            );
+          } else {
+            throw err;
+          }
+        }
+
+        const creditAmt = roundMoney(Number(parsedSale.payments?.creditHandExchange || 0));
+        if (creditAmt > 0 && parsedSale.customerId) {
+          try {
+            await conn.query(
+              'UPDATE `customer_credit_accounts` SET `outstandingBalance` = GREATEST(0, `outstandingBalance` - ?) WHERE `customerId` = ?',
+              [creditAmt, parsedSale.customerId]
+            );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+          }
+          try {
+            await conn.query(
+              'UPDATE `customers` SET `outstandingBalance` = GREATEST(0, COALESCE(`outstandingBalance`, 0) - ?) WHERE `id` = ?',
+              [creditAmt, parsedSale.customerId]
+            );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+          }
+        }
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: parsedSale.locationId,
+            action: 'SALE_VOIDED',
+            targetEntity: 'sales',
+            targetId: parsedSale.id,
+            previousValue: {
+              invoiceNumber: parsedSale.invoiceNumber,
+              grandTotal: parsedSale.grandTotal,
+              paymentStatus: parsedSale.paymentStatus,
+            },
+            newValue: { status: 'VOIDED', journalEntryId: jeId },
+            reason: cleanReason,
+            approvedById: overrideClaims?.approverId || session.staffId,
+            approvedByName: approverName,
+            referenceTxId: parsedSale.invoiceNumber,
+          })
+        );
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: parsedSale.id,
+          extra: { voidedSale, journalEntryId: jeId, delta },
+        };
+      }
+    );
+  });
+
+  // POST /api/erp/returns/post
   app.post('/api/erp/returns/post', apiRateLimiter, async (req, res) => {
-    const { returnRecord, restockCogs, idempotencyKey } = req.body || {};
+    const returnRecord = req.body?.returnRecord || req.body?.ret;
+    const {
+      restockCogs,
+      idempotencyKey,
+      allowNegativeOverride,
+      origReturnStatus,
+      issuedVoucher,
+      cashTx,
+      customerCreditTx,
+      shiftUpdate,
+      interBranchSettlement,
+    } = req.body || {};
+
     if (!returnRecord?.id || !returnRecord?.locationId) {
       return res.status(400).json({ success: false, error: 'Valid returnRecord required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'refund_return',
+        returnRecord.locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreReturn({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
     }
     await runMySqlErpTx(
       req,
       res,
       'refund_return',
       returnRecord.locationId,
-      idempotencyKey || `ret_${returnRecord.id}`,
+      idempotencyKey || returnRecord.idempotencyKey || `ret_${returnRecord.id}`,
       'return',
-      async (conn, session) => {
+      async (conn, session, overrideClaims) => {
+        const delta = createEmptyDelta();
         let computedRestockCogs = Number(restockCogs || 0);
-        if (computedRestockCogs === 0 && Array.isArray(returnRecord.returnedItems)) {
-          for (const ri of returnRecord.returnedItems) {
+        const shouldComputeStock =
+          computedRestockCogs === 0 && Array.isArray(returnRecord.returnedItems);
+
+        if (shouldComputeStock) {
+          let origSaleItems: any[] = [];
+          if (returnRecord.originalSaleId || returnRecord.originalInvoiceNumber) {
+            try {
+              const [origRows]: any = returnRecord.originalSaleId
+                ? await conn.query('SELECT items FROM `sales` WHERE id = ? LIMIT 1', [
+                    returnRecord.originalSaleId,
+                  ])
+                : await conn.query('SELECT items FROM `sales` WHERE invoiceNumber = ? LIMIT 1', [
+                    returnRecord.originalInvoiceNumber,
+                  ]);
+              const rawItems = origRows?.[0]?.items;
+              origSaleItems =
+                typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems || [];
+            } catch (err: any) {
+              if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+            }
+          }
+
+          for (let idx = 0; idx < returnRecord.returnedItems.length; idx += 1) {
+            const ri = returnRecord.returnedItems[idx];
+            if (ri.restockCondition === 'damaged' || ri.restockCondition === 'Damaged') continue;
+            const qty = Math.abs(Number(ri.quantity || 0));
+            if (qty <= 0) continue;
+
+            const variantId = ri.variantId || 'base';
+            const origLine = origSaleItems.find(
+              (ol: any) =>
+                (ol?.fabric?.id || ol?.fabricId) === ri.fabricId &&
+                (ol?.selectedVariantId || ol?.variantId || 'base') === variantId
+            );
+            const explicitCost =
+              origLine?.costAtSale !== undefined && Number.isFinite(Number(origLine.costAtSale))
+                ? Number(origLine.costAtSale)
+                : ri.costAtSale !== undefined && Number.isFinite(Number(ri.costAtSale))
+                ? Number(ri.costAtSale)
+                : ri.unitCost !== undefined && Number.isFinite(Number(ri.unitCost))
+                ? Number(ri.unitCost)
+                : await resolveBranchExistingAvgCostSql(
+                    conn,
+                    ri.fabricId,
+                    variantId,
+                    returnRecord.locationId
+                  );
+            if (explicitCost === undefined) {
+              throw new Error(
+                `MISSING_COST_DATA: Cannot process return for SKU ${ri.fabricId} without original costAtSale or branch StockBalance.avgUnitCost.`
+              );
+            }
+
             const mov = await applyStockMovementSql(conn, {
               fabricId: ri.fabricId,
-              variantId: ri.variantId || 'base',
+              variantId,
               branchId: returnRecord.locationId,
-              warehouseLocationId: `wh_${returnRecord.locationId}_returns`,
-              deltaQty: Math.abs(Number(ri.quantity || 0)),
-              unitCostIncoming: Number(ri.costAtSale || 0),
+              warehouseLocationId: getDefaultWarehouseId(returnRecord.locationId, 'returns'),
+              deltaQty: qty,
+              unitCostIncoming: explicitCost,
               movementType: 'return',
               referenceDocType: 'return',
               referenceDocId: returnRecord.id,
@@ -649,18 +2331,136 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               actorId: session.staffId,
               actorName: session.name || session.username,
               idempotencyKey: idempotencyKey || returnRecord.id,
+              lineIndex: idx,
+              allowUninitializedBalance: true,
             });
-            computedRestockCogs += mov.totalCostImpact;
+            mergeBalanceIntoDelta(delta, mov.balance);
+            if (mov.movement) delta.newMovements.push(mov.movement);
+            if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
+            computedRestockCogs = roundMoney(computedRestockCogs + mov.totalCostImpact);
           }
         }
+
+        // Deduct exchange items if this return is a product exchange
+        if (Array.isArray(returnRecord.exchangeItems) && returnRecord.exchangeItems.length > 0) {
+          const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
+          const allowNegative =
+            storeAllowsNegative ||
+            Boolean(
+              allowNegativeOverride &&
+                (rolePermitsAction(session.role, 'stock_adjustment') || overrideClaims)
+            );
+          for (let eIdx = 0; eIdx < returnRecord.exchangeItems.length; eIdx += 1) {
+            const norm = normalizeSaleLineItem(returnRecord.exchangeItems[eIdx]);
+            if (!norm.fabricId || norm.quantity <= 0) continue;
+            const mov = await applyStockMovementSql(conn, {
+              fabricId: norm.fabricId,
+              variantId: norm.variantId,
+              branchId: returnRecord.locationId,
+              warehouseLocationId: getDefaultWarehouseId(returnRecord.locationId, 'showroom'),
+              deltaQty: -norm.quantity,
+              movementType: 'sale',
+              referenceDocType: 'return_exchange',
+              referenceDocId: returnRecord.id,
+              referenceNumber: returnRecord.returnNumber,
+              actorId: session.staffId,
+              actorName: session.name || session.username,
+              idempotencyKey: `${idempotencyKey || returnRecord.id}_ex`,
+              lineIndex: eIdx,
+              allowNegative,
+            });
+            mergeBalanceIntoDelta(delta, mov.balance);
+            if (mov.movement) delta.newMovements.push(mov.movement);
+          }
+        }
+
         const journalInput = buildReturnJournalInput({
           ret: returnRecord,
           restockedCostTotal: computedRestockCogs,
-          taxReversedTotal: Number(returnRecord.taxReversedTotal ?? returnRecord.taxTotal ?? 0),
+          taxReversedTotal: Number(
+            returnRecord.taxReversedTotal ?? returnRecord.taxTotal ?? 0
+          ),
           createdBy: session.name || session.username,
         });
         const je = await insertJournalAndLinesSql(conn, journalInput);
-        await insertAuditEventSql(
+        delta.newJournalEntries.push(je.entry);
+        delta.newJournalLines.push(...je.lines);
+
+        await conn.query(
+          'REPLACE INTO `returns` (`id`, `returnNumber`, `originalInvoiceNumber`, `locationId`, `date`, `type`, `totalRefundValue`, `differenceAmount`, `settlementMethod`, `returnedItems`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            returnRecord.id,
+            returnRecord.returnNumber || returnRecord.id,
+            returnRecord.originalInvoiceNumber || null,
+            returnRecord.locationId,
+            returnRecord.date || new Date().toISOString(),
+            returnRecord.type || 'refund',
+            Number(returnRecord.totalRefundValue || 0),
+            Number(returnRecord.differenceAmount || 0),
+            returnRecord.settlementMethod || 'cash',
+            JSON.stringify(returnRecord.returnedItems || []),
+          ]
+        );
+
+        if (returnRecord.originalSaleId) {
+          try {
+            await conn.query(
+              'UPDATE `sales` SET `returnStatus` = ? WHERE `id` = ?',
+              [
+                origReturnStatus ||
+                  (returnRecord.type === 'exchange' ? 'exchanged' : 'partial_return'),
+                returnRecord.originalSaleId,
+              ]
+            );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+        }
+
+        if (issuedVoucher) {
+          await safeUpsertRow(conn, 'return_vouchers', issuedVoucher);
+        }
+
+        if (
+          (returnRecord.type === 'credit_adjustment' ||
+            returnRecord.settlementMethod === 'store_credit') &&
+          returnRecord.customerId
+        ) {
+          const creditAmt = roundMoney(
+            Number(returnRecord.creditAdjustedAmount || returnRecord.totalRefundValue || 0)
+          );
+          try {
+            await conn.query(
+              'UPDATE `customer_credit_accounts` SET `outstandingBalance` = GREATEST(0, `outstandingBalance` - ?) WHERE `customerId` = ?',
+              [creditAmt, returnRecord.customerId]
+            );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+          }
+          try {
+            await conn.query(
+              'UPDATE `customers` SET `outstandingBalance` = GREATEST(0, COALESCE(`outstandingBalance`, 0) - ?) WHERE `id` = ?',
+              [creditAmt, returnRecord.customerId]
+            );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+          }
+        }
+
+        if (customerCreditTx) {
+          await safeUpsertRow(conn, 'customer_credit_txs', customerCreditTx);
+        }
+        if (cashTx) {
+          await safeUpsertRow(conn, 'cash_transactions', cashTx);
+        }
+        if (shiftUpdate) {
+          await safeUpsertRow(conn, 'pos_shifts', shiftUpdate);
+        }
+        if (interBranchSettlement) {
+          await safeUpsertRow(conn, 'inter_branch_settlements', interBranchSettlement);
+        }
+
+        const audit = await insertAuditEventSql(
           conn,
           buildImmutableAuditEvent({
             actorId: session.staffId,
@@ -670,66 +2470,415 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             action: 'RETURN_POSTED',
             targetEntity: 'returns',
             targetId: returnRecord.id,
-            newValue: { totalRefundValue: returnRecord.totalRefundValue, journalEntryId: je.journalEntryId },
+            newValue: {
+              totalRefundValue: returnRecord.totalRefundValue,
+              journalEntryId: je.journalEntryId,
+            },
             referenceTxId: returnRecord.returnNumber,
           })
         );
-        return { docId: returnRecord.id, extra: { journalEntryId: je.journalEntryId } };
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: returnRecord.id,
+          extra: {
+            returnRecord,
+            journalEntryId: je.journalEntryId,
+            restockedCostTotal: computedRestockCogs,
+            delta,
+          },
+        };
       }
     );
   });
 
-  app.post('/api/erp/inventory/adjust', apiRateLimiter, async (req, res) => {
-    const { fabricId, variantId, branchId, warehouseLocationId, deltaQty, unitCost, movementType, reason, idempotencyKey } = req.body || {};
-    if (!fabricId || !branchId || !Number.isFinite(Number(deltaQty))) {
-      return res.status(400).json({ success: false, error: 'fabricId, branchId, and finite deltaQty are required.' });
+  // POST /api/erp/credit/payment (Authoritative Customer AR Credit Collection)
+  app.post('/api/erp/credit/payment', apiRateLimiter, async (req, res) => {
+    const {
+      txId,
+      customerId,
+      customerName,
+      locationId,
+      amount,
+      paymentMode,
+      referenceNumber,
+      notes,
+      idempotencyKey,
+      creditTx,
+      bankAccountId,
+      cashTx,
+      activeShift,
+      chequeRecord,
+    } = req.body || {};
+
+    if (!customerId || !locationId || !Number.isFinite(Number(amount)) || Number(amount) <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'customerId, locationId, and positive amount are required.',
+      });
+    }
+    const paymentId = txId || creditTx?.id || `crpay_${Date.now()}`;
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'cash_operation',
+        locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreCustomerPayment({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
+    }
+
+    await runMySqlErpTx(
+      req,
+      res,
+      'cash_operation',
+      locationId,
+      idempotencyKey || `ar_pay_${paymentId}`,
+      'customer_credit_payment',
+      async (conn, session) => {
+        const delta = createEmptyDelta();
+        const payAmt = roundMoney(Number(amount));
+        const now = new Date().toISOString();
+
+        const je = await insertJournalAndLinesSql(
+          conn,
+          buildCustomerPaymentJournalInput({
+            txId: paymentId,
+            customerId,
+            customerName: customerName || 'Customer',
+            locationId,
+            date: now.slice(0, 10),
+            amount: payAmt,
+            paymentMode: paymentMode || 'cash',
+            referenceNumber,
+            createdBy: session.name || session.username,
+          })
+        );
+        delta.newJournalEntries.push(je.entry);
+        delta.newJournalLines.push(...je.lines);
+
+        let nextAccBal: number | undefined;
+        try {
+          const [accRows]: any = await conn.query(
+            'SELECT outstandingBalance FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE',
+            [customerId]
+          );
+          if (accRows?.[0]) {
+            nextAccBal = Math.max(0, roundMoney(Number(accRows[0].outstandingBalance || 0) - payAmt));
+            await conn.query(
+              'UPDATE `customer_credit_accounts` SET `totalPaymentsReceived` = COALESCE(`totalPaymentsReceived`, 0) + ?, `outstandingBalance` = ?, `lastPaymentDate` = ?, `lastPaymentAmount` = ? WHERE `customerId` = ?',
+              [payAmt, nextAccBal, now, payAmt, customerId]
+            );
+          }
+        } catch (err: any) {
+          if (err?.code === 'ER_BAD_FIELD_ERROR') {
+            await conn.query(
+              'UPDATE `customer_credit_accounts` SET `outstandingBalance` = GREATEST(0, `outstandingBalance` - ?), `lastPaymentDate` = ? WHERE `customerId` = ?',
+              [payAmt, now, customerId]
+            );
+          } else if (err?.code !== 'ER_NO_SUCH_TABLE') {
+            throw err;
+          }
+        }
+
+        try {
+          const [custRows]: any = await conn.query(
+            'SELECT outstandingBalance FROM `customers` WHERE id = ? LIMIT 1 FOR UPDATE',
+            [customerId]
+          );
+          if (custRows?.[0]) {
+            const nextCustBal = Math.max(
+              0,
+              roundMoney(Number(custRows[0].outstandingBalance || 0) - payAmt)
+            );
+            if (nextAccBal === undefined) nextAccBal = nextCustBal;
+            await conn.query(
+              'UPDATE `customers` SET `outstandingBalance` = ? WHERE `id` = ?',
+              [nextCustBal, customerId]
+            );
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+
+        if (creditTx) {
+          await safeUpsertRow(conn, 'customer_credit_txs', {
+            ...creditTx,
+            ...(nextAccBal !== undefined ? { balanceAfter: nextAccBal } : {}),
+          });
+        }
+        if (bankAccountId) {
+          try {
+            await conn.query(
+              'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) + ? WHERE `id` = ?',
+              [payAmt, bankAccountId]
+            );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+        }
+        if (cashTx) {
+          await safeUpsertRow(conn, 'cash_transactions', cashTx);
+        }
+        if (activeShift) {
+          await safeUpsertRow(conn, 'pos_shifts', activeShift);
+        }
+        if (chequeRecord) {
+          await upsertUniqueChequeSql(conn, chequeRecord);
+        }
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: locationId,
+            action: 'CUSTOMER_CREDIT_PAYMENT',
+            targetEntity: 'customer_credit_accounts',
+            targetId: customerId,
+            newValue: { amount: payAmt, paymentMode, journalEntryId: je.journalEntryId },
+            reason: notes,
+            referenceTxId: referenceNumber || paymentId,
+          })
+        );
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: paymentId,
+          extra: {
+            creditTx: creditTx || {
+              id: paymentId,
+              customerId,
+              amount: payAmt,
+              type: 'payment',
+              date: now,
+              paymentMode,
+              receiptNumber: referenceNumber,
+              notes,
+            },
+            journalEntryId: je.journalEntryId,
+            amount: payAmt,
+            delta,
+          },
+        };
+      }
+    );
+  });
+
+  // POST /api/erp/stock/adjust and /api/erp/inventory/adjust
+  const handleStockAdjust: express.RequestHandler = async (req, res) => {
+    const {
+      fabricId,
+      fabricName,
+      variantId,
+      branchId,
+      warehouseLocationId,
+      deltaQty,
+      unitCost,
+      movementType,
+      reason,
+      allowNegativeOverride,
+      idempotencyKey,
+    } = req.body || {};
+    if (!fabricId || !branchId || !Number.isFinite(Number(deltaQty)) || Number(deltaQty) === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'fabricId, branchId, and non-zero finite deltaQty are required.',
+      });
+    }
+    const key = idempotencyKey || `adj_${fabricId}_${Date.now()}`;
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'stock_adjustment',
+        branchId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreStockAdjust({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
     }
     await runMySqlErpTx(
       req,
       res,
       'stock_adjustment',
       branchId,
-      idempotencyKey || `adj_${fabricId}_${Date.now()}`,
+      key,
       'stock_adjustment',
-      async (conn, session) => {
+      async (conn, session, overrideClaims) => {
+        const delta = createEmptyDelta();
+        const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
+        const canOverrideNegative = Boolean(
+          allowNegativeOverride &&
+            (rolePermitsAction(session.role, 'stock_adjustment') || overrideClaims)
+        );
+        const allowNegative = storeAllowsNegative || canOverrideNegative;
+        const qtyNum = Number(deltaQty);
+        const whId = warehouseLocationId || getDefaultWarehouseId(branchId, 'showroom');
+
         const mov = await applyStockMovementSql(conn, {
           fabricId,
           variantId: variantId || 'base',
           branchId,
-          warehouseLocationId: warehouseLocationId || `wh_${branchId}_showroom`,
-          deltaQty: Number(deltaQty),
+          warehouseLocationId: whId,
+          deltaQty: qtyNum,
           unitCostIncoming: unitCost !== undefined ? Number(unitCost) : undefined,
           movementType: movementType || 'stock_adjustment',
           referenceDocType: 'stock_adjustment',
-          referenceDocId: idempotencyKey || `adj_${Date.now()}`,
+          referenceDocId: key,
           reason: reason || 'Manual stock adjustment',
           actorId: session.staffId,
           actorName: session.name || session.username,
-          idempotencyKey: idempotencyKey || `adj_${fabricId}_${Date.now()}`,
+          idempotencyKey: key,
+          allowNegative,
+          allowUninitializedBalance: qtyNum > 0,
         });
-        await insertAuditEventSql(
+        mergeBalanceIntoDelta(delta, mov.balance);
+        if (mov.movement) delta.newMovements.push(mov.movement);
+        if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
+
+        // GL parity with orchestrateManualStockAdjustmentErpEffects
+        let journalEntryId: string | undefined;
+        if (mov.totalCostImpact > 0 && mov.movement) {
+          const je = await insertJournalAndLinesSql(conn, {
+            postingDate: new Date().toISOString().slice(0, 10),
+            locationId: branchId,
+            sourceModule: 'stock_adjustment',
+            sourceDocumentId: mov.movement.id,
+            sourceReference: mov.movement.movementNumber,
+            description: `Stock ${movementType || 'stock_adjustment'}: ${fabricName || fabricId} (${reason || 'Adjustment'})`,
+            idempotencyKey: `je_${key}`,
+            createdBy: session.name || session.username,
+            lines:
+              qtyNum < 0
+                ? [
+                    {
+                      controlType: 'shrinkage_damage',
+                      debit: mov.totalCostImpact,
+                      locationId: branchId,
+                      memo: reason || 'Stock shrinkage/damage adjustment',
+                    },
+                    {
+                      controlType: 'inventory',
+                      credit: mov.totalCostImpact,
+                      locationId: branchId,
+                      memo: mov.movement.movementNumber,
+                    },
+                  ]
+                : [
+                    {
+                      controlType: 'inventory',
+                      debit: mov.totalCostImpact,
+                      locationId: branchId,
+                      memo: reason || 'Stock positive adjustment',
+                    },
+                    {
+                      controlType: 'opening_balance_equity',
+                      credit: mov.totalCostImpact,
+                      locationId: branchId,
+                      memo: mov.movement.movementNumber,
+                    },
+                  ],
+          });
+          delta.newJournalEntries.push(je.entry);
+          delta.newJournalLines.push(...je.lines);
+          journalEntryId = je.journalEntryId;
+        }
+
+        const audit = await insertAuditEventSql(
           conn,
           buildImmutableAuditEvent({
             actorId: session.staffId,
             actorName: session.name || session.username,
             actorRole: session.role,
             branchId,
-            action: 'STOCK_ADJUSTED',
+            action: overrideClaims ? 'STOCK_ADJUSTED_WITH_OVERRIDE' : 'STOCK_ADJUSTED',
             targetEntity: 'stock_balances',
-            targetId: `${fabricId}__${variantId || 'base'}`,
-            newValue: { deltaQty, balanceAfter: mov.balanceAfter },
-            reason,
+            targetId: mov.balance.id,
+            newValue: {
+              deltaQty: qtyNum,
+              balanceAfter: mov.balanceAfter,
+              costImpact: mov.totalCostImpact,
+              journalEntryId,
+            },
+            reason: reason || 'Manual stock adjustment',
+            approvedById: overrideClaims?.approverId,
+            approvedByName: overrideClaims?.approverName,
+            referenceTxId: mov.movement?.movementNumber,
           })
         );
-        return { docId: `${fabricId}__${variantId || 'base'}`, extra: mov };
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: mov.balance.id,
+          extra: {
+            unitCostAtEvent: mov.unitCostAtEvent,
+            totalCostImpact: mov.totalCostImpact,
+            balanceAfter: mov.balanceAfter,
+            journalEntryId,
+            delta,
+          },
+        };
       }
     );
-  });
+  };
+  app.post('/api/erp/inventory/adjust', apiRateLimiter, handleStockAdjust);
+  app.post('/api/erp/stock/adjust', apiRateLimiter, handleStockAdjust);
 
+  // POST /api/erp/transfers/dispatch (Atomic In-Transit Dispatch DR 1210 / CR 1200)
   app.post('/api/erp/transfers/dispatch', apiRateLimiter, async (req, res) => {
-    const { transferId, stnNumber, fromBranchId, toBranchId, items, idempotencyKey } = req.body || {};
-    if (!transferId || !fromBranchId || !toBranchId || !Array.isArray(items)) {
-      return res.status(400).json({ success: false, error: 'transferId, fromBranchId, toBranchId, and items[] required.' });
+    const stn = req.body?.stn;
+    const transferId = req.body?.transferId || stn?.id;
+    const stnNumber = req.body?.stnNumber || stn?.stnNumber || stn?.transferNumber || transferId;
+    const fromBranchId = req.body?.fromBranchId || stn?.fromLocationId || stn?.sourceLocationId;
+    const toBranchId = req.body?.toBranchId || stn?.toLocationId || stn?.destinationLocationId;
+    const items = req.body?.items || stn?.items;
+    const { idempotencyKey, allowNegativeOverride } = req.body || {};
+
+    if (!transferId || !fromBranchId || !toBranchId || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'transferId, fromBranchId, toBranchId, and non-empty items[] required.',
+      });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'transfer_dispatch',
+        fromBranchId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreTransferDispatch({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
     }
     await runMySqlErpTx(
       req,
@@ -738,47 +2887,186 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       fromBranchId,
       idempotencyKey || `tr_out_${transferId}`,
       'stock_transfer_out',
-      async (conn, session) => {
+      async (conn, session, overrideClaims) => {
+        try {
+          const [stnRows]: any = await conn.query(
+            'SELECT status, inTransitDispatched FROM `stock_transfer_notes` WHERE id = ? LIMIT 1 FOR UPDATE',
+            [transferId]
+          );
+          const existingStn = stnRows?.[0];
+          if (existingStn) {
+            if (existingStn.inTransitDispatched === 1 || existingStn.inTransitDispatched === true) {
+              throw new Error(
+                `ALREADY_DISPATCHED: Transfer ${stnNumber} has already been dispatched.`
+              );
+            }
+            if (
+              ['confirmed_received', 'received', 'cancelled'].includes(
+                String(existingStn.status || '')
+              )
+            ) {
+              throw new Error(
+                `ALREADY_CLOSED: Transfer ${stnNumber} is in status "${existingStn.status}".`
+              );
+            }
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+
+        const delta = createEmptyDelta();
+        const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
+        const allowNegative =
+          storeAllowsNegative ||
+          Boolean(
+            allowNegativeOverride &&
+              (rolePermitsAction(session.role, 'stock_adjustment') || overrideClaims)
+          );
+
         let totalTransferCost = 0;
-        for (const item of items) {
+        const stampedItems: any[] = [];
+        for (let idx = 0; idx < items.length; idx += 1) {
+          const rawItem = items[idx];
+          const norm = normalizeTransferLineItem(rawItem);
+          const qty = Math.abs(norm.dispatchedQty);
+          if (!norm.fabricId || qty <= 0) {
+            stampedItems.push(rawItem);
+            continue;
+          }
           const mov = await applyStockMovementSql(conn, {
-            fabricId: item.fabricId,
-            variantId: item.variantId || 'base',
+            fabricId: norm.fabricId,
+            variantId: norm.variantId,
             branchId: fromBranchId,
-            warehouseLocationId: item.warehouseLocationId || `wh_${fromBranchId}_showroom`,
-            deltaQty: -Math.abs(Number(item.quantity || 0)),
-            deltaInTransit: Math.abs(Number(item.quantity || 0)),
+            warehouseLocationId:
+              rawItem.warehouseLocationId || getDefaultWarehouseId(fromBranchId, 'showroom'),
+            deltaQty: -qty,
+            deltaInTransit: qty,
             movementType: 'transfer_out',
             referenceDocType: 'stock_transfer',
             referenceDocId: transferId,
             referenceNumber: stnNumber,
             actorId: session.staffId,
             actorName: session.name || session.username,
-            idempotencyKey: idempotencyKey || transferId,
+            idempotencyKey: idempotencyKey || `tr_out_${transferId}`,
+            lineIndex: idx,
+            allowNegative,
           });
-          totalTransferCost += mov.totalCostImpact;
+          mergeBalanceIntoDelta(delta, mov.balance);
+          if (mov.movement) delta.newMovements.push(mov.movement);
+          totalTransferCost = roundMoney(totalTransferCost + mov.totalCostImpact);
+          stampedItems.push({ ...rawItem, unitCostPrice: mov.unitCostAtEvent });
         }
-        const je = await insertJournalAndLinesSql(
+
+        let journalEntryId: string | undefined;
+        if (totalTransferCost > 0) {
+          const je = await insertJournalAndLinesSql(
+            conn,
+            buildStockTransferDispatchJournalInput({
+              stnId: transferId,
+              stnNumber,
+              fromLocationId: fromBranchId,
+              date: new Date().toISOString().slice(0, 10),
+              totalTransferCost,
+              createdBy: session.name || session.username,
+            })
+          );
+          delta.newJournalEntries.push(je.entry);
+          delta.newJournalLines.push(...je.lines);
+          journalEntryId = je.journalEntryId;
+        }
+
+        const now = new Date().toISOString();
+        const updatedStn = {
+          ...(stn || {}),
+          id: transferId,
+          stnNumber,
+          fromLocationId: fromBranchId,
+          toLocationId: toBranchId,
+          status: 'dispatched',
+          inTransitDispatched: true,
+          inTransitDispatchedAt: now,
+          inTransitTotalCost: totalTransferCost,
+          items: stampedItems,
+        };
+
+        try {
+          await conn.query(
+            'UPDATE `stock_transfer_notes` SET `status` = ?, `inTransitDispatched` = 1, `inTransitDispatchedAt` = ?, `inTransitTotalCost` = ?, `items` = ? WHERE `id` = ?',
+            ['dispatched', now, totalTransferCost, JSON.stringify(stampedItems), transferId]
+          );
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+        }
+
+        const audit = await insertAuditEventSql(
           conn,
-          buildStockTransferDispatchJournalInput({
-            stnId: transferId,
-            stnNumber: stnNumber || transferId,
-            fromLocationId: fromBranchId,
-            date: new Date().toISOString().slice(0, 10),
-            totalTransferCost,
-            createdBy: session.name || session.username,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: fromBranchId,
+            action: 'STN_DISPATCHED_IN_TRANSIT',
+            targetEntity: 'stock_transfer_notes',
+            targetId: transferId,
+            newValue: { totalTransferCost, journalEntryId },
+            referenceTxId: stnNumber,
           })
         );
-        return { docId: transferId, extra: { totalTransferCost, journalEntryId: je.journalEntryId } };
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: transferId,
+          extra: {
+            updatedStn,
+            totalTransferCost,
+            stampedItems,
+            journalEntryId,
+            delta,
+          },
+        };
       }
     );
   });
 
+  // POST /api/erp/transfers/receive (Atomic Receipt Confirmation, In-Transit Clear & Variance)
   app.post('/api/erp/transfers/receive', apiRateLimiter, async (req, res) => {
-    const { transferId, stnNumber, fromBranchId, toBranchId, items, idempotencyKey } = req.body || {};
-    if (!transferId || !toBranchId || !Array.isArray(items)) {
-      return res.status(400).json({ success: false, error: 'transferId, toBranchId, and items[] required.' });
+    const stn = req.body?.stn;
+    const transferId = req.body?.transferId || stn?.id;
+    const stnNumber = req.body?.stnNumber || stn?.stnNumber || stn?.transferNumber || transferId;
+    const fromBranchId = req.body?.fromBranchId || stn?.fromLocationId || stn?.sourceLocationId;
+    const toBranchId = req.body?.toBranchId || stn?.toLocationId || stn?.destinationLocationId;
+    const verifiedItems = req.body?.verifiedItems;
+    const items = req.body?.items || stn?.items;
+    const { idempotencyKey } = req.body || {};
+
+    const lineList = Array.isArray(items) && items.length > 0 ? items : verifiedItems;
+    if (!transferId || !toBranchId || !Array.isArray(lineList) || lineList.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'transferId, toBranchId, and non-empty items[] required.',
+      });
     }
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'transfer_receive',
+        toBranchId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreTransferReceipt({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
+    }
+
     await runMySqlErpTx(
       req,
       res,
@@ -787,65 +3075,223 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || `tr_in_${transferId}`,
       'stock_transfer_in',
       async (conn, session) => {
+        let existingStnItems: any[] = Array.isArray(stn?.items) ? stn.items : [];
+        let resolvedFromBranch = fromBranchId;
+        try {
+          const [stnRows]: any = await conn.query(
+            'SELECT status, items, sourceLocationId FROM `stock_transfer_notes` WHERE id = ? LIMIT 1 FOR UPDATE',
+            [transferId]
+          );
+          const row = stnRows?.[0];
+          if (row) {
+            if (['confirmed_received', 'received'].includes(String(row.status || ''))) {
+              throw new Error(
+                `ALREADY_RECEIVED: Transfer ${stnNumber} has already been confirmed received.`
+              );
+            }
+            if (row.status === 'cancelled') {
+              throw new Error(`ALREADY_CLOSED: Transfer ${stnNumber} was cancelled.`);
+            }
+            if (!resolvedFromBranch && row.sourceLocationId) {
+              resolvedFromBranch = row.sourceLocationId;
+            }
+            const parsedItems =
+              typeof row.items === 'string' ? JSON.parse(row.items) : row.items;
+            if (Array.isArray(parsedItems) && parsedItems.length > 0) {
+              existingStnItems = parsedItems;
+            }
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+        }
+
+        const delta = createEmptyDelta();
         let totalReceivedCost = 0;
-        for (const item of items) {
-          const qty = Math.abs(Number(item.receivedQty ?? item.quantity ?? 0));
-          if (fromBranchId) {
-            await applyStockMovementSql(conn, {
-              fabricId: item.fabricId,
-              variantId: item.variantId || 'base',
-              branchId: fromBranchId,
-              warehouseLocationId: `wh_${fromBranchId}_showroom`,
+        let totalDispatchedCost = 0;
+
+        for (let idx = 0; idx < lineList.length; idx += 1) {
+          const rawItem = lineList[idx];
+          const srcMatch = existingStnItems.find(
+            (s) =>
+              s.fabricId === rawItem.fabricId &&
+              (s.variantId || 'base') === (rawItem.variantId || 'base')
+          );
+          const norm = normalizeTransferLineItem(srcMatch || rawItem, verifiedItems);
+          const dispatchedQty = Math.abs(norm.dispatchedQty);
+          const receivedQty = Math.abs(norm.receivedQty);
+          if (dispatchedQty <= 0) continue;
+
+          if (receivedQty > dispatchedQty + 0.0001) {
+            throw new Error(
+              `OVER_RECEIPT_BLOCKED: Received quantity (${receivedQty}) exceeds dispatched (${dispatchedQty}) for ${norm.fabricId}.`
+            );
+          }
+
+          let unitCost = Number(norm.unitCostPrice ?? rawItem.unitCost ?? rawItem.unitCostPrice ?? 0);
+          if (resolvedFromBranch) {
+            const whOut = getDefaultWarehouseId(resolvedFromBranch, 'showroom');
+            const originBalId = `${norm.fabricId}__${norm.variantId}__${whOut}`;
+            const [origRows]: any = await conn.query(
+              'SELECT avgUnitCost, inTransitQty FROM `stock_balances` WHERE id = ? LIMIT 1 FOR UPDATE',
+              [originBalId]
+            );
+            const origBal = origRows?.[0];
+            if (!origBal) {
+              throw new Error(
+                `INSUFFICIENT_IN_TRANSIT: Origin in-transit balance not found for ${norm.fabricId} at ${resolvedFromBranch}. Dispatch must complete before receipt.`
+              );
+            }
+            if (unitCost <= 0) {
+              unitCost = Number(origBal.avgUnitCost || 0);
+            }
+            if (!Number.isFinite(unitCost) || unitCost <= 0) {
+              throw new Error(
+                `MISSING_COST_DATA: Missing positive dispatched unit cost for transfer ${stnNumber} SKU ${norm.fabricId}.`
+              );
+            }
+            const clearMov = await applyStockMovementSql(conn, {
+              fabricId: norm.fabricId,
+              variantId: norm.variantId,
+              branchId: resolvedFromBranch,
+              warehouseLocationId: whOut,
               deltaQty: 0,
-              deltaInTransit: -qty,
-              allowNegative: true,
+              deltaInTransit: -dispatchedQty,
+              allowNegative: false,
               movementType: 'transfer_out',
               referenceDocType: 'stock_transfer_clear',
               referenceDocId: transferId,
               actorId: session.staffId,
               actorName: session.name || session.username,
               idempotencyKey: `${idempotencyKey || transferId}_clear`,
+              lineIndex: idx,
             });
+            mergeBalanceIntoDelta(delta, clearMov.balance);
           }
-          const mov = await applyStockMovementSql(conn, {
-            fabricId: item.fabricId,
-            variantId: item.variantId || 'base',
-            branchId: toBranchId,
-            warehouseLocationId: item.warehouseLocationId || `wh_${toBranchId}_showroom`,
-            deltaQty: qty,
-            unitCostIncoming: Number(item.unitCost || 0),
-            movementType: 'transfer_in',
-            referenceDocType: 'stock_transfer',
-            referenceDocId: transferId,
-            referenceNumber: stnNumber,
+
+          totalDispatchedCost = roundMoney(totalDispatchedCost + dispatchedQty * unitCost);
+
+          if (receivedQty > 0) {
+            const mov = await applyStockMovementSql(conn, {
+              fabricId: norm.fabricId,
+              variantId: norm.variantId,
+              branchId: toBranchId,
+              warehouseLocationId:
+                rawItem.warehouseLocationId || getDefaultWarehouseId(toBranchId, 'showroom'),
+              deltaQty: receivedQty,
+              unitCostIncoming: unitCost,
+              movementType: 'transfer_in',
+              referenceDocType: 'stock_transfer',
+              referenceDocId: transferId,
+              referenceNumber: stnNumber,
+              actorId: session.staffId,
+              actorName: session.name || session.username,
+              idempotencyKey: idempotencyKey || `tr_in_${transferId}`,
+              lineIndex: idx,
+              allowUninitializedBalance: true,
+            });
+            mergeBalanceIntoDelta(delta, mov.balance);
+            if (mov.movement) delta.newMovements.push(mov.movement);
+            if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
+            totalReceivedCost = roundMoney(totalReceivedCost + mov.totalCostImpact);
+          }
+        }
+
+        const shortageLossCost = roundMoney(Math.max(0, totalDispatchedCost - totalReceivedCost));
+        let journalEntryId: string | undefined;
+        if (totalReceivedCost + shortageLossCost > 0) {
+          const je = await insertJournalAndLinesSql(
+            conn,
+            buildStockTransferReceiptJournalInput({
+              stnId: transferId,
+              stnNumber,
+              fromLocationId: resolvedFromBranch || toBranchId,
+              toLocationId: toBranchId,
+              date: new Date().toISOString().slice(0, 10),
+              receivedCost: totalReceivedCost,
+              shortageLossCost,
+              createdBy: session.name || session.username,
+            })
+          );
+          delta.newJournalEntries.push(je.entry);
+          delta.newJournalLines.push(...je.lines);
+          journalEntryId = je.journalEntryId;
+        }
+
+        const now = new Date().toISOString();
+        const updatedStn = {
+          ...(stn || {}),
+          id: transferId,
+          stnNumber,
+          status: 'confirmed_received',
+          receivedDate: now,
+          receiptConfirmedAt: now,
+        };
+
+        try {
+          await conn.query(
+            'UPDATE `stock_transfer_notes` SET `status` = ?, `receiptConfirmedAt` = ? WHERE `id` = ?',
+            ['confirmed_received', now, transferId]
+          );
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+        }
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
             actorId: session.staffId,
             actorName: session.name || session.username,
-            idempotencyKey: idempotencyKey || transferId,
-          });
-          totalReceivedCost += mov.totalCostImpact;
-        }
-        const je = await insertJournalAndLinesSql(
-          conn,
-          buildStockTransferReceiptJournalInput({
-            stnId: transferId,
-            stnNumber: stnNumber || transferId,
-            fromLocationId: fromBranchId || toBranchId,
-            toLocationId: toBranchId,
-            date: new Date().toISOString().slice(0, 10),
-            receivedCost: totalReceivedCost,
-            shortageLossCost: Number(req.body?.shortageLossCost || 0),
-            createdBy: session.name || session.username,
+            actorRole: session.role,
+            branchId: toBranchId,
+            action: 'STN_RECEIPT_CONFIRMED',
+            targetEntity: 'stock_transfer_notes',
+            targetId: transferId,
+            newValue: { totalReceivedCost, shortageLossCost, journalEntryId },
+            referenceTxId: stnNumber,
           })
         );
-        return { docId: transferId, extra: { totalReceivedCost, journalEntryId: je.journalEntryId } };
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: transferId,
+          extra: {
+            updatedStn,
+            totalReceivedCost,
+            shortageLossCost,
+            journalEntryId,
+            delta,
+          },
+        };
       }
     );
   });
 
+  // POST /api/erp/purchasing/grn
   app.post('/api/erp/purchasing/grn', apiRateLimiter, async (req, res) => {
     const { grn, idempotencyKey } = req.body || {};
     if (!grn?.id || !grn?.locationId || !Array.isArray(grn.items)) {
-      return res.status(400).json({ success: false, error: 'Valid GRN payload with items[] required.' });
+      return res
+        .status(400)
+        .json({ success: false, error: 'Valid GRN payload with items[] required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'grn_receive',
+        grn.locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreGrn({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
     }
     await runMySqlErpTx(
       req,
@@ -855,149 +3301,611 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || `grn_${grn.id}`,
       'po_receive',
       async (conn, session) => {
+        const delta = createEmptyDelta();
+        let lockedPo: any = null;
+        if (grn.purchaseOrderId) {
+          try {
+            const [poRows]: any = await conn.query(
+              'SELECT * FROM `inward_purchase_orders` WHERE id = ? LIMIT 1 FOR UPDATE',
+              [grn.purchaseOrderId]
+            );
+            lockedPo = poRows?.[0] || null;
+            if (lockedPo && lockedPo.status === 'cancelled') {
+              throw new Error(
+                `PO ${grn.poNumber || grn.purchaseOrderId} is cancelled and cannot receive stock.`
+              );
+            }
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+          }
+        }
+
         let inventoryAmount = 0;
-        for (const item of grn.items) {
-          const acceptedQty = Number(item.acceptedQty ?? item.receivedQty ?? 0);
-          if (acceptedQty <= 0) continue;
+        const backstoreWh = getDefaultWarehouseId(grn.locationId, 'back_store');
+        for (let idx = 0; idx < grn.items.length; idx += 1) {
+          const norm = normalizeGrnLineItem(grn.items[idx]);
+          if (!norm.fabricId || norm.acceptedMeters <= 0) continue;
           const mov = await applyStockMovementSql(conn, {
-            fabricId: item.fabricId,
-            variantId: item.variantId || 'base',
+            fabricId: norm.fabricId,
+            variantId: norm.variantId,
             branchId: grn.locationId,
-            warehouseLocationId: `wh_${grn.locationId}_backstore`,
-            deltaQty: acceptedQty,
-            unitCostIncoming: Number(item.unitCost || 0),
+            warehouseLocationId: backstoreWh,
+            deltaQty: norm.acceptedMeters,
+            unitCostIncoming: norm.unitCostRate,
             movementType: 'purchase_receipt',
             referenceDocType: 'grn',
             referenceDocId: grn.id,
             referenceNumber: grn.grnNumber,
             actorId: session.staffId,
             actorName: session.name || session.username,
-            idempotencyKey: idempotencyKey || grn.id,
+            idempotencyKey: idempotencyKey || `grn_${grn.id}`,
+            lineIndex: idx,
+            allowUninitializedBalance: true,
           });
-          inventoryAmount += mov.totalCostImpact;
+          mergeBalanceIntoDelta(delta, mov.balance);
+          if (mov.movement) delta.newMovements.push(mov.movement);
+          if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
+          inventoryAmount = roundMoney(inventoryAmount + mov.totalCostImpact);
+
+          // Update fabric costPrice with latest weighted AVCO
+          try {
+            await conn.query('UPDATE `fabrics` SET `costPrice` = ? WHERE `id` = ?', [
+              mov.balance.avgUnitCost,
+              norm.fabricId,
+            ]);
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
         }
 
-        const je = await insertJournalAndLinesSql(
+        const effectiveAmount =
+          inventoryAmount ||
+          Number(grn.totalAcceptedValue ?? grn.totalAcceptedAmount ?? 0);
+        let journalEntryId: string | undefined;
+        if (effectiveAmount > 0) {
+          const je = await insertJournalAndLinesSql(
+            conn,
+            buildGrnJournalInput({
+              grnId: grn.id,
+              grnNumber: grn.grnNumber || grn.id,
+              supplierId: grn.supplierId || '',
+              supplierName: grn.supplierName || 'Supplier',
+              locationId: grn.locationId,
+              date: grn.date || grn.receivedDate || new Date().toISOString().slice(0, 10),
+              acceptedAmount: effectiveAmount,
+              createdBy: session.name || session.username,
+            })
+          );
+          delta.newJournalEntries.push(je.entry);
+          delta.newJournalLines.push(...je.lines);
+          journalEntryId = je.journalEntryId;
+        }
+
+        await conn.query(
+          'REPLACE INTO `goods_received_notes` (`id`, `grnNumber`, `purchaseOrderId`, `poNumber`, `supplierId`, `supplierName`, `locationId`, `date`, `totalAcceptedAmount`, `status`, `items`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            grn.id,
+            grn.grnNumber || grn.id,
+            grn.purchaseOrderId || null,
+            grn.poNumber || null,
+            grn.supplierId || '',
+            grn.supplierName || 'Supplier',
+            grn.locationId,
+            grn.date || grn.receivedDate || new Date().toISOString().slice(0, 10),
+            effectiveAmount,
+            grn.status || 'completed',
+            JSON.stringify(grn.items || []),
+          ]
+        );
+
+        let updatedPo: any = undefined;
+        if (grn.purchaseOrderId && lockedPo) {
+          const poItems: any[] =
+            typeof lockedPo.items === 'string'
+              ? JSON.parse(lockedPo.items)
+              : lockedPo.items || [];
+          let allReceived = true;
+          let anyReceived = false;
+          const updatedPoItems = poItems.map((pLine: any) => {
+            const match = grn.items.find(
+              (gi: any) =>
+                (gi.poItemId && gi.poItemId === pLine.id) ||
+                (gi.fabricIdTarget || gi.fabricId) === pLine.fabricId
+            );
+            const added = Number(match?.acceptedMeters ?? match?.acceptedQty ?? 0);
+            const nextRec = roundQty(Number(pLine.receivedMeters ?? pLine.receivedQty ?? 0) + added);
+            if (nextRec > 0) anyReceived = true;
+            if (nextRec + 0.001 < Number(pLine.orderedMeters ?? pLine.orderedQty ?? 0)) {
+              allReceived = false;
+            }
+            return { ...pLine, receivedMeters: nextRec, receivedQty: nextRec };
+          });
+          const nextPoStatus = allReceived
+            ? 'fully_received'
+            : anyReceived
+            ? 'partially_received'
+            : lockedPo.status;
+          await conn.query(
+            'UPDATE `inward_purchase_orders` SET `status` = ?, `items` = ? WHERE `id` = ?',
+            [nextPoStatus, JSON.stringify(updatedPoItems), grn.purchaseOrderId]
+          );
+          updatedPo = { ...lockedPo, status: nextPoStatus, items: updatedPoItems };
+        }
+
+        const audit = await insertAuditEventSql(
           conn,
-          buildGrnJournalInput({
-            grnId: grn.id,
-            grnNumber: grn.grnNumber || grn.id,
-            supplierId: grn.supplierId || '',
-            supplierName: grn.supplierName || 'Supplier',
-            locationId: grn.locationId,
-            date: grn.receivedDate || new Date().toISOString().slice(0, 10),
-            acceptedAmount: inventoryAmount || Number(grn.totalAcceptedValue || 0),
-            createdBy: session.name || session.username,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: grn.locationId,
+            action: 'GRN_RECEIVED',
+            targetEntity: 'goods_received_notes',
+            targetId: grn.id,
+            newValue: { effectiveAmount, journalEntryId },
+            referenceTxId: grn.grnNumber,
           })
         );
-        return { docId: grn.id, extra: { inventoryAmount, journalEntryId: je.journalEntryId } };
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: grn.id,
+          extra: {
+            grn,
+            updatedPo,
+            inventoryAmount: effectiveAmount,
+            journalEntryId,
+            delta,
+          },
+        };
       }
     );
   });
 
+  // POST /api/erp/purchasing/invoice (3-Way Match + AP Control + Supplier Subledger)
   app.post('/api/erp/purchasing/invoice', apiRateLimiter, async (req, res) => {
-    const { invoice, idempotencyKey } = req.body || {};
-    if (!invoice?.id || !invoice?.locationId) {
-      return res.status(400).json({ success: false, error: 'Valid SupplierInvoice payload required.' });
+    const { invoice: directInvoice, invoiceInput, existingCount, approveOverride, idempotencyKey } =
+      req.body || {};
+    const rawInv = directInvoice || invoiceInput;
+    if (!rawInv?.locationId || !rawInv?.supplierId) {
+      return res.status(400).json({
+        success: false,
+        error: 'Valid SupplierInvoice or invoiceInput payload required.',
+      });
     }
+
+    const invId = rawInv.id || `sinv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const invNum =
+      rawInv.invoiceNumber ||
+      `SINV-${new Date().getFullYear().toString().slice(-2)}-${String(
+        Number(existingCount || 0) + 1
+      ).padStart(4, '0')}`;
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'supplier_payment',
+        rawInv.locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreSupplierInvoice({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
+    }
+
     await runMySqlErpTx(
       req,
       res,
       'supplier_payment',
-      invoice.locationId,
-      idempotencyKey || `sinv_${invoice.id}`,
+      rawInv.locationId,
+      idempotencyKey || `sinv_${invId}`,
       'supplier_invoice',
-      async (conn, session) => {
-        const je = await insertJournalAndLinesSql(
-          conn,
-          buildSupplierInvoiceJournalInput(invoice, session.name || session.username)
+      async (conn, session, overrideClaims) => {
+        const delta = createEmptyDelta();
+
+        // Duplicate GRN invoice guard
+        if (rawInv.grnId) {
+          const [dupInv]: any = await conn.query(
+            'SELECT id, invoiceNumber FROM `supplier_invoices` WHERE grnId = ? AND id <> ? AND status <> ? LIMIT 1',
+            [rawInv.grnId, invId, 'voided']
+          );
+          if (dupInv?.[0]) {
+            throw new Error(
+              `DUPLICATE_GRN_INVOICE: GRN ${rawInv.grnNumber || rawInv.grnId} has already been billed on Invoice ${dupInv[0].invoiceNumber}.`
+            );
+          }
+        }
+
+        // Server-side 3-Way Match verification when PO/GRN exist in MySQL
+        let poDoc: any = undefined;
+        let grnDoc: any = undefined;
+        if (rawInv.purchaseOrderId) {
+          const [poRows]: any = await conn.query(
+            'SELECT * FROM `inward_purchase_orders` WHERE id = ? LIMIT 1',
+            [rawInv.purchaseOrderId]
+          );
+          if (poRows?.[0]) {
+            poDoc = {
+              ...poRows[0],
+              items:
+                typeof poRows[0].items === 'string'
+                  ? JSON.parse(poRows[0].items)
+                  : poRows[0].items || [],
+            };
+          }
+        }
+        if (rawInv.grnId) {
+          const [grnRows]: any = await conn.query(
+            'SELECT * FROM `goods_received_notes` WHERE id = ? LIMIT 1',
+            [rawInv.grnId]
+          );
+          if (grnRows?.[0]) {
+            grnDoc = {
+              ...grnRows[0],
+              items:
+                typeof grnRows[0].items === 'string'
+                  ? JSON.parse(grnRows[0].items)
+                  : grnRows[0].items || [],
+            };
+          }
+        }
+
+        const matchRes = evaluateThreeWayMatch({
+          po: poDoc,
+          grn: grnDoc,
+          invoiceLines: rawInv.lines || [],
+        });
+
+        const hasOverrideApproval = Boolean(
+          approveOverride && (rolePermitsAction(session.role, 'supplier_payment') || overrideClaims)
         );
+        const finalMatchStatus = hasOverrideApproval ? 'approved_override' : matchRes.status;
+        const finalInvStatus =
+          finalMatchStatus === 'variance_hold' ? 'draft' : rawInv.status || 'posted';
+
+        const finalInvoice: any = {
+          ...rawInv,
+          id: invId,
+          invoiceNumber: invNum,
+          threeWayMatchStatus: finalMatchStatus,
+          matchVarianceAmount: matchRes.varianceAmount,
+          matchNotes: matchRes.issues.join(' | '),
+          status: finalInvStatus,
+          paidAmount: Number(rawInv.paidAmount || 0),
+          balanceDue: Number(rawInv.balanceDue ?? rawInv.grandTotal ?? 0),
+          createdBy: rawInv.createdBy || session.name || session.username,
+          createdAt: rawInv.createdAt || new Date().toISOString(),
+        };
+
+        let journalEntryId: string | undefined;
+        if (finalInvoice.status === 'posted') {
+          const je = await insertJournalAndLinesSql(
+            conn,
+            buildSupplierInvoiceJournalInput(finalInvoice, session.name || session.username)
+          );
+          delta.newJournalEntries.push(je.entry);
+          delta.newJournalLines.push(...je.lines);
+          journalEntryId = je.journalEntryId;
+          finalInvoice.journalEntryId = je.journalEntryId;
+        }
+
         await conn.query(
-          'REPLACE INTO `supplier_invoices` (`id`, `invoiceNumber`, `supplierBillNumber`, `supplierId`, `supplierName`, `purchaseOrderId`, `poNumber`, `grnId`, `grnNumber`, `locationId`, `invoiceDate`, `dueDate`, `lines`, `subtotal`, `taxTotal`, `grandTotal`, `paidAmount`, `balanceDue`, `threeWayMatchStatus`, `matchVarianceAmount`, `status`, `journalEntryId`, `createdBy`, `createdAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'REPLACE INTO `supplier_invoices` (`id`, `invoiceNumber`, `supplierBillNumber`, `supplierId`, `supplierName`, `purchaseOrderId`, `grnId`, `locationId`, `invoiceDate`, `dueDate`, `subtotal`, `taxTotal`, `grandTotal`, `paidAmount`, `balanceDue`, `threeWayMatchStatus`, `matchVarianceAmount`, `status`, `journalEntryId`, `lines`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [
-            invoice.id,
-            invoice.invoiceNumber,
-            invoice.supplierBillNumber,
-            invoice.supplierId,
-            invoice.supplierName,
-            invoice.purchaseOrderId || null,
-            invoice.poNumber || null,
-            invoice.grnId || null,
-            invoice.grnNumber || null,
-            invoice.locationId,
-            invoice.invoiceDate,
-            invoice.dueDate,
-            JSON.stringify(invoice.lines || []),
-            Number(invoice.subtotal || 0),
-            Number(invoice.taxTotal || 0),
-            Number(invoice.grandTotal || 0),
-            Number(invoice.paidAmount || 0),
-            Number(invoice.balanceDue || 0),
-            invoice.threeWayMatchStatus || 'matched',
-            Number(invoice.matchVarianceAmount || 0),
-            invoice.status || 'posted',
-            je.journalEntryId,
-            session.name || session.username,
-            invoice.createdAt || new Date().toISOString(),
+            finalInvoice.id,
+            finalInvoice.invoiceNumber,
+            finalInvoice.supplierBillNumber || finalInvoice.invoiceNumber,
+            finalInvoice.supplierId,
+            finalInvoice.supplierName || 'Supplier',
+            finalInvoice.purchaseOrderId || null,
+            finalInvoice.grnId || null,
+            finalInvoice.locationId,
+            finalInvoice.invoiceDate,
+            finalInvoice.dueDate,
+            Number(finalInvoice.subtotal || 0),
+            Number(finalInvoice.taxTotal || 0),
+            Number(finalInvoice.grandTotal || 0),
+            Number(finalInvoice.paidAmount || 0),
+            Number(finalInvoice.balanceDue || 0),
+            finalInvoice.threeWayMatchStatus,
+            Number(finalInvoice.matchVarianceAmount || 0),
+            finalInvoice.status,
+            journalEntryId || null,
+            JSON.stringify(finalInvoice.lines || []),
           ]
         );
-        return { docId: invoice.id, extra: { journalEntryId: je.journalEntryId } };
+
+        if (finalInvoice.status === 'posted' && finalInvoice.supplierId) {
+          await conn.query(
+            'UPDATE `suppliers` SET `totalPurchases` = COALESCE(`totalPurchases`, 0) + ?, `outstandingPayable` = COALESCE(`outstandingPayable`, 0) + ? WHERE `id` = ?',
+            [
+              Number(finalInvoice.grandTotal || 0),
+              Number(finalInvoice.grandTotal || 0),
+              finalInvoice.supplierId,
+            ]
+          );
+        }
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: finalInvoice.locationId,
+            action: 'SUPPLIER_INVOICE_POSTED',
+            targetEntity: 'supplier_invoices',
+            targetId: finalInvoice.id,
+            newValue: {
+              grandTotal: finalInvoice.grandTotal,
+              threeWayMatchStatus: finalInvoice.threeWayMatchStatus,
+              journalEntryId,
+            },
+            referenceTxId: finalInvoice.invoiceNumber,
+          })
+        );
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: finalInvoice.id,
+          extra: {
+            invoice: finalInvoice,
+            journalEntryId,
+            delta,
+          },
+        };
       }
     );
   });
 
+  // POST /api/erp/purchasing/payment (AP Subledger + FIFO Allocation + Invoice Settlement)
   app.post('/api/erp/purchasing/payment', apiRateLimiter, async (req, res) => {
-    const { paymentId, supplierId, locationId, date, amount, paymentMethod, referenceNumber, allocations, idempotencyKey } = req.body || {};
-    if (!paymentId || !supplierId || !locationId || !Number.isFinite(Number(amount))) {
-      return res.status(400).json({ success: false, error: 'Valid supplier payment payload required.' });
+    const {
+      paymentId,
+      supplierId,
+      supplierName,
+      locationId,
+      date,
+      amount,
+      paymentMethod,
+      referenceNumber,
+      allocations,
+      txRecord,
+      bankAccountId,
+      cashTx,
+      chequeRecord,
+      idempotencyKey,
+    } = req.body || {};
+
+    const resolvedPayId = paymentId || txRecord?.id;
+    if (
+      !resolvedPayId ||
+      !supplierId ||
+      !locationId ||
+      !Number.isFinite(Number(amount)) ||
+      Number(amount) <= 0
+    ) {
+      return res
+        .status(400)
+        .json({ success: false, error: 'Valid supplier payment payload required.' });
     }
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'supplier_payment',
+        locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreSupplierPayment({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
+    }
+
     await runMySqlErpTx(
       req,
       res,
       'supplier_payment',
       locationId,
-      idempotencyKey || `spay_${paymentId}`,
+      idempotencyKey || `spay_${resolvedPayId}`,
       'supplier_payment',
       async (conn, session) => {
+        const delta = createEmptyDelta();
+        const payAmt = roundMoney(Number(amount));
+        const payDate = (date || new Date().toISOString()).slice(0, 10);
+
         const je = await insertJournalAndLinesSql(
           conn,
           buildSupplierPaymentJournalInput({
-            txId: paymentId,
+            txId: resolvedPayId,
             supplierId,
-            supplierName: req.body?.supplierName || 'Supplier',
+            supplierName: supplierName || 'Supplier',
             locationId,
-            date: date || new Date().toISOString().slice(0, 10),
-            amount: Number(amount),
+            date: payDate,
+            amount: payAmt,
             paymentMethod: paymentMethod || 'bank_transfer',
             referenceNumber,
             createdBy: session.name || session.username,
           })
         );
-        if (Array.isArray(allocations)) {
-          for (const alloc of allocations) {
-            await conn.query(
-              'REPLACE INTO `payment_allocations` (`id`, `paymentTransactionId`, `supplierInvoiceId`, `supplierId`, `allocatedAmount`, `allocatedDate`, `createdBy`) VALUES (?, ?, ?, ?, ?, ?, ?)',
-              [
-                alloc.id || `pa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                paymentId,
-                alloc.supplierInvoiceId,
+        delta.newJournalEntries.push(je.entry);
+        delta.newJournalLines.push(...je.lines);
+
+        // Lock open invoices on server to allocate authoritatively if allocations wasn't passed or to update them
+        const [invRows]: any = await conn.query(
+          'SELECT * FROM `supplier_invoices` WHERE supplierId = ? AND status <> ? AND status <> ? FOR UPDATE',
+          [supplierId, 'voided', 'paid']
+        );
+        const liveInvoices = (invRows || []).map((r: any) => ({
+          ...r,
+          lines: typeof r.lines === 'string' ? JSON.parse(r.lines) : r.lines || [],
+        }));
+
+        const allocRes =
+          Array.isArray(allocations) && allocations.length > 0
+            ? {
+                allocations: allocations.map((a: any) => ({
+                  ...a,
+                  id:
+                    a.id ||
+                    `palloc_${resolvedPayId}_${a.supplierInvoiceId}`,
+                  paymentTransactionId: resolvedPayId,
+                  supplierId,
+                  allocatedDate: payDate,
+                  createdBy: session.name || session.username,
+                })),
+                updatedInvoices: liveInvoices.map((inv: any) => {
+                  const match = allocations.find((a: any) => a.supplierInvoiceId === inv.id);
+                  if (!match) return inv;
+                  const nextPaid = roundMoney(Number(inv.paidAmount || 0) + Number(match.allocatedAmount || 0));
+                  const nextDue = Math.max(0, roundMoney(Number(inv.grandTotal || 0) - nextPaid));
+                  return {
+                    ...inv,
+                    paidAmount: nextPaid,
+                    balanceDue: nextDue,
+                    status: nextDue <= 0.01 ? 'paid' : 'partially_paid',
+                  };
+                }),
+              }
+            : allocatePaymentAcrossSupplierInvoices({
+                paymentTransactionId: resolvedPayId,
                 supplierId,
-                Number(alloc.allocatedAmount || 0),
-                date || new Date().toISOString().slice(0, 10),
-                session.name || session.username,
-              ]
+                paymentAmount: payAmt,
+                invoices: liveInvoices,
+                allocatedDate: payDate,
+                createdBy: session.name || session.username,
+              });
+
+        for (const alloc of allocRes.allocations) {
+          if (Number(alloc.allocatedAmount || 0) <= 0) continue;
+          await conn.query(
+            'REPLACE INTO `payment_allocations` (`id`, `paymentTransactionId`, `supplierInvoiceId`, `supplierId`, `allocatedAmount`, `allocatedDate`, `createdBy`) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [
+              alloc.id,
+              resolvedPayId,
+              alloc.supplierInvoiceId,
+              supplierId,
+              alloc.allocatedAmount,
+              payDate,
+              alloc.createdBy,
+            ]
+          );
+        }
+
+        for (const inv of allocRes.updatedInvoices) {
+          await conn.query(
+            'UPDATE `supplier_invoices` SET `paidAmount` = ?, `balanceDue` = ?, `status` = ? WHERE `id` = ?',
+            [inv.paidAmount, inv.balanceDue, inv.status, inv.id]
+          );
+        }
+
+        await conn.query(
+          'UPDATE `suppliers` SET `paidAmount` = COALESCE(`paidAmount`, 0) + ?, `outstandingPayable` = GREATEST(0, COALESCE(`outstandingPayable`, 0) - ?) WHERE `id` = ?',
+          [payAmt, payAmt, supplierId]
+        );
+
+        if (txRecord) {
+          await safeUpsertRow(conn, 'supplier_transactions', txRecord);
+        }
+        if (bankAccountId) {
+          try {
+            await conn.query(
+              'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) - ? WHERE `id` = ?',
+              [payAmt, bankAccountId]
             );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
           }
         }
-        return { docId: paymentId, extra: { journalEntryId: je.journalEntryId } };
+        if (cashTx) {
+          await safeUpsertRow(conn, 'cash_transactions', cashTx);
+        }
+        if (chequeRecord) {
+          await upsertUniqueChequeSql(conn, chequeRecord);
+        }
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: locationId,
+            action: 'SUPPLIER_PAYMENT_POSTED',
+            targetEntity: 'suppliers',
+            targetId: supplierId,
+            newValue: { amount: payAmt, paymentMethod, journalEntryId: je.journalEntryId },
+            referenceTxId: referenceNumber || resolvedPayId,
+          })
+        );
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: resolvedPayId,
+          extra: {
+            updatedInvoices: allocRes.updatedInvoices,
+            newAllocations: allocRes.allocations,
+            journalEntryId: je.journalEntryId,
+            delta,
+          },
+        };
       }
     );
   });
 
+  // POST /api/erp/tailoring/consume
   app.post('/api/erp/tailoring/consume', apiRateLimiter, async (req, res) => {
-    const { orderId, fabricId, variantId, branchId, metersConsumed, warehouseLocationId, idempotencyKey } = req.body || {};
-    if (!orderId || !fabricId || !branchId || !Number.isFinite(Number(metersConsumed))) {
-      return res.status(400).json({ success: false, error: 'orderId, fabricId, branchId, and metersConsumed required.' });
+    const orderObj = req.body?.order;
+    const orderId = req.body?.orderId || orderObj?.id;
+    const normCons = normalizeTailoringOrderConsumption(orderObj || req.body);
+    const fabricId = req.body?.fabricId || normCons.fabricId;
+    const variantId = req.body?.variantId || normCons.variantId || 'base';
+    const branchId = req.body?.branchId || orderObj?.locationId;
+    const metersConsumed = Number(req.body?.metersConsumed ?? normCons.meters);
+    const warehouseLocationId =
+      req.body?.warehouseLocationId || getDefaultWarehouseId(branchId, 'showroom');
+    const { idempotencyKey, allowNegativeOverride } = req.body || {};
+
+    if (!orderId || !fabricId || !branchId || !Number.isFinite(metersConsumed) || metersConsumed <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'orderId, fabricId, branchId, and positive metersConsumed required.',
+      });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'tailoring_consume',
+        branchId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreTailoringConsume({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
     }
     await runMySqlErpTx(
       req,
@@ -1006,39 +3914,397 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       branchId,
       idempotencyKey || `tail_${orderId}_${fabricId}`,
       'tailoring_consumption',
-      async (conn, session) => {
+      async (conn, session, overrideClaims) => {
+        const delta = createEmptyDelta();
+        const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
+        const allowNegative =
+          storeAllowsNegative ||
+          Boolean(
+            allowNegativeOverride &&
+              (rolePermitsAction(session.role, 'stock_adjustment') || overrideClaims)
+          );
         const mov = await applyStockMovementSql(conn, {
           fabricId,
-          variantId: variantId || 'base',
+          variantId,
           branchId,
-          warehouseLocationId: warehouseLocationId || `wh_${branchId}_showroom`,
+          warehouseLocationId,
           deltaQty: -Math.abs(Number(metersConsumed)),
           movementType: 'tailoring_consumption',
           referenceDocType: 'tailoring_order',
           referenceDocId: orderId,
+          referenceNumber: orderObj?.orderNumber || orderId,
           actorId: session.staffId,
           actorName: session.name || session.username,
           idempotencyKey: idempotencyKey || `tail_${orderId}`,
+          allowNegative,
         });
+        mergeBalanceIntoDelta(delta, mov.balance);
+        if (mov.movement) delta.newMovements.push(mov.movement);
+
         const je = await insertJournalAndLinesSql(
           conn,
           buildTailoringConsumptionJournalInput({
             order: {
               id: orderId,
-              orderNumber: req.body?.orderNumber || orderId,
+              orderNumber: req.body?.orderNumber || orderObj?.orderNumber || orderId,
               locationId: branchId,
-              bookingDate: req.body?.bookingDate || new Date().toISOString(),
+              bookingDate:
+                req.body?.bookingDate || orderObj?.bookingDate || new Date().toISOString(),
             } as any,
             materialCost: mov.totalCostImpact,
             createdBy: session.name || session.username,
           })
         );
+        delta.newJournalEntries.push(je.entry);
+        delta.newJournalLines.push(...je.lines);
+
+        const updatedOrder = {
+          ...(orderObj || { id: orderId, locationId: branchId }),
+          actualMaterialCost: mov.totalCostImpact,
+          materialUnitCostAtConsumption: mov.unitCostAtEvent,
+          materialConsumedMovementId: mov.movement?.id,
+        };
+        await safeUpsertRow(conn, 'tailoring_orders', updatedOrder);
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId,
+            action: 'TAILORING_FABRIC_CONSUMED',
+            targetEntity: 'tailoring_orders',
+            targetId: orderId,
+            newValue: {
+              fabricId,
+              meters: Number(metersConsumed),
+              actualMaterialCost: mov.totalCostImpact,
+              journalEntryId: je.journalEntryId,
+            },
+            referenceTxId: orderObj?.orderNumber || orderId,
+          })
+        );
+        delta.newAuditEvents.push(audit);
+
         return {
           docId: orderId,
           extra: {
+            updatedOrder,
             actualMaterialCost: mov.totalCostImpact,
             unitCostAtEvent: mov.unitCostAtEvent,
             journalEntryId: je.journalEntryId,
+            delta,
+          },
+        };
+      }
+    );
+  });
+
+  // POST /api/erp/cash/expense
+  app.post('/api/erp/cash/expense', apiRateLimiter, async (req, res) => {
+    const { cashTx, activeShift, bankAccountId, idempotencyKey } = req.body || {};
+    if (!cashTx?.id || !cashTx?.locationId || !Number.isFinite(Number(cashTx.amount))) {
+      return res.status(400).json({
+        success: false,
+        error: 'Valid cashTx payload with locationId and amount required.',
+      });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'cash_operation',
+        cashTx.locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreCashExpense({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
+    }
+    await runMySqlErpTx(
+      req,
+      res,
+      'cash_operation',
+      cashTx.locationId,
+      idempotencyKey || `cash_exp_${cashTx.id}`,
+      'cash_transaction',
+      async (conn, session) => {
+        const delta = createEmptyDelta();
+        let journalEntryId: string | undefined;
+
+        if (
+          cashTx.type === 'cash_out' &&
+          cashTx.category !== 'sale' &&
+          cashTx.category !== 'supplier_payment'
+        ) {
+          const je = await insertJournalAndLinesSql(
+            conn,
+            buildCashExpenseJournalInput(cashTx, session.name || session.username)
+          );
+          delta.newJournalEntries.push(je.entry);
+          delta.newJournalLines.push(...je.lines);
+          journalEntryId = je.journalEntryId;
+        }
+
+        await safeUpsertRow(conn, 'cash_transactions', cashTx);
+        if (activeShift && cashTx.fromType !== 'bank') {
+          await safeUpsertRow(conn, 'pos_shifts', activeShift);
+        }
+        if (bankAccountId) {
+          const bDelta =
+            cashTx.type === 'cash_out' ? -Number(cashTx.amount) : Number(cashTx.amount);
+          try {
+            await conn.query(
+              'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) + ? WHERE `id` = ?',
+              [bDelta, bankAccountId]
+            );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+        }
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: cashTx.locationId,
+            action: 'CASH_EXPENSE_POSTED',
+            targetEntity: 'cash_transactions',
+            targetId: cashTx.id,
+            newValue: {
+              amount: cashTx.amount,
+              category: cashTx.category,
+              journalEntryId,
+            },
+          })
+        );
+        delta.newAuditEvents.push(audit);
+
+        return { docId: cashTx.id, extra: { cashTx, journalEntryId, delta } };
+      }
+    );
+  });
+
+  // POST /api/erp/cheques/status
+  app.post('/api/erp/cheques/status', apiRateLimiter, async (req, res) => {
+    const { cheque, newStatus, updatedCheque, bankAccountId, idempotencyKey } = req.body || {};
+    if (!cheque?.id || !newStatus || !cheque?.locationId) {
+      return res
+        .status(400)
+        .json({ success: false, error: 'cheque, locationId, and newStatus are required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'cash_operation',
+        cheque.locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreChequeStatus({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
+    }
+    await runMySqlErpTx(
+      req,
+      res,
+      'cash_operation',
+      cheque.locationId,
+      idempotencyKey || `chq_${cheque.id}_${newStatus}`,
+      'cheque_clearing',
+      async (conn, session) => {
+        try {
+          const [chqRows]: any = await conn.query(
+            'SELECT status FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE',
+            [cheque.id]
+          );
+          const liveChq = chqRows?.[0];
+          if (liveChq && (liveChq.status === 'cleared' || liveChq.status === 'bounced')) {
+            throw new Error(
+              `ALREADY_FINALIZED: Cheque #${cheque.chequeNumber} is already finalized as "${liveChq.status}".`
+            );
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+
+        const delta = createEmptyDelta();
+        let journalEntryId: string | undefined;
+        const amt = roundMoney(Number(cheque.amount || 0));
+        const isIssued = cheque.type === 'issued';
+
+        if ((newStatus === 'cleared' || newStatus === 'bounced') && amt > 0) {
+          const je = await insertJournalAndLinesSql(conn, {
+            postingDate: new Date().toISOString().slice(0, 10),
+            locationId: cheque.locationId,
+            sourceModule: newStatus === 'cleared' ? 'cheque_clear' : 'cheque_bounce',
+            sourceDocumentId: cheque.id,
+            sourceReference: cheque.chequeNumber,
+            description: `Cheque ${cheque.chequeNumber} ${newStatus}`,
+            idempotencyKey: `je_chq_${cheque.id}_${newStatus}`,
+            createdBy: session.name || session.username,
+            lines:
+              newStatus === 'cleared'
+                ? isIssued
+                  ? [
+                      {
+                        controlType: 'cheque_clearing',
+                        debit: amt,
+                        locationId: cheque.locationId,
+                        memo: `Issued cheque cleared ${cheque.chequeNumber}`,
+                      },
+                      {
+                        controlType: 'bank',
+                        credit: amt,
+                        locationId: cheque.locationId,
+                        memo: `Issued cheque cleared ${cheque.chequeNumber}`,
+                      },
+                    ]
+                  : [
+                      {
+                        controlType: 'bank',
+                        debit: amt,
+                        locationId: cheque.locationId,
+                        memo: `Cheque cleared ${cheque.chequeNumber}`,
+                      },
+                      {
+                        controlType: 'cheque_clearing',
+                        credit: amt,
+                        locationId: cheque.locationId,
+                        memo: `Cheque cleared ${cheque.chequeNumber}`,
+                      },
+                    ]
+                : isIssued
+                ? [
+                    {
+                      controlType: 'cheque_clearing',
+                      debit: amt,
+                      locationId: cheque.locationId,
+                      memo: `Issued cheque bounced ${cheque.chequeNumber}`,
+                    },
+                    {
+                      controlType: 'ap',
+                      credit: amt,
+                      locationId: cheque.locationId,
+                      partyType: 'supplier',
+                      partyId: cheque.partyId,
+                      memo: `AP reinstated ${cheque.chequeNumber}`,
+                    },
+                  ]
+                : [
+                    {
+                      controlType: 'ar',
+                      debit: amt,
+                      locationId: cheque.locationId,
+                      partyType: 'customer',
+                      partyId: cheque.partyId,
+                      memo: `Cheque bounced ${cheque.chequeNumber}`,
+                    },
+                    {
+                      controlType: 'cheque_clearing',
+                      credit: amt,
+                      locationId: cheque.locationId,
+                      memo: `Cheque bounced ${cheque.chequeNumber}`,
+                    },
+                  ],
+          });
+          delta.newJournalEntries.push(je.entry);
+          delta.newJournalLines.push(...je.lines);
+          journalEntryId = je.journalEntryId;
+        }
+
+        const nextCheque = updatedCheque || { ...cheque, status: newStatus };
+        try {
+          await conn.query('UPDATE `cheques` SET `status` = ? WHERE `id` = ?', [
+            newStatus,
+            cheque.id,
+          ]);
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+
+        if (newStatus === 'cleared' && bankAccountId && amt > 0) {
+          const bDelta = isIssued ? -amt : amt;
+          try {
+            await conn.query(
+              'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) + ? WHERE `id` = ?',
+              [bDelta, bankAccountId]
+            );
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+        }
+
+        if (newStatus === 'bounced' && amt > 0 && cheque.partyId) {
+          if (isIssued) {
+            try {
+              await conn.query(
+                'UPDATE `suppliers` SET `outstandingPayable` = COALESCE(`outstandingPayable`, 0) + ? WHERE `id` = ?',
+                [amt, cheque.partyId]
+              );
+            } catch (err: any) {
+              if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+            }
+          } else {
+            try {
+              await conn.query(
+                'UPDATE `customers` SET `outstandingBalance` = COALESCE(`outstandingBalance`, 0) + ? WHERE `id` = ?',
+                [amt, cheque.partyId]
+              );
+            } catch (err: any) {
+              if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+            }
+            try {
+              await conn.query(
+                'UPDATE `customer_credit_accounts` SET `outstandingBalance` = COALESCE(`outstandingBalance`, 0) + ? WHERE `customerId` = ?',
+                [amt, cheque.partyId]
+              );
+            } catch (err: any) {
+              if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+            }
+          }
+        }
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: cheque.locationId,
+            action: `CHEQUE_${String(newStatus).toUpperCase()}`,
+            targetEntity: 'cheques',
+            targetId: cheque.id,
+            newValue: { chequeNumber: cheque.chequeNumber, amount: amt, journalEntryId },
+            referenceTxId: cheque.chequeNumber,
+          })
+        );
+        delta.newAuditEvents.push(audit);
+
+        return {
+          docId: cheque.id,
+          extra: {
+            updatedCheque: nextCheque,
+            journalEntryId,
+            status: newStatus,
+            delta,
           },
         };
       }
@@ -1048,7 +4314,29 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   app.post('/api/erp/accounting/journal', apiRateLimiter, async (req, res) => {
     const { entry, idempotencyKey } = req.body || {};
     if (!entry?.locationId || !Array.isArray(entry?.lines)) {
-      return res.status(400).json({ success: false, error: 'Valid balanced journal entry with lines[] required.' });
+      return res.status(400).json({
+        success: false,
+        error: 'Valid balanced journal entry with lines[] required.',
+      });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'journal_post',
+        entry.locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestoreManualJournal({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
     }
     await runMySqlErpTx(
       req,
@@ -1058,12 +4346,19 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || entry.idempotencyKey || `man_je_${Date.now()}`,
       'manual_journal',
       async (conn, session) => {
+        const delta = createEmptyDelta();
         const je = await insertJournalAndLinesSql(conn, {
           ...entry,
           createdBy: session.name || session.username,
-          idempotencyKey: idempotencyKey || entry.idempotencyKey || `man_je_${Date.now()}`,
+          idempotencyKey:
+            idempotencyKey || entry.idempotencyKey || `man_je_${Date.now()}`,
         });
-        return { docId: je.journalEntryId, extra: je };
+        delta.newJournalEntries.push(je.entry);
+        delta.newJournalLines.push(...je.lines);
+        return {
+          docId: je.journalEntryId,
+          extra: { ...je, delta },
+        };
       }
     );
   });
@@ -1071,7 +4366,28 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   app.post('/api/erp/accounting/close-period', apiRateLimiter, async (req, res) => {
     const { fiscalPeriod, locationId, idempotencyKey } = req.body || {};
     if (!fiscalPeriod?.id || !locationId) {
-      return res.status(400).json({ success: false, error: 'fiscalPeriod and locationId required.' });
+      return res
+        .status(400)
+        .json({ success: false, error: 'fiscalPeriod and locationId required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'period_close',
+        locationId,
+        ({ db: fsDb, session, overrideToken }) =>
+          executeAdminFirestorePeriodClose({
+            db: fsDb,
+            session,
+            signingSecret,
+            body: req.body || {},
+            overrideToken,
+          })
+      );
+      return;
     }
     await runMySqlErpTx(
       req,
@@ -1091,11 +4407,19 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           locationId,
           closedBy: session.name || session.username,
         });
+
         let closingJournalEntryId: string | null = null;
+        let closingEntry: JournalEntry | undefined;
+        let closingLines: JournalLine[] = [];
         if (closingResult.journalInput) {
           const je = await insertJournalAndLinesSql(conn, closingResult.journalInput);
           closingJournalEntryId = je.journalEntryId;
+          closingEntry = je.entry;
+          closingLines = je.lines;
         }
+
+        const nowIso = new Date().toISOString();
+        const closedBy = session.name || session.username;
         await conn.query(
           'REPLACE INTO `fiscal_periods` (`id`, `code`, `name`, `startDate`, `endDate`, `status`, `closedAt`, `closedBy`, `closingJournalEntryId`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [
@@ -1105,16 +4429,840 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             fiscalPeriod.startDate,
             fiscalPeriod.endDate,
             'closed',
-            new Date().toISOString(),
-            session.name || session.username,
+            nowIso,
+            closedBy,
             closingJournalEntryId,
           ]
         );
+
+        const closedPeriod = {
+          ...fiscalPeriod,
+          status: 'closed',
+          closedAt: nowIso,
+          closedBy,
+          ...(closingJournalEntryId ? { closingJournalEntryId } : {}),
+        };
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: closedBy,
+            actorRole: session.role,
+            branchId: locationId,
+            action: 'FISCAL_PERIOD_CLOSED',
+            targetEntity: 'fiscal_periods',
+            targetId: fiscalPeriod.id,
+            newValue: {
+              code: fiscalPeriod.code,
+              netProfitClosed: closingResult.netProfitClosed,
+              closingJournalEntryId,
+            },
+            referenceTxId: fiscalPeriod.code,
+          })
+        );
+
+        const delta = createEmptyDelta();
+        if (closingEntry) delta.newJournalEntries.push(closingEntry);
+        if (closingLines.length > 0) delta.newJournalLines.push(...closingLines);
+        delta.newAuditEvents.push(audit);
+
         return {
           docId: fiscalPeriod.id,
-          extra: { closingJournalEntryId, netProfitClosed: closingResult.netProfitClosed },
+          extra: {
+            closedPeriod,
+            closingEntry,
+            closingLines,
+            closingJournalEntryId,
+            netProfitClosed: closingResult.netProfitClosed,
+            delta,
+          },
         };
       }
     );
+  });
+
+  // POST /api/erp/audit/event (Immutable Audit Event via Server)
+  app.post('/api/erp/audit/event', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    const session = extractErpSessionFromRequest(req, signingSecret);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        code: 'UNAUTHORIZED',
+        error: 'Verified ERP staff session required.',
+      });
+    }
+    const { auditEvent } = req.body || {};
+    if (!auditEvent?.id) {
+      return res.status(400).json({ success: false, error: 'auditEvent with id required.' });
+    }
+
+    if (provider === 'firestore') {
+      try {
+        const fsDb = getFirestoreDb();
+        const liveStaff = await resolveFirestoreLiveStaff(fsDb, session.staffId);
+        if (!liveStaff) {
+          return res.status(403).json({
+            success: false,
+            code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+            error: 'Staff account deactivated or missing.',
+          });
+        }
+        if (Number(session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
+          return res.status(401).json({
+            success: false,
+            code: 'SESSION_REVOKED',
+            error: 'Session has been invalidated. Please sign in again.',
+          });
+        }
+        const out = await executeAdminFirestoreAuditEvent({
+          db: fsDb,
+          session: { ...session, role: liveStaff.role, assignedLocationId: liveStaff.assignedLocationId },
+          auditEvent,
+        });
+        return res.json({ success: true, ...out });
+      } catch (err: any) {
+        if (isFirestoreAdminPermissionError(err)) {
+          return res.status(503).json({
+            success: false,
+            code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+            error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
+          });
+        }
+        return res.status(400).json({ success: false, error: err?.message || 'Audit event write failed.' });
+      }
+    }
+
+    const cfg = resolveEffectiveMysqlConfig(req, res, session.role);
+    if (!cfg) return;
+    const firewallViolation = isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306));
+    if (firewallViolation) {
+      return res.status(400).json({ success: false, error: firewallViolation });
+    }
+    let conn: mysql.Connection | null = null;
+    try {
+      conn = await openMySqlConnection(cfg);
+      const liveCheck = await resolveMySqlLiveStaff(conn, session.staffId, session);
+      if (!liveCheck.ok || !liveCheck.user) {
+        await conn.end();
+        conn = null;
+        return res.status(liveCheck.statusCode || 403).json({
+          success: false,
+          code: liveCheck.code || 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: liveCheck.error || 'Staff account disabled or session revoked.',
+        });
+      }
+      const inserted = await insertAuditEventSql(conn, {
+        ...auditEvent,
+        actorId: liveCheck.user.id,
+        actorName: liveCheck.user.name,
+        actorRole: liveCheck.user.role,
+        immutable: true,
+      });
+      await conn.end();
+      return res.json({ success: true, status: 'applied', auditEvent: inserted });
+    } catch (err: any) {
+      if (conn) try { await conn.end(); } catch {}
+      return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
+    }
+  });
+
+  // POST /api/erp/operational/commit (Authenticated Non-GL Operational Writes for Locked Firestore Collections)
+  app.post('/api/erp/operational/commit', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider !== 'firestore') {
+      return res.status(409).json({
+        success: false,
+        code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+        error: 'Firestore operational commit endpoint is blocked while MySQL is the active authoritative backend.',
+      });
+    }
+    const session = extractErpSessionFromRequest(req, signingSecret);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        code: 'UNAUTHORIZED',
+        error: 'Verified ERP terminal session required.',
+      });
+    }
+    try {
+      const fsDb = getFirestoreDb();
+      const liveStaff = await resolveFirestoreLiveStaff(fsDb, session.staffId);
+      if (!liveStaff) {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: 'Staff account deactivated or missing.',
+        });
+      }
+      if (Number(session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
+        return res.status(401).json({
+          success: false,
+          code: 'SESSION_REVOKED',
+          error: 'Session has been invalidated. Please sign in again.',
+        });
+      }
+      const liveSession: ErpSessionUser = {
+        ...session,
+        staffId: liveStaff.id,
+        username: liveStaff.username,
+        name: liveStaff.name,
+        role: liveStaff.role,
+        assignedLocationId: liveStaff.assignedLocationId,
+        sessionVersion: liveStaff.sessionVersion,
+      };
+      const out = await executeFirestoreOperationalBatch({
+        db: fsDb,
+        session: liveSession,
+        operations: req.body?.operations || [],
+        auditNote: req.body?.auditNote,
+      });
+      return res.json({ success: true, ...out });
+    } catch (err: any) {
+      if (isFirestoreAdminPermissionError(err)) {
+        return res.status(503).json({
+          success: false,
+          code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+          error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
+        });
+      }
+      const msg = String(err?.message || 'Operational commit failed.');
+      const codeStatus =
+        msg.startsWith('RBAC_FORBIDDEN') ||
+        msg.startsWith('BRANCH_SCOPE_DENIED') ||
+        msg.startsWith('FORBIDDEN_COLLECTION')
+          ? 403
+          : msg.startsWith('DUPLICATE_')
+          ? 409
+          : 400;
+      return res.status(codeStatus).json({ success: false, error: msg });
+    }
+  });
+
+  // POST /api/erp/integrity-check (12-Invariant Server Reconciliation & Audit)
+  app.post('/api/erp/integrity-check', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    const session = extractErpSessionFromRequest(req, signingSecret);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        code: 'UNAUTHORIZED',
+        error: 'Verified ERP staff session required.',
+      });
+    }
+
+    if (provider === 'firestore') {
+      try {
+        const fsDb = getFirestoreDb();
+        const liveStaff = await resolveFirestoreLiveStaff(fsDb, session.staffId);
+        if (!liveStaff) {
+          return res.status(403).json({
+            success: false,
+            code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+            error: 'Staff account deactivated or missing.',
+          });
+        }
+        if (Number(session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
+          return res.status(401).json({
+            success: false,
+            code: 'SESSION_REVOKED',
+            error: 'Session has been invalidated. Please sign in again.',
+          });
+        }
+        const report = await runAdminFirestoreIntegrityCheck(fsDb);
+        return res.json({ success: true, report });
+      } catch (err: any) {
+        if (isFirestoreAdminPermissionError(err)) {
+          return res.status(503).json({
+            success: false,
+            code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+            error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
+          });
+        }
+        return res.status(500).json({
+          success: false,
+          error: err?.message || 'Firestore integrity check failed.',
+        });
+      }
+    }
+
+    const cfg = resolveEffectiveMysqlConfig(req, res, session.role);
+    if (!cfg) return;
+    const firewallViolation = isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306));
+    if (firewallViolation) {
+      return res.status(400).json({ success: false, error: firewallViolation });
+    }
+
+    let conn: mysql.Connection | null = null;
+    try {
+      conn = await openMySqlConnection(cfg);
+      const liveCheck = await resolveMySqlLiveStaff(conn, session.staffId, session);
+      if (!liveCheck.ok || !liveCheck.user) {
+        await conn.end();
+        conn = null;
+        return res.status(liveCheck.statusCode || 403).json({
+          success: false,
+          code: liveCheck.code || 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: liveCheck.error || 'Staff account deactivated or session revoked.',
+        });
+      }
+      const [
+        chartOfAccounts,
+        fiscalPeriods,
+        journalEntries,
+        journalLines,
+        stockBalances,
+        stockMovements,
+        fabrics,
+        customers,
+        creditAccounts,
+        suppliers,
+        supplierInvoices,
+        paymentAllocations,
+        sales,
+        returns,
+        stockTransferNotes,
+        goodsReceivedNotes,
+        syncIdempotencyKeys,
+        storeAllowsNegativeStock,
+      ] = await Promise.all([
+        safeSelectTable(conn, 'chart_of_accounts'),
+        safeSelectTable(conn, 'fiscal_periods'),
+        safeSelectTable(conn, 'journal_entries'),
+        safeSelectTable(conn, 'journal_lines'),
+        safeSelectTable(conn, 'stock_balances'),
+        safeSelectTable(conn, 'stock_movements'),
+        safeSelectTable(conn, 'fabrics'),
+        safeSelectTable(conn, 'customers'),
+        safeSelectTable(conn, 'customer_credit_accounts'),
+        safeSelectTable(conn, 'suppliers'),
+        safeSelectTable(conn, 'supplier_invoices'),
+        safeSelectTable(conn, 'payment_allocations'),
+        safeSelectTable(conn, 'sales'),
+        safeSelectTable(conn, 'returns'),
+        safeSelectTable(conn, 'stock_transfer_notes'),
+        safeSelectTable(conn, 'goods_received_notes'),
+        safeSelectTable(conn, 'sync_idempotency_keys'),
+        resolveStoreAllowsNegativeStock(conn),
+      ]);
+      await conn.end();
+      conn = null;
+
+      const report = runErpIntegrityCheck({
+        chartOfAccounts,
+        fiscalPeriods,
+        journalEntries,
+        journalLines,
+        stockBalances,
+        stockMovements,
+        fabrics,
+        customers,
+        creditAccounts,
+        suppliers,
+        supplierInvoices,
+        paymentAllocations,
+        sales,
+        returns,
+        stockTransferNotes,
+        goodsReceivedNotes,
+        syncIdempotencyKeys,
+        storeAllowsNegativeStock,
+      });
+
+      return res.json({ success: true, report });
+    } catch (err: any) {
+      if (conn) try { await conn.end(); } catch {}
+      return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // 3. Scoped Server-Side Query / Report Endpoints
+  //    Replaces broad client reads with role, branch, field, pagination & date-range gates
+  // -------------------------------------------------------------
+  function parseScopedQueryParams(req: express.Request, liveUser: { role: string; assignedLocationId: string }) {
+    const body = req.body || {};
+    const isGlobalReader =
+      liveUser.role === 'super_admin' ||
+      liveUser.role === 'accountant' ||
+      liveUser.role === 'auditor' ||
+      liveUser.assignedLocationId === 'all';
+
+    const requestedBranch = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+    let effectiveBranch: string | null = null;
+
+    if (!isGlobalReader) {
+      if (requestedBranch && requestedBranch !== 'all' && requestedBranch !== liveUser.assignedLocationId) {
+        return {
+          error: {
+            status: 403,
+            code: 'BRANCH_SCOPE_DENIED',
+            message: `Staff assigned to branch "${liveUser.assignedLocationId}" cannot query branch "${requestedBranch}".`,
+          },
+        };
+      }
+      effectiveBranch = liveUser.assignedLocationId;
+    } else if (requestedBranch && requestedBranch !== 'all') {
+      effectiveBranch = requestedBranch;
+    }
+
+    const rawLimit = Number(body.limit ?? 100);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.trunc(rawLimit)), 200) : 100;
+    const rawOffset = Number(body.offset ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+
+    const fromDate = typeof body.fromDate === 'string' && body.fromDate.trim() ? body.fromDate.trim().slice(0, 10) : '';
+    const toDate = typeof body.toDate === 'string' && body.toDate.trim() ? body.toDate.trim().slice(0, 10) : '';
+    const search = typeof body.search === 'string' ? body.search.trim().toLowerCase() : '';
+
+    return {
+      isGlobalReader,
+      effectiveBranch,
+      limit,
+      offset,
+      fromDate,
+      toDate,
+      search,
+    };
+  }
+
+  function applyDateAndPagination<T extends Record<string, any>>(
+    rows: T[],
+    dateField: string[],
+    fromDate: string,
+    toDate: string,
+    limit: number,
+    offset: number
+  ) {
+    const filtered = rows.filter((row) => {
+      if (!fromDate && !toDate) return true;
+      let rawDate = '';
+      for (const f of dateField) {
+        if (row[f]) {
+          rawDate = String(row[f]).slice(0, 10);
+          break;
+        }
+      }
+      if (!rawDate) return true;
+      if (fromDate && rawDate < fromDate) return false;
+      if (toDate && rawDate > toDate) return false;
+      return true;
+    });
+    const total = filtered.length;
+    const page = filtered.slice(offset, offset + limit);
+    return {
+      rows: page,
+      total,
+      limit,
+      offset,
+      hasMore: offset + page.length < total,
+    };
+  }
+
+  async function runScopedErpQuery(
+    req: express.Request,
+    res: express.Response,
+    allowedRoles: readonly string[],
+    handler: (ctx: {
+      conn: mysql.Connection | null;
+      fsDb: FirestoreAdminLike | null;
+      liveUser: { id: string; username: string; name: string; role: string; assignedLocationId: string; sessionVersion: number };
+      scope: ReturnType<typeof parseScopedQueryParams>;
+    }) => Promise<Record<string, any>>
+  ) {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    const session = extractErpSessionFromRequest(req, signingSecret);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        code: 'UNAUTHORIZED',
+        error: 'Verified ERP staff session required.',
+      });
+    }
+
+    if (provider === 'firestore') {
+      try {
+        const fsDb = getFirestoreDb();
+        const liveStaff = await resolveFirestoreLiveStaff(fsDb, session.staffId);
+        if (!liveStaff) {
+          return res.status(403).json({
+            success: false,
+            code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+            error: 'Staff account deactivated or missing.',
+          });
+        }
+        if (Number(session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
+          return res.status(401).json({
+            success: false,
+            code: 'SESSION_REVOKED',
+            error: 'Session has been invalidated. Please sign in again.',
+          });
+        }
+        if (!allowedRoles.includes(liveStaff.role)) {
+          return res.status(403).json({
+            success: false,
+            code: 'RBAC_FORBIDDEN',
+            error: `Role "${liveStaff.role}" is not permitted to query this resource.`,
+          });
+        }
+        const scope = parseScopedQueryParams(req, liveStaff);
+        if ('error' in scope && scope.error) {
+          return res.status(scope.error.status).json({
+            success: false,
+            code: scope.error.code,
+            error: scope.error.message,
+          });
+        }
+        const payload = await handler({ conn: null, fsDb, liveUser: liveStaff, scope });
+        return res.json({ success: true, ...payload });
+      } catch (err: any) {
+        return res.status(500).json({ success: false, error: err?.message || 'Scoped query failed.' });
+      }
+    }
+
+    const cfg = resolveEffectiveMysqlConfig(req, res, session.role);
+    if (!cfg) return;
+    const firewallViolation = isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306));
+    if (firewallViolation) {
+      return res.status(400).json({ success: false, error: firewallViolation });
+    }
+
+    let conn: mysql.Connection | null = null;
+    try {
+      conn = await openMySqlConnection(cfg);
+      const liveCheck = await resolveMySqlLiveStaff(conn, session.staffId, session);
+      if (!liveCheck.ok || !liveCheck.user) {
+        await conn.end();
+        conn = null;
+        return res.status(liveCheck.statusCode || 403).json({
+          success: false,
+          code: liveCheck.code || 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: liveCheck.error || 'Staff account deactivated or session revoked.',
+        });
+      }
+      if (!allowedRoles.includes(liveCheck.user.role)) {
+        await conn.end();
+        conn = null;
+        return res.status(403).json({
+          success: false,
+          code: 'RBAC_FORBIDDEN',
+          error: `Role "${liveCheck.user.role}" is not permitted to query this resource.`,
+        });
+      }
+      const scope = parseScopedQueryParams(req, liveCheck.user);
+      if ('error' in scope && scope.error) {
+        await conn.end();
+        conn = null;
+        return res.status(scope.error.status).json({
+          success: false,
+          code: scope.error.code,
+          error: scope.error.message,
+        });
+      }
+      const payload = await handler({ conn, fsDb: null, liveUser: liveCheck.user, scope });
+      await conn.end();
+      conn = null;
+      return res.json({ success: true, ...payload });
+    } catch (err: any) {
+      if (conn) try { await conn.end(); } catch {}
+      return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
+    }
+  }
+
+  async function readSourceRows(
+    conn: mysql.Connection | null,
+    fsDb: FirestoreAdminLike | null,
+    mysqlTable: string,
+    fsCollection: string
+  ): Promise<Record<string, any>[]> {
+    if (fsDb) {
+      const snap = await fsDb.collection(fsCollection).get();
+      return snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+    }
+    if (conn) {
+      return safeSelectTable(conn, mysqlTable);
+    }
+    return [];
+  }
+
+  app.post('/api/erp/query/sales', apiRateLimiter, async (req, res) => {
+    const allowed = [
+      'super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor', 'wholesale_manager',
+    ];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
+      if ('error' in scope) return {};
+      const raw = await readSourceRows(conn, fsDb, 'sales', 'sales');
+      const branchFiltered = raw.filter(
+        (s) => !scope.effectiveBranch || s.locationId === scope.effectiveBranch
+      );
+      const paged = applyDateAndPagination(
+        branchFiltered,
+        ['date', 'createdAt', 'timestamp'],
+        scope.fromDate,
+        scope.toDate,
+        scope.limit,
+        scope.offset
+      );
+      // Field restriction: ordinary cashiers only see counter-relevant invoice fields (no cost/margin internals)
+      const hideMargin = liveUser.role === 'cashier' || liveUser.role === 'staff';
+      const projected = paged.rows.map((s) => {
+        if (!hideMargin) return s;
+        const { costPriceTotal: _c, grossProfit: _g, ...safeSale } = s;
+        return safeSale;
+      });
+      return { ...paged, rows: projected, branchFilter: scope.effectiveBranch || 'all' };
+    });
+  });
+
+  app.post('/api/erp/query/ledger', apiRateLimiter, async (req, res) => {
+    const allowed = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, scope }) => {
+      if ('error' in scope) return {};
+      const [rawEntries, rawLines] = await Promise.all([
+        readSourceRows(conn, fsDb, 'journal_entries', 'journalEntries'),
+        readSourceRows(conn, fsDb, 'journal_lines', 'journalLines'),
+      ]);
+      const scopedEntries = rawEntries.filter(
+        (je) => !scope.effectiveBranch || je.locationId === scope.effectiveBranch
+      );
+      const pagedEntries = applyDateAndPagination(
+        scopedEntries,
+        ['entryDate', 'postedAt'],
+        scope.fromDate,
+        scope.toDate,
+        scope.limit,
+        scope.offset
+      );
+      const entryIds = new Set(pagedEntries.rows.map((e) => e.id));
+      const scopedLines = rawLines.filter((l) => entryIds.has(l.journalEntryId));
+      return {
+        ...pagedEntries,
+        journalEntries: pagedEntries.rows,
+        journalLines: scopedLines,
+        branchFilter: scope.effectiveBranch || 'all',
+      };
+    });
+  });
+
+  app.post('/api/erp/query/cash-treasury', apiRateLimiter, async (req, res) => {
+    const allowed = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor', 'cashier'];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
+      if ('error' in scope) return {};
+      const rawCash = await readSourceRows(conn, fsDb, 'cash_transactions', 'cashTransactions');
+      const scopedCash = rawCash.filter(
+        (c) => !scope.effectiveBranch || c.locationId === scope.effectiveBranch
+      );
+      const paged = applyDateAndPagination(
+        scopedCash,
+        ['date', 'timestamp'],
+        scope.fromDate,
+        scope.toDate,
+        scope.limit,
+        scope.offset
+      );
+      let bankAccounts: Record<string, any>[] = [];
+      if (['super_admin', 'accountant', 'auditor', 'branch_admin'].includes(liveUser.role)) {
+        const rawBanks = await readSourceRows(conn, fsDb, 'bank_accounts', 'bankAccounts');
+        bankAccounts = rawBanks.map((b) => ({
+          id: b.id,
+          bankName: b.bankName,
+          accountName: b.accountName,
+          accountNumberMasked:
+            typeof b.accountNumber === 'string' && b.accountNumber.length > 4
+              ? `****${b.accountNumber.slice(-4)}`
+              : '****',
+          balance: b.balance,
+          locationId: b.locationId,
+        }));
+      }
+      return {
+        ...paged,
+        cashTransactions: paged.rows,
+        bankAccounts,
+        branchFilter: scope.effectiveBranch || 'all',
+      };
+    });
+  });
+
+  app.post('/api/erp/query/customers', apiRateLimiter, async (req, res) => {
+    const allowed = [
+      'super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor', 'wholesale_manager',
+    ];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
+      if ('error' in scope) return {};
+      const [rawCust, rawCredit] = await Promise.all([
+        readSourceRows(conn, fsDb, 'customers', 'customers'),
+        readSourceRows(conn, fsDb, 'customer_credit_accounts', 'customerCreditAccounts'),
+      ]);
+      const creditMap = new Map(rawCredit.map((c) => [c.customerId || c.id, c]));
+      const filtered = rawCust.filter((c) => {
+        if (scope.search) {
+          const hay = `${c.name || ''} ${c.phone || ''} ${c.id || ''}`.toLowerCase();
+          if (!hay.includes(scope.search)) return false;
+        }
+        return true;
+      });
+      const paged = applyDateAndPagination(filtered, ['createdAt'], '', '', scope.limit, scope.offset);
+      const restrictPii = liveUser.role === 'cashier';
+      const projected = paged.rows.map((c) => {
+        const cr = creditMap.get(c.id);
+        return {
+          id: c.id,
+          name: c.name,
+          phone: c.phone || '',
+          ...(restrictPii ? {} : { email: c.email || '', notes: c.notes || '' }),
+          loyaltyPoints: c.loyaltyPoints ?? 0,
+          loyaltyTier: c.loyaltyTier || 'Bronze Weaver',
+          creditLimit: cr?.creditLimit ?? c.creditLimit ?? 0,
+          outstandingBalance: cr?.outstandingBalance ?? c.outstandingBalance ?? 0,
+        };
+      });
+      return { ...paged, rows: projected };
+    });
+  });
+
+  app.post('/api/erp/query/suppliers', apiRateLimiter, async (req, res) => {
+    const allowed = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant', 'auditor'];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, scope }) => {
+      if ('error' in scope) return {};
+      const [rawSuppliers, rawInvoices, rawTxs] = await Promise.all([
+        readSourceRows(conn, fsDb, 'suppliers', 'suppliers'),
+        readSourceRows(conn, fsDb, 'supplier_invoices', 'supplierInvoices'),
+        readSourceRows(conn, fsDb, 'supplier_transactions', 'supplierTransactions'),
+      ]);
+      const scopedInvoices = rawInvoices.filter(
+        (inv) => !scope.effectiveBranch || inv.locationId === scope.effectiveBranch
+      );
+      const pagedInv = applyDateAndPagination(
+        scopedInvoices,
+        ['invoiceDate', 'createdAt'],
+        scope.fromDate,
+        scope.toDate,
+        scope.limit,
+        scope.offset
+      );
+      const scopedTxs = applyDateAndPagination(
+        rawTxs.filter((tx) => !scope.effectiveBranch || !tx.locationId || tx.locationId === scope.effectiveBranch),
+        ['date', 'timestamp'],
+        scope.fromDate,
+        scope.toDate,
+        scope.limit,
+        0
+      ).rows;
+      return {
+        ...pagedInv,
+        suppliers: rawSuppliers.slice(0, scope.limit),
+        supplierInvoices: pagedInv.rows,
+        supplierTransactions: scopedTxs,
+        branchFilter: scope.effectiveBranch || 'all',
+      };
+    });
+  });
+
+  app.post('/api/erp/query/audit-events', apiRateLimiter, async (req, res) => {
+    const allowed = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, scope }) => {
+      if ('error' in scope) return {};
+      const rawEvents = await readSourceRows(conn, fsDb, 'audit_events', 'auditEvents');
+      const scoped = rawEvents.filter(
+        (ev) => !scope.effectiveBranch || ev.branchId === scope.effectiveBranch
+      );
+      const paged = applyDateAndPagination(
+        scoped,
+        ['timestamp', 'createdAt'],
+        scope.fromDate,
+        scope.toDate,
+        scope.limit,
+        scope.offset
+      );
+      return { ...paged, branchFilter: scope.effectiveBranch || 'all' };
+    });
+  });
+
+  app.post('/api/erp/query/stock', apiRateLimiter, async (req, res) => {
+    const allowed = [
+      'super_admin', 'branch_admin', 'store_manager', 'inventory_manager',
+      'cashier', 'accountant', 'auditor', 'cutting_master', 'tailor_master',
+    ];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
+      if ('error' in scope) return {};
+      const [rawBalances, rawMovements] = await Promise.all([
+        readSourceRows(conn, fsDb, 'stock_balances', 'stockBalances'),
+        readSourceRows(conn, fsDb, 'stock_movements', 'stockMovements'),
+      ]);
+      const scopedBal = rawBalances.filter(
+        (b) => !scope.effectiveBranch || b.branchId === scope.effectiveBranch
+      );
+      const hideCosts = liveUser.role === 'cashier' || liveUser.role === 'staff';
+      const balancesOut = scopedBal.slice(scope.offset, scope.offset + scope.limit).map((b) => {
+        if (!hideCosts) return b;
+        const { avgUnitCost: _a, totalValuation: _v, ...rest } = b;
+        return rest;
+      });
+      const scopedMov = rawMovements.filter(
+        (m) => !scope.effectiveBranch || m.branchId === scope.effectiveBranch
+      );
+      const movPage = applyDateAndPagination(
+        scopedMov,
+        ['timestamp'],
+        scope.fromDate,
+        scope.toDate,
+        scope.limit,
+        scope.offset
+      );
+      const movementsOut = movPage.rows.map((m) => {
+        if (!hideCosts) return m;
+        const { unitCostAtEvent: _u, totalCostImpact: _t, ...rest } = m;
+        return rest;
+      });
+      return {
+        stockBalances: balancesOut,
+        stockMovements: movementsOut,
+        totalBalances: scopedBal.length,
+        totalMovements: movPage.total,
+        branchFilter: scope.effectiveBranch || 'all',
+      };
+    });
+  });
+
+  app.post('/api/erp/query/staff', apiRateLimiter, async (req, res) => {
+    const allowed = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, scope }) => {
+      if ('error' in scope) return {};
+      const rawStaff = await readSourceRows(conn, fsDb, 'staff_users', 'staffUsers');
+      const scoped = rawStaff.filter(
+        (u) =>
+          !scope.effectiveBranch ||
+          !u.assignedLocationId ||
+          u.assignedLocationId === 'all' ||
+          u.assignedLocationId === scope.effectiveBranch
+      );
+      const projected = scoped.slice(scope.offset, scope.offset + scope.limit).map((u) => ({
+        id: u.id,
+        name: u.name,
+        username: u.username,
+        role: u.role,
+        assignedLocationId: u.assignedLocationId || 'all',
+        active: u.active !== 0 && u.active !== false,
+        sessionVersion: Number(u.sessionVersion ?? 1) || 1,
+        phone: u.phone || '',
+        email: u.email || '',
+        customPermissions: u.customPermissions || {},
+      }));
+      return {
+        rows: projected,
+        total: scoped.length,
+        limit: scope.limit,
+        offset: scope.offset,
+      };
+    });
   });
 }

@@ -488,7 +488,7 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
   };
 
   // Submit Process Return or Exchange
-  const handleExecuteReturn = () => {
+  const handleExecuteReturn = async () => {
     if (!isManualReturnMode && !selectedSale) return;
     if (returnedItems.length === 0) {
       setFormError('Please select at least one item and quantity to return.');
@@ -592,40 +592,44 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       return;
     }
 
-    const record = processReturnOrExchange({
-      isManualReturn: isManualReturnMode,
-      originalInvoiceNumber: isManualReturnMode ? 'MANUAL-NO-BILL' : selectedSale!.invoiceNumber,
-      originalSaleId: isManualReturnMode ? undefined : selectedSale!.id,
-      locationId: currentLocation.id,
-      customerId: matchedCustomer?.id || (isManualReturnMode ? manualSelectedCustomer?.id : selectedSale?.customerId),
-      customerName: custName,
-      customerPhone: custPhone,
-      type: mode,
-      returnedItems,
-      totalRefundValue,
-      exchangeItems: mode === 'exchange' ? exchangeCart : undefined,
-      exchangeItemsTotal: mode === 'exchange' ? exchangeItemsTotal : undefined,
-      differenceAmount,
-      settlementMethod:
-        mode === 'credit_adjustment'
-          ? 'store_credit'
-          : mode === 'cash_refund'
-          ? 'cash'
-          : settlementMethod,
-      notes: isManualReturnMode ? `[Manual Return — No Bill] ${returnNotes}`.trim() : returnNotes,
-      processedBy: currentUser?.name || 'Cashier',
-    });
+    try {
+      const record = await processReturnOrExchange({
+        isManualReturn: isManualReturnMode,
+        originalInvoiceNumber: isManualReturnMode ? 'MANUAL-NO-BILL' : selectedSale!.invoiceNumber,
+        originalSaleId: isManualReturnMode ? undefined : selectedSale!.id,
+        locationId: currentLocation.id,
+        customerId: matchedCustomer?.id || (isManualReturnMode ? manualSelectedCustomer?.id : selectedSale?.customerId),
+        customerName: custName,
+        customerPhone: custPhone,
+        type: mode,
+        returnedItems,
+        totalRefundValue,
+        exchangeItems: mode === 'exchange' ? exchangeCart : undefined,
+        exchangeItemsTotal: mode === 'exchange' ? exchangeItemsTotal : undefined,
+        differenceAmount,
+        settlementMethod:
+          mode === 'credit_adjustment'
+            ? 'store_credit'
+            : mode === 'cash_refund'
+            ? 'cash'
+            : settlementMethod,
+        notes: isManualReturnMode ? `[Manual Return — No Bill] ${returnNotes}`.trim() : returnNotes,
+        processedBy: currentUser?.name || 'Cashier',
+      });
 
-    if (!record) {
-      setFormError(
-        `Cannot complete return: Insufficient cash in ${currentLocation.name} drawer (${currency} ${drawerCashAvailable.toFixed(2)} available).`
-      );
-      return;
+      if (!record) {
+        setFormError(
+          `Cannot complete return: Insufficient cash in ${currentLocation.name} drawer (${currency} ${drawerCashAvailable.toFixed(2)} available).`
+        );
+        return;
+      }
+
+      setIssuedVoucher(null);
+      setCompletedRecord(record);
+      setStep('success');
+    } catch (err: any) {
+      setFormError(err?.message || 'Return/exchange transaction failed. Please retry.');
     }
-
-    setIssuedVoucher(null);
-    setCompletedRecord(record);
-    setStep('success');
   };
 
   // Print Return / Exchange Voucher

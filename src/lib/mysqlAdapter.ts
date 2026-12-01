@@ -8,7 +8,8 @@
  */
 
 import { DatabaseConfig } from '../types';
-import { isMySqlActive, recordBlockedCrossDatabaseAttempt } from './databaseRouter';
+import { isFirestoreActive, isMySqlActive, recordBlockedCrossDatabaseAttempt } from './databaseRouter';
+import { isAtomicErpOnlyTable } from '../utils/mysqlSecurityPolicy';
 
 export interface MySqlConnectionStatus {
   isConnected: boolean;
@@ -21,22 +22,67 @@ export interface MySqlConnectionStatus {
   error?: string;
 }
 
-const SESSION_TOKEN_STORAGE_KEY = 'textile_mysql_session_token';
+export interface SystemCapabilities {
+  environment: 'production' | 'development';
+  selfHostedDbConfigEnabled: boolean;
+  authoritativeBackendLock: 'mysql' | 'firestore' | null;
+  mysqlServerConfigured: boolean;
+  firebaseConfigured: boolean;
+  bootstrapEnabled: boolean;
+}
+
+const LEGACY_SESSION_TOKEN_STORAGE_KEY = 'textile_mysql_session_token';
 let inMemorySessionToken: string | null = null;
 let sessionSyncPromise: Promise<string | null> | null = null;
+let cachedCapabilities: SystemCapabilities | null = null;
+let capabilitiesPromise: Promise<SystemCapabilities | null> | null = null;
+
+export async function fetchSystemCapabilities(forceRefresh = false): Promise<SystemCapabilities | null> {
+  if (!forceRefresh && cachedCapabilities) {
+    return cachedCapabilities;
+  }
+  if (!forceRefresh && capabilitiesPromise) {
+    return capabilitiesPromise;
+  }
+  if (typeof fetch !== 'function') return null;
+  capabilitiesPromise = (async () => {
+    try {
+      const res = await fetch('/api/system/capabilities', {
+        method: 'GET',
+        credentials: 'include',
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data && (data.environment === 'production' || data.environment === 'development')) {
+        cachedCapabilities = data as SystemCapabilities;
+        return cachedCapabilities;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      capabilitiesPromise = null;
+    }
+  })();
+  return capabilitiesPromise;
+}
+
+// Ensure no legacy session tokens remain persisted in browser storage
+try {
+  if (typeof window !== 'undefined' && window.sessionStorage) {
+    window.sessionStorage.removeItem(LEGACY_SESSION_TOKEN_STORAGE_KEY);
+  }
+} catch {}
 
 export function getMySqlSessionToken(): string | null {
-  if (inMemorySessionToken) return inMemorySessionToken;
-  try {
-    if (typeof window !== 'undefined' && window.sessionStorage) {
-      const saved = window.sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
-      if (saved) {
-        inMemorySessionToken = saved;
-        return saved;
-      }
-    }
-  } catch {}
-  return null;
+  return inMemorySessionToken;
+}
+
+export const getErpSessionToken = getMySqlSessionToken;
+
+export function setErpSessionToken(token: string | null): void {
+  inMemorySessionToken = token;
 }
 
 export function clearMySqlTerminalSession(): void {
@@ -44,47 +90,57 @@ export function clearMySqlTerminalSession(): void {
   sessionSyncPromise = null;
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+      window.sessionStorage.removeItem(LEGACY_SESSION_TOKEN_STORAGE_KEY);
+    }
+    if (typeof window !== 'undefined' && typeof fetch === 'function') {
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'include',
+      }).catch(() => {});
     }
   } catch {}
 }
 
+export const clearErpTerminalSession = clearMySqlTerminalSession;
+
 /**
  * Synchronize active operator's signed RBAC terminal session with the Express backend.
- * Safe to call in all modes (Firestore, MySQL, offline) and never throws.
+ * Works for both MySQL and Firestore authoritative database modes.
  */
 export async function syncMySqlTerminalSession(user: {
   id: string;
   username: string;
   role: string;
   assignedLocationId?: string;
+  password?: string;
+  pin?: string;
+  firebaseIdToken?: string;
 }): Promise<string | null> {
-  if (!user?.id || !user?.role) return null;
-  const config = getSavedConfig();
+  if (!user?.id || (!isMySqlActive() && !isFirestoreActive())) return null;
+  const config = getSafeClientDbConfig();
 
   const run = async (): Promise<string | null> => {
     try {
+      const headers = buildAuthorizedHeaders();
       const res = await fetch('/api/auth/terminal-session', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
+        credentials: 'include',
         body: JSON.stringify({
           staffId: user.id,
           username: user.username || user.id,
-          role: user.role,
-          assignedLocationId: user.assignedLocationId || 'all',
+          password: user.password,
+          pin: user.pin,
+          firebaseIdToken: user.firebaseIdToken,
           config,
         }),
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(5000),
       });
       if (!res.ok) return null;
       const data = await safeParseResponse(res);
       if (data.success && typeof data.token === 'string') {
         inMemorySessionToken = data.token;
-        try {
-          if (typeof window !== 'undefined' && window.sessionStorage) {
-            window.sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, data.token);
-          }
-        } catch {}
         return data.token;
       }
       return null;
@@ -97,40 +153,82 @@ export async function syncMySqlTerminalSession(user: {
   return sessionSyncPromise;
 }
 
-export async function loginWithMySqlServer(params: {
-  username: string;
+export const syncServerTerminalSession = syncMySqlTerminalSession;
+
+export async function upsertMySqlStaffAccount(params: {
+  staffUser: Record<string, any>;
   password?: string;
   pin?: string;
   userConfig?: Partial<DatabaseConfig>;
-}): Promise<{ success: boolean; token?: string; user?: any; error?: string }> {
-  const config = params.userConfig || getSavedConfig();
+}): Promise<{ success: boolean; staffUser?: any; error?: string }> {
+  const config = getSafeClientDbConfig(params.userConfig);
   try {
-    const res = await fetch('/api/auth/login', {
+    const res = await fetch('/api/auth/staff-upsert', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildAuthorizedHeaders(),
+      credentials: 'include',
       body: JSON.stringify({
-        username: params.username,
+        staffUser: params.staffUser,
         password: params.password,
         pin: params.pin,
         config,
       }),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(6000),
+    });
+    const data = await safeParseResponse(res);
+    if (res.ok && data.success) {
+      return { success: true, staffUser: data.staffUser };
+    }
+    return { success: false, error: data.error || 'Failed to update staff account on server.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Staff upsert endpoint unreachable.' };
+  }
+}
+
+export const upsertServerStaffAccount = upsertMySqlStaffAccount;
+
+export async function loginWithMySqlServer(params: {
+  username: string;
+  password?: string;
+  pin?: string;
+  firebaseIdToken?: string;
+  userConfig?: Partial<DatabaseConfig>;
+}): Promise<{ success: boolean; token?: string; user?: any; terminalSessionSynced?: boolean; error?: string }> {
+  const config = getSafeClientDbConfig(params.userConfig);
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      credentials: 'include',
+      body: JSON.stringify({
+        username: params.username,
+        password: params.password,
+        pin: params.pin,
+        firebaseIdToken: params.firebaseIdToken,
+        config,
+      }),
+      signal: AbortSignal.timeout(6000),
     });
     const data = await safeParseResponse(res);
     if (res.ok && data.success && data.token) {
       inMemorySessionToken = data.token;
-      try {
-        if (typeof window !== 'undefined' && window.sessionStorage) {
-          window.sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, data.token);
-        }
-      } catch {}
-      return { success: true, token: data.token, user: data.user };
+      return {
+        success: true,
+        token: data.token,
+        user: data.user,
+        terminalSessionSynced: Boolean(data.terminalSessionSynced),
+      };
     }
     return { success: false, error: data.error || 'Server login failed.' };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Login endpoint unreachable' };
   }
 }
+
+export const loginWithServerAuth = loginWithMySqlServer;
 
 export async function requestMySqlOverrideToken(params: {
   staffIdOrUsername: string;
@@ -140,11 +238,12 @@ export async function requestMySqlOverrideToken(params: {
   branchId: string;
   userConfig?: Partial<DatabaseConfig>;
 }): Promise<{ success: boolean; overrideToken?: string; approver?: { id: string; name: string; role: string }; error?: string }> {
-  const config = params.userConfig || getSavedConfig();
+  const config = getSafeClientDbConfig(params.userConfig);
   try {
     const res = await fetch('/api/auth/verify-override', {
       method: 'POST',
       headers: buildAuthorizedHeaders(),
+      credentials: 'include',
       body: JSON.stringify({
         staffIdOrUsername: params.staffIdOrUsername,
         pin: params.pin,
@@ -165,8 +264,13 @@ export async function requestMySqlOverrideToken(params: {
   }
 }
 
+export const requestServerOverrideToken = requestMySqlOverrideToken;
+
 function buildAuthorizedHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
   const token = getMySqlSessionToken();
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
@@ -174,7 +278,7 @@ function buildAuthorizedHeaders(): Record<string, string> {
   return headers;
 }
 
-// Retrieve saved database config helper
+// Retrieve saved database config helper (never returns connection credentials/hosts on routine prod requests)
 function getSavedConfig(): Partial<DatabaseConfig> {
   try {
     const raw = typeof window !== 'undefined' ? localStorage.getItem('textile_settings') : null;
@@ -185,7 +289,59 @@ function getSavedConfig(): Partial<DatabaseConfig> {
       }
     }
   } catch {}
-  return { host: '127.0.0.1', port: 3306, databaseName: 'textile_pos_erp', username: 'root' };
+  return { activeProvider: isMySqlActive() ? 'mysql' : 'firestore' };
+}
+
+export function getSafeClientDbConfig(
+  userConfig?: Partial<DatabaseConfig>,
+  allowSelfHostedExplicit = false
+): Partial<DatabaseConfig> {
+  const merged = userConfig || getSavedConfig();
+  const activeProvider = merged.activeProvider || (isMySqlActive() ? 'mysql' : isFirestoreActive() ? 'firestore' : 'firestore');
+  const serverAllowsSelfHosted = Boolean(cachedCapabilities?.selfHostedDbConfigEnabled);
+  if (!(allowSelfHostedExplicit && serverAllowsSelfHosted)) {
+    return { activeProvider };
+  }
+  return { ...merged, activeProvider };
+}
+
+/**
+ * Calls server-side scoped query endpoints (/api/erp/query/*) with role, branch, field, date, and pagination enforcement.
+ */
+export async function queryErpScopeFromServer<T = Record<string, any>>(
+  endpoint: string,
+  params?: {
+    branchId?: string;
+    limit?: number;
+    offset?: number;
+    fromDate?: string;
+    toDate?: string;
+    search?: string;
+  }
+): Promise<{ success: boolean; data?: T; error?: string }> {
+  if (!isMySqlActive() && !isFirestoreActive()) {
+    return { success: false, error: 'Authoritative backend required.' };
+  }
+  if (sessionSyncPromise) {
+    try { await sessionSyncPromise; } catch {}
+  }
+  const config = getSafeClientDbConfig();
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildAuthorizedHeaders(),
+      credentials: 'include',
+      body: JSON.stringify({ ...(params || {}), config }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const parsed = await safeParseResponse(res);
+    if (res.ok && parsed.success) {
+      return { success: true, data: parsed as T };
+    }
+    return { success: false, error: parsed.error || `Scoped query failed (${res.status}).` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Scoped query endpoint unreachable.' };
+  }
 }
 
 async function safeParseResponse(res: Response): Promise<{ success: boolean; [key: string]: any }> {
@@ -210,10 +366,14 @@ async function safeParseResponse(res: Response): Promise<{ success: boolean; [ke
  * Test live communication with the active MySQL instance via backend API.
  */
 export async function testMySqlConnection(userConfig?: Partial<DatabaseConfig>): Promise<MySqlConnectionStatus> {
-  const config = userConfig || getSavedConfig();
-  const host = config.host || 'localhost';
+  const caps = await fetchSystemCapabilities();
+  const allowSelfHosted = Boolean(
+    caps?.selfHostedDbConfigEnabled && userConfig && (userConfig.host || userConfig.databaseName)
+  );
+  const config = getSafeClientDbConfig(userConfig, allowSelfHosted);
+  const host = config.host || 'server-managed';
   const port = config.port || 3306;
-  const database = config.databaseName || 'textile_pos_erp';
+  const database = config.databaseName || 'server-managed';
 
   const hostLower = host.toLowerCase();
   if (hostLower.includes('infinityfree') || hostLower.includes('epizy') || hostLower.includes('byetcluster') || hostLower.includes('rf.gd')) {
@@ -235,6 +395,7 @@ export async function testMySqlConnection(userConfig?: Partial<DatabaseConfig>):
     const res = await fetch('/api/db/mysql/test', {
       method: 'POST',
       headers: buildAuthorizedHeaders(),
+      credentials: 'include',
       body: JSON.stringify(config),
       signal: AbortSignal.timeout(6000),
     });
@@ -279,13 +440,17 @@ export async function testMySqlConnection(userConfig?: Partial<DatabaseConfig>):
 }
 
 /**
- * Execute direct migration: creates all tables and inserts all data directly into MySQL database
+ * Execute server-controlled versioned schema migration on the MySQL database.
  */
 export async function executeDirectMySqlMigration(
-  sql: string,
+  migrationVersion: string = 'latest',
   userConfig?: Partial<DatabaseConfig>
-): Promise<{ success: boolean; message: string; tables?: string[]; error?: string }> {
-  const config = userConfig || getSavedConfig();
+): Promise<{ success: boolean; message: string; tables?: string[]; appliedVersions?: string[]; skippedVersions?: string[]; error?: string }> {
+  const caps = await fetchSystemCapabilities();
+  const allowSelfHosted = Boolean(
+    caps?.selfHostedDbConfigEnabled && userConfig && (userConfig.host || userConfig.databaseName)
+  );
+  const config = getSafeClientDbConfig(userConfig, allowSelfHosted);
   const hostLower = (config.host || '').toLowerCase();
 
   if (hostLower.includes('infinityfree') || hostLower.includes('epizy') || hostLower.includes('byetcluster') || hostLower.includes('rf.gd')) {
@@ -300,15 +465,18 @@ export async function executeDirectMySqlMigration(
     const res = await fetch('/api/db/mysql/migrate-now', {
       method: 'POST',
       headers: buildAuthorizedHeaders(),
-      body: JSON.stringify({ sql, config }),
+      credentials: 'include',
+      body: JSON.stringify({ migrationVersion: migrationVersion || 'latest', config }),
       signal: AbortSignal.timeout(15000),
     });
     const data = await safeParseResponse(res);
     if (res.ok && data.success) {
       return {
         success: true,
-        message: data.message || `Successfully created and populated tables in MySQL!`,
+        message: data.message || `Successfully applied server schema migrations in MySQL!`,
         tables: data.tables,
+        appliedVersions: data.appliedVersions,
+        skippedVersions: data.skippedVersions,
       };
     }
     return {
@@ -343,43 +511,55 @@ export async function dispatchMySqlMutation(
     };
   }
 
+  if (isAtomicErpOnlyTable(table)) {
+    return {
+      success: false,
+      error: `MUTATION_VIA_ATOMIC_ERP_ONLY: Direct mutations to "${table}" are forbidden. Use atomic /api/erp/* transactions.`,
+    };
+  }
+
   if (sessionSyncPromise) {
     try { await sessionSyncPromise; } catch {}
   }
 
-  const config = userConfig || getSavedConfig();
+  const config = getSafeClientDbConfig(userConfig);
 
   // 1. Try dispatching directly to live MySQL backend
   try {
     const res = await fetch('/api/db/mysql/mutate', {
       method: 'POST',
       headers: buildAuthorizedHeaders(),
+      credentials: 'include',
       body: JSON.stringify({ table, operation, data, config }),
       signal: AbortSignal.timeout(4000),
     });
     const parsed = await safeParseResponse(res);
     if (res.ok && parsed.success) {
-      console.log(`[MySQL Adapter] Live mutation synced to table "${table}"`);
       return { success: true };
     }
-    // If explicitly rejected by RBAC/Audit policy (401/403), do NOT buffer unauthorized mutations locally
-    if (res.status === 401 || res.status === 403) {
-      console.warn(`[MySQL Security Guard] Rejected "${operation}" on "${table}":`, parsed.error);
-      return { success: false, error: parsed.error || 'Permission denied by MySQL security policy.' };
-    }
-  } catch (err) {
-    console.warn(`[MySQL Adapter] Backend unavailable, buffering mutation for "${table}":`, err);
-  }
-
-  // 2. Persist into MySQL isolated local storage buffer when network/DB unreachable
-  try {
-    const key = `textile_mysql_buffer_${table}`;
-    const existing = JSON.parse(localStorage.getItem(key) || '[]');
-    existing.push({ operation, data, timestamp: new Date().toISOString() });
-    localStorage.setItem(key, JSON.stringify(existing.slice(-200)));
-    return { success: true };
+    // Online HTTP rejection (400/401/403/404/409/500): NEVER silently mask server rejection as local success
+    return {
+      success: false,
+      error: parsed.error || `MySQL server rejected "${operation}" on "${table}" (HTTP ${res.status}).`,
+    };
   } catch (err: any) {
-    return { success: false, error: err.message };
+    // Only queue into local buffer when browser is offline (for non-atomic catalog/settings updates only)
+    const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (!isBrowserOffline) {
+      return {
+        success: false,
+        error: err?.message || `MySQL backend request failed for "${table}".`,
+      };
+    }
+    try {
+      const key = `textile_mysql_buffer_${table}`;
+      const existing = JSON.parse(localStorage.getItem(key) || '[]');
+      existing.push({ operation, data, timestamp: new Date().toISOString() });
+      localStorage.setItem(key, JSON.stringify(existing.slice(-200)));
+      return { success: true };
+    } catch (storageErr: any) {
+      return { success: false, error: storageErr?.message || err?.message || 'Offline buffer write failed' };
+    }
   }
 }
 
@@ -400,7 +580,7 @@ export async function fetchTableFromMySql<T>(
     try { await sessionSyncPromise; } catch {}
   }
 
-  const config = userConfig || getSavedConfig();
+  const config = getSafeClientDbConfig(userConfig);
   const hostLower = (config.host || '').toLowerCase();
   if (hostLower.includes('infinityfree') || hostLower.includes('epizy') || hostLower.includes('byetcluster') || hostLower.includes('rf.gd')) {
     console.warn(`[MySQL Adapter] Cannot fetch "${table}" from InfinityFree: Remote port 3306 is firewalled by free hosting.`);
@@ -411,6 +591,7 @@ export async function fetchTableFromMySql<T>(
     const res = await fetch('/api/db/mysql/fetch-table', {
       method: 'POST',
       headers: buildAuthorizedHeaders(),
+      credentials: 'include',
       body: JSON.stringify({ table, config }),
       signal: AbortSignal.timeout(6000),
     });
@@ -449,11 +630,12 @@ export async function wipeMySqlOperationalTables(
     try { await sessionSyncPromise; } catch {}
   }
 
-  const config = userConfig || getSavedConfig();
+  const config = getSafeClientDbConfig(userConfig);
   try {
     const res = await fetch('/api/db/mysql/wipe-operational', {
       method: 'POST',
       headers: buildAuthorizedHeaders(),
+      credentials: 'include',
       body: JSON.stringify({ preserveStaffId, config }),
       signal: AbortSignal.timeout(10000),
     });

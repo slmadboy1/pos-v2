@@ -104,6 +104,33 @@ export function isSqliteActive(): boolean {
   return currentProvider === 'sqlite';
 }
 
+let testProductionModeOverride: boolean | null = null;
+
+/**
+ * Allows Vitest suites to explicitly exercise production fail-closed checks
+ * without mutating Vite/Node globals.
+ */
+export function setProductionModeOverrideForTest(flag: boolean | null): void {
+  testProductionModeOverride = flag;
+}
+
+export function isProductionEnvironment(): boolean {
+  if (testProductionModeOverride !== null) {
+    return testProductionModeOverride;
+  }
+  const viteEnv = (import.meta as any)?.env;
+  const nodeEnv = typeof process !== 'undefined' ? process.env?.NODE_ENV : undefined;
+  if (nodeEnv === 'production') return true;
+  if (viteEnv?.PROD === true && viteEnv?.MODE !== 'test' && nodeEnv !== 'test') {
+    return true;
+  }
+  return false;
+}
+
+export function hasAuthoritativeBackendConfigured(): boolean {
+  return isMySqlActive() || isFirestoreActive();
+}
+
 /**
  * Record a blocked write or read attempt to an inactive database provider
  */

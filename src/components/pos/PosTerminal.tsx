@@ -1103,7 +1103,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   }, [customers, customerSearch]);
 
   // Process Sale
-  const handleProcessSale = () => {
+  const handleProcessSale = async () => {
     if (cart.length === 0) return;
 
     if (!currentShift) {
@@ -1287,74 +1287,81 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     const notesPrefix = creditLimitApprovedBy ? `[Credit Limit Override Approved by: ${creditLimitApprovedBy}] ` : '';
     const finalCustomNotes = (notesPrefix + (customBillNotes.trim() || '')).trim() || undefined;
 
-    const saleRecord = completeSale({
-      customerId: selectedCustomer?.id,
-      customerName: selectedCustomer ? selectedCustomer.name : 'Walk In Customer',
-      customerPhone: selectedCustomer ? selectedCustomer.phone : '+1 (555) 000-0000',
-      items: [...cartWithAllocations],
-      subtotal,
-      discountTotal: totalDiscounts,
-      additionalDiscount: additionalDiscount || undefined,
-      taxTotal: finalTaxTotal,
-      isTaxEnabled: isTaxActive,
-      appliedTaxCategoryId: selectedTaxCategoryId,
-      taxBreakdown: finalTaxBreakdown,
-      loyaltyPointsUsed: loyaltyPointsToRedeem,
-      loyaltyDiscount: loyaltyDiscountAmount,
-      loyaltyPointsEarned: loyaltyPointsToEarn,
-      appliedReturnVouchers: appliedReturnVouchers.length > 0 ? appliedReturnVouchers : undefined,
-      returnVoucherCreditUsed: appliedVoucherCreditTotal > 0 ? appliedVoucherCreditTotal : undefined,
-      grandTotal: finalGrandTotal,
-      totalPaidAmount: isRefundTransaction ? 0 : paymentMethod === 'credit' ? 0 : paidAmount,
-      balanceGiven: isRefundTransaction ? remainingCashRefund : paymentMethod === 'credit' ? 0 : balanceGiven,
-      returnedInvoiceRef: returnedInvoiceRef.trim() || undefined,
-      creditDueDate: paymentMethod === 'credit' ? creditDueDate : undefined,
-      customerCreditLimit: paymentMethod === 'credit' || shouldAdjustCreditBalance ? customerCreditLimit : undefined,
-      customerOutstandingBalance: shouldAdjustCreditBalance
-        ? Math.max(0, customerOutstanding - creditAppliedAmount)
-        : paymentMethod === 'credit'
-        ? customerOutstanding + totalAmount
-        : undefined,
-      creditReturnAmount: shouldAdjustCreditBalance ? creditAppliedAmount : undefined,
-      payments,
-      paymentStatus: shouldAdjustCreditBalance
-        ? 'credit_adjusted'
-        : isRefundTransaction
-        ? 'refunded'
-        : paymentMethod === 'credit'
-        ? 'credit'
-        : 'paid',
-      notes: shouldAdjustCreditBalance
-        ? `Credit Note Return Adjustment: ${currency} ${creditAppliedAmount.toFixed(2)} deducted from customer credit balance${remainingCashRefund > 0 ? ` + ${currency} ${remainingCashRefund.toFixed(2)} cash refund` : ''}`
-        : isRefundTransaction
-        ? `POS Sale with Net Refund Out of ${currency} ${refundDue.toFixed(2)}`
-        : `POS Terminal Sale (${paymentMethod.toUpperCase()})`,
-      customNotes: finalCustomNotes,
-    });
-
-    setTenderedAmount('');
-    setReturnedInvoiceRef('');
-    setLoyaltyPointsToRedeem(0);
-    setAppliedReturnVouchers([]);
-    setCustomBillNotes('');
-    setAdditionalDiscount(null);
-    setCreditLimitApprovedBy(null);
-    setCompletedInvoice(saleRecord);
-    setShowReceiptModal(true);
-
-    // Automated Hardware Cash Drawer Kick Trigger for cash transactions
-    const isCashInvolved = (!isRefundTransaction && paymentMethod === 'cash') || (payments && payments.cash !== 0);
-    if (isCashInvolved && storeSettings.hardwareConfig?.autoDrawerKickOnCash !== false) {
-      triggerCashDrawerKick(storeSettings.hardwareConfig).then((res) => {
-        if (res.success && !res.simulated) {
-          triggerPrintToast(res.message, 'success');
-        } else if (!res.success && !res.simulated) {
-          triggerPrintToast(res.message || res.error || 'Cash drawer did not respond.', 'warning');
-        } else {
-          setDrawerKickToast(true);
-          setTimeout(() => setDrawerKickToast(false), 2000);
-        }
+    try {
+      const saleRecord = await completeSale({
+        customerId: selectedCustomer?.id,
+        customerName: selectedCustomer ? selectedCustomer.name : 'Walk In Customer',
+        customerPhone: selectedCustomer ? selectedCustomer.phone : '+1 (555) 000-0000',
+        items: [...cartWithAllocations],
+        subtotal,
+        discountTotal: totalDiscounts,
+        additionalDiscount: additionalDiscount || undefined,
+        taxTotal: finalTaxTotal,
+        isTaxEnabled: isTaxActive,
+        appliedTaxCategoryId: selectedTaxCategoryId,
+        taxBreakdown: finalTaxBreakdown,
+        loyaltyPointsUsed: loyaltyPointsToRedeem,
+        loyaltyDiscount: loyaltyDiscountAmount,
+        loyaltyPointsEarned: loyaltyPointsToEarn,
+        appliedReturnVouchers: appliedReturnVouchers.length > 0 ? appliedReturnVouchers : undefined,
+        returnVoucherCreditUsed: appliedVoucherCreditTotal > 0 ? appliedVoucherCreditTotal : undefined,
+        grandTotal: finalGrandTotal,
+        totalPaidAmount: isRefundTransaction ? 0 : paymentMethod === 'credit' ? 0 : paidAmount,
+        balanceGiven: isRefundTransaction ? remainingCashRefund : paymentMethod === 'credit' ? 0 : balanceGiven,
+        returnedInvoiceRef: returnedInvoiceRef.trim() || undefined,
+        creditDueDate: paymentMethod === 'credit' ? creditDueDate : undefined,
+        customerCreditLimit: paymentMethod === 'credit' || shouldAdjustCreditBalance ? customerCreditLimit : undefined,
+        customerOutstandingBalance: shouldAdjustCreditBalance
+          ? Math.max(0, customerOutstanding - creditAppliedAmount)
+          : paymentMethod === 'credit'
+          ? customerOutstanding + totalAmount
+          : undefined,
+        creditReturnAmount: shouldAdjustCreditBalance ? creditAppliedAmount : undefined,
+        payments,
+        paymentStatus: shouldAdjustCreditBalance
+          ? 'credit_adjusted'
+          : isRefundTransaction
+          ? 'refunded'
+          : paymentMethod === 'credit'
+          ? 'credit'
+          : 'paid',
+        notes: shouldAdjustCreditBalance
+          ? `Credit Note Return Adjustment: ${currency} ${creditAppliedAmount.toFixed(2)} deducted from customer credit balance${remainingCashRefund > 0 ? ` + ${currency} ${remainingCashRefund.toFixed(2)} cash refund` : ''}`
+          : isRefundTransaction
+          ? `POS Sale with Net Refund Out of ${currency} ${refundDue.toFixed(2)}`
+          : `POS Terminal Sale (${paymentMethod.toUpperCase()})`,
+        customNotes: finalCustomNotes,
       });
+
+      setTenderedAmount('');
+      setReturnedInvoiceRef('');
+      setLoyaltyPointsToRedeem(0);
+      setAppliedReturnVouchers([]);
+      setCustomBillNotes('');
+      setAdditionalDiscount(null);
+      setCreditLimitApprovedBy(null);
+      setCompletedInvoice(saleRecord);
+      setShowReceiptModal(true);
+
+      // Automated Hardware Cash Drawer Kick Trigger for cash transactions
+      const isCashInvolved = (!isRefundTransaction && paymentMethod === 'cash') || (payments && payments.cash !== 0);
+      if (isCashInvolved && storeSettings.hardwareConfig?.autoDrawerKickOnCash !== false) {
+        triggerCashDrawerKick(storeSettings.hardwareConfig).then((res) => {
+          if (res.success && !res.simulated) {
+            triggerPrintToast(res.message, 'success');
+          } else if (!res.success && !res.simulated) {
+            triggerPrintToast(res.message || res.error || 'Cash drawer did not respond.', 'warning');
+          } else {
+            setDrawerKickToast(true);
+            setTimeout(() => setDrawerKickToast(false), 2000);
+          }
+        });
+      }
+    } catch (err: any) {
+      triggerPrintToast(
+        err?.message || 'Sale transaction failed. Stock and ledger were not modified.',
+        'warning'
+      );
     }
   };
 

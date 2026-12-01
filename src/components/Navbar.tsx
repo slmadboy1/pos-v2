@@ -857,19 +857,19 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
                         key={u.id}
                         type="button"
                         disabled={!u.active}
-                        onClick={() => {
+                        onClick={async () => {
                           if (!u.active) return;
                           if (u.id === currentUser.id) {
                             setShowOperatorDropdown(false);
                             return;
                           }
-                          if (u.pin) {
+                          const ok = await switchUser(u.id);
+                          if (!ok) {
                             setSwitchingTargetUser(u);
                             setSwitchPinInput('');
                             setSwitchPinError(null);
                             setShowOperatorDropdown(false);
                           } else {
-                            switchUser(u.id);
                             setShowOperatorDropdown(false);
                           }
                         }}
@@ -1448,10 +1448,10 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
             </div>
 
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 setSwitchPinError(null);
-                const ok = switchUser(switchingTargetUser.id, switchPinInput);
+                const ok = await switchUser(switchingTargetUser.id, switchPinInput);
                 if (!ok) {
                   setSwitchPinError('Incorrect Security PIN. Authorization denied.');
                 } else {
@@ -1484,11 +1484,11 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
               <div className="text-[11px] text-slate-400 text-center leading-relaxed bg-slate-800/60 p-2.5 rounded-lg border border-slate-700/60">
                 {switchingTargetUser.role === 'super_admin' ? (
                   <span>
-                    Forgot Super Admin PIN? Reset it in your <strong>Firebase Console</strong> (Firestore ➔ <code className="text-indigo-300 font-mono">staffUsers</code> ➔ <code className="text-indigo-300 font-mono">{switchingTargetUser.id}</code> by setting <code className="text-indigo-300 font-mono">pin: ""</code>).
+                    Forgot Super Admin PIN? Re-authenticate via server-verified login or reset credentials in <code className="text-indigo-300 font-mono">staffCredentialsPrivate</code>.
                   </span>
                 ) : (
                   <span>
-                    Forgot PIN? Contact a <strong>Super Admin</strong> to reveal or override your PIN under <strong>Settings ➔ Access Control</strong>.
+                    Forgot PIN? Contact a <strong>Super Admin</strong> to reset your PIN under <strong>Settings ➔ Access Control</strong>.
                   </span>
                 )}
               </div>

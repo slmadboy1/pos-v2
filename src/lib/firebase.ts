@@ -26,6 +26,7 @@ import {
   recordBlockedCrossDatabaseAttempt,
   getActiveDatabaseProvider,
 } from './databaseRouter';
+import { getMySqlSessionToken } from './mysqlAdapter';
 import {
   FabricItem,
   StaffUser,
@@ -58,6 +59,19 @@ import {
   StorefrontVisitorSession,
   ReturnVoucher,
   SystemAlertRecord,
+  StaffPrivateCredentialRecord,
+  ChartOfAccount,
+  FiscalPeriod,
+  StockBalance,
+  StockMovement,
+  JournalEntry,
+  JournalLine,
+  SupplierInvoice,
+  PaymentAllocation,
+  RfqRecord,
+  SupplierQuotation,
+  AuditEvent,
+  SyncIdempotencyRecord,
 } from '../types';
 
 // Silence internal Firestore SDK retry and transient connection warnings so browser stays clean
@@ -135,37 +149,89 @@ export const TERMINAL_SESSIONS_COLLECTION = 'terminalSessions';
 let terminalSessionSyncPromise: Promise<boolean> | null = null;
 let terminalSessionSynced = false;
 
+async function callFirestoreServerEndpoint<T = any>(
+  endpoint: string,
+  payload: Record<string, any>,
+  timeoutMs = 12000
+): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return {
+      ok: false,
+      status: 400,
+      error: `[Single DB Protocol] Firestore communication blocked. Active database authority is strictly ${getActiveDatabaseProvider().toUpperCase()}.`,
+    };
+  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  const token = getMySqlSessionToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({
+        ...payload,
+        config: { activeProvider: 'firestore' },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const parsed = await res.json().catch(() => ({}));
+    if (res.ok && parsed?.success) {
+      return { ok: true, status: res.status, data: parsed as T };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      error: parsed?.error || `Server rejected request (${res.status}).`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 503,
+      error: err?.message || 'Firestore backend endpoint unreachable.',
+    };
+  }
+}
+
 export function waitForTerminalSessionReady(): Promise<boolean> {
   return terminalSessionSyncPromise || Promise.resolve(terminalSessionSynced);
 }
 
 /**
- * Synchronize the active terminal session with Firestore for database-level RBAC enforcement
+ * Synchronize the active terminal session via trusted backend `/api/auth/terminal-session`.
+ * The server verifies the Firebase ID token and derives role/branch strictly from DB state.
  */
-export function syncActiveTerminalSession(user: { id: string; username: string; role: string; assignedLocationId?: string }): Promise<boolean> {
-  if (!isFirestoreActive()) return Promise.resolve(false);
+export function syncActiveTerminalSession(user: {
+  id: string;
+  username: string;
+  role: string;
+  assignedLocationId?: string;
+}): Promise<boolean> {
+  if (!isFirestoreActive() || !user?.id) return Promise.resolve(false);
   const run = async (): Promise<boolean> => {
     try {
       const firebaseUser = await ensureAuthReady();
-      if (!firebaseUser?.uid) {
-        terminalSessionSynced = false;
-        return false;
-      }
-      const sessionRef = doc(db, TERMINAL_SESSIONS_COLLECTION, firebaseUser.uid);
-      await setDoc(
-        sessionRef,
+      const firebaseIdToken =
+        firebaseUser && typeof firebaseUser.getIdToken === 'function'
+          ? await firebaseUser.getIdToken()
+          : undefined;
+
+      const res = await callFirestoreServerEndpoint<{ terminalSessionSynced?: boolean }>(
+        '/api/auth/terminal-session',
         {
-          uid: firebaseUser.uid,
           staffId: user.id,
           username: user.username,
-          role: user.role,
-          assignedLocationId: user.assignedLocationId || 'all',
-          updatedAt: new Date().toISOString(),
+          firebaseIdToken,
         },
-        { merge: true }
+        6000
       );
-      terminalSessionSynced = true;
-      return true;
+      terminalSessionSynced = Boolean(res.ok && (res.data?.terminalSessionSynced ?? true));
+      return res.ok;
     } catch (err) {
       terminalSessionSynced = false;
       console.debug('[Firestore] Terminal session registration notice:', err);
@@ -208,6 +274,8 @@ const ACTIVITY_LOGS_COLLECTION = 'activityLogs';
 const STOREFRONT_SESSIONS_COLLECTION = 'storefrontSessions';
 const RETURN_VOUCHERS_COLLECTION = 'returnVouchers';
 const SYSTEM_ALERTS_COLLECTION = 'systemAlerts';
+export const STAFF_CREDENTIALS_PRIVATE_COLLECTION = 'staffCredentialsPrivate';
+export type { StaffPrivateCredentialRecord };
 
 // Timeout helper for graceful offline fallback (12s default) with Single-DB Isolation Guard
 function withTimeout<T>(promise: Promise<T>, timeoutMs = 12000): Promise<T> {
@@ -326,60 +394,91 @@ export async function fetchStaffUsersFromFirestore(): Promise<StaffUser[] | null
 }
 
 /**
-/**
- * Sanitizes staff records so cleartext passwords and PINs are never exposed in cloud databases
+ * Sanitizes staff records so cleartext passwords, PINs, hashes, and salts are NEVER stored on public staffUsers documents.
  */
 export function sanitizeStaffForCloud(user: StaffUser): StaffUser {
-  return {
-    ...user,
-    password: user.password ? `[SECURED_${user.password.length}]` : '',
-    pin: user.pin ? `[SECURED_PIN_${user.pin.length}]` : '',
-  };
+  const {
+    password: _password,
+    pin: _pin,
+    passwordHash: _passwordHash,
+    pinHash: _pinHash,
+    credentialSalt: _credentialSalt,
+    ...publicFields
+  } = user;
+  return publicFields as StaffUser;
 }
 
 /**
- * Save or update a staff user in Firestore
+ * Client access to staffCredentialsPrivate is strictly disabled (server-only verification).
+ */
+export async function fetchStaffPrivateCredentialsFromFirestore(): Promise<StaffPrivateCredentialRecord[] | null> {
+  return null;
+}
+
+export async function fetchStaffPrivateCredentialByIdFromFirestore(
+  _staffId: string
+): Promise<StaffPrivateCredentialRecord | null> {
+  return null;
+}
+
+export async function saveStaffPrivateCredentialToFirestore(
+  _record: StaffPrivateCredentialRecord
+): Promise<boolean> {
+  console.warn('[Firestore Security] Client writes to staffCredentialsPrivate are disabled; use /api/auth/staff-upsert.');
+  return false;
+}
+
+/**
+ * Save or update a staff user via server `/api/erp/operational/commit` (zero credentials stored on profile)
  */
 export async function saveStaffUserToFirestore(user: StaffUser): Promise<boolean> {
-  try {
-    const cleanUser = sanitizeFirestorePayload(sanitizeStaffForCloud(user));
-    const docRef = doc(db, STAFF_COLLECTION, user.id);
-    await withTimeout(setDoc(docRef, cleanUser, { merge: true }), 3000);
-    return true;
-  } catch {
-    return false;
-  }
+  if (!user?.id) return false;
+  const cleanUser = sanitizeFirestorePayload(sanitizeStaffForCloud(user));
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: STAFF_COLLECTION,
+        docId: user.id,
+        data: cleanUser,
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 /**
- * Delete a staff user from Firestore
+ * Delete a staff user via server `/api/erp/operational/commit`
  */
 export async function deleteStaffUserFromFirestore(id: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, STAFF_COLLECTION, id);
-    await withTimeout(deleteDoc(docRef), 3000);
-    return true;
-  } catch {
-    return false;
-  }
+  if (!id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'delete',
+        collection: STAFF_COLLECTION,
+        docId: id,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 /**
- * Seed initial staff users to Firestore
+ * Seed initial staff users via server `/api/db/firestore/push-migration`
  */
 export async function seedStaffUsersToFirestore(users: StaffUser[]): Promise<boolean> {
-  try {
-    const batch = writeBatch(db);
-    users.forEach((u) => {
-      const cleanUser = sanitizeFirestorePayload(sanitizeStaffForCloud(u));
-      const docRef = doc(db, STAFF_COLLECTION, u.id);
-      batch.set(docRef, cleanUser, { merge: true });
-    });
-    await withTimeout(batch.commit(), 5000);
-    return true;
-  } catch {
-    return false;
-  }
+  if (!users || users.length === 0) return true;
+  const res = await callFirestoreServerEndpoint('/api/db/firestore/push-migration', {
+    collections: {
+      [STAFF_COLLECTION]: users.map((u) => ({
+        id: u.id,
+        data: sanitizeFirestorePayload(sanitizeStaffForCloud(u)),
+      })),
+    },
+  });
+  return res.ok;
 }
 
 /**
@@ -729,30 +828,30 @@ export async function testFirestoreConnection(): Promise<{ success: boolean; lat
 }
 
 /**
- * Save a sales invoice to Firestore
+ * Save/update a sales invoice via server `/api/erp/operational/commit`
  */
 export async function saveSaleToFirestore(sale: SaleTransaction): Promise<boolean> {
-  try {
-    const docRef = doc(db, SALES_COLLECTION, sale.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(sale), { merge: true }), 3000);
-    return true;
-  } catch {
-    return false;
-  }
+  if (!sale?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: SALES_COLLECTION,
+        docId: sale.id,
+        data: sanitizeFirestorePayload(sale),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 /**
- * Delete a sales invoice from Firestore
+ * Sales deletion from client is prohibited; invoices must be voided via /api/erp/sales/void
  */
-export async function deleteSaleFromFirestore(saleId: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, SALES_COLLECTION, saleId);
-    await withTimeout(deleteDoc(docRef), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to delete sale from Firestore:', err);
-    return false;
-  }
+export async function deleteSaleFromFirestore(_saleId: string): Promise<boolean> {
+  console.warn('[Firestore Security] Direct sale deletion is prohibited; use /api/erp/sales/void.');
+  return false;
 }
 
 /**
@@ -1598,18 +1697,22 @@ export async function fetchCustomerCreditAccountsFromFirestore(): Promise<Custom
 }
 
 /**
- * Save or update a customer credit account in Firestore DB
+ * Save or update a customer credit account via `/api/erp/operational/commit`
  */
 export async function saveCustomerCreditAccountToFirestore(account: CustomerCreditAccount): Promise<boolean> {
-  try {
-    const clean = sanitizeFirestorePayload(account);
-    const docRef = doc(db, CUSTOMER_CREDIT_ACCOUNTS_COLLECTION, account.customerId);
-    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to save customerCreditAccount:', err);
-    return false;
-  }
+  if (!account?.customerId) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: CUSTOMER_CREDIT_ACCOUNTS_COLLECTION,
+        docId: account.customerId,
+        data: sanitizeFirestorePayload(account),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 /**
@@ -1628,18 +1731,22 @@ export async function fetchCustomerCreditTxsFromFirestore(): Promise<CustomerCre
 }
 
 /**
- * Save a customer credit transaction to Firestore DB
+ * Save a customer credit transaction via `/api/erp/operational/commit`
  */
 export async function saveCustomerCreditTxToFirestore(tx: CustomerCreditTransaction): Promise<boolean> {
-  try {
-    const clean = sanitizeFirestorePayload(tx);
-    const docRef = doc(db, CUSTOMER_CREDIT_TXS_COLLECTION, tx.id);
-    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to save customerCreditTx:', err);
-    return false;
-  }
+  if (!tx?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: CUSTOMER_CREDIT_TXS_COLLECTION,
+        docId: tx.id,
+        data: sanitizeFirestorePayload(tx),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 // ============================================================================
@@ -1706,46 +1813,58 @@ export async function fetchCashTransactionsFromFirestore(): Promise<CashTransact
 }
 
 /**
- * Save a cash transaction to Firestore DB
+ * Save a cash transaction via `/api/erp/operational/commit`
  */
 export async function saveCashTransactionToFirestore(tx: CashTransaction): Promise<boolean> {
-  try {
-    const clean = sanitizeFirestorePayload(tx);
-    const docRef = doc(db, CASH_TRANSACTIONS_COLLECTION, tx.id);
-    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to save cashTransaction:', err);
-    return false;
-  }
+  if (!tx?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: CASH_TRANSACTIONS_COLLECTION,
+        docId: tx.id,
+        data: sanitizeFirestorePayload(tx),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 /**
- * Delete a cash transaction from Firestore DB
+ * Delete a cash transaction via `/api/erp/operational/commit` (Manager/Admin enforced on server)
  */
 export async function deleteCashTransactionFromFirestore(txId: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, CASH_TRANSACTIONS_COLLECTION, txId);
-    await withTimeout(deleteDoc(docRef), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to delete cashTransaction:', err);
-    return false;
-  }
+  if (!txId) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'delete',
+        collection: CASH_TRANSACTIONS_COLLECTION,
+        docId: txId,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 /**
- * Clear all cash transactions from Firestore DB
+ * Clear all cash transactions via server operational batch (Manager/Admin only)
  */
 export async function clearAllCashTransactionsFromFirestore(): Promise<boolean> {
   try {
-    const colRef = collection(db, CASH_TRANSACTIONS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 6000);
-    for (let i = 0; i < snap.docs.length; i += 450) {
-      const chunk = snap.docs.slice(i, i + 450);
-      const batch = writeBatch(db);
-      chunk.forEach((d) => batch.delete(d.ref));
-      await withTimeout(batch.commit(), 8000);
+    const snap = await withTimeout(getDocs(collection(db, CASH_TRANSACTIONS_COLLECTION)), 6000);
+    if (snap.empty) return true;
+    const ops = snap.docs.map((d) => ({
+      op: 'delete' as const,
+      collection: CASH_TRANSACTIONS_COLLECTION,
+      docId: d.id,
+    }));
+    for (let i = 0; i < ops.length; i += 150) {
+      const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+        operations: ops.slice(i, i + 150),
+      });
+      if (!res.ok) return false;
     }
     return true;
   } catch (err) {
@@ -1880,7 +1999,7 @@ export async function deleteSupplierCascadeFromFirestore(
     return false;
   }
 
-  // Helper to chunk-delete docs returned by a query without failing other collections
+  // Helper to chunk-delete docs returned by a query via client batch for unlocked collections or server operational commit for locked ERP collections
   const deleteQueryDocsChunked = async (colName: string, fieldName: string, fieldVal: string) => {
     try {
       const snap = await withTimeout(
@@ -1888,6 +2007,23 @@ export async function deleteSupplierCascadeFromFirestore(
         6000
       );
       if (snap.empty) return;
+      if (
+        colName === SUPPLIER_TXS_COLLECTION ||
+        colName === INWARD_PO_COLLECTION ||
+        colName === GRN_COLLECTION
+      ) {
+        const ops = snap.docs.map((d) => ({
+          op: 'delete' as const,
+          collection: colName,
+          docId: d.id,
+        }));
+        for (let i = 0; i < ops.length; i += 150) {
+          await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+            operations: ops.slice(i, i + 150),
+          });
+        }
+        return;
+      }
       const CHUNK_SIZE = 400;
       for (let i = 0; i < snap.docs.length; i += CHUNK_SIZE) {
         const chunk = snap.docs.slice(i, i + CHUNK_SIZE);
@@ -2068,25 +2204,33 @@ export async function fetchChequesFromFirestore(): Promise<ChequeRecord[] | null
 }
 
 export async function saveChequeToFirestore(cheque: ChequeRecord): Promise<boolean> {
-  try {
-    const docRef = doc(db, CHEQUES_COLLECTION, cheque.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(cheque), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveCheque error:', err);
-    return false;
-  }
+  if (!cheque?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: CHEQUES_COLLECTION,
+        docId: cheque.id,
+        data: sanitizeFirestorePayload(cheque),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function deleteChequeFromFirestore(id: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, CHEQUES_COLLECTION, id);
-    await withTimeout(deleteDoc(docRef), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] deleteCheque error:', err);
-    return false;
-  }
+  if (!id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'delete',
+        collection: CHEQUES_COLLECTION,
+        docId: id,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function fetchHandExchangesFromFirestore(): Promise<HandExchange[] | null> {
@@ -2182,14 +2326,19 @@ export async function fetchInwardPurchaseOrdersFromFirestore(): Promise<InwardPu
 }
 
 export async function saveInwardPurchaseOrderToFirestore(order: InwardPurchaseOrder): Promise<boolean> {
-  try {
-    const docRef = doc(db, INWARD_PO_COLLECTION, order.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveInwardPurchaseOrder error:', err);
-    return false;
-  }
+  if (!order?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: INWARD_PO_COLLECTION,
+        docId: order.id,
+        data: sanitizeFirestorePayload(order),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function fetchGoodsReceivedNotesFromFirestore(): Promise<GoodsReceivedNote[] | null> {
@@ -2205,14 +2354,19 @@ export async function fetchGoodsReceivedNotesFromFirestore(): Promise<GoodsRecei
 }
 
 export async function saveGoodsReceivedNoteToFirestore(grn: GoodsReceivedNote): Promise<boolean> {
-  try {
-    const docRef = doc(db, GRN_COLLECTION, grn.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(grn), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveGoodsReceivedNote error:', err);
-    return false;
-  }
+  if (!grn?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: GRN_COLLECTION,
+        docId: grn.id,
+        data: sanitizeFirestorePayload(grn),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function fetchStockTransfersFromFirestore(): Promise<StockTransfer[] | null> {
@@ -2228,14 +2382,19 @@ export async function fetchStockTransfersFromFirestore(): Promise<StockTransfer[
 }
 
 export async function saveStockTransferToFirestore(transfer: StockTransfer): Promise<boolean> {
-  try {
-    const docRef = doc(db, STOCK_TRANSFERS_COLLECTION, transfer.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(transfer), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveStockTransfer error:', err);
-    return false;
-  }
+  if (!transfer?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: STOCK_TRANSFERS_COLLECTION,
+        docId: transfer.id,
+        data: sanitizeFirestorePayload(transfer),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function fetchStockTransferNotesFromFirestore(): Promise<StockTransferNote[] | null> {
@@ -2251,14 +2410,19 @@ export async function fetchStockTransferNotesFromFirestore(): Promise<StockTrans
 }
 
 export async function saveStockTransferNoteToFirestore(note: StockTransferNote): Promise<boolean> {
-  try {
-    const docRef = doc(db, STOCK_TRANSFER_NOTES_COLLECTION, note.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(note), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveStockTransferNote error:', err);
-    return false;
-  }
+  if (!note?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: STOCK_TRANSFER_NOTES_COLLECTION,
+        docId: note.id,
+        data: sanitizeFirestorePayload(note),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function fetchReturnsFromFirestore(): Promise<ReturnExchangeRecord[] | null> {
@@ -2274,14 +2438,19 @@ export async function fetchReturnsFromFirestore(): Promise<ReturnExchangeRecord[
 }
 
 export async function saveReturnToFirestore(returnRec: ReturnExchangeRecord): Promise<boolean> {
-  try {
-    const docRef = doc(db, RETURNS_COLLECTION, returnRec.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(returnRec), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveReturn error:', err);
-    return false;
-  }
+  if (!returnRec?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: RETURNS_COLLECTION,
+        docId: returnRec.id,
+        data: sanitizeFirestorePayload(returnRec),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function fetchReturnVouchersFromFirestore(): Promise<ReturnVoucher[] | null> {
@@ -2298,27 +2467,33 @@ export async function fetchReturnVouchersFromFirestore(): Promise<ReturnVoucher[
 }
 
 export async function saveReturnVoucherToFirestore(voucher: ReturnVoucher): Promise<boolean> {
-  try {
-    await ensureAuthReady();
-    const docRef = doc(db, RETURN_VOUCHERS_COLLECTION, voucher.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(voucher), { merge: true }), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveReturnVoucher error:', err);
-    return false;
-  }
+  if (!voucher?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: RETURN_VOUCHERS_COLLECTION,
+        docId: voucher.id,
+        data: sanitizeFirestorePayload(voucher),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function deleteReturnVoucherFromFirestore(voucherId: string): Promise<boolean> {
-  try {
-    await ensureAuthReady();
-    const docRef = doc(db, RETURN_VOUCHERS_COLLECTION, voucherId);
-    await withTimeout(deleteDoc(docRef), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] deleteReturnVoucher error:', err);
-    return false;
-  }
+  if (!voucherId) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'delete',
+        collection: RETURN_VOUCHERS_COLLECTION,
+        docId: voucherId,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export function subscribeReturnVouchersFromFirestore(
@@ -2400,14 +2575,19 @@ export async function fetchInterBranchSettlementsFromFirestore(): Promise<InterB
 }
 
 export async function saveInterBranchSettlementToFirestore(entry: InterBranchSettlementEntry): Promise<boolean> {
-  try {
-    const docRef = doc(db, INTER_BRANCH_COLLECTION, entry.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(entry), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveInterBranchSettlement error:', err);
-    return false;
-  }
+  if (!entry?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: INTER_BRANCH_COLLECTION,
+        docId: entry.id,
+        data: sanitizeFirestorePayload(entry),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function fetchSupplierTransactionsFromFirestore(): Promise<SupplierTransaction[] | null> {
@@ -2424,75 +2604,83 @@ export async function fetchSupplierTransactionsFromFirestore(): Promise<Supplier
 }
 
 export async function saveSupplierTransactionToFirestore(tx: SupplierTransaction): Promise<boolean> {
-  try {
-    await ensureAuthReady();
-    const amt = Number(tx.amount);
-    const cleanTx: SupplierTransaction = {
-      ...tx,
-      supplierId: String(tx.supplierId || 'unknown').trim().slice(0, 128) || 'unknown',
-      amount: Number.isFinite(amt) && amt >= 0 ? Math.min(100000000, amt) : 0,
-    };
-    const docRef = doc(db, SUPPLIER_TXS_COLLECTION, tx.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(cleanTx), { merge: true }), 12000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveSupplierTransaction error:', err);
-    return false;
-  }
+  if (!tx?.id) return false;
+  const amt = Number(tx.amount);
+  const cleanTx: SupplierTransaction = {
+    ...tx,
+    supplierId: String(tx.supplierId || 'unknown').trim().slice(0, 128) || 'unknown',
+    amount: Number.isFinite(amt) && amt >= 0 ? Math.min(100000000, amt) : 0,
+  };
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: SUPPLIER_TXS_COLLECTION,
+        docId: tx.id,
+        data: sanitizeFirestorePayload(cleanTx),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function bulkSaveSupplierTransactionsToFirestore(txsList: SupplierTransaction[]): Promise<boolean> {
   if (!txsList || txsList.length === 0) return true;
-  try {
-    await ensureAuthReady();
-    for (let i = 0; i < txsList.length; i += 200) {
-      const chunk = txsList.slice(i, i + 200);
-      const batch = writeBatch(db);
-      chunk.forEach((tx) => {
-        const amt = Number(tx.amount);
-        const cleanTx: SupplierTransaction = {
-          ...tx,
-          supplierId: String(tx.supplierId || 'unknown').trim().slice(0, 128) || 'unknown',
-          amount: Number.isFinite(amt) && amt >= 0 ? Math.min(100000000, amt) : 0,
-        };
-        const docRef = doc(db, SUPPLIER_TXS_COLLECTION, tx.id);
-        batch.set(docRef, sanitizeFirestorePayload(cleanTx), { merge: true });
-      });
-      await withTimeout(batch.commit(), 15000);
-    }
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] bulkSaveSupplierTransactions error:', err);
-    return false;
+  const ops = txsList
+    .filter((tx) => tx?.id)
+    .map((tx) => {
+      const amt = Number(tx.amount);
+      const cleanTx: SupplierTransaction = {
+        ...tx,
+        supplierId: String(tx.supplierId || 'unknown').trim().slice(0, 128) || 'unknown',
+        amount: Number.isFinite(amt) && amt >= 0 ? Math.min(100000000, amt) : 0,
+      };
+      return {
+        op: 'set' as const,
+        collection: SUPPLIER_TXS_COLLECTION,
+        docId: tx.id,
+        data: sanitizeFirestorePayload(cleanTx),
+        merge: true,
+      };
+    });
+  for (let i = 0; i < ops.length; i += 150) {
+    const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+      operations: ops.slice(i, i + 150),
+    }, 15000);
+    if (!res.ok) return false;
   }
+  return true;
 }
 
 export async function deleteSupplierTransactionFromFirestore(id: string): Promise<boolean> {
   if (!id) return false;
-  try {
-    await ensureAuthReady();
-    await waitForTerminalSessionReady();
-    const docRef = doc(db, SUPPLIER_TXS_COLLECTION, id);
-    await withTimeout(deleteDoc(docRef), 8000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] deleteSupplierTransaction error:', err);
-    return false;
-  }
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'delete',
+        collection: SUPPLIER_TXS_COLLECTION,
+        docId: id,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function clearAllSupplierTransactionsFromFirestore(): Promise<boolean> {
   try {
-    await ensureAuthReady();
-    const colRef = collection(db, SUPPLIER_TXS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 8000);
-    if (!snap.empty) {
-      for (let i = 0; i < snap.docs.length; i += 400) {
-        const chunk = snap.docs.slice(i, i + 400);
-        const batch = writeBatch(db);
-        chunk.forEach((d) => batch.delete(d.ref));
-        await withTimeout(batch.commit(), 15000);
-      }
+    const snap = await withTimeout(getDocs(collection(db, SUPPLIER_TXS_COLLECTION)), 8000);
+    if (snap.empty) return true;
+    const ops = snap.docs.map((d) => ({
+      op: 'delete' as const,
+      collection: SUPPLIER_TXS_COLLECTION,
+      docId: d.id,
+    }));
+    for (let i = 0; i < ops.length; i += 150) {
+      const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+        operations: ops.slice(i, i + 150),
+      }, 15000);
+      if (!res.ok) return false;
     }
     return true;
   } catch (err) {
@@ -2637,178 +2825,38 @@ export interface AtomicCreditSettlementResult {
  * 6. CashTransaction (synchronized accounting cash/bank entry)
  * All executed inside a strict Firestore runTransaction() to prevent race conditions & out-of-sync drawers.
  */
+/**
+ * Routes customer credit settlement through the server-authoritative atomic endpoint `/api/erp/credit/payment`.
+ */
 export async function executeAtomicCreditSettlement(
   payload: AtomicCreditSettlementPayload
 ): Promise<AtomicCreditSettlementResult> {
-  const {
-    customerId,
-    amount,
-    paymentMode,
-    receiptNumber,
-    notes,
-    handledBy,
-    destinationType = 'cash_drawer',
-    bankAccountId,
-    shiftId,
-    locationId,
-    fromDetails,
-    toDetails,
-  } = payload;
+  const txId = payload.creditTxId || `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const res = await callFirestoreServerEndpoint<{
+    creditTx?: CustomerCreditTransaction;
+    cashTx?: CashTransaction;
+    remainingBalance?: number;
+  }>('/api/erp/credit/payment', {
+    txId,
+    customerId: payload.customerId,
+    locationId: payload.locationId || 'loc_main',
+    amount: payload.amount,
+    paymentMode: payload.paymentMode,
+    referenceNumber: payload.receiptNumber,
+    notes: payload.notes,
+    bankAccountId: payload.bankAccountId,
+    idempotencyKey: `ar_pay_${txId}`,
+  });
 
-  const nowIso = new Date().toISOString();
-  const dateStr = nowIso.replace('T', ' ').slice(0, 19);
-  const creditTxId = payload.creditTxId || `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-  const cashTxId = payload.cashTxId || `csh_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-
-  try {
-    const result = await runTransaction(db, async (transaction) => {
-      // Step 1: All reads must happen before any writes
-      const accountRef = doc(db, CUSTOMER_CREDIT_ACCOUNTS_COLLECTION, customerId);
-      const custRef = doc(db, CUSTOMERS_COLLECTION, customerId);
-      const shiftRef = shiftId ? doc(db, SHIFTS_COLLECTION, shiftId) : null;
-      const bankRef = bankAccountId ? doc(db, BANK_ACCOUNTS_COLLECTION, bankAccountId) : null;
-
-      const [accountSnap, custSnap, shiftSnap, bankSnap] = await Promise.all([
-        transaction.get(accountRef),
-        transaction.get(custRef),
-        shiftRef ? transaction.get(shiftRef) : Promise.resolve(null),
-        bankRef ? transaction.get(bankRef) : Promise.resolve(null),
-      ]);
-
-      const existingAccount = accountSnap.exists()
-        ? (accountSnap.data() as CustomerCreditAccount)
-        : null;
-      const existingCustomer = custSnap.exists()
-        ? (custSnap.data() as Customer)
-        : null;
-
-      const currentOutstanding = existingAccount
-        ? Number(existingAccount.outstandingBalance || 0)
-        : existingCustomer
-        ? Number(existingCustomer.outstandingBalance || 0)
-        : 0;
-
-      const newOutstanding = Math.max(0, currentOutstanding - amount);
-      const currentPaymentsRec = existingAccount ? Number(existingAccount.totalPaymentsReceived || 0) : 0;
-      const newTotalPaymentsRec = currentPaymentsRec + amount;
-      const currentSales = existingAccount ? Number(existingAccount.totalCreditSales || 0) : currentOutstanding;
-      const totalCreditSales = Math.max(currentSales, newOutstanding + newTotalPaymentsRec);
-
-      // Prepare updated CustomerCreditAccount
-      const updatedAccount: CustomerCreditAccount = {
-        customerId,
-        customerName: existingAccount?.customerName || existingCustomer?.name || 'Customer',
-        customerPhone: existingAccount?.customerPhone || existingCustomer?.phone || '',
-        creditLimit: existingAccount?.creditLimit || existingCustomer?.creditLimit || 15000,
-        creditPeriodDays: existingAccount?.creditPeriodDays || 30,
-        totalCreditSales,
-        totalPaymentsReceived: newTotalPaymentsRec,
-        outstandingBalance: newOutstanding,
-        isBlocked: existingAccount?.isBlocked || false,
-        lastPaymentDate: dateStr.slice(0, 10),
-        lastPaymentAmount: amount,
-      };
-
-      // Prepare CustomerCreditTransaction
-      const resolvedFrom = fromDetails || `${updatedAccount.customerName} (${updatedAccount.customerPhone || 'Credit'})`;
-      const resolvedTo = toDetails || (destinationType === 'bank_account' ? 'Bank Account' : 'Store Cash Drawer');
-      const newCreditTx: CustomerCreditTransaction = {
-        id: creditTxId,
-        customerId,
-        date: dateStr,
-        type: 'payment_received',
-        amount,
-        balanceAfter: newOutstanding,
-        receiptNumber,
-        paymentMode,
-        notes: notes || `Customer credit settlement via ${paymentMode.toUpperCase()}`,
-        handledBy,
-        fromType: 'customer',
-        fromDetails: resolvedFrom,
-        toType: destinationType,
-        toDetails: resolvedTo,
-        bankAccountId,
-      };
-
-      // Prepare CashTransaction
-      const newCashTx: CashTransaction = {
-        id: cashTxId,
-        locationId: locationId || 'loc_main',
-        date: dateStr.slice(0, 10),
-        type: 'cash_in',
-        category: 'customer_payment',
-        amount,
-        description: `Customer credit settlement from ${updatedAccount.customerName} (Ref: ${receiptNumber})`,
-        handledBy,
-        referenceId: receiptNumber,
-        fromType: 'customer',
-        fromName: resolvedFrom,
-        toType: destinationType === 'bank_account' ? 'bank' : 'cash_drawer',
-        toName: resolvedTo,
-        toBankId: bankAccountId,
-        shiftId,
-      };
-
-      // Step 2: Perform atomic writes
-      // A. Write customer credit account
-      transaction.set(accountRef, sanitizeFirestorePayload(updatedAccount), { merge: true });
-
-      // B. Write customer outstanding balance
-      if (existingCustomer) {
-        transaction.update(custRef, {
-          outstandingBalance: newOutstanding,
-        });
-      }
-
-      // C. Write customer credit transaction
-      const creditTxRef = doc(db, CUSTOMER_CREDIT_TXS_COLLECTION, creditTxId);
-      transaction.set(creditTxRef, sanitizeFirestorePayload(newCreditTx));
-
-      // D. Update shift expectedCashAtClose & nonSaleCashIn if cash drawer was recipient
-      if (shiftRef && shiftSnap && shiftSnap.exists() && destinationType === 'cash_drawer') {
-        const sData = shiftSnap.data() as PosShift;
-        const nextCashIn = parseFloat((((sData as any).nonSaleCashIn || 0) + amount).toFixed(2));
-        const nextExpected = parseFloat(
-          ((sData.openingFloat || 0) + (sData.cashSales || 0) + nextCashIn - (sData.cashRefunds || 0) - (sData.cashExpenses || 0)).toFixed(2)
-        );
-        transaction.update(shiftRef, {
-          nonSaleCashIn: nextCashIn,
-          expectedCashAtClose: nextExpected,
-        });
-      }
-
-      // E. Update bank account balance if bank was recipient
-      if (bankRef && bankSnap && bankSnap.exists() && destinationType === 'bank_account') {
-        const bData = bankSnap.data() as BankAccount;
-        transaction.update(bankRef, {
-          currentBalance: Number(bData.currentBalance || 0) + amount,
-        });
-      }
-
-      // F. Write cash movement record
-      const cashTxRef = doc(db, CASH_TRANSACTIONS_COLLECTION, cashTxId);
-      transaction.set(cashTxRef, sanitizeFirestorePayload(newCashTx));
-
-      return {
-        remainingBalance: newOutstanding,
-        creditTx: newCreditTx,
-        cashTx: newCashTx,
-      };
-    });
-
-    return {
-      success: true,
-      remainingBalance: result.remainingBalance,
-      creditTx: result.creditTx,
-      cashTx: result.cashTx,
-    };
-  } catch (err: any) {
-    console.warn('[Firestore Transaction] executeAtomicCreditSettlement failed:', err);
-    return {
-      success: false,
-      error: err?.message || 'Transaction failed',
-    };
+  if (!res.ok) {
+    return { success: false, error: res.error || 'Credit settlement failed.' };
   }
+  return {
+    success: true,
+    remainingBalance: res.data?.remainingBalance,
+    creditTx: res.data?.creditTx,
+    cashTx: res.data?.cashTx,
+  };
 }
 
 /**
@@ -2834,8 +2882,7 @@ export async function atomicIncrementShiftDrawer(shiftId: string, cashDelta: num
 }
 
 /**
- * Permanently purge all transactional and sample records from Firestore collections,
- * leaving store settings, branding, locations, and superadmin account intact.
+ * Permanently purge operational records via Super Admin server endpoint `/api/db/firestore/wipe-operational`
  */
 export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: string): Promise<{
   success: boolean;
@@ -2846,165 +2893,38 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
     return { success: true, deletedCount: 0, errors: [] };
   }
 
-  try {
-    await ensureAuthReady();
-    await waitForTerminalSessionReady();
-  } catch {
-    // Proceed cleanly; Firestore rules will report exact auth errors if missing
-  }
+  const res = await callFirestoreServerEndpoint<{
+    deletedCount?: number;
+    errors?: string[];
+  }>(
+    '/api/db/firestore/wipe-operational',
+    { preserveStaffId },
+    25000
+  );
 
-  const collectionsToWipe = [
-    FABRICS_COLLECTION,
-    SALES_COLLECTION,
-    SHIFTS_COLLECTION,
-    DISCREPANCY_ALERTS_COLLECTION,
-    BRANCH_CHATS_COLLECTION,
-    CUSTOMER_CREDIT_ACCOUNTS_COLLECTION,
-    CUSTOMER_CREDIT_TXS_COLLECTION,
-    BANK_ACCOUNTS_COLLECTION,
-    CASH_TRANSACTIONS_COLLECTION,
-    CUSTOMERS_COLLECTION,
-    SUPPLIERS_COLLECTION,
-    REMNANTS_COLLECTION,
-    TAILORING_COLLECTION,
-    CHEQUES_COLLECTION,
-    HAND_EXCHANGES_COLLECTION,
-    WHOLESALE_COLLECTION,
-    PURCHASE_ORDERS_COLLECTION,
-    INWARD_PO_COLLECTION,
-    GRN_COLLECTION,
-    STOCK_TRANSFER_NOTES_COLLECTION,
-    STOCK_TRANSFERS_COLLECTION,
-    DAY_CLOSING_COLLECTION,
-    RETURNS_COLLECTION,
-    INTER_BRANCH_COLLECTION,
-    SUPPLIER_TXS_COLLECTION,
-    // ACTIVITY_LOGS_COLLECTION & auditEvents remain strictly append-only per ERP integrity rules
-    STOREFRONT_SESSIONS_COLLECTION,
-    RETURN_VOUCHERS_COLLECTION,
-    SYSTEM_ALERTS_COLLECTION,
-    'stockBalances',
-    'rfqs',
-    'supplierQuotations',
-    'supplierInvoices',
-    'storefrontOrders',
-  ];
-
-  let deletedCount = 0;
-  const errors: string[] = [];
-
-  const getServerDocs = async (colRef: ReturnType<typeof collection>) => {
-    try {
-      return await withTimeout(getDocsFromServer(colRef), 10000);
-    } catch {
-      return await withTimeout(getDocs(colRef), 10000);
-    }
-  };
-
-  const deleteDocsChunked = async (
-    colLabel: string,
-    docsToDelete: { ref: ReturnType<typeof doc> }[]
-  ) => {
-    for (let i = 0; i < docsToDelete.length; i += 450) {
-      const chunk = docsToDelete.slice(i, i + 450);
-      const batch = writeBatch(db);
-      chunk.forEach((d) => {
-        batch.delete(d.ref);
-      });
-      try {
-        await withTimeout(batch.commit(), 15000);
-        deletedCount += chunk.length;
-      } catch (batchErr: any) {
-        const batchMsg = batchErr?.message || String(batchErr);
-        const batchCode = String(batchErr?.code || '');
-        const isPermDenied =
-          batchCode.includes('permission-denied') ||
-          batchMsg.toLowerCase().includes('permission') ||
-          batchMsg.toLowerCase().includes('insufficient');
-
-        if (chunk.length <= 1 || isPermDenied) {
-          errors.push(
-            isPermDenied
-              ? `Error wiping ${colLabel}: Missing or insufficient permissions (publish updated firestore.rules for project "${firebaseConfig.projectId}").`
-              : `Error wiping ${colLabel}: ${batchMsg}`
-          );
-          break;
-        }
-
-        // Fall back to per-doc delete so one restricted legacy doc does not abort the rest of the chunk
-        let chunkErrors = 0;
-        let firstErrMsg = batchMsg;
-        for (const d of chunk) {
-          try {
-            await withTimeout(deleteDoc(d.ref), 8000);
-            deletedCount += 1;
-          } catch (docErr: any) {
-            chunkErrors += 1;
-            const docMsg = docErr?.message || String(docErr);
-            const docCode = String(docErr?.code || '');
-            if (chunkErrors === 1) {
-              firstErrMsg = docMsg;
-            }
-            if (
-              docCode.includes('permission-denied') ||
-              docMsg.toLowerCase().includes('permission') ||
-              docMsg.toLowerCase().includes('insufficient')
-            ) {
-              firstErrMsg = `Missing or insufficient permissions (publish updated firestore.rules for project "${firebaseConfig.projectId}").`;
-              break;
-            }
-          }
-        }
-        if (chunkErrors > 0) {
-          errors.push(`Error wiping ${colLabel}: ${firstErrMsg}`);
-        }
-      }
-    }
-  };
-
-  for (const colName of collectionsToWipe) {
-    try {
-      const colRef = collection(db, colName);
-      const snap = await getServerDocs(colRef);
-      if (!snap.empty) {
-        await deleteDocsChunked(colName, snap.docs);
-      }
-    } catch (err: any) {
-      errors.push(`Error wiping ${colName}: ${err?.message || String(err)}`);
-    }
-  }
-
-  // Purge all non-superadmin staff users (always keep usr_superadmin and active super admin)
-  try {
-    const staffRef = collection(db, STAFF_COLLECTION);
-    const snap = await getServerDocs(staffRef);
-    if (!snap.empty) {
-      const staffToDelete = snap.docs.filter(
-        (d) => d.id !== 'usr_superadmin' && d.id !== preserveStaffId
-      );
-      if (staffToDelete.length > 0) {
-        await deleteDocsChunked('staff', staffToDelete);
-      }
-    }
-  } catch (err: any) {
-    errors.push(`Error cleaning staff: ${err?.message || String(err)}`);
+  if (!res.ok) {
+    return {
+      success: false,
+      deletedCount: 0,
+      errors: [res.error || 'Firestore operational wipe denied or failed.'],
+    };
   }
 
   return {
-    success: errors.length === 0,
-    deletedCount,
-    errors,
+    success: !res.data?.errors || res.data.errors.length === 0,
+    deletedCount: Number(res.data?.deletedCount || 0),
+    errors: res.data?.errors || [],
   };
 }
 
 /**
- * Push all local application datasets to Firestore collections.
- * Ideal when migrating to a new Firestore database or initializing a fresh project.
+ * Push all local application datasets to Firestore via authenticated Super Admin server `/api/db/firestore/push-migration`
  */
 export async function pushAllLocalDataToFirestore(data: {
   storeSettings?: StoreSettings;
   fabrics?: FabricItem[];
   staffUsers?: StaffUser[];
+  staffCredentialsPrivate?: StaffPrivateCredentialRecord[];
   customers?: Customer[];
   suppliers?: Supplier[];
   sales?: SaleTransaction[];
@@ -3016,97 +2936,95 @@ export async function pushAllLocalDataToFirestore(data: {
   cheques?: ChequeRecord[];
   wholesaleOrders?: WholesaleOrder[];
   purchaseOrders?: PurchaseOrder[];
+  inwardPurchaseOrders?: InwardPurchaseOrder[];
+  goodsReceivedNotes?: GoodsReceivedNote[];
+  supplierInvoices?: SupplierInvoice[];
+  paymentAllocations?: PaymentAllocation[];
+  rfqs?: RfqRecord[];
+  supplierQuotations?: SupplierQuotation[];
+  stockTransfers?: StockTransfer[];
+  stockTransferNotes?: StockTransferNote[];
+  chartOfAccounts?: ChartOfAccount[];
+  fiscalPeriods?: FiscalPeriod[];
+  stockBalances?: StockBalance[];
+  stockMovements?: StockMovement[];
+  journalEntries?: JournalEntry[];
+  journalLines?: JournalLine[];
+  auditEvents?: AuditEvent[];
+  syncIdempotencyKeys?: SyncIdempotencyRecord[];
   fabricRemnants?: FabricRemnant[];
   floatDiscrepancyAlerts?: FloatDiscrepancyAlert[];
   systemAlerts?: SystemAlertRecord[];
 }): Promise<{ success: boolean; pushedCount: number; errors: string[] }> {
-  // Ensure anonymous auth is active before running batch operations
-  try {
-    await ensureAuthReady();
-    const superUser = data.staffUsers?.find((u) => u.role === 'super_admin') || data.staffUsers?.[0];
-    if (superUser) {
-      await syncActiveTerminalSession(superUser);
-    }
-  } catch (_authErr) {
-    // Continue anyway
+  const toDocs = <T extends Record<string, any>>(items?: T[], idField = 'id') =>
+    (items || [])
+      .map((item) => {
+        const id = String(
+          item[idField] ||
+            item.id ||
+            item.customerId ||
+            item.staffId ||
+            item.idempotencyKey ||
+            ''
+        );
+        if (!id) return null;
+        return { id, data: sanitizeFirestorePayload(item) };
+      })
+      .filter((x): x is { id: string; data: T } => Boolean(x));
+
+  const collections: Record<string, Array<{ id: string; data: Record<string, any> }>> = {
+    staffUsers: toDocs(data.staffUsers),
+    storeSettings: data.storeSettings
+      ? [{ id: 'global_config', data: sanitizeFirestorePayload(data.storeSettings) }]
+      : [],
+    fabrics: toDocs(data.fabrics?.map(sanitizeFabricForFirestoreRule)),
+    customers: toDocs(data.customers),
+    suppliers: toDocs(data.suppliers),
+    sales: toDocs(data.sales),
+    bankAccounts: toDocs(data.bankAccounts),
+    posShifts: toDocs(data.posShifts),
+    customerCreditAccounts: toDocs(data.customerCreditAccounts, 'customerId'),
+    customerCreditTxs: toDocs(data.customerCreditTxs),
+    tailoringOrders: toDocs(data.tailoringOrders),
+    cheques: toDocs(data.cheques),
+    wholesaleOrders: toDocs(data.wholesaleOrders),
+    inwardPurchaseOrders: toDocs(data.inwardPurchaseOrders),
+    goodsReceivedNotes: toDocs(data.goodsReceivedNotes),
+    supplierInvoices: toDocs(data.supplierInvoices),
+    paymentAllocations: toDocs(data.paymentAllocations),
+    stockTransfers: toDocs(data.stockTransfers),
+    stockTransferNotes: toDocs(data.stockTransferNotes),
+    chartOfAccounts: toDocs(data.chartOfAccounts),
+    fiscalPeriods: toDocs(data.fiscalPeriods),
+    stockBalances: toDocs(data.stockBalances),
+    stockMovements: toDocs(data.stockMovements),
+    journalEntries: toDocs(data.journalEntries),
+    journalLines: toDocs(data.journalLines),
+    auditEvents: toDocs(data.auditEvents),
+    fabricRemnants: toDocs(data.fabricRemnants),
+    floatDiscrepancyAlerts: toDocs(data.floatDiscrepancyAlerts),
+  };
+
+  const res = await callFirestoreServerEndpoint<{
+    successCount?: number;
+    errorCount?: number;
+  }>('/api/db/firestore/push-migration', { collections }, 30000);
+
+  if (!res.ok) {
+    return {
+      success: false,
+      pushedCount: 0,
+      errors: [res.error || 'Server Firestore migration failed.'],
+    };
   }
-
-  const errors: string[] = [];
-  let pushedCount = 0;
-
-  // Helper for batch writes in chunks of 400
-  async function commitChunked<T extends { id?: string; customerId?: string }>(colName: string, items?: T[]) {
-    if (!items || items.length === 0) return;
-    const chunkSize = 400;
-    for (let i = 0; i < items.length; i += chunkSize) {
-      const chunk = items.slice(i, i + chunkSize);
-      try {
-        const batch = writeBatch(db);
-        chunk.forEach((item) => {
-          const docId = (item as any).id || (item as any).customerId;
-          if (docId) {
-            const docRef = doc(db, colName, docId);
-            batch.set(docRef, sanitizeFirestorePayload(item), { merge: true });
-          }
-        });
-        await withTimeout(batch.commit(), 25000);
-        pushedCount += chunk.length;
-      } catch (err: any) {
-        const msg = err.message || String(err);
-        errors.push(`${colName} (batch ${Math.floor(i / chunkSize) + 1}): ${msg}`);
-      }
-    }
-  }
-
-  // 1. Staff Accounts first so authenticated staff doc exists in cloud (sanitized of cleartext credentials)
-  await commitChunked(STAFF_COLLECTION, data.staffUsers?.map(sanitizeStaffForCloud));
-  // Re-register terminal session now that staffUsers docs are guaranteed present in Firestore
-  try {
-    const superUser = data.staffUsers?.find((u) => u.role === 'super_admin') || data.staffUsers?.[0];
-    if (superUser) {
-      await syncActiveTerminalSession(superUser);
-    }
-  } catch (_reAuthErr) {
-    // Continue anyway
-  }
-
-  // 2. Settings (writing global_config permanently seals the database into strict RBAC)
-  if (data.storeSettings) {
-    try {
-      const ok = await saveStoreSettingsToFirestore(data.storeSettings);
-      if (ok) pushedCount++;
-    } catch (err: any) {
-      const msg = err.message || String(err);
-      errors.push(`StoreSettings: ${msg}`);
-    }
-  }
-
-  // 3. Inventory & Operations
-  await commitChunked(FABRICS_COLLECTION, data.fabrics?.map(sanitizeFabricForFirestoreRule));
-  await commitChunked(CUSTOMERS_COLLECTION, data.customers);
-  await commitChunked(SUPPLIERS_COLLECTION, data.suppliers);
-  await commitChunked(SALES_COLLECTION, data.sales);
-  await commitChunked(BANK_ACCOUNTS_COLLECTION, data.bankAccounts);
-  await commitChunked(SHIFTS_COLLECTION, data.posShifts);
-  await commitChunked(CUSTOMER_CREDIT_ACCOUNTS_COLLECTION, data.customerCreditAccounts);
-  await commitChunked(CUSTOMER_CREDIT_TXS_COLLECTION, data.customerCreditTxs);
-  await commitChunked(TAILORING_COLLECTION, data.tailoringOrders);
-  await commitChunked(CHEQUES_COLLECTION, data.cheques);
-  await commitChunked(WHOLESALE_COLLECTION, data.wholesaleOrders);
-  await commitChunked(PURCHASE_ORDERS_COLLECTION, data.purchaseOrders);
-  await commitChunked(REMNANTS_COLLECTION, data.fabricRemnants);
-  await commitChunked(DISCREPANCY_ALERTS_COLLECTION, data.floatDiscrepancyAlerts);
-  await commitChunked(
-    SYSTEM_ALERTS_COLLECTION,
-    data.systemAlerts
-      ?.map((a) => sanitizeSystemAlertForFirestore(a))
-      .filter((a): a is SystemAlertRecord => Boolean(a))
-  );
 
   return {
-    success: errors.length === 0,
-    pushedCount,
-    errors,
+    success: Number(res.data?.errorCount || 0) === 0,
+    pushedCount: Number(res.data?.successCount || 0),
+    errors:
+      Number(res.data?.errorCount || 0) > 0
+        ? [`${res.data?.errorCount} record(s) failed server migration validation.`]
+        : [],
   };
 }
 

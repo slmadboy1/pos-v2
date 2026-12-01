@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import express from 'express';
 import mysql from 'mysql2/promise';
 import { MySqlAuthContext, VALID_STAFF_ROLES } from '../utils/mysqlSecurityPolicy';
+import { isPlaceholderOrWeakSecret } from './runtimeConfig';
 
 export type SensitiveActionType =
   | 'discount_override'
@@ -26,6 +27,7 @@ export interface ErpSessionUser {
   name?: string;
   role: string;
   assignedLocationId: string;
+  sessionVersion?: number;
   iat: number;
   exp: number;
 }
@@ -45,8 +47,14 @@ const SESSION_COOKIE_NAME = 'razt_erp_session';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const OVERRIDE_TTL_MS = 2 * 60 * 1000;
 
-// Track used single-use override IDs in memory (bounded to last 5000 entries)
+// Negative optimization cache ONLY (bounded to last 5000 entries).
+// NEVER grants authorization or acts as a second source of truth:
+// persistent DB records in sync_idempotency_keys / syncIdempotencyKeys remain the sole authoritative replay-protection store.
 const consumedOverrides = new Set<string>();
+
+export function clearOverrideMemoryCacheForTest(): void {
+  consumedOverrides.clear();
+}
 
 function b64UrlEncode(input: string | Buffer): string {
   return Buffer.from(input)
@@ -68,22 +76,36 @@ export function hashSecretScrypt(secret: string, providedSalt?: string): { hash:
   return { hash: `scrypt$${salt}$${derived}`, salt };
 }
 
-export function verifySecretAgainstStoredHash(secret: string, storedHash?: string | null): boolean {
+export function verifySecretAgainstStoredHash(
+  secret: string,
+  storedHash?: string | null,
+  fallbackSalt?: string | null
+): boolean {
   if (!secret || !storedHash) return false;
   const parts = storedHash.split('$');
-  if (parts.length !== 3) return false;
-  const [scheme, salt, hexDigest] = parts;
-  if (!salt || !hexDigest) return false;
+  if (parts.length === 3) {
+    const [scheme, salt, hexDigest] = parts;
+    if (!salt || !hexDigest) return false;
 
-  if (scheme === 'scrypt') {
-    const derived = crypto.scryptSync(secret, salt, 32);
-    const expected = Buffer.from(hexDigest, 'hex');
-    if (derived.length !== expected.length) return false;
-    return crypto.timingSafeEqual(derived, expected);
+    if (scheme === 'scrypt') {
+      const derived = crypto.scryptSync(secret, salt, 32);
+      const expected = Buffer.from(hexDigest, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    }
+    if (scheme === 'sha256') {
+      const derived = crypto.createHash('sha256').update(`${salt}:${secret}`).digest();
+      const expected = Buffer.from(hexDigest, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    }
+    return false;
   }
-  if (scheme === 'sha256') {
-    const derived = crypto.createHash('sha256').update(`${salt}:${secret}`).digest();
-    const expected = Buffer.from(hexDigest, 'hex');
+
+  // Support bare SHA-256 hex digest paired with a separate credentialSalt column
+  if (fallbackSalt && /^[0-9a-f]{64}$/i.test(storedHash)) {
+    const derived = crypto.createHash('sha256').update(`${fallbackSalt}:${secret}`).digest();
+    const expected = Buffer.from(storedHash, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
   }
@@ -268,6 +290,7 @@ export function issueSessionTokenForUser(
     name?: string;
     role: string;
     assignedLocationId?: string;
+    sessionVersion?: number;
   },
   signingSecret: string
 ): string {
@@ -279,6 +302,7 @@ export function issueSessionTokenForUser(
       name: user.name || user.username,
       role: user.role,
       assignedLocationId: user.assignedLocationId || 'all',
+      sessionVersion: Number(user.sessionVersion ?? 1) || 1,
       iat: now,
       exp: now + SESSION_TTL_MS,
     },
@@ -308,7 +332,7 @@ export function issueOverrideToken(
   );
 }
 
-export function consumeOverrideToken(
+export function verifyOverrideTokenClaims(
   token: string,
   expectedAction: SensitiveActionType,
   expectedBranchId: string,
@@ -330,17 +354,286 @@ export function consumeOverrideToken(
   if (!rolePermitsAction(claims.approverRole, expectedAction)) {
     return { valid: false, reason: `Approver role "${claims.approverRole}" cannot authorize "${expectedAction}".` };
   }
+  return { valid: true, claims };
+}
 
-  consumedOverrides.add(claims.overrideId);
+export function markOverrideConsumedInMemory(overrideId: string): void {
+  if (!overrideId) return;
+  consumedOverrides.add(overrideId);
   if (consumedOverrides.size > 5000) {
     const first = consumedOverrides.values().next().value;
     if (first) consumedOverrides.delete(first);
   }
-  return { valid: true, claims };
+}
+
+/**
+ * @deprecated Test-only volatile single-use helper.
+ * Production ERP routes MUST use DB-atomic `consumeOverrideTokenPersistent` or `verifyAndConsumeOverrideAdminTx`.
+ */
+export function consumeOverrideToken(
+  token: string,
+  expectedAction: SensitiveActionType,
+  expectedBranchId: string,
+  signingSecret: string
+): { valid: boolean; claims?: ErpOverrideClaims; reason?: string } {
+  if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') {
+    return {
+      valid: false,
+      reason: 'OVERRIDE_PERSISTENCE_REQUIRED: Volatile in-memory override consumption is forbidden in production.',
+    };
+  }
+  const check = verifyOverrideTokenClaims(token, expectedAction, expectedBranchId, signingSecret);
+  if (!check.valid || !check.claims) {
+    return check;
+  }
+  markOverrideConsumedInMemory(check.claims.overrideId);
+  return check;
+}
+
+/**
+ * DB-persistent single-use override token consumption backed by `sync_idempotency_keys`
+ * inside the active SQL transaction. Fails CLOSED if the persistent replay store is
+ * missing or errors so overrides never downgrade to volatile memory-only protection.
+ */
+export async function consumeOverrideTokenPersistent(
+  conn: mysql.Connection,
+  token: string,
+  expectedAction: SensitiveActionType,
+  expectedBranchId: string,
+  signingSecret: string
+): Promise<{ valid: boolean; claims?: ErpOverrideClaims; reason?: string }> {
+  const check = verifyOverrideTokenClaims(token, expectedAction, expectedBranchId, signingSecret);
+  if (!check.valid || !check.claims) {
+    return check;
+  }
+  const ovrKey = `ovr_${check.claims.overrideId}`;
+  try {
+    await conn.query(
+      'INSERT INTO `sync_idempotency_keys` (idempotencyKey, operationType, status, resultDocId, processedAt) VALUES (?, ?, ?, ?, ?)',
+      [ovrKey, `override_${expectedAction}`, 'consumed', check.claims.approverId, new Date().toISOString()]
+    );
+  } catch (err: any) {
+    if (err?.code === 'ER_DUP_ENTRY') {
+      markOverrideConsumedInMemory(check.claims.overrideId);
+      return { valid: false, reason: 'Override token was already used.' };
+    }
+    if (err?.code === 'ER_NO_SUCH_TABLE') {
+      return {
+        valid: false,
+        reason:
+          'OVERRIDE_PERSISTENCE_UNAVAILABLE: Persistent override replay-protection store (sync_idempotency_keys) is unavailable.',
+      };
+    }
+    return {
+      valid: false,
+      reason: `OVERRIDE_PERSISTENCE_ERROR: Failed to record single-use override atomically (${err?.message || 'database error'}).`,
+    };
+  }
+  return check;
+}
+
+export interface LiveMySqlStaffRecord {
+  id: string;
+  username: string;
+  name: string;
+  role: string;
+  assignedLocationId: string;
+  active: boolean;
+  sessionVersion: number;
+}
+
+/**
+ * Re-resolves a staff user directly from MySQL before every authoritative operation.
+ * Ensures disabled users, role changes, branch changes, and sessionVersion bumps take effect immediately.
+ */
+export async function resolveMySqlLiveStaff(
+  conn: mysql.Connection,
+  staffId: string,
+  tokenSession?: { sessionVersion?: number }
+): Promise<{
+  ok: boolean;
+  user?: LiveMySqlStaffRecord;
+  statusCode?: number;
+  code?: string;
+  error?: string;
+}> {
+  if (!staffId || typeof staffId !== 'string') {
+    return {
+      ok: false,
+      statusCode: 401,
+      code: 'UNAUTHORIZED',
+      error: 'Valid staffId is required.',
+    };
+  }
+
+  let rows: any[] = [];
+  try {
+    const [res]: any = await conn.query(
+      'SELECT id, username, name, role, assignedLocationId, active, sessionVersion FROM `staff_users` WHERE id = ? LIMIT 1',
+      [staffId]
+    );
+    rows = res || [];
+  } catch (err: any) {
+    if (err?.code === 'ER_BAD_FIELD_ERROR') {
+      const [res]: any = await conn.query(
+        'SELECT id, username, name, role, assignedLocationId, active FROM `staff_users` WHERE id = ? LIMIT 1',
+        [staffId]
+      );
+      rows = res || [];
+    } else {
+      throw err;
+    }
+  }
+
+  const userRow = rows?.[0];
+  if (!userRow) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+      error: 'Staff account no longer exists.',
+    };
+  }
+  if (userRow.active === 0 || userRow.active === false) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+      error: 'Staff account has been deactivated.',
+    };
+  }
+
+  const dbSessionVersion = Number(userRow.sessionVersion ?? 1) || 1;
+  if (tokenSession && Number(tokenSession.sessionVersion ?? 1) !== dbSessionVersion) {
+    return {
+      ok: false,
+      statusCode: 401,
+      code: 'SESSION_REVOKED',
+      error: 'Session has been invalidated due to a credential, role, branch, or security update. Please sign in again.',
+    };
+  }
+
+  return {
+    ok: true,
+    user: {
+      id: String(userRow.id),
+      username: String(userRow.username || userRow.id),
+      name: String(userRow.name || userRow.username || userRow.id),
+      role: String(userRow.role || 'staff'),
+      assignedLocationId: userRow.assignedLocationId ? String(userRow.assignedLocationId) : 'all',
+      active: true,
+      sessionVersion: dbSessionVersion,
+    },
+  };
+}
+
+/**
+ * Verifies explicit server-side bootstrap enablement and timing-safe secret match.
+ */
+export function verifyServerBootstrapSecret(params: {
+  providedSecret?: string | null;
+  env?: Record<string, string | undefined>;
+}): { valid: boolean; reason?: string } {
+  const env = params.env || process.env;
+  if (String(env.ERP_BOOTSTRAP_ENABLED || '').toLowerCase() !== 'true') {
+    return {
+      valid: false,
+      reason: 'BOOTSTRAP_DISABLED: Initial administrator bootstrap is disabled on this server (ERP_BOOTSTRAP_ENABLED !== true).',
+    };
+  }
+  const configured = String(env.ERP_BOOTSTRAP_SECRET || '').trim();
+  if (configured.length < 16 || isPlaceholderOrWeakSecret(configured)) {
+    return {
+      valid: false,
+      reason: 'BOOTSTRAP_SECRET_MISSING: Server ERP_BOOTSTRAP_SECRET must be configured with a strong non-placeholder secret (>= 16 chars) for initial setup.',
+    };
+  }
+  const candidate = String(params.providedSecret || '').trim();
+  if (!candidate) {
+    return {
+      valid: false,
+      reason: 'BOOTSTRAP_SECRET_REQUIRED: Bootstrap setup requires a valid server bootstrap secret.',
+    };
+  }
+  const a = Buffer.from(configured, 'utf8');
+  const b = Buffer.from(candidate, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return {
+      valid: false,
+      reason: 'BOOTSTRAP_SECRET_INVALID: Provided bootstrap secret does not match.',
+    };
+  }
+  return { valid: true };
+}
+
+/**
+ * Checks whether MySQL is strictly uninitialized AND has never completed one-time bootstrap.
+ * A staff-count-zero state after initialization will NEVER re-enable bootstrap.
+ */
+export async function isMySqlBootstrapEligible(conn: mysql.Connection): Promise<{
+  eligible: boolean;
+  reason?: string;
+}> {
+  try {
+    const [sealRows]: any = await conn.query(
+      'SELECT completed FROM `erp_bootstrap_state` WHERE id = ? LIMIT 1',
+      ['singleton']
+    );
+    if (sealRows?.[0]?.completed === 1 || sealRows?.[0]?.completed === true) {
+      return {
+        eligible: false,
+        reason: 'BOOTSTRAP_ALREADY_COMPLETED: Initial system setup has been permanently sealed.',
+      };
+    }
+  } catch (err: any) {
+    if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_DB_ERROR') {
+      return { eligible: false, reason: 'Failed to inspect bootstrap state.' };
+    }
+  }
+
+  for (const tbl of ['staff_users', 'store_settings', 'sales', 'fabrics', 'audit_events']) {
+    try {
+      const [rows]: any = await conn.query(`SELECT COUNT(*) AS cnt FROM \`${tbl}\``);
+      if (Number(rows?.[0]?.cnt || 0) > 0) {
+        try {
+          await sealMySqlBootstrapState(conn, 'existing_system');
+        } catch {}
+        return {
+          eligible: false,
+          reason: `BOOTSTRAP_ALREADY_INITIALIZED: Existing records detected in "${tbl}".`,
+        };
+      }
+    } catch (err: any) {
+      if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_DB_ERROR') {
+        return { eligible: false, reason: `Failed to inspect "${tbl}" initialization state.` };
+      }
+    }
+  }
+
+  return { eligible: true };
+}
+
+export async function sealMySqlBootstrapState(
+  conn: mysql.Connection,
+  bootstrapAdminId: string
+): Promise<void> {
+  await conn.query(
+    `CREATE TABLE IF NOT EXISTS erp_bootstrap_state (
+      id VARCHAR(32) PRIMARY KEY,
+      completed TINYINT(1) NOT NULL DEFAULT 1,
+      completedAt VARCHAR(64) NOT NULL,
+      bootstrapAdminId VARCHAR(64) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+  );
+  await conn.query(
+    'REPLACE INTO `erp_bootstrap_state` (id, completed, completedAt, bootstrapAdminId) VALUES (?, ?, ?, ?)',
+    ['singleton', 1, new Date().toISOString(), bootstrapAdminId]
+  );
 }
 
 /**
  * Verifies a staff password or PIN against a MySQL `staff_users` + `staff_credentials_private` row.
+ * Plaintext password/PIN comparison is strictly disabled.
  */
 export async function verifyMySqlStaffCredential(params: {
   conn: mysql.Connection;
@@ -349,14 +642,29 @@ export async function verifyMySqlStaffCredential(params: {
   pin?: string;
 }): Promise<{
   ok: boolean;
-  user?: { id: string; username: string; name: string; role: string; assignedLocationId: string; active: boolean };
+  user?: LiveMySqlStaffRecord;
   error?: string;
 }> {
   const { conn, usernameOrId, password, pin } = params;
-  const [rows]: any = await conn.query(
-    'SELECT id, username, name, role, assignedLocationId, active, password, pin, passwordHash, pinHash FROM `staff_users` WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1',
-    [usernameOrId, usernameOrId]
-  );
+  let rows: any[] = [];
+  try {
+    const [res]: any = await conn.query(
+      'SELECT id, username, name, role, assignedLocationId, active, sessionVersion FROM `staff_users` WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1',
+      [usernameOrId, usernameOrId]
+    );
+    rows = res || [];
+  } catch (err: any) {
+    if (err?.code === 'ER_BAD_FIELD_ERROR') {
+      const [res]: any = await conn.query(
+        'SELECT id, username, name, role, assignedLocationId, active FROM `staff_users` WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1',
+        [usernameOrId, usernameOrId]
+      );
+      rows = res || [];
+    } else {
+      throw err;
+    }
+  }
+
   const userRow = rows?.[0];
   if (!userRow) {
     return { ok: false, error: 'Staff user not found.' };
@@ -368,30 +676,37 @@ export async function verifyMySqlStaffCredential(params: {
   let privateRow: any = null;
   try {
     const [privRows]: any = await conn.query(
-      'SELECT passwordHash, pinHash FROM `staff_credentials_private` WHERE staffId = ? LIMIT 1',
+      'SELECT passwordHash, pinHash, credentialSalt FROM `staff_credentials_private` WHERE staffId = ? LIMIT 1',
       [userRow.id]
     );
     privateRow = privRows?.[0] || null;
   } catch {
-    // Table may not exist before migration; fall back to staff_users hash columns
+    // Table may not exist before initial credential setup; fall back to hashed columns on staff_users only
   }
 
-  const storedPwdHash = privateRow?.passwordHash || userRow.passwordHash;
-  const storedPinHash = privateRow?.pinHash || userRow.pinHash;
+  let legacyRow: any = null;
+  if (!privateRow) {
+    try {
+      const [legRows]: any = await conn.query(
+        'SELECT passwordHash, pinHash, credentialSalt FROM `staff_users` WHERE id = ? LIMIT 1',
+        [userRow.id]
+      );
+      legacyRow = legRows?.[0] || null;
+    } catch {
+      // Hardened schema stores hashes strictly in staff_credentials_private
+    }
+  }
+
+  const storedPwdHash = privateRow?.passwordHash || legacyRow?.passwordHash;
+  const storedPinHash = privateRow?.pinHash || legacyRow?.pinHash;
+  const salt = privateRow?.credentialSalt || legacyRow?.credentialSalt || null;
 
   let verified = false;
-  if (password) {
-    if (storedPwdHash) {
-      verified = verifySecretAgainstStoredHash(password, storedPwdHash);
-    } else if (typeof userRow.password === 'string' && !userRow.password.startsWith('[SECURED_')) {
-      verified = userRow.password === password;
-    }
-  } else if (pin) {
-    if (storedPinHash) {
-      verified = verifySecretAgainstStoredHash(pin, storedPinHash);
-    } else if (typeof userRow.pin === 'string' && !userRow.pin.startsWith('[SECURED_')) {
-      verified = userRow.pin === pin;
-    }
+  if (password && storedPwdHash) {
+    verified = verifySecretAgainstStoredHash(password, storedPwdHash, salt);
+  }
+  if (!verified && pin && storedPinHash) {
+    verified = verifySecretAgainstStoredHash(pin, storedPinHash, salt);
   }
 
   if (!verified) {
@@ -407,6 +722,151 @@ export async function verifyMySqlStaffCredential(params: {
       role: String(userRow.role),
       assignedLocationId: String(userRow.assignedLocationId || 'all'),
       active: true,
+      sessionVersion: Number(userRow.sessionVersion ?? 1) || 1,
     },
   };
+}
+
+/**
+ * Atomically upserts a staff user profile and scrypt-hashed credentials in MySQL.
+ * Automatically bumps `sessionVersion` on password, PIN, role, branch, active-status change, or explicit reset.
+ */
+export async function upsertMySqlStaffWithCredentials(params: {
+  conn: mysql.Connection;
+  staffUser: {
+    id: string;
+    name: string;
+    username: string;
+    role: string;
+    assignedLocationId?: string;
+    phone?: string;
+    email?: string;
+    active?: boolean;
+    customPermissions?: Record<string, any>;
+    sessionVersion?: number;
+  };
+  password?: string;
+  pin?: string;
+  invalidateSessions?: boolean;
+  sealBootstrap?: boolean;
+}): Promise<{ sessionVersion: number }> {
+  const { conn, staffUser, password, pin, invalidateSessions, sealBootstrap } = params;
+  if (sealBootstrap) {
+    await conn.query(
+      `CREATE TABLE IF NOT EXISTS erp_bootstrap_state (
+        id VARCHAR(32) PRIMARY KEY,
+        completed TINYINT(1) NOT NULL DEFAULT 1,
+        completedAt VARCHAR(64) NOT NULL,
+        bootstrapAdminId VARCHAR(64) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+    );
+  }
+  await conn.beginTransaction();
+  try {
+    let existingRow: any = null;
+    let hasSessionVersionCol = true;
+    try {
+      const [exRows]: any = await conn.query(
+        'SELECT id, role, assignedLocationId, active, sessionVersion FROM `staff_users` WHERE id = ? LIMIT 1',
+        [staffUser.id]
+      );
+      existingRow = exRows?.[0] || null;
+    } catch (err: any) {
+      if (err?.code === 'ER_BAD_FIELD_ERROR') {
+        hasSessionVersionCol = false;
+        const [exRows]: any = await conn.query(
+          'SELECT id, role, assignedLocationId, active FROM `staff_users` WHERE id = ? LIMIT 1',
+          [staffUser.id]
+        );
+        existingRow = exRows?.[0] || null;
+      } else {
+        throw err;
+      }
+    }
+
+    const prevVersion = Number(existingRow?.sessionVersion ?? 1) || 1;
+    const prevActive = existingRow ? existingRow.active !== 0 && existingRow.active !== false : true;
+    const nextActive = staffUser.active !== false;
+    const prevLoc = String(existingRow?.assignedLocationId || 'all');
+    const nextLoc = String(staffUser.assignedLocationId || 'all');
+
+    const securityChanged = Boolean(
+      invalidateSessions ||
+        (existingRow &&
+          (Boolean(password) ||
+            Boolean(pin) ||
+            existingRow.role !== staffUser.role ||
+            prevLoc !== nextLoc ||
+            prevActive !== nextActive))
+    );
+
+    const nextSessionVersion = securityChanged
+      ? prevVersion + 1
+      : existingRow
+      ? prevVersion
+      : Number(staffUser.sessionVersion ?? 1) || 1;
+
+    if (hasSessionVersionCol) {
+      await conn.query(
+        'REPLACE INTO `staff_users` (id, name, username, role, assignedLocationId, phone, email, active, sessionVersion, customPermissions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          staffUser.id,
+          staffUser.name,
+          staffUser.username,
+          staffUser.role,
+          nextLoc,
+          staffUser.phone || '',
+          staffUser.email || '',
+          nextActive ? 1 : 0,
+          nextSessionVersion,
+          JSON.stringify(staffUser.customPermissions || {}),
+        ]
+      );
+    } else {
+      await conn.query(
+        'REPLACE INTO `staff_users` (id, name, username, role, assignedLocationId, phone, email, active, customPermissions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          staffUser.id,
+          staffUser.name,
+          staffUser.username,
+          staffUser.role,
+          nextLoc,
+          staffUser.phone || '',
+          staffUser.email || '',
+          nextActive ? 1 : 0,
+          JSON.stringify(staffUser.customPermissions || {}),
+        ]
+      );
+    }
+
+    if (password || pin) {
+      const [existingPrivRows]: any = await conn.query(
+        'SELECT passwordHash, pinHash, credentialSalt FROM `staff_credentials_private` WHERE staffId = ? LIMIT 1',
+        [staffUser.id]
+      );
+      const existingPriv = existingPrivRows?.[0];
+      const salt = existingPriv?.credentialSalt || crypto.randomBytes(16).toString('hex');
+      const nextPwdHash = password ? hashSecretScrypt(password, salt).hash : existingPriv?.passwordHash || '';
+      const nextPinHash = pin ? hashSecretScrypt(pin, salt).hash : existingPriv?.pinHash || '';
+      await conn.query(
+        'REPLACE INTO `staff_credentials_private` (staffId, username, passwordHash, pinHash, credentialSalt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)',
+        [staffUser.id, staffUser.username, nextPwdHash, nextPinHash, salt, new Date().toISOString()]
+      );
+    }
+
+    if (sealBootstrap) {
+      await conn.query(
+        'REPLACE INTO `erp_bootstrap_state` (id, completed, completedAt, bootstrapAdminId) VALUES (?, ?, ?, ?)',
+        ['singleton', 1, new Date().toISOString(), staffUser.id]
+      );
+    }
+
+    await conn.commit();
+    return { sessionVersion: nextSessionVersion };
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {}
+    throw err;
+  }
 }

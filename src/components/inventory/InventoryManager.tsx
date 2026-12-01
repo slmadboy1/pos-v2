@@ -173,21 +173,23 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     }
   };
 
-  const handleSettlementComplete = (fabricId: string, meters: number, reason: string, costValue: number) => {
+  const handleSettlementComplete = async (fabricId: string, meters: number, reason: string, costValue: number) => {
     const target = fabrics.find((f) => f.id === fabricId);
     if (!target) return;
     const locId = currentLocation?.id || locations[0]?.id || 'loc_main';
     const locName = currentLocation?.name || 'Main Location';
-    const currentQty = target.stockByLocation[locId] || 0;
-    const updatedStock = {
-      ...target.stockByLocation,
-      [locId]: Math.max(0, Number((currentQty - meters).toFixed(2))),
-    };
-    updateFabric(fabricId, {
-      ...target,
-      stockByLocation: updatedStock,
-      wastageMetersTotal: Number(((target.wastageMetersTotal || 0) + meters).toFixed(2)),
+    const res = await adjustStockWithLedger({
+      fabricId,
+      branchId: locId,
+      deltaQty: -Math.abs(Number(meters || 0)),
+      unitCost: target.costPrice,
+      movementType: 'damage_loss',
+      reason: `Bolt Settlement / Wastage loss at ${locName}: ${reason}`,
     });
+    if (!res.success) {
+      showInventoryToast(res.error || 'Unable to post bolt wastage to stock ledger.');
+      return;
+    }
     addActivityLog({
       actionType: 'inventory_edited',
       summary: `Bolt Settlement / Wastage loss: ${meters}m written off for ${target.name}`,
@@ -240,14 +242,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const [editingStockCell, setEditingStockCell] = useState<{ fabricId: string; locationId: string } | null>(null);
   const [inlineStockValue, setInlineStockValue] = useState<string>('');
 
-  const handleQuickStockAdjust = (fabric: FabricItem, locationId: string, delta: number) => {
-    const currentVal = Number(fabric.stockByLocation[locationId] || 0);
-    const newVal = Math.max(0, parseFloat((currentVal + delta).toFixed(2)));
-    const actualDelta = Number((newVal - currentVal).toFixed(2));
+  const handleQuickStockAdjust = async (fabric: FabricItem, locationId: string, delta: number) => {
+    const actualDelta = parseFloat(Number(delta || 0).toFixed(2));
     if (Math.abs(actualDelta) <= 0.0001) return;
 
     const locName = locations.find((l) => l.id === locationId)?.name || locationId;
-    const res = adjustStockWithLedger({
+    const res = await adjustStockWithLedger({
       fabricId: fabric.id,
       branchId: locationId,
       deltaQty: actualDelta,
@@ -267,9 +267,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     );
   };
 
-  const handleSaveInlineStock = (fabric: FabricItem, locationId: string, value: number) => {
+  const handleSaveInlineStock = async (fabric: FabricItem, locationId: string, value: number) => {
     const currentVal = Number(fabric.stockByLocation[locationId] || 0);
-    const newVal = Math.max(0, parseFloat(Number(value || 0).toFixed(2)));
+    const newVal = parseFloat(Number(value || 0).toFixed(2));
     const actualDelta = Number((newVal - currentVal).toFixed(2));
     if (Math.abs(actualDelta) <= 0.0001) {
       setEditingStockCell(null);
@@ -277,7 +277,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     }
 
     const locName = locations.find((l) => l.id === locationId)?.name || locationId;
-    const res = adjustStockWithLedger({
+    const res = await adjustStockWithLedger({
       fabricId: fabric.id,
       branchId: locationId,
       deltaQty: actualDelta,
@@ -1122,7 +1122,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   ]);
 
   // Handle Transfer Dispatch
-  const handleDispatchTransfer = (e: React.FormEvent) => {
+  const handleDispatchTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
     setTransferError(null);
     if (transferFromLoc === transferToLoc) {
@@ -1139,7 +1139,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       return;
     }
 
-    createStockTransfer(
+    const res = await createStockTransfer(
       transferFromLoc,
       transferToLoc,
       [
@@ -1152,6 +1152,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
       ],
       transferNotes
     );
+
+    if (!res.success) {
+      setTransferError(res.error || 'Unable to dispatch inter-branch transfer.');
+      return;
+    }
 
     setShowTransferModal(false);
     setTransferNotes('');
@@ -3576,7 +3581,14 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                         <td className="py-2 px-3 text-right">
                           {trf.status === 'in_transit' && (
                             <button
-                              onClick={() => receiveStockTransfer(trf.id)}
+                              onClick={async () => {
+                                const res = await receiveStockTransfer(trf.id);
+                                if (!res.success) {
+                                  showInventoryToast(res.error || 'Failed to receive stock transfer.');
+                                } else {
+                                  showInventoryToast('Transfer received & stock ledger updated.');
+                                }
+                              }}
                               className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs transition-colors flex items-center gap-1 ml-auto"
                             >
                               <PackageCheck className="w-3 h-3" />

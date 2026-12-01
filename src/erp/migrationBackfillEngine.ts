@@ -143,6 +143,7 @@ export function buildNonDestructiveErpBackfill(params: {
               actorId,
               actorName,
               idempotencyKey: `open_stk_${fab.id}_${variant.id}_${branchId}`,
+              allowFallbackCost: true,
               timestamp: ts,
             },
             vCost
@@ -184,6 +185,7 @@ export function buildNonDestructiveErpBackfill(params: {
             actorId,
             actorName,
             idempotencyKey: `open_stk_${fab.id}_base_${branchId}`,
+            allowFallbackCost: true,
             timestamp: ts,
           },
           cost
@@ -203,7 +205,7 @@ export function buildNonDestructiveErpBackfill(params: {
     }
   }
 
-  // Opening Balance Journal Entry reconciling Cash, Bank, Inventory, AR, and AP
+  // Opening Balance Journal Entry reconciling Cash, Bank, Inventory, In-Transit, AR, and AP
   const draftLines: JournalDraftLine[] = [];
   const defaultLoc = params.locations[0]?.id || 'loc_main';
 
@@ -216,6 +218,36 @@ export function buildNonDestructiveErpBackfill(params: {
         memo: `Opening Inventory Valuation (${branchId})`,
       });
     }
+  }
+
+  const inTransitTotal = roundMoney(
+    stockBalances.reduce(
+      (s, b) => s + Math.max(0, Number(b.inTransitQty || 0)) * Math.max(0, Number(b.avgUnitCost || 0)),
+      0
+    )
+  );
+  if (inTransitTotal > 0) {
+    draftLines.push({
+      controlType: 'inventory_in_transit',
+      debit: inTransitTotal,
+      locationId: defaultLoc,
+      memo: 'Opening Inventory In-Transit Valuation',
+    });
+  }
+
+  const netCashTotal = roundMoney(
+    (params.cashTransactions || []).reduce(
+      (s, t) => s + (t.type === 'cash_in' ? Number(t.amount || 0) : -Number(t.amount || 0)),
+      0
+    )
+  );
+  if (netCashTotal > 0) {
+    draftLines.push({
+      controlType: 'cash',
+      debit: netCashTotal,
+      locationId: defaultLoc,
+      memo: 'Opening Register Cash Balance',
+    });
   }
 
   const bankTotal = roundMoney(
@@ -561,9 +593,8 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   reason TEXT,
   actorId VARCHAR(64) NOT NULL,
   actorName VARCHAR(128) NOT NULL,
-  idempotencyKey VARCHAR(128) NOT NULL,
-  INDEX idx_sm_fabric_time (fabricId, timestamp),
-  INDEX idx_sm_idem (idempotencyKey)
+  idempotencyKey VARCHAR(128) UNIQUE NOT NULL,
+  INDEX idx_sm_fabric_time (fabricId, timestamp)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`,
 
     `CREATE TABLE IF NOT EXISTS staff_users (
@@ -571,14 +602,21 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   name VARCHAR(255) NOT NULL,
   username VARCHAR(64) UNIQUE NOT NULL,
   role VARCHAR(64) NOT NULL,
-  passwordHash VARCHAR(255),
-  pinHash VARCHAR(255),
-  credentialSalt VARCHAR(128),
   assignedLocationId VARCHAR(64),
   phone VARCHAR(64),
   email VARCHAR(128),
   active TINYINT(1) NOT NULL DEFAULT 1,
+  sessionVersion INT NOT NULL DEFAULT 1,
   customPermissions JSON
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`,
+
+    `CREATE TABLE IF NOT EXISTS staff_credentials_private (
+  staffId VARCHAR(64) PRIMARY KEY,
+  username VARCHAR(64) UNIQUE NOT NULL,
+  passwordHash VARCHAR(255),
+  pinHash VARCHAR(255),
+  credentialSalt VARCHAR(128) NOT NULL,
+  updatedAt VARCHAR(64) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`,
 
     `CREATE TABLE IF NOT EXISTS customers (
@@ -738,6 +776,7 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   status VARCHAR(32) NOT NULL,
   resultDocId VARCHAR(128),
   conflictReason TEXT,
+  resultPayload LONGTEXT,
   processedAt VARCHAR(64) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`,
   ];
@@ -809,8 +848,16 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
 
   emitInserts(
     'staff_users',
-    ['id', 'name', 'username', 'role', 'passwordHash', 'pinHash', 'credentialSalt', 'assignedLocationId', 'phone', 'email', 'active', 'customPermissions'],
-    sanitizedStaff.map((u) => [u.id, u.name, u.username, u.role, u.passwordHash, u.pinHash, u.credentialSalt, u.assignedLocationId, u.phone, u.email, u.active, u.customPermissions])
+    ['id', 'name', 'username', 'role', 'assignedLocationId', 'phone', 'email', 'active', 'customPermissions'],
+    sanitizedStaff.map((u) => [u.id, u.name, u.username, u.role, u.assignedLocationId, u.phone, u.email, u.active, u.customPermissions])
+  );
+
+  emitInserts(
+    'staff_credentials_private',
+    ['staffId', 'username', 'passwordHash', 'pinHash', 'credentialSalt', 'updatedAt'],
+    sanitizedStaff
+      .filter((u) => Boolean(u.passwordHash || u.pinHash))
+      .map((u) => [u.id, u.username, u.passwordHash, u.pinHash, u.credentialSalt || '', exportPayload.meta.exportedAt])
   );
 
   emitInserts(
@@ -886,5 +933,168 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
     sql,
     tableCount: ddls.length,
     totalRows,
+  };
+}
+
+export interface MigrationIntegrityReport {
+  isValid: boolean;
+  checkedAt: string;
+  trialBalanceDebit: number;
+  trialBalanceCredit: number;
+  inventoryValuation: number;
+  glInventoryBalance: number;
+  inTransitValuation: number;
+  glInTransitBalance: number;
+  arSubledgerTotal: number;
+  glArBalance: number;
+  apSubledgerTotal: number;
+  glApBalance: number;
+  unbalancedEntries: string[];
+  unreconciledSkus: Array<{ fabricId: string; balanceQty: number; movementSumQty: number }>;
+  duplicateIdempotencyKeys: string[];
+  errors: string[];
+}
+
+/**
+ * Verifies 8 financial and stock ledger invariants after cutover, migration backfill, or multi-terminal operations.
+ */
+export function verifyErpMigrationIntegrity(data: {
+  chartOfAccounts: ChartOfAccount[];
+  journalEntries: JournalEntry[];
+  journalLines: JournalLine[];
+  stockBalances: StockBalance[];
+  stockMovements: StockMovement[];
+  creditAccounts: CustomerCreditAccount[];
+  suppliers: Supplier[];
+  syncIdempotencyKeys?: SyncIdempotencyRecord[];
+}): MigrationIntegrityReport {
+  const errors: string[] = [];
+  const unbalancedEntries: string[] = [];
+  const duplicateIdempotencyKeys: string[] = [];
+  const unreconciledSkus: Array<{ fabricId: string; balanceQty: number; movementSumQty: number }> = [];
+
+  // 1 & 2. Every posted JE balanced + overall Trial Balance DR === CR
+  let tbDr = 0;
+  let tbCr = 0;
+  const linesByEntry = new Map<string, JournalLine[]>();
+  for (const l of data.journalLines) {
+    const arr = linesByEntry.get(l.journalEntryId) || [];
+    arr.push(l);
+    linesByEntry.set(l.journalEntryId, arr);
+  }
+
+  const accountNet = new Map<string, number>();
+  for (const je of data.journalEntries) {
+    if (je.status !== 'posted') continue;
+    const lines = linesByEntry.get(je.id) || [];
+    const dr = roundMoney(lines.reduce((s, l) => s + Number(l.debit || 0), 0));
+    const cr = roundMoney(lines.reduce((s, l) => s + Number(l.credit || 0), 0));
+    if (Math.abs(dr - cr) > 0.01 || lines.length < 2) {
+      unbalancedEntries.push(je.entryNumber || je.id);
+      errors.push(`Journal entry ${je.entryNumber || je.id} is unbalanced (DR ${dr}, CR ${cr}).`);
+    }
+    tbDr = roundMoney(tbDr + dr);
+    tbCr = roundMoney(tbCr + cr);
+    for (const l of lines) {
+      accountNet.set(l.accountCode, roundMoney((accountNet.get(l.accountCode) || 0) + Number(l.debit || 0) - Number(l.credit || 0)));
+    }
+  }
+
+  if (Math.abs(tbDr - tbCr) > 0.01) {
+    errors.push(`Trial Balance mismatch: Total Debits (${tbDr}) != Total Credits (${tbCr}).`);
+  }
+
+  // 3. Inventory Balance valuation vs GL 1200
+  const inventoryValuation = roundMoney(
+    data.stockBalances.reduce((s, b) => s + Number(b.totalValuation || 0), 0)
+  );
+  const glInventoryBalance = roundMoney(accountNet.get('1200') || 0);
+  if (Math.abs(inventoryValuation - glInventoryBalance) > 0.5) {
+    errors.push(`Inventory valuation (${inventoryValuation}) differs from GL 1200 (${glInventoryBalance}).`);
+  }
+
+  // 4. In-Transit valuation vs GL 1210
+  const inTransitValuation = roundMoney(
+    data.stockBalances.reduce(
+      (s, b) => s + Math.max(0, Number(b.inTransitQty || 0)) * Math.max(0, Number(b.avgUnitCost || 0)),
+      0
+    )
+  );
+  const glInTransitBalance = roundMoney(accountNet.get('1210') || 0);
+  if (Math.abs(inTransitValuation - glInTransitBalance) > 0.5) {
+    errors.push(`In-Transit valuation (${inTransitValuation}) differs from GL 1210 (${glInTransitBalance}).`);
+  }
+
+  // 5 & 6. AR Subledger vs GL 1100 and AP Subledger vs GL 2010
+  const arSubledgerTotal = roundMoney(
+    data.creditAccounts.reduce((s, a) => s + Number(a.outstandingBalance || 0), 0)
+  );
+  const glArBalance = roundMoney(accountNet.get('1100') || 0);
+  if (Math.abs(arSubledgerTotal - glArBalance) > 0.5) {
+    errors.push(`AR subledger (${arSubledgerTotal}) differs from GL 1100 (${glArBalance}).`);
+  }
+
+  const apSubledgerTotal = roundMoney(
+    data.suppliers.reduce((s, sup) => s + Number(sup.outstandingPayable || 0), 0)
+  );
+  const glApBalance = roundMoney(-(accountNet.get('2010') || 0));
+  if (Math.abs(apSubledgerTotal - glApBalance) > 0.5) {
+    errors.push(`AP subledger (${apSubledgerTotal}) differs from GL 2010 (${glApBalance}).`);
+  }
+
+  // 7. Per-SKU StockMovement sum vs StockBalance.onHandQty
+  const balBySku = new Map<string, number>();
+  for (const b of data.stockBalances) {
+    balBySku.set(b.fabricId, (balBySku.get(b.fabricId) || 0) + Number(b.onHandQty || 0));
+  }
+  const movBySku = new Map<string, number>();
+  const seenMovKeys = new Set<string>();
+  for (const m of data.stockMovements) {
+    if (seenMovKeys.has(m.idempotencyKey)) {
+      duplicateIdempotencyKeys.push(m.idempotencyKey);
+    }
+    seenMovKeys.add(m.idempotencyKey);
+    movBySku.set(m.fabricId, (movBySku.get(m.fabricId) || 0) + Number(m.deltaQty || 0));
+  }
+
+  const allSkus = new Set([...balBySku.keys(), ...movBySku.keys()]);
+  for (const sku of allSkus) {
+    const bQty = Math.round(((balBySku.get(sku) || 0) + Number.EPSILON) * 10000) / 10000;
+    const mQty = Math.round(((movBySku.get(sku) || 0) + Number.EPSILON) * 10000) / 10000;
+    if (Math.abs(bQty - mQty) > 0.001) {
+      unreconciledSkus.push({ fabricId: sku, balanceQty: bQty, movementSumQty: mQty });
+      errors.push(`SKU ${sku} StockBalance (${bQty}) != Movement sum (${mQty}).`);
+    }
+  }
+
+  // 8. Duplicate idempotency keys
+  const seenSyncKeys = new Set<string>();
+  for (const sk of data.syncIdempotencyKeys || []) {
+    if (seenSyncKeys.has(sk.idempotencyKey)) {
+      duplicateIdempotencyKeys.push(sk.idempotencyKey);
+    }
+    seenSyncKeys.add(sk.idempotencyKey);
+  }
+  if (duplicateIdempotencyKeys.length > 0) {
+    errors.push(`Detected ${duplicateIdempotencyKeys.length} duplicate idempotency key(s).`);
+  }
+
+  return {
+    isValid: errors.length === 0,
+    checkedAt: new Date().toISOString(),
+    trialBalanceDebit: tbDr,
+    trialBalanceCredit: tbCr,
+    inventoryValuation,
+    glInventoryBalance,
+    inTransitValuation,
+    glInTransitBalance,
+    arSubledgerTotal,
+    glArBalance,
+    apSubledgerTotal,
+    glApBalance,
+    unbalancedEntries,
+    unreconciledSkus,
+    duplicateIdempotencyKeys,
+    errors,
   };
 }

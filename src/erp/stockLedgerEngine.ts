@@ -45,6 +45,9 @@ export interface RecordStockMovementInput {
   actorName: string;
   idempotencyKey: string;
   allowNegativeStock?: boolean;
+  allowUninitializedBalance?: boolean;
+  /** @deprecated Ignored for normal operations; fallback costing is strictly limited to opening_stock / erp_migration / opening_backfill / initial_stock_seeding. */
+  allowFallbackCost?: boolean;
   timestamp?: string;
 }
 
@@ -71,6 +74,12 @@ export function applyStockMovement(
     (input.deltaQty >= 0 ? input.toWarehouseLocationId : input.fromWarehouseLocationId) ||
     getDefaultWarehouseId(input.branchId, 'showroom');
 
+  const isMigrationOrOpening =
+    input.movementType === 'opening_stock' ||
+    input.referenceDocType === 'erp_migration' ||
+    input.referenceDocType === 'opening_backfill' ||
+    input.referenceDocType === 'initial_stock_seeding';
+
   // 1. Idempotency guard: never post same movement twice
   const existingDup = existingMovements.find(
     (m) =>
@@ -80,25 +89,25 @@ export function applyStockMovement(
       m.movementType === input.movementType
   );
   const balanceId = makeStockBalanceId(input.fabricId, variantId, warehouseLocationId);
-  const existingBalance = currentBalances.find((b) => b.id === balanceId) || {
-    id: balanceId,
-    fabricId: input.fabricId,
-    variantId,
-    branchId: input.branchId,
-    warehouseLocationId,
-    onHandQty: 0,
-    reservedQty: 0,
-    inTransitQty: 0,
-    availableQty: 0,
-    avgUnitCost: Math.max(0, Number(fallbackCostPrice || 0)),
-    totalValuation: 0,
-    updatedAt: input.timestamp || new Date().toISOString(),
-  };
+  const foundBalance = currentBalances.find((b) => b.id === balanceId);
 
   if (existingDup) {
     return {
       movement: existingDup,
-      updatedBalance: existingBalance,
+      updatedBalance: foundBalance || {
+        id: balanceId,
+        fabricId: input.fabricId,
+        variantId,
+        branchId: input.branchId,
+        warehouseLocationId,
+        onHandQty: 0,
+        reservedQty: 0,
+        inTransitQty: 0,
+        availableQty: 0,
+        avgUnitCost: existingDup.unitCostAtEvent ?? (isMigrationOrOpening ? Math.max(0, Number(fallbackCostPrice || 0)) : 0),
+        totalValuation: 0,
+        updatedAt: input.timestamp || new Date().toISOString(),
+      },
       isDuplicate: true,
     };
   }
@@ -109,28 +118,88 @@ export function applyStockMovement(
     throw new Error('Stock movement deltaQty cannot be zero.');
   }
 
+  if (delta < 0 && !foundBalance && !input.allowUninitializedBalance) {
+    throw new Error(
+      `MISSING_STOCK_BALANCE: Stock balance not initialized for ${input.fabricId} (${variantId}) at ${warehouseLocationId}. Run ERP opening backfill or GRN first.`
+    );
+  }
+
+  const hasExplicitUnitCost =
+    input.unitCost !== undefined && Number.isFinite(Number(input.unitCost)) && Number(input.unitCost) >= 0;
+  const hasExplicitPositiveUnitCost =
+    input.unitCost !== undefined && Number.isFinite(Number(input.unitCost)) && Number(input.unitCost) > 0;
+
+  if (!foundBalance && !hasExplicitUnitCost && !isMigrationOrOpening) {
+    throw new Error(
+      `MISSING_COST_DATA: Authoritative inventory cost is unavailable for ${input.fabricId} (${variantId}) at ${warehouseLocationId}.`
+    );
+  }
+
+  const isNormalCostedMovement =
+    input.movementType === 'sale' ||
+    input.movementType === 'return' ||
+    input.movementType === 'transfer_out' ||
+    input.movementType === 'transfer_in' ||
+    input.movementType === 'stock_adjustment' ||
+    input.movementType === 'damage' ||
+    input.movementType === 'tailoring_consumption';
+
+  if (isNormalCostedMovement && !isMigrationOrOpening) {
+    const existingPositiveAvg = Boolean(foundBalance && Number(foundBalance.avgUnitCost || 0) > 0);
+    if (delta < 0 && !existingPositiveAvg) {
+      throw new Error(
+        `MISSING_COST_DATA: Authoritative inventory cost is unavailable (avgUnitCost <= 0) for ${input.fabricId} (${variantId}) at ${warehouseLocationId}.`
+      );
+    }
+    if (delta > 0 && !hasExplicitPositiveUnitCost && !existingPositiveAvg) {
+      throw new Error(
+        `MISSING_COST_DATA: Authoritative incoming unit cost (> 0) is unavailable for ${input.movementType} on ${input.fabricId} (${variantId}) at ${warehouseLocationId}.`
+      );
+    }
+  }
+
+  const resolvedSeedCost = hasExplicitUnitCost
+    ? Number(input.unitCost)
+    : isMigrationOrOpening
+    ? Math.max(0, Number(fallbackCostPrice || 0))
+    : 0;
+
+  const existingBalance: StockBalance = foundBalance || {
+    id: balanceId,
+    fabricId: input.fabricId,
+    variantId,
+    branchId: input.branchId,
+    warehouseLocationId,
+    onHandQty: 0,
+    reservedQty: 0,
+    inTransitQty: 0,
+    availableQty: 0,
+    avgUnitCost: resolvedSeedCost,
+    totalValuation: 0,
+    updatedAt: ts,
+  };
+
   const prevOnHand = roundQty(existingBalance.onHandQty);
   const prevAvailable = computeAvailableQty(prevOnHand, existingBalance.reservedQty);
 
   // Enforce available stock check on outbound movements
   if (delta < 0 && !input.allowNegativeStock && Math.abs(delta) > prevAvailable + 0.0001) {
     throw new Error(
-      `Insufficient available stock for ${input.fabricId} (${variantId}) in ${warehouseLocationId}: available ${prevAvailable}, requested ${Math.abs(delta)}.`
+      `INSUFFICIENT_AVAILABLE_STOCK: Insufficient available stock for ${input.fabricId} (${variantId}) in ${warehouseLocationId}: available ${prevAvailable}, requested ${Math.abs(delta)}.`
     );
   }
 
   const nextOnHand = roundQty(prevOnHand + delta);
-  const prevAvgCost = Math.max(0, Number(existingBalance.avgUnitCost || fallbackCostPrice || 0));
+  const prevAvgCost = foundBalance
+    ? Math.max(0, Number(foundBalance.avgUnitCost ?? 0))
+    : resolvedSeedCost;
   let unitCostAtEvent = prevAvgCost;
   let newAvgCost = prevAvgCost;
   let costSnapshot: InventoryCostSnapshot | undefined;
 
   if (delta > 0) {
     // Inbound receipt / return / opening stock recalculates branch AVCO
-    const incomingCost =
-      input.unitCost !== undefined && Number.isFinite(input.unitCost) && input.unitCost >= 0
-        ? Number(input.unitCost)
-        : prevAvgCost;
+    const incomingCost = hasExplicitUnitCost ? Number(input.unitCost) : prevAvgCost;
     unitCostAtEvent = incomingCost;
     if (prevOnHand <= 0) {
       newAvgCost = incomingCost;

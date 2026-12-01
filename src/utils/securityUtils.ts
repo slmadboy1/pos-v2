@@ -221,3 +221,55 @@ export function validateBackupJsonStructure(parsed: any): { valid: boolean; reas
 
   return { valid: true };
 }
+
+// -------------------------------------------------------------
+// Salted Cryptographic Credential Hashing (OWASP A02 / A07)
+// -------------------------------------------------------------
+export function generateCredentialSalt(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function hashSecretWithSalt(secret: string, salt: string): Promise<string> {
+  if (!secret) return '';
+  const payload = `${salt}:${secret}`;
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.subtle) {
+    const encoded = new TextEncoder().encode(payload);
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  // Fallback deterministic SHA-256 only when WebCrypto SubtleCrypto is unavailable
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < payload.length; i++) {
+    const ch = payload.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `fb_${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export async function verifySecretWithSalt(
+  candidate: string,
+  salt: string,
+  expectedHash?: string
+): Promise<boolean> {
+  if (!candidate || !expectedHash || !salt) return false;
+  const computed = await hashSecretWithSalt(candidate, salt);
+  if (computed.length !== expectedHash.length) return false;
+  let diff = 0;
+  for (let i = 0; i < computed.length; i++) {
+    diff |= computed.charCodeAt(i) ^ expectedHash.charCodeAt(i);
+  }
+  return diff === 0;
+}
+

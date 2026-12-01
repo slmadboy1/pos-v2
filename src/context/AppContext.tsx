@@ -63,6 +63,7 @@ import {
   saveStaffUserToFirestore,
   deleteStaffUserFromFirestore,
   seedStaffUsersToFirestore,
+  sanitizeStaffForCloud,
   saveStoreSettingsToFirestore,
   fetchStoreSettingsFromFirestore,
   subscribeStoreSettingsFromFirestore,
@@ -177,6 +178,7 @@ import {
   testMySqlConnection,
   dispatchMySqlMutation,
   fetchTableFromMySql,
+  queryErpScopeFromServer,
   syncMySqlTerminalSession,
   clearMySqlTerminalSession,
   executeDirectMySqlMigration,
@@ -309,6 +311,7 @@ import { buildDefaultWarehouseHierarchy } from '../erp/warehouseEngine';
 import {
   explainSkuStockBalance,
   getBranchStockSummary,
+  deriveLegacyStockByLocation,
 } from '../erp/stockLedgerEngine';
 import {
   normalizeLegacyPurchaseOrders,
@@ -317,6 +320,7 @@ import {
 import {
   buildNonDestructiveErpBackfill,
   generateCompleteErpSqlDump,
+  verifyErpMigrationIntegrity,
 } from '../erp/migrationBackfillEngine';
 import {
   createOfflineQueueEnvelope,
@@ -330,9 +334,11 @@ import {
 } from '../erp/pricingAndReplenishmentEngine';
 import {
   buildImmutableAuditEvent,
-  hashSecretClientSafe,
-  verifySecretAgainstHash,
 } from '../erp/auditEngine';
+import {
+  ErpIntegrityReport,
+  runErpIntegrityCheck,
+} from '../erp/integrityChecker';
 import {
   ErpLedgerContextSnapshot,
   ErpMutationDelta,
@@ -353,8 +359,62 @@ import {
   fetchErpCollection,
   bulkSaveErpRecords,
   saveErpRecord,
-  callMySqlTransactionalEndpoint,
+  callAuthoritativeErpEndpoint,
+  postServerAuditEvent,
 } from '../lib/erpPersistence';
+import {
+  authenticateStaffMember,
+  migrateAndStripLegacyStaffCredentials,
+  persistStaffCredentialUpdate,
+  purgeCachedCloudCredentials,
+  stripStaffCredentialsForClientState,
+  verifyManagerOverrideService,
+} from '../services/authSessionService';
+import {
+  executePosSale,
+  executePosSaleVoid,
+  executePosReturnOrExchange,
+  executeCustomerCreditPayment,
+} from '../services/posSalesService';
+import {
+  runAuthoritativeManualJournalTx,
+} from '../services/erpTransactionExecutor';
+import {
+  convertLegacyTransferToStn,
+  executeManualStockAdjustment,
+  executeTransferStageDispatch,
+  executeTransferReceipt,
+} from '../services/inventoryTransferService';
+import {
+  executeGrnReceipt,
+  executeSupplierInvoicePost,
+  executeSupplierPaymentPost,
+} from '../services/purchasingLifecycleService';
+import {
+  executeCashExpensePost,
+  executeChequeStatusPost,
+  executeFiscalPeriodClose,
+} from '../services/accountingSubledgerService';
+import { executeTailoringOrderWithConsumption } from '../services/tailoringService';
+import {
+  buildPosSaleArtifacts,
+  validatePosCartReturns,
+} from '../services/salesDomainService';
+import {
+  buildConfirmedTransferReceiptDraft,
+  buildTransferStageDispatchDraft,
+  projectFabricStockFromBalances,
+} from '../services/inventoryDomainService';
+import {
+  buildDraftGrnRecord,
+  buildShortageRtvFromGrn,
+  computePoAfterGrnReceipt,
+} from '../services/purchasingDomainService';
+import {
+  buildCustomerCreditPaymentArtifacts,
+  buildSupplierPaymentArtifacts,
+} from '../services/treasuryDomainService';
+import { buildAuthoritativeOfflineSyncHandlers } from '../services/syncDomainService';
 import {
   generateStandardInvoiceNumber,
   generateReturnVoucherNumber,
@@ -445,7 +505,7 @@ interface AppContextType {
   staffUsers: StaffUser[];
   currentUserId: string;
   currentUser: StaffUser;
-  switchUser: (userId: string, pin?: string) => boolean;
+  switchUser: (userId: string, pin?: string) => Promise<boolean>;
   addStaffUser: (user: Omit<StaffUser, 'id' | 'createdAt'>) => StaffUser;
   updateStaffUser: (id: string, updates: Partial<StaffUser>) => void;
   deleteStaffUser: (id: string) => void;
@@ -518,7 +578,7 @@ interface AppContextType {
       thirdPartyChequeId?: string;
       deductImmediately?: boolean;
     }
-  ) => { success: boolean; error?: string };
+  ) => Promise<{ success: boolean; error?: string }>;
 
   // Bank Accounts
   bankAccounts: BankAccount[];
@@ -575,15 +635,15 @@ interface AppContextType {
       originLocationName: string;
     }>;
     returnVoucherCreditUsed?: number;
-  }) => SaleTransaction;
+  }) => Promise<SaleTransaction>;
   addBillTrackingLog: (invoiceNumber: string, note: string) => void;
-  deleteSale: (saleId: string) => void;
+  deleteSale: (saleId: string, reason?: string) => Promise<{ success: boolean; error?: string }>;
   updateSale: (saleId: string, updates: Partial<SaleTransaction>, approvedBy?: string, adjustmentReason?: string) => void;
   addManualSale: (sale: SaleTransaction) => void;
 
   // Returns & Product Exchanges
   returns: ReturnExchangeRecord[];
-  processReturnOrExchange: (data: Omit<ReturnExchangeRecord, 'id' | 'returnNumber' | 'date'>) => ReturnExchangeRecord | null;
+  processReturnOrExchange: (data: Omit<ReturnExchangeRecord, 'id' | 'returnNumber' | 'date'>) => Promise<ReturnExchangeRecord | null>;
 
   // Deferred Return Credit Vouchers (Scannable Cross-Branch Barcodes)
   returnVouchers: ReturnVoucher[];
@@ -661,7 +721,7 @@ interface AppContextType {
   ) => Promise<{ upsertedCount: number; totalCount: number; cloudSavedCount?: number; permissionDenied?: boolean }>;
 
   // Superadmin Account & Password Management
-  updateStaffCredentials: (staffId: string, updates: { username?: string; password?: string; pin?: string; role?: UserRole }) => void;
+  updateStaffCredentials: (staffId: string, updates: { username?: string; password?: string; pin?: string; role?: UserRole }) => Promise<void>;
 
   // Editable Petty Cash & Vendor Categories
   pettyCashCategories: string[];
@@ -776,7 +836,7 @@ interface AppContextType {
     status: 'pending' | 'cleared' | 'bounced' | 'deposited' | 'cancelled',
     notes?: string,
     bankAccountIdOverride?: string
-  ) => void;
+  ) => Promise<{ success: boolean; error?: string }>;
   endorseChequeToSupplier: (
     chequeId: string,
     supplierId: string,
@@ -796,7 +856,7 @@ interface AppContextType {
   deleteSupplierReminder: (id: string) => void;
 
   cashTransactions: CashTransaction[];
-  addCashTransaction: (tx: Omit<CashTransaction, 'id' | 'date'>) => { success: boolean; error?: string };
+  addCashTransaction: (tx: Omit<CashTransaction, 'id' | 'date'>) => Promise<{ success: boolean; error?: string }>;
   deleteCashTransaction: (txId: string) => void;
   clearAllCashTransactions: () => Promise<void>;
   updateCashTransaction: (txId: string, updates: Partial<CashTransaction>) => void;
@@ -821,8 +881,8 @@ interface AppContextType {
   deleteVendorReturn: (id: string) => void;
 
   stockTransfers: StockTransfer[];
-  createStockTransfer: (fromLocId: string, toLocId: string, items: { fabricId: string; fabricName: string; quantity: number; unit: any }[], notes?: string) => void;
-  receiveStockTransfer: (transferId: string) => void;
+  createStockTransfer: (fromLocId: string, toLocId: string, items: { fabricId: string; fabricName: string; quantity: number; unit: any }[], notes?: string) => Promise<{ success: boolean; error?: string }>;
+  receiveStockTransfer: (transferId: string) => Promise<{ success: boolean; error?: string }>;
   bulkStockTransfers: (
     transfersList: Array<{
       fromLocationId: string;
@@ -899,7 +959,7 @@ interface AppContextType {
     fromDetails?: string,
     toDetails?: string,
     skipCashTransaction?: boolean
-  ) => void;
+  ) => Promise<{ success: boolean; error?: string }>;
   recordCustomerCreditReturn: (
     customerId: string,
     amount: number,
@@ -913,10 +973,10 @@ interface AppContextType {
   addInwardPurchaseOrder: (po: Omit<InwardPurchaseOrder, 'id' | 'poNumber' | 'date'>) => InwardPurchaseOrder;
   updateInwardPurchaseOrderStatus: (id: string, status: InwardPurchaseOrder['status']) => void;
   goodsReceivedNotes: GoodsReceivedNote[];
-  createGoodsReceivedNote: (grn: Omit<GoodsReceivedNote, 'id' | 'grnNumber' | 'date'>) => GoodsReceivedNote;
+  createGoodsReceivedNote: (grn: Omit<GoodsReceivedNote, 'id' | 'grnNumber' | 'date'>) => Promise<GoodsReceivedNote>;
 
   tailoringOrders: TailoringOrder[];
-  addTailoringOrder: (order: Omit<TailoringOrder, 'id' | 'orderNumber' | 'bookingDate'>) => TailoringOrder;
+  addTailoringOrder: (order: Omit<TailoringOrder, 'id' | 'orderNumber' | 'bookingDate'>) => Promise<TailoringOrder>;
   updateTailoringOrderStatus: (id: string, status: TailoringOrderStatus) => void;
   updateTailoringOrder: (id: string, updates: Partial<TailoringOrder>) => void;
   cancelTailoringOrder: (id: string, reason?: string) => void;
@@ -928,7 +988,7 @@ interface AppContextType {
 
   stockTransferNotes: StockTransferNote[];
   addStockTransferNote: (stn: Omit<StockTransferNote, 'id' | 'stnNumber' | 'dispatchDate'>) => StockTransferNote;
-  receiveStockTransferNote: (id: string, receivedBy: string) => void;
+  receiveStockTransferNote: (id: string, receivedBy: string) => Promise<{ success: boolean; error?: string }>;
   updateStockTransferStage: (
     id: string,
     newStage: StockTransferStatus,
@@ -939,7 +999,7 @@ interface AppContextType {
       vehicleNumber?: string;
       operatorName?: string;
     }
-  ) => void;
+  ) => Promise<{ success: boolean; error?: string }>;
   confirmDestinationBranchTransfer: (
     id: string,
     managerName: string,
@@ -947,7 +1007,7 @@ interface AppContextType {
     verifiedItems?: { fabricId: string; metersReceived: number }[],
     discrepancies?: StockTransferDiscrepancy[],
     receivingManagerPin?: string
-  ) => void;
+  ) => Promise<{ success: boolean; error?: string }>;
 
   // Global Navigation & Deep-Linking
   activeTab: ActiveTab;
@@ -980,9 +1040,11 @@ interface AppContextType {
     action: string;
     branchId?: string;
   }) => Promise<{ authorized: boolean; overrideToken?: string; approverName?: string; error?: string }>;
-  postBalancedJournal: (input: CreatePostedJournalInput) => { success: boolean; entry?: JournalEntry; error?: string };
-  closeFiscalPeriod: (periodId: string) => { success: boolean; error?: string };
+  postBalancedJournal: (input: CreatePostedJournalInput) => Promise<{ success: boolean; entry?: JournalEntry; error?: string }>;
+  closeFiscalPeriod: (periodId: string) => Promise<{ success: boolean; error?: string }>;
   reconcileArApWithGl: () => SubledgerReconciliationReport;
+  verifyErpMigration: () => ReturnType<typeof verifyErpMigrationIntegrity>;
+  runFullIntegrityCheck: () => Promise<ErpIntegrityReport>;
   getTrialBalanceReport: (branchId?: string) => TrialBalanceRow[];
   getGlIncomeStatement: (fromDate?: string, toDate?: string, branchId?: string) => IncomeStatementReport;
   getGlBalanceSheet: (asOfDate?: string, branchId?: string) => BalanceSheetReport;
@@ -997,14 +1059,17 @@ interface AppContextType {
     unitCost?: number;
     movementType: StockMovementType;
     reason: string;
-  }) => { success: boolean; error?: string };
+    allowNegativeOverride?: boolean;
+    overrideToken?: string;
+  }) => Promise<{ success: boolean; error?: string }>;
   addRfq: (rfq: Omit<RfqRecord, 'id' | 'rfqNumber'>) => RfqRecord;
   addSupplierQuotation: (quote: Omit<SupplierQuotation, 'id' | 'quotationNumber'>) => SupplierQuotation;
   convertQuotationToPo: (quotationId: string) => InwardPurchaseOrder | null;
   postSupplierInvoice: (params: {
     invoiceInput: Omit<SupplierInvoice, 'id' | 'invoiceNumber' | 'threeWayMatchStatus' | 'matchVarianceAmount' | 'createdAt' | 'createdBy' | 'journalEntryId'>;
     approveOverride?: boolean;
-  }) => { invoice: SupplierInvoice; success: boolean };
+    overrideToken?: string;
+  }) => Promise<{ invoice?: SupplierInvoice; success: boolean; error?: string }>;
   addPricingRule: (rule: Omit<PricingRule, 'id'>) => PricingRule;
   togglePricingRule: (id: string) => void;
   createStorefrontOrder: (params: {
@@ -1104,18 +1169,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [lastAutoSyncStatus, setLastAutoSyncStatus] = useState<string | null>(null);
   const [isAutoSyncing, setIsAutoSyncing] = useState<boolean>(false);
 
+  const reportRemoteSyncFailure = (operation: string, err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err || 'Remote persistence failed');
+    console.error(`[ERP Remote Sync Error] ${operation}:`, msg);
+    setCloudDbSyncState('error');
+  };
+
+  const ensureRemoteWrite = (
+    operation: string,
+    promise: Promise<boolean | string | null | undefined | void>
+  ) => {
+    promise
+      .then((res) => {
+        if (res === false) {
+          reportRemoteSyncFailure(operation, 'Authoritative server or database rejected write.');
+        }
+      })
+      .catch((err) => {
+        reportRemoteSyncFailure(operation, err);
+      });
+  };
+
   const [staffUsers, setStaffUsers] = useState<StaffUser[]>(() => {
     const saved = localStorage.getItem('textile_staff_users');
-    if (!saved) return INITIAL_STAFF_USERS;
+    if (!saved) return stripStaffCredentialsForClientState(INITIAL_STAFF_USERS);
     try {
       const parsed: StaffUser[] = JSON.parse(saved);
       const existingIds = new Set(parsed.map((u) => u.id));
       const missingInitial = INITIAL_STAFF_USERS.filter((u) => !existingIds.has(u.id));
-      return missingInitial.length > 0 ? [...parsed, ...missingInitial] : parsed;
+      const combined = missingInitial.length > 0 ? [...parsed, ...missingInitial] : parsed;
+      // Synchronously cache any legacy plaintext seeds before stripping from client state
+      void migrateAndStripLegacyStaffCredentials(combined);
+      return stripStaffCredentialsForClientState(combined);
     } catch {
-      return INITIAL_STAFF_USERS;
+      return stripStaffCredentialsForClientState(INITIAL_STAFF_USERS);
     }
   });
+
+  useEffect(() => {
+    void migrateAndStripLegacyStaffCredentials(INITIAL_STAFF_USERS);
+  }, []);
 
   // Dummy Admin Staging & Super Admin Approval Queue
   const [dummyPendingApprovals, setDummyPendingApprovals] = useState<DummyPendingApproval[]>(() => {
@@ -1846,86 +1939,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let failed = 0;
     try {
       const fullQueue = await getAllOfflineQueue();
-      const handlers: OfflineSyncHandlers = {
-        sale: async (payload) => {
-          if (isMySqlActive()) {
-            const res = await callMySqlTransactionalEndpoint('/api/erp/sales/post', { sale: payload });
-            return {
-              success: res.success,
-              status: res.conflict ? 'conflict' : res.success ? 'applied' : 'failed',
-              resultDocId: payload?.id,
-              error: res.error,
-              conflictReason: res.conflict ? res.error : undefined,
-            };
-          }
-          await saveSaleToFirestore(payload);
-          return { success: true, status: 'applied', resultDocId: payload?.id };
-        },
-        return: async (payload) => {
-          if (isMySqlActive()) {
-            const res = await callMySqlTransactionalEndpoint('/api/erp/returns/post', { ret: payload });
-            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.id, error: res.error };
-          }
-          await saveReturnToFirestore(payload);
-          return { success: true, status: 'applied', resultDocId: payload?.id };
-        },
-        customer_credit_payment: async (payload) => {
-          if (isMySqlActive()) {
-            const res = await callMySqlTransactionalEndpoint('/api/erp/credit/payment', payload);
-            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.txId, error: res.error };
-          }
-          await executeAtomicCreditSettlement(payload);
-          return { success: true, status: 'applied', resultDocId: payload?.creditTxId };
-        },
-        stock_adjustment: async (payload) => {
-          if (isMySqlActive()) {
-            const res = await callMySqlTransactionalEndpoint('/api/erp/stock/adjust', payload);
-            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.id, error: res.error };
-          }
-          if (payload?.balance) await saveErpRecord('stockBalances', payload.balance);
-          if (payload?.movement) await saveErpRecord('stockMovements', payload.movement);
-          return { success: true, status: 'applied', resultDocId: payload?.movement?.id };
-        },
-        stock_transfer: async (payload) => {
-          if (isMySqlActive()) {
-            const ep = payload?.stage === 'receive' ? '/api/erp/transfers/receive' : '/api/erp/transfers/dispatch';
-            const res = await callMySqlTransactionalEndpoint(ep, payload);
-            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.stn?.id, error: res.error };
-          }
-          if (payload?.stn) await saveStockTransferNoteToFirestore(payload.stn);
-          return { success: true, status: 'applied', resultDocId: payload?.stn?.id };
-        },
-        po_receive: async (payload) => {
-          if (isMySqlActive()) {
-            const res = await callMySqlTransactionalEndpoint('/api/erp/purchasing/grn', { grn: payload });
-            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.id, error: res.error };
-          }
-          await saveGoodsReceivedNoteToFirestore(payload);
-          return { success: true, status: 'applied', resultDocId: payload?.id };
-        },
-        tailoring_consume: async (payload) => {
-          if (isMySqlActive()) {
-            const res = await callMySqlTransactionalEndpoint('/api/erp/tailoring/consume', { order: payload });
-            return { success: res.success, status: res.success ? 'applied' : 'failed', resultDocId: payload?.id, error: res.error };
-          }
-          await saveTailoringOrderToFirestore(payload);
-          return { success: true, status: 'applied', resultDocId: payload?.id };
-        },
-        cash_transaction: async (payload) => {
-          await saveCashTransactionToFirestore(payload);
-          return { success: true, status: 'applied', resultDocId: payload?.id };
-        },
-        customer_add: async (payload) => {
-          await saveCustomerToFirestore(payload);
-          return { success: true, status: 'applied', resultDocId: payload?.id };
-        },
-        general: async (payload) => {
-          if (payload?.id && payload?.collectionKey) {
-            await saveErpRecord(payload.collectionKey, payload);
-          }
-          return { success: true, status: 'applied', resultDocId: payload?.id };
-        },
+      const erpSnap = getErpSnapshot();
+      const applyServerDeltaToLocal = (delta?: ErpMutationDelta) => {
+        if (!delta) return;
+        commitErpDelta(delta, { skipRemoteSync: true });
+        if (delta.newBalances && delta.newBalances.length > 0) {
+          const touchedFabIds = new Set(delta.newBalances.map((b) => b.fabricId));
+          setFabrics((prev) =>
+            projectFabricStockFromBalances(prev, touchedFabIds, stockBalancesRef.current, delta.newBalances).nextFabrics
+          );
+        }
       };
+
+      const handlers = buildAuthoritativeOfflineSyncHandlers({
+        erpSnap,
+        allowNegativeStock: Boolean(storeSettingsRef.current?.featureModules?.negativeStockAllowed),
+        operationalLocationId,
+        actorName: currentUser?.name || 'System',
+        applyServerDeltaToLocal,
+      });
 
       const result = await processTransactionalOfflineQueue({
         queue: fullQueue,
@@ -1940,7 +1972,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           syncIdempotencyKeysRef.current = merged;
           return merged;
         });
-        bulkSaveErpRecords('syncIdempotencyKeys', result.newIdempotencyRecords, 'idempotencyKey').catch(() => {});
+        if (!isMySqlActive() && !isFirestoreActive()) {
+          ensureRemoteWrite('syncIdempotencyKeys.bulkSave', bulkSaveErpRecords('syncIdempotencyKeys', result.newIdempotencyRecords, 'idempotencyKey'));
+        }
       }
 
       synced = result.appliedCount + result.duplicateCount;
@@ -2341,8 +2375,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [storeSettings]);
 
   useEffect(() => {
-    safeLocalStorageSet('textile_staff_users', JSON.stringify(staffUsers));
-    idbSet(STORES.KEYVAL, 'textile_staff_users', staffUsers);
+    const cleanStaff = stripStaffCredentialsForClientState(staffUsers);
+    safeLocalStorageSet('textile_staff_users', JSON.stringify(cleanStaff));
+    idbSet(STORES.KEYVAL, 'textile_staff_users', cleanStaff);
   }, [staffUsers]);
 
   useEffect(() => {
@@ -2577,7 +2612,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (currentUser) {
       syncActiveTerminalSession(currentUser);
       if (isAuthenticated) {
-        syncMySqlTerminalSession(currentUser).catch(() => {});
+        syncMySqlTerminalSession(currentUser).catch((err) => {
+          console.warn('[Auth] Terminal session sync notice:', err?.message || err);
+        });
       } else {
         clearMySqlTerminalSession();
       }
@@ -2852,13 +2889,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             await syncMySqlTerminalSession(currentUser);
           }
           if (!isMounted) return;
-          fetchTableFromMySql<StaffUser>('staff_users', dbCfg).then((users) => {
+          queryErpScopeFromServer<{ rows: StaffUser[] }>('/api/erp/query/staff', { limit: 200 }).then(async (res) => {
+            const users = res.success ? res.data?.rows : null;
             if (isMounted && users && users.length > 0) {
-              setStaffUsers(users);
-              safeLocalStorageSet('textile_staff_users', JSON.stringify(users));
+              const stripped = await migrateAndStripLegacyStaffCredentials(users);
+              if (!isMounted) return;
+              setStaffUsers(stripped);
+              safeLocalStorageSet('textile_staff_users', JSON.stringify(stripped));
             }
           });
-          fetchTableFromMySql<SaleTransaction>('sales', dbCfg).then((saleList) => {
+          queryErpScopeFromServer<{ rows: SaleTransaction[] }>('/api/erp/query/sales', { limit: 200 }).then((res) => {
+            const saleList = res.success ? res.data?.rows : null;
             if (isMounted && saleList && saleList.length > 0) {
               setSales(saleList);
               safeLocalStorageSet('textile_sales', JSON.stringify(saleList));
@@ -3183,32 +3224,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firestore fabrics sync:', err);
       }
 
-      // 3. Sync Staff Users
+      // 3. Sync Staff Users (strictly credential-free in staffUsers; salted hashes reside in staffCredentialsPrivate)
       try {
         const remoteStaff = await fetchStaffUsersFromFirestore();
         if (isMounted) {
           if (remoteStaff && remoteStaff.length > 0) {
-            setStaffUsers((prevStaff) => {
-              return remoteStaff.map((s: any) => {
-                const clean = sanitizeStaffUser(s);
-                const local = prevStaff.find((ls) => ls.id === clean.id);
-                return {
-                  ...clean,
-                  password: clean.password && !clean.password.startsWith('[SECURED') ? clean.password : (local?.password || ''),
-                  pin: clean.pin && !clean.pin.startsWith('[SECURED') ? clean.pin : (local?.pin || ''),
-                };
-              });
-            });
+            const cleanRemote = await migrateAndStripLegacyStaffCredentials(
+              remoteStaff.map((s: any) => sanitizeStaffUser(s))
+            );
+            if (isMounted) {
+              setStaffUsers(cleanRemote);
+            }
             const activeStaffUser =
-              remoteStaff.find((s: any) => s.id === currentUser.id) ||
+              cleanRemote.find((s) => s.id === currentUser.id) ||
               staffUsers.find((s) => s.id === currentUser.id) ||
               currentUser;
             if (activeStaffUser) {
               await syncActiveTerminalSession(activeStaffUser);
             }
           } else if (remoteStaff && remoteStaff.length === 0) {
-            const staffToSeed = staffUsers && staffUsers.length > 0 ? staffUsers : INITIAL_STAFF_USERS;
-            await seedStaffUsersToFirestore(staffToSeed).catch(() => {});
+            const staffToSeed = stripStaffCredentialsForClientState(
+              staffUsers && staffUsers.length > 0 ? staffUsers : INITIAL_STAFF_USERS
+            );
+            await seedStaffUsersToFirestore(staffToSeed).catch((e) => {
+              reportRemoteSyncFailure('seedStaffUsers', e);
+            });
             setStaffUsers(staffToSeed);
             if (currentUser) {
               await syncActiveTerminalSession(currentUser);
@@ -3611,7 +3651,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
           }
           missingLocal.forEach((lv) => {
-            saveReturnVoucherToFirestore(lv).catch(() => {});
+            ensureRemoteWrite('returnVoucher.backfill', saveReturnVoucherToFirestore(lv));
           });
         }
       } catch (err) {
@@ -3860,21 +3900,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: 'This user account is currently deactivated. Contact your administrator.' };
     }
 
-    let authValid = false;
-    if (user.password && password) {
-      if (user.password === password || user.pin === password) {
-        authValid = true;
-      }
-    } else if (user.pin && password) {
-      if (user.pin === password) {
-        authValid = true;
-      }
-    } else if (!user.password && !user.pin) {
-      // First-time setup: account has no password or PIN set yet; permit sign-in to set credentials
-      authValid = true;
+    if (isMySqlActive() || isFirestoreActive()) {
+      return {
+        success: false,
+        error: 'Use server-verified login (loginWithServerVerification) when cloud database is active.',
+      };
     }
 
-    if (!authValid) {
+    // Legacy synchronous login checks non-secret local accounts only; passworded accounts must use loginWithServerVerification
+    const hasConfiguredSecret = Boolean(user.passwordHash || user.pinHash || user.password || user.pin);
+    if (hasConfiguredSecret) {
+      return {
+        success: false,
+        error: 'Use server-verified login (loginWithServerVerification) for salted hash verification.',
+      };
+    }
+
+    if (password) {
       const lockStatus = recordFailedLogin(trimmed);
       return {
         success: false,
@@ -3898,7 +3940,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Register active terminal session with Firestore & MySQL backend for database-level RBAC rules
     syncActiveTerminalSession(user);
-    syncMySqlTerminalSession(user).catch(() => {});
+    ensureRemoteWrite('syncTerminalSession', syncMySqlTerminalSession(user));
 
     // Auto-direct to the appropriate initial workspace based on user role
     const roleDefaultTab: ActiveTab =
@@ -3921,7 +3963,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setDummyStagedUsers((prev) => prev.map((u) => (u.id === user.id ? updatedUser : u)));
     } else {
       setStaffUsers((prev) => prev.map((u) => (u.id === user.id ? updatedUser : u)));
-      saveStaffUserToFirestore(updatedUser).catch(() => {});
+      ensureRemoteWrite('saveStaffLastLogin', saveStaffUserToFirestore(updatedUser));
     }
 
     if (typeof window !== 'undefined') {
@@ -3935,71 +3977,72 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
+  const applyAuthenticatedStaffSession = (user: StaffUser) => {
+    const cleanUser = sanitizeStaffForCloud(user);
+    setCurrentUserId(cleanUser.id);
+    setIsAuthenticated(true);
+    try {
+      localStorage.setItem('textile_auth_status', 'true');
+      localStorage.setItem('textile_current_user_id', cleanUser.id);
+      localStorage.setItem('textile_current_view', 'pos');
+      localStorage.setItem('textile_session_timestamp', Date.now().toString());
+    } catch {}
+
+    const roleDefaultTab: ActiveTab =
+      cleanUser.role === 'cashier' ? 'pos' :
+      cleanUser.role === 'accountant' ? 'accounting' :
+      cleanUser.role === 'inventory_manager' ? 'inventory' :
+      cleanUser.role === 'tailor_master' || (cleanUser.role as string) === 'tailor' ? 'tailoring' :
+      cleanUser.role === 'wholesale_manager' || (cleanUser.role as string) === 'wholesale_buyer' ? 'wholesale' :
+      'dashboard';
+    setActiveTab(roleDefaultTab);
+
+    if (cleanUser.role !== 'super_admin' && cleanUser.assignedLocationId && cleanUser.assignedLocationId !== 'all') {
+      setCurrentLocationId(cleanUser.assignedLocationId);
+    }
+
+    const nowStr = `${new Date().toISOString().slice(0, 10)} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    const updatedUser = sanitizeStaffForCloud({ ...cleanUser, lastLogin: nowStr });
+    if (cleanUser.isStaged) {
+      setDummyStagedUsers((prev) => prev.map((u) => (u.id === cleanUser.id ? updatedUser : u)));
+    } else {
+      setStaffUsers((prev) => prev.map((u) => (u.id === cleanUser.id ? updatedUser : u)));
+      ensureRemoteWrite('saveStaffLastLogin', saveStaffUserToFirestore(updatedUser));
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        if (window.location.pathname === '/login') {
+          window.history.replaceState(null, '', '/');
+        }
+      } catch {}
+    }
+  };
+
   /**
-   * Server-verified async login: uses Express /api/auth/login (scrypt/sha256 + signed session cookie/Bearer token)
-   * when MySQL is active, and falls back to salted SHA-256 hash verification + terminal session sync in local/Firestore mode.
+   * Server/hash-verified async login: verifies against MySQL or Firestore backend /api/auth/login
+   * without exposing hashes or credential salts to the client.
    */
   const loginWithServerVerification = async (
     username: string,
     password?: string
   ): Promise<{ success: boolean; error?: string }> => {
-    const trimmed = (username || '').trim().toLowerCase();
-    const lockout = checkLoginLockout(trimmed);
-    if (lockout.isLocked) {
-      return {
-        success: false,
-        error: `Account access temporarily locked due to excessive failed attempts. Please try again in ${lockout.remainingSeconds} seconds.`,
-      };
-    }
-
-    if (isMySqlActive()) {
-      const serverAuth = await loginWithMySqlServer({
-        username: trimmed,
-        password,
-        pin: password,
-        userConfig: storeSettings.databaseConfig,
-      });
-      if (!serverAuth.success) {
-        recordFailedLogin(trimmed);
-        return { success: false, error: serverAuth.error || 'Server rejected credentials.' };
-      }
-      if (serverAuth.user) {
-        const matched = staffUsers.find((u) => u.id === serverAuth.user.id || u.username.toLowerCase() === trimmed);
-        if (matched) {
-          recordSuccessfulLogin(trimmed);
-          setCurrentUserId(matched.id);
-          setIsAuthenticated(true);
-          try {
-            localStorage.setItem('textile_auth_status', 'true');
-            localStorage.setItem('textile_current_user_id', matched.id);
-            localStorage.setItem('textile_current_view', 'pos');
-            localStorage.setItem('textile_session_timestamp', Date.now().toString());
-          } catch {}
-          syncActiveTerminalSession(matched);
-          return { success: true };
-        }
-      }
-    }
-
-    // Check hashed credentials if stored on user before synchronous fallback
-    const loginCandidates: StaffUser[] = [
+    const candidates: StaffUser[] = [
       ...staffUsers,
       ...dummyStagedUsers.filter((su) => !staffUsers.some((u) => u.id === su.id)),
     ];
-    const candidateUser = loginCandidates.find(
-      (u) =>
-        (u.username && u.username.toLowerCase() === trimmed) ||
-        (u.id && u.id.toLowerCase() === trimmed)
-    );
-    if (candidateUser && password && ((candidateUser as any).passwordHash || (candidateUser as any).pinHash)) {
-      const pwdOk = await verifySecretAgainstHash(password, (candidateUser as any).passwordHash);
-      const pinOk = await verifySecretAgainstHash(password, (candidateUser as any).pinHash);
-      if (pwdOk || pinOk) {
-        return login(username, candidateUser.password || candidateUser.pin || password);
-      }
+    const authRes = await authenticateStaffMember({
+      username,
+      password,
+      candidates,
+      dbConfig: storeSettings.databaseConfig,
+    });
+    if (!authRes.success || !authRes.user) {
+      return { success: false, error: authRes.error || 'Invalid username, password, or PIN.' };
     }
-
-    return login(username, password);
+    purgeCachedCloudCredentials();
+    applyAuthenticatedStaffSession(authRes.user);
+    return { success: true };
   };
 
   const logout = () => {
@@ -4022,37 +4065,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {}
   };
 
-  const switchUser = (userId: string, pin?: string): boolean => {
+  const switchUser = async (userId: string, pin?: string): Promise<boolean> => {
     const target = effectiveStaffUsers.find((u) => u.id === userId);
     if (!target) return false;
     if (target.active === false) {
       console.warn(`Cannot switch operator: User account ${target.name} (${target.username}) is deactivated.`);
       return false;
     }
-    // Strict RBAC PIN enforcement: If target account has a PIN configured, caller MUST supply matching PIN
-    if (target.pin) {
-      if (!pin || pin.trim() !== target.pin.trim()) {
-        console.warn(`Unauthorized switchUser attempt: PIN required for account ${target.name} (${target.username}).`);
-        return false;
-      }
-    }
-    setCurrentUserId(userId);
-    try {
-      localStorage.setItem('textile_current_user_id', userId);
-    } catch {}
-    // Register active terminal session with Firestore & MySQL backend for database-level RBAC rules
-    syncActiveTerminalSession(target);
-    syncMySqlTerminalSession(target).catch(() => {});
 
-    // If target user is a branch manager / staff assigned to a specific branch, lock to their branch
-    if (target.role !== 'super_admin' && target.assignedLocationId && target.assignedLocationId !== 'all') {
-      setCurrentLocationId(target.assignedLocationId);
+    const suppliedPin = (pin || '').trim();
+    const authRes = await authenticateStaffMember({
+      username: target.username,
+      password: suppliedPin,
+      candidates: effectiveStaffUsers,
+      dbConfig: storeSettings.databaseConfig,
+    });
+    if (!authRes.success || !authRes.user) {
+      console.warn(`Unauthorized switchUser attempt for ${target.name}:`, authRes.error || 'Invalid credential.');
+      return false;
     }
-    // Update lastLogin
+
+    purgeCachedCloudCredentials();
+    const cleanTarget = sanitizeStaffForCloud(authRes.user);
+    await syncActiveTerminalSession(cleanTarget);
+    setCurrentUserId(cleanTarget.id);
+    try {
+      localStorage.setItem('textile_current_user_id', cleanTarget.id);
+    } catch {}
+
+    if (cleanTarget.role !== 'super_admin' && cleanTarget.assignedLocationId && cleanTarget.assignedLocationId !== 'all') {
+      setCurrentLocationId(cleanTarget.assignedLocationId);
+    }
     const nowStr = `${new Date().toISOString().slice(0, 10)} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-    if (!target.isStaged) {
+    if (!cleanTarget.isStaged) {
       setStaffUsers((prev) =>
-        prev.map((u) => (u.id === userId ? { ...u, lastLogin: nowStr } : u))
+        prev.map((u) => (u.id === cleanTarget.id ? sanitizeStaffForCloud({ ...u, lastLogin: nowStr }) : u))
       );
     }
     return true;
@@ -4095,7 +4142,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     setStaffUsers((prev) => {
-      const updated = prev.map((u) => (u.id === id ? { ...u, active: nextActive } : u));
+      const updated = prev.map((u) => (u.id === id ? sanitizeStaffForCloud({ ...u, active: nextActive }) : u));
       const updatedTarget = updated.find((u) => u.id === id);
       if (updatedTarget) {
         saveStaffUserToFirestore(updatedTarget).catch((e) => console.warn('Firestore staff toggle:', e));
@@ -4118,44 +4165,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addStaffUser = (userData: Omit<StaffUser, 'id' | 'createdAt'>): StaffUser => {
+    const rawUser: StaffUser = {
+      ...userData,
+      id: isSandboxSession ? `usr_dummy_${Date.now()}` : `usr_${Date.now()}`,
+      createdAt: new Date().toISOString().slice(0, 10),
+      ...(isSandboxSession ? { isStaged: true, stagedStatus: 'pending' as const } : {}),
+    };
+    const sanitized = sanitizeStaffForCloud(rawUser);
+
     if (isSandboxSession) {
-      const stagedUser: StaffUser = {
-        ...userData,
-        id: `usr_dummy_${Date.now()}`,
-        createdAt: new Date().toISOString().slice(0, 10),
-        isStaged: true,
-        stagedStatus: 'pending',
-      };
-      setDummyStagedUsers((prev) => [...prev, stagedUser]);
+      void persistStaffCredentialUpdate({
+        user: sanitized,
+        updates: { username: rawUser.username, password: userData.password, pin: userData.pin, role: rawUser.role },
+      });
+      setDummyStagedUsers((prev) => [...prev, sanitized]);
       enqueueDummyApproval({
         actionType: 'create_user',
-        title: `Create Dummy User: ${stagedUser.name}`,
-        description: `Role: ${stagedUser.role.replace('_', ' ')} | Username: @${stagedUser.username}`,
-        targetId: stagedUser.id,
-        payload: stagedUser,
+        title: `Create Dummy User: ${sanitized.name}`,
+        description: `Role: ${sanitized.role.replace('_', ' ')} | Username: @${sanitized.username}`,
+        targetId: sanitized.id,
+        payload: sanitized,
       });
-      return stagedUser;
+      return sanitized;
     }
 
-    const newUser: StaffUser = {
-      ...userData,
-      id: `usr_${Date.now()}`,
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
-    setStaffUsers((prev) => [...prev, newUser]);
-    saveStaffUserToFirestore(newUser).catch((e) => console.warn('Firestore staff save:', e));
-    return newUser;
+    setStaffUsers((prev) => [...prev, sanitized]);
+    void persistStaffCredentialUpdate({
+      user: sanitized,
+      updates: { username: rawUser.username, password: userData.password, pin: userData.pin, role: rawUser.role },
+    });
+    return sanitized;
   };
 
   const updateStaffUser = (id: string, updates: Partial<StaffUser>) => {
+    const { password: pwd, pin: nextPin, ...publicUpdates } = updates;
+    const cleanPublic = sanitizeStaffForCloud({ ...publicUpdates } as StaffUser);
+
     if (isSandboxSession) {
       const existingStaged = dummyStagedUsers.find((u) => u.id === id);
       if (existingStaged) {
-        setDummyStagedUsers((prev) => prev.map((u) => (u.id === id ? { ...u, ...updates } : u)));
+        setDummyStagedUsers((prev) => prev.map((u) => (u.id === id ? sanitizeStaffForCloud({ ...u, ...cleanPublic }) : u)));
+        if (pwd || nextPin) {
+          void persistStaffCredentialUpdate({
+            user: existingStaged,
+            updates: { username: publicUpdates.username, password: pwd, pin: nextPin, role: publicUpdates.role },
+          });
+        }
         setDummyPendingApprovals((prev) =>
           prev.map((a) =>
             a.status === 'pending' && a.actionType === 'create_user' && a.targetId === id
-              ? { ...a, payload: { ...a.payload, ...updates } }
+              ? { ...a, payload: sanitizeStaffForCloud({ ...a.payload, ...cleanPublic }) }
               : a
           )
         );
@@ -4164,22 +4223,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         enqueueDummyApproval({
           actionType: 'update_user',
           title: `Update Staff User: ${target?.name || id}`,
-          description: `Modified fields: ${Object.keys(updates).join(', ')}`,
+          description: `Modified fields: ${Object.keys(publicUpdates).join(', ')}`,
           targetId: id,
-          payload: updates,
+          payload: cleanPublic,
         });
       }
       return;
     }
 
+    let updatedUserObj: StaffUser | undefined;
     setStaffUsers((prev) => {
-      const updated = prev.map((u) => (u.id === id ? { ...u, ...updates } : u));
-      const target = updated.find((u) => u.id === id);
-      if (target) {
-        saveStaffUserToFirestore(target).catch((e) => console.warn('Firestore staff update:', e));
-      }
+      const updated = prev.map((u) => {
+        if (u.id !== id) return u;
+        const merged = sanitizeStaffForCloud({ ...u, ...publicUpdates });
+        updatedUserObj = merged;
+        return merged;
+      });
       return updated;
     });
+    const baseUser = updatedUserObj || staffUsers.find((u) => u.id === id);
+    if (baseUser) {
+      void persistStaffCredentialUpdate({
+        user: { ...baseUser, ...publicUpdates },
+        updates: { username: publicUpdates.username, password: pwd, pin: nextPin, role: publicUpdates.role },
+      });
+    }
   };
 
   const deleteStaffUser = (id: string) => {
@@ -5128,7 +5196,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               paidAmount: isPaid ? Number(((s.paidAmount || 0) + costAmount).toFixed(2)) : (s.paidAmount || 0),
               outstandingPayable: isPaid ? (s.outstandingPayable || 0) : Number(((s.outstandingPayable || 0) + costAmount).toFixed(2)),
             };
-            saveSupplierToFirestore(updatedSup).catch(() => {});
+            ensureRemoteWrite('addFabric.saveSupplier', saveSupplierToFirestore(updatedSup));
             return updatedSup;
           }
           return s;
@@ -5415,7 +5483,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               paidAmount: Number(((s.paidAmount || 0) + (delta.paid || 0)).toFixed(2)),
               outstandingPayable: Number(((s.outstandingPayable || 0) + (delta.payable || 0)).toFixed(2)),
             };
-            saveSupplierToFirestore(updatedSup).catch(() => {});
+            ensureRemoteWrite('bulkAddFabrics.saveSupplier', saveSupplierToFirestore(updatedSup));
             return updatedSup;
           }
           return s;
@@ -5584,8 +5652,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (updatedFabrics.length > 0) {
       await bulkSaveFabricsToFirestore(updatedFabrics).catch((err) => {
-        console.warn('[Firestore] bulkSaveFabricsToFirestore error:', err);
-        updatedFabrics.forEach((f) => saveFabricToFirestore(f).catch(() => {}));
+        reportRemoteSyncFailure('bulkUpdateFabricImages.bulkSave', err);
+        updatedFabrics.forEach((f) => ensureRemoteWrite('bulkUpdateFabricImages.saveFabric', saveFabricToFirestore(f)));
       });
     }
 
@@ -5684,13 +5752,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (propagated.changedInwardPOs.length > 0) {
         setInwardPurchaseOrders(propagated.inwardPurchaseOrders);
         propagated.changedInwardPOs.forEach((po) =>
-          saveInwardPurchaseOrderToFirestore(po).catch(() => {})
+          ensureRemoteWrite('updateSupplier.propagateInwardPO', saveInwardPurchaseOrderToFirestore(po))
         );
       }
       if (propagated.changedGrns.length > 0) {
         setGoodsReceivedNotes(propagated.goodsReceivedNotes);
         propagated.changedGrns.forEach((grn) =>
-          saveGoodsReceivedNoteToFirestore(grn).catch(() => {})
+          ensureRemoteWrite('updateSupplier.propagateGrn', saveGoodsReceivedNoteToFirestore(grn))
         );
       }
       setSupplierPaymentReminders(propagated.supplierPaymentReminders);
@@ -5850,7 +5918,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 outstandingPayable: Number(((s.outstandingPayable || 0) + (target.amount || 0)).toFixed(2)),
               };
             }
-            saveSupplierToFirestore(updatedSup).catch(() => {});
+            ensureRemoteWrite('deleteSupplierTx.saveSupplier', saveSupplierToFirestore(updatedSup));
             return updatedSup;
           }
           return s;
@@ -5875,7 +5943,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return next;
       });
       matchedCashIds.forEach((cid) => {
-        deleteCashTransactionFromFirestore(cid).catch(() => {});
+        ensureRemoteWrite('deleteSupplierTx.deleteCashTx', deleteCashTransactionFromFirestore(cid));
       });
     }
 
@@ -5905,7 +5973,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return next;
       });
       linkedSupplierCashIds.forEach((cid) => {
-        deleteCashTransactionFromFirestore(cid).catch(() => {});
+        ensureRemoteWrite('clearSupplierTxs.deleteCashTx', deleteCashTransactionFromFirestore(cid));
       });
     }
 
@@ -5918,7 +5986,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           paidAmount: 0,
           outstandingPayable: 0,
         };
-        saveSupplierToFirestore(resetSup).catch(() => {});
+        ensureRemoteWrite('clearSupplierTxs.resetSupplier', saveSupplierToFirestore(resetSup));
         return resetSup;
       })
     );
@@ -5931,7 +5999,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const recordSupplierPayment = (
+  const recordSupplierPayment = async (
     supplierId: string,
     amount: number,
     paymentMethod: 'cash' | 'bank_transfer' | 'cheque',
@@ -5944,7 +6012,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       thirdPartyChequeId?: string;
       deductImmediately?: boolean;
     }
-  ): { success: boolean; error?: string } => {
+  ): Promise<{ success: boolean; error?: string }> => {
     const targetSupplier = suppliersRef.current.find((s) => s.id === supplierId);
     if (!targetSupplier) {
       return { success: false, error: 'Selected vendor not found.' };
@@ -5980,100 +6048,129 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    const refNum = referenceNumber || `PAY-REC-${Date.now().toString().slice(-6)}`;
-    const now = new Date().toISOString().slice(0, 10);
-    const shouldDeductNow = paymentMethod !== 'cheque' || (chequeOptions?.deductImmediately ?? true);
-    const txId = `stx_${Date.now()}`;
+    const {
+      payTx,
+      targetBank,
+      cashTxRecord,
+      chequeRecord,
+      shouldDeductNow,
+      refNum,
+    } = buildSupplierPaymentArtifacts({
+      supplier: targetSupplier,
+      amount,
+      paymentMethod,
+      referenceNumber,
+      notes,
+      bankAccountId,
+      chequeOptions,
+      bankAccounts: bankAccountsRef.current,
+      operationalLocationId,
+      actorName: currentUser?.name || 'Accounts Payables',
+    });
 
-    // 1. Record payment transaction in supplier ledger
-    const payTx: SupplierTransaction = {
-      id: txId,
-      supplierId,
-      supplierName: targetSupplier.name,
-      date: now,
-      type: 'payment_made',
-      amount: shouldDeductNow ? amount : 0,
+    const txRes = await executeSupplierPaymentPost({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      txRecord: payTx,
+      supplier: targetSupplier,
+      locationId: operationalLocationId,
       paymentMethod,
       referenceNumber: refNum,
-      notes:
-        notes ||
-        (paymentMethod === 'cheque' && !shouldDeductNow
-          ? `Issued Cheque #${refNum} (${amount.toFixed(2)}) to ${targetSupplier.name} — Pending Clearing`
-          : `Payment disbursed to ${targetSupplier.name} via ${paymentMethod}`),
-      locationId: operationalLocationId,
-    };
+      existingInvoices: supplierInvoicesRef.current,
+      bankAccount: targetBank,
+      cashTx: cashTxRecord,
+      chequeRecord,
+    });
+
+    if (!txRes.success) {
+      return { success: false, error: txRes.error || 'Supplier payment failed.' };
+    }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+
     setSupplierTransactions((prev) => {
       const next = [payTx, ...prev];
       supplierTransactionsRef.current = next;
       return next;
     });
-    saveSupplierTransactionToFirestore(payTx).catch((e) => console.warn('Firestore supplierPayment save:', e));
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('recordSupplierPayment.saveSupplierTx', saveSupplierTransactionToFirestore(payTx));
+    }
 
-    // 2. Reduce outstanding payable & increase paid amount (when immediate deduction applies)
     if (shouldDeductNow) {
       setSuppliers((prev) => {
         const next = prev.map((s) => {
-          if (s.id === supplierId) {
-            const updatedSup: Supplier = {
-              ...s,
-              paidAmount: Number(((s.paidAmount || 0) + amount).toFixed(2)),
-              outstandingPayable: Number(Math.max(0, (s.outstandingPayable || 0) - amount).toFixed(2)),
-            };
-            saveSupplierToFirestore(updatedSup).catch(() => {});
-            return updatedSup;
-          }
-          return s;
+          if (s.id !== supplierId) return s;
+          const updatedSup: Supplier = {
+            ...s,
+            paidAmount: Number(((s.paidAmount || 0) + amount).toFixed(2)),
+            outstandingPayable: Number(Math.max(0, (s.outstandingPayable || 0) - amount).toFixed(2)),
+          };
+          if (!skipRemoteSync) ensureRemoteWrite('supplierPayment.saveSupplier', saveSupplierToFirestore(updatedSup));
+          return updatedSup;
         });
         suppliersRef.current = next;
         return next;
       });
     }
 
-    // 3. Reflect in liquid funds or cheque vault
-    if (paymentMethod === 'cash') {
-      addCashTransaction({
-        locationId: operationalLocationId,
-        type: 'cash_out',
-        category: 'supplier_payment',
-        amount,
-        description: `Disbursement to vendor ${targetSupplier.name}. Ref: ${refNum}`,
-        handledBy: 'Accounts Payables',
-        referenceId: refNum,
+    if (cashTxRecord) {
+      setCashTransactions((prev) => {
+        const next = [cashTxRecord, ...prev];
+        cashTransactionsRef.current = next;
+        return next;
       });
-    } else if (paymentMethod === 'bank_transfer') {
-      if (bankAccountId) {
-        updateBankAccountBalance(bankAccountId, -amount);
-      } else if (bankAccountsRef.current.length > 0) {
-        updateBankAccountBalance(bankAccountsRef.current[0].id, -amount);
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('supplierPayment.saveCashTx', saveCashTransactionToFirestore(cashTxRecord));
       }
-    } else if (paymentMethod === 'cheque') {
-      const chosenBank =
-        bankAccountsRef.current.find((b) => b.id === bankAccountId) || bankAccountsRef.current[0];
-      addCheque(
-        {
-          chequeNumber: refNum,
-          bankName: chequeOptions?.bankName || chosenBank?.bankName || targetSupplier.bankDetails?.bankName || 'Company Bank',
-          type: 'issued',
-          partyId: supplierId,
-          partyName: targetSupplier.name,
-          partyType: 'supplier',
-          bankAccountId: bankAccountId || chosenBank?.id,
-          amount,
-          issueDate: now,
-          dueDate: chequeOptions?.chequeDueDate || new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-          status: 'pending',
-          locationId: operationalLocationId,
-          notes: `Issued to ${targetSupplier.name}. Notes: ${notes || 'Supplier bill clearance'}`,
-          accountingState: shouldDeductNow ? 'deducted_on_issue' : 'pending_account',
-          partyAccountDeltaApplied: shouldDeductNow ? amount : 0,
-          bankBalanceApplied: 0,
-          linkedSupplierTxId: txId,
-        },
-        { skipAccountingRegistration: true }
-      );
     }
 
-    // 4. Send supplier WhatsApp confirmation if phone is valid
+    if (targetBank) {
+      setBankAccounts((prev) => {
+        const next = prev.map((b) =>
+          b.id === targetBank.id
+            ? { ...b, currentBalance: Number(((b.currentBalance || 0) - amount).toFixed(2)) }
+            : b
+        );
+        bankAccountsRef.current = next;
+        return next;
+      });
+      if (!skipRemoteSync) {
+        ensureRemoteWrite(
+          'supplierPayment.saveBankAccount',
+          saveBankAccountToFirestore({
+            ...targetBank,
+            currentBalance: Number(((targetBank.currentBalance || 0) - amount).toFixed(2)),
+          })
+        );
+      }
+    }
+
+    if (chequeRecord) {
+      setCheques((prev) => {
+        const next = [chequeRecord, ...prev];
+        chequesRef.current = next;
+        safeLocalStorageSet('textile_cheques', JSON.stringify(next));
+        return next;
+      });
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('supplierPayment.saveCheque', saveChequeToFirestore(chequeRecord));
+      }
+    }
+
+    if (txRes.data?.newAllocations && txRes.data.newAllocations.length > 0) {
+      setSupplierInvoices(txRes.data.updatedInvoices);
+      supplierInvoicesRef.current = txRes.data.updatedInvoices;
+      setPaymentAllocations((prev) => [...txRes.data!.newAllocations, ...prev]);
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('supplierPayment.saveInvoices', bulkSaveErpRecords('supplierInvoices', txRes.data.updatedInvoices));
+        ensureRemoteWrite('supplierPayment.saveAllocations', bulkSaveErpRecords('paymentAllocations', txRes.data.newAllocations));
+      }
+    }
+
     if (targetSupplier.phone) {
       const curr = storeSettings.currencySymbol || 'Rs';
       const nextBal = shouldDeductNow
@@ -6089,33 +6186,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     }
 
-    // 5. ERP Subledger Invoice Allocation + GL AP Settlement
-    const suppPayDelta = orchestrateSupplierPaymentErpEffects(getErpSnapshot(), {
-      txId,
-      supplier: targetSupplier,
-      locationId: operationalLocationId,
-      date: now,
-      amount,
-      paymentMethod,
-      referenceNumber: refNum,
-      existingInvoices: supplierInvoicesRef.current,
-    });
-    if (suppPayDelta.newAllocations.length > 0) {
-      setSupplierInvoices(suppPayDelta.updatedInvoices);
-      supplierInvoicesRef.current = suppPayDelta.updatedInvoices;
-      setPaymentAllocations((prev) => [...suppPayDelta.newAllocations, ...prev]);
-      bulkSaveErpRecords('supplierInvoices', suppPayDelta.updatedInvoices).catch(() => {});
-      bulkSaveErpRecords('paymentAllocations', suppPayDelta.newAllocations).catch(() => {});
-    }
-    commitErpDelta(suppPayDelta);
-    if (isMySqlActive()) {
-      callMySqlTransactionalEndpoint('/api/erp/purchasing/payment', {
-        tx: payTx,
-        supplierId,
-        amount,
-        paymentMethod,
-        locationId: operationalLocationId,
-      }).catch(() => {});
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
     }
 
     return { success: true };
@@ -6132,7 +6204,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       bankAccountsRef.current = next;
       return next;
     });
-    saveBankAccountToFirestore(newAcc).catch(() => {});
+    ensureRemoteWrite('addBankAccount', saveBankAccountToFirestore(newAcc));
   };
 
   const updateBankAccount = (bankId: string, updates: Partial<BankAccount>) => {
@@ -6140,7 +6212,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const next = prev.map((acc) => {
         if (acc.id !== bankId) return acc;
         const updated = { ...acc, ...updates };
-        saveBankAccountToFirestore(updated).catch(() => {});
+        ensureRemoteWrite('updateBankAccount', saveBankAccountToFirestore(updated));
         return updated;
       });
       bankAccountsRef.current = next;
@@ -6166,7 +6238,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...acc,
             currentBalance: Number((acc.currentBalance + amountChange).toFixed(2)),
           };
-          saveBankAccountToFirestore(updated).catch(() => {});
+          ensureRemoteWrite('updateBankAccountBalance', saveBankAccountToFirestore(updated));
           return updated;
         }
         return acc;
@@ -7377,7 +7449,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       reason: 'Attempted to delete append-only audit log record',
     });
     setAuditEvents((prev) => [tamperAudit, ...prev]);
-    saveErpRecord('auditEvents', tamperAudit).catch(() => {});
+    if (isFirestoreActive() || isMySqlActive()) {
+      ensureRemoteWrite(
+        'auditLogDeleteTamper',
+        postServerAuditEvent(tamperAudit).then((r) => r.success)
+      );
+    }
     return {
       success: false,
       error: 'Audit logs are strictly append-only and cannot be deleted (ERP compliance control).',
@@ -7399,7 +7476,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       reason: 'Attempted to clear append-only audit log ledger',
     });
     setAuditEvents((prev) => [tamperAudit, ...prev]);
-    saveErpRecord('auditEvents', tamperAudit).catch(() => {});
+    if (isFirestoreActive() || isMySqlActive()) {
+      ensureRemoteWrite(
+        'auditLogClearTamper',
+        postServerAuditEvent(tamperAudit).then((r) => r.success)
+      );
+    }
     return {
       success: false,
       error: 'Audit logs are strictly append-only and cannot be cleared (ERP compliance control).',
@@ -7525,7 +7607,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         toName: `${operationalLocation.name} (${selectedCounter})`,
       };
       setCashTransactions((prev) => [floatCashTx, ...prev]);
-      saveCashTransactionToFirestore(floatCashTx).catch(() => {});
+      ensureRemoteWrite('startShift.saveFloatCashTx', saveCashTransactionToFirestore(floatCashTx));
     }
 
     // Save immediately to Firestore DB for multi-device sync
@@ -7880,9 +7962,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Returns & Product Exchanges
-  const processReturnOrExchange = (
+  const processReturnOrExchange = async (
     data: Omit<ReturnExchangeRecord, 'id' | 'returnNumber' | 'date'>
-  ): ReturnExchangeRecord | null => {
+  ): Promise<ReturnExchangeRecord | null> => {
     const returningLocId =
       data.locationId && data.locationId !== GLOBAL_LOCATION_ID
         ? data.locationId
@@ -7961,23 +8043,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (data.type === 'cash_refund' && data.settlementMethod === 'store_credit') ||
       (data.type === 'exchange' && data.differenceAmount < 0 && data.settlementMethod === 'store_credit');
 
+    const matchedCustId =
+      data.customerId ||
+      origSale?.customerId ||
+      customers.find(
+        (c) =>
+          (data.customerName && c.name.toLowerCase() === data.customerName.toLowerCase()) ||
+          (data.customerPhone && c.phone === data.customerPhone)
+      )?.id;
+
     // Enforce physical cash drawer check BEFORE mutating inventory, credit, sales, or return logs
+    let potentialExcessRefund = 0;
+    let appliedCreditAmt = 0;
+    let currentCustBalance = 0;
     if (isCreditAdjustmentMode) {
       const targetRefundAmount =
         data.type === 'exchange' ? Math.abs(data.differenceAmount) : data.totalRefundValue;
-      const matchedCustId =
-        data.customerId ||
-        origSale?.customerId ||
-        customers.find(
-          (c) =>
-            (data.customerName && c.name.toLowerCase() === data.customerName.toLowerCase()) ||
-            (data.customerPhone && c.phone === data.customerPhone)
-        )?.id;
       if (matchedCustId && targetRefundAmount > 0) {
         const creditAcc = customerCreditAccounts.find((a) => a.customerId === matchedCustId);
         const custObj = customers.find((c) => c.id === matchedCustId);
-        const currentOutstanding = Math.max(0, Number(creditAcc?.outstandingBalance ?? custObj?.outstandingBalance ?? 0));
-        const potentialExcessRefund = Number(Math.max(0, targetRefundAmount - currentOutstanding).toFixed(2));
+        currentCustBalance = Math.max(0, Number(creditAcc?.outstandingBalance ?? custObj?.outstandingBalance ?? 0));
+        appliedCreditAmt = parseFloat(Math.min(currentCustBalance, targetRefundAmount).toFixed(2));
+        potentialExcessRefund = Number(Math.max(0, targetRefundAmount - currentCustBalance).toFixed(2));
         if (potentialExcessRefund > 0) {
           const check = checkCashAvailability(potentialExcessRefund, returningLocId, 'cash_drawer', 'cash');
           if (!check.allowed) return null;
@@ -8012,6 +8099,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const newRecord: ReturnExchangeRecord = {
       ...data,
+      customerId: matchedCustId || data.customerId,
       locationId: returningLocId,
       id: `ret_${Date.now()}`,
       returnNumber,
@@ -8022,157 +8110,106 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       restockedLocationId: returningLocId,
       restockedLocationName: returningLoc?.name || 'Returning Branch',
       interBranchSettlementStatus: isCrossBranch ? 'pending' : undefined,
+      ...(isCreditAdjustmentMode && appliedCreditAmt > 0 ? { creditAdjustedAmount: appliedCreditAmt } : {}),
     };
 
-    // If cross-branch, create and persist inter-branch settlement clearance record
-    if (isCrossBranch && origSale) {
-      const entry: InterBranchSettlementEntry = {
-        id: `ibs_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-        date: dateStr,
-        type: data.type === 'exchange' ? 'cross_branch_exchange' : 'cross_branch_return',
-        invoiceNumber: data.originalInvoiceNumber,
-        returnNumber,
-        customerName: data.customerName,
-        customerPhone: data.customerPhone,
-        originLocationId: origSale.locationId,
-        originLocationName: originLoc?.name || 'Origin Branch',
-        returningLocationId: returningLocId,
-        returningLocationName: returningLoc?.name || 'Returning Branch',
-        itemSummary: data.returnedItems.map((ri) => `${ri.fabricName} (${ri.quantity}m)`).join(', '),
-        amount: parseFloat(data.totalRefundValue.toFixed(2)),
-        status: 'pending',
-        notes: `Customer purchased at ${originLoc?.name || 'Origin Branch'} and returned at ${returningLoc?.name || 'Returning Branch'}. Goods restocked into ${returningLoc?.name}. Inter-branch settlement clearing of ${getCurrencySymbol(storeSettings)} ${data.totalRefundValue.toFixed(2)} recorded.`,
-      };
-      setInterBranchSettlements((prev) => [entry, ...prev]);
-      saveInterBranchSettlementToFirestore(entry).catch((e) =>
-        console.warn('Firestore saveInterBranchSettlement on processReturnOrExchange:', e)
-      );
-    }
+    const currSym = storeSettings.currencySymbol || 'Rs';
+    const activeShift = shiftsRef.current.find((s) => s.id === currentShiftId);
+    let preparedCashTx: CashTransaction | undefined;
+    let preparedShiftUpdate: PosShift | undefined;
+    let preparedCreditTx: CustomerCreditTransaction | undefined;
+    let preparedCreditFallback: CustomerCreditAccount | undefined;
 
-    // 1. Replenish returned fabric items into the returning branch inventory (variant-aware)
-    setFabrics((prev) =>
-      prev.map((fab) => {
-        const returnedMatches = data.returnedItems.filter((ri) => ri.fabricId === fab.id);
-        if (returnedMatches.length > 0) {
-          let updatedFab = fab;
-          returnedMatches.forEach((rm) => {
-            updatedFab = applyVariantStockDelta(
-              updatedFab,
-              rm.variantId,
-              returningLocId,
-              Number(rm.quantity || 0)
-            );
-          });
-          saveFabricToFirestore(updatedFab).catch(() => {});
-          return updatedFab;
-        }
-        return fab;
-      })
-    );
-
-    // 2. If exchange items selected, deduct replacement goods from the returning branch inventory (variant-aware)
-    if (data.type === 'exchange' && data.exchangeItems && data.exchangeItems.length > 0) {
-      setFabrics((prev) =>
-        prev.map((fab) => {
-          const exchangeMatches = data.exchangeItems!.filter((ei) => ei.fabric.id === fab.id);
-          if (exchangeMatches.length > 0) {
-            let updatedFab = fab;
-            exchangeMatches.forEach((em) => {
-              updatedFab = applyVariantStockDelta(
-                updatedFab,
-                em.selectedVariantId,
-                returningLocId,
-                -Number(em.quantity || 0)
-              );
-            });
-            saveFabricToFirestore(updatedFab).catch(() => {});
-            return updatedFab;
-          }
-          return fab;
-        })
-      );
-    }
-
-    // 3. Financial accounting settlement in cash register OR customer credit ledger
-    let creditAdjustedAmount = 0;
-
-    if (isCreditAdjustmentMode) {
-      const targetRefundAmount =
-        data.type === 'exchange' ? Math.abs(data.differenceAmount) : data.totalRefundValue;
-
-      const matchedCustId =
-        data.customerId ||
-        origSale?.customerId ||
-        customers.find(
-          (c) =>
-            (data.customerName && c.name.toLowerCase() === data.customerName.toLowerCase()) ||
-            (data.customerPhone && c.phone === data.customerPhone)
-        )?.id;
-
-      if (matchedCustId && targetRefundAmount > 0) {
-        const res = recordCustomerCreditReturn(
-          matchedCustId,
-          targetRefundAmount,
+    if (isCreditAdjustmentMode && matchedCustId) {
+      const custObj = customers.find((c) => c.id === matchedCustId);
+      const existingAcc = customerCreditAccounts.find((a) => a.customerId === matchedCustId);
+      const nextBal = parseFloat(Math.max(0, currentCustBalance - appliedCreditAmt).toFixed(2));
+      if (existingAcc) {
+        preparedCreditFallback = {
+          ...existingAcc,
+          outstandingBalance: nextBal,
+          lastPaymentDate: dateStr.slice(0, 10),
+          lastPaymentAmount: appliedCreditAmt,
+        };
+      } else if (custObj) {
+        preparedCreditFallback = {
+          customerId: matchedCustId,
+          customerName: custObj.name,
+          customerPhone: custObj.phone,
+          creditLimit: custObj.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+          creditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+          totalCreditSales: currentCustBalance,
+          totalPaymentsReceived: 0,
+          outstandingBalance: nextBal,
+          isBlocked: false,
+          lastPaymentDate: dateStr.slice(0, 10),
+          lastPaymentAmount: appliedCreditAmt,
+        };
+      }
+      if (appliedCreditAmt > 0) {
+        preparedCreditTx = {
+          id: `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          customerId: matchedCustId,
+          date: dateStr,
+          type: 'credit_note_return',
+          amount: appliedCreditAmt,
+          balanceAfter: nextBal,
+          invoiceNumber: data.originalInvoiceNumber,
           returnNumber,
-          data.originalInvoiceNumber,
-          data.notes || `Credit note for returned goods (${returnNumber}) on ${data.isManualReturn ? 'Manual Return' : `Bill #${data.originalInvoiceNumber}`}`
-        );
-        creditAdjustedAmount = res.appliedCredit;
-        newRecord.creditAdjustedAmount = res.appliedCredit;
-
-        if (res.excessRefund > 0) {
-          addCashTransaction({
-            locationId: returningLocId,
-            type: 'cash_out',
-            category: 'sale',
-            amount: res.excessRefund,
-            description: `Excess cash refund after clearing credit balance (${data.originalInvoiceNumber}, Ref: ${returnNumber})`,
-            handledBy: data.processedBy,
-            referenceId: returnNumber,
-          });
-          if (currentShiftId) {
-            setShifts((prev) =>
-              prev.map((s) =>
-                s.id === currentShiftId
-                  ? {
-                      ...s,
-                      cashRefunds: parseFloat((s.cashRefunds + res.excessRefund).toFixed(2)),
-                      expectedCashAtClose: parseFloat((s.expectedCashAtClose - res.excessRefund).toFixed(2)),
-                    }
-                  : s
-              )
-            );
-          }
+          receiptNumber: returnNumber,
+          notes:
+            data.notes ||
+            `Credit Note Return (${returnNumber})${data.originalInvoiceNumber ? ` for Bill #${data.originalInvoiceNumber}` : ''} — deducted from outstanding balance`,
+          handledBy: data.processedBy || currentUser.name,
+        };
+      }
+      if (potentialExcessRefund > 0) {
+        preparedCashTx = {
+          id: `csh_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          date: dateStr.slice(0, 10),
+          locationId: returningLocId,
+          type: 'cash_out',
+          category: 'sale',
+          amount: potentialExcessRefund,
+          description: `Excess cash refund after clearing credit balance (${data.originalInvoiceNumber}, Ref: ${returnNumber})`,
+          handledBy: data.processedBy,
+          referenceId: returnNumber,
+        };
+        if (activeShift) {
+          preparedShiftUpdate = {
+            ...activeShift,
+            cashRefunds: parseFloat(((activeShift.cashRefunds || 0) + potentialExcessRefund).toFixed(2)),
+            expectedCashAtClose: parseFloat(((activeShift.expectedCashAtClose || 0) - potentialExcessRefund).toFixed(2)),
+          };
         }
       }
     } else if (data.type === 'cash_refund' || (data.type === 'exchange' && data.differenceAmount < 0)) {
       const refundCash = data.type === 'cash_refund' ? data.totalRefundValue : Math.abs(data.differenceAmount);
-      addCashTransaction({
-        locationId: returningLocId,
-        type: 'cash_out',
-        category: 'sale',
-        amount: refundCash,
-        description: `Cash refund for ${data.type === 'cash_refund' ? 'Returned Goods' : 'Exchange Difference'} (${data.isManualReturn ? 'Manual Return' : `Bill #${data.originalInvoiceNumber}`}, Ref: ${returnNumber})`,
-        handledBy: data.processedBy,
-        referenceId: returnNumber,
-      });
-
-      if (currentShiftId) {
-        setShifts((prev) =>
-          prev.map((s) =>
-            s.id === currentShiftId
-              ? {
-                  ...s,
-                  cashRefunds: parseFloat((s.cashRefunds + refundCash).toFixed(2)),
-                  expectedCashAtClose: parseFloat((s.expectedCashAtClose - refundCash).toFixed(2)),
-                }
-              : s
-          )
-        );
+      if (refundCash > 0) {
+        preparedCashTx = {
+          id: `csh_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          date: dateStr.slice(0, 10),
+          locationId: returningLocId,
+          type: 'cash_out',
+          category: 'sale',
+          amount: refundCash,
+          description: `Cash refund for ${data.type === 'cash_refund' ? 'Returned Goods' : 'Exchange Difference'} (${data.isManualReturn ? 'Manual Return' : `Bill #${data.originalInvoiceNumber}`}, Ref: ${returnNumber})`,
+          handledBy: data.processedBy,
+          referenceId: returnNumber,
+        };
+        if (activeShift) {
+          preparedShiftUpdate = {
+            ...activeShift,
+            cashRefunds: parseFloat(((activeShift.cashRefunds || 0) + refundCash).toFixed(2)),
+            expectedCashAtClose: parseFloat(((activeShift.expectedCashAtClose || 0) - refundCash).toFixed(2)),
+          };
+        }
       }
     } else if (data.type === 'exchange' && data.differenceAmount > 0 && data.settlementMethod === 'cash') {
       const cashReceived = data.differenceAmount;
-      addCashTransaction({
+      preparedCashTx = {
+        id: `csh_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        date: dateStr.slice(0, 10),
         locationId: returningLocId,
         type: 'cash_in',
         category: 'sale',
@@ -8180,88 +8217,168 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         description: `Customer payment for Exchange Difference (${data.isManualReturn ? 'Manual Return' : `Bill #${data.originalInvoiceNumber}`}, Ref: ${returnNumber})`,
         handledBy: data.processedBy,
         referenceId: returnNumber,
-      });
-
-      if (currentShiftId) {
-        setShifts((prev) =>
-          prev.map((s) =>
-            s.id === currentShiftId
-              ? {
-                  ...s,
-                  cashSales: parseFloat((s.cashSales + cashReceived).toFixed(2)),
-                  expectedCashAtClose: parseFloat((s.expectedCashAtClose + cashReceived).toFixed(2)),
-                }
-              : s
-          )
-        );
+      };
+      if (activeShift) {
+        preparedShiftUpdate = {
+          ...activeShift,
+          cashSales: parseFloat(((activeShift.cashSales || 0) + cashReceived).toFixed(2)),
+          expectedCashAtClose: parseFloat(((activeShift.expectedCashAtClose || 0) + cashReceived).toFixed(2)),
+        };
       }
     }
 
-    // 4. Update the original sale transaction returnStatus and tracking logs (for bill-based returns)
-    const currSym = storeSettings.currencySymbol || 'Rs';
+    let preparedUpdatedOrigSale: SaleTransaction | undefined;
     if (!data.isManualReturn && origSale) {
-      setSales((prev) =>
-        prev.map((sale) => {
-          if (sale.id === origSale.id || sale.invoiceNumber === data.originalInvoiceNumber) {
-            const postStatus = computeSaleReturnStatus({
-              sale,
-              allSales: prev,
-              returns: [newRecord, ...returns],
-              returnVouchers: returnVouchersRef.current,
-              locations,
-            });
-            const nextReturnStatus: SaleTransaction['returnStatus'] =
-              data.type === 'exchange'
-                ? 'exchanged'
-                : postStatus.isBillFullyReturned
-                ? 'fully_returned'
-                : 'partial_return';
-            const logNote = isCreditAdjustmentMode
-              ? `Credit Note Adjustment (${returnNumber}): ${currSym}${(creditAdjustedAmount || data.totalRefundValue).toFixed(2)} reduced from Customer Credit Balance for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
-              : data.type === 'cash_refund'
-              ? `Cash refund issued (${returnNumber}): ${currSym}${data.totalRefundValue.toFixed(2)} for ${data.returnedItems.map((r) => `${r.quantity}m ${r.fabricName}`).join(', ')}`
-              : `Product exchanged (${returnNumber}): Returned ${data.returnedItems.map((r) => `${r.quantity}m`).join(', ')}, Replacement: ${data.exchangeItems?.map((e) => `${e.quantity}m ${e.fabric.name}`).join(', ')}. Net diff: ${data.differenceAmount >= 0 ? '+' : ''}${currSym}${data.differenceAmount.toFixed(2)}`;
-
-            const existingLogs = sale.trackingLogs || [];
-            const updatedSale: SaleTransaction = {
-              ...sale,
-              returnStatus: nextReturnStatus,
-              trackingLogs: [
-                ...existingLogs,
-                {
-                  timestamp: dateStr,
-                  note: logNote,
-                  operator: data.processedBy,
-                },
-              ],
-            };
-            saveSaleToFirestore(updatedSale).catch((e) =>
-              console.warn('Firestore saveSaleToFirestore on return:', e)
-            );
-            return updatedSale;
-          }
-          return sale;
-        })
-      );
+      const postStatus = computeSaleReturnStatus({
+        sale: origSale,
+        allSales: sales,
+        returns: [newRecord, ...returns],
+        returnVouchers: returnVouchersRef.current,
+        locations,
+      });
+      const nextReturnStatus: SaleTransaction['returnStatus'] =
+        data.type === 'exchange'
+          ? 'exchanged'
+          : postStatus.isBillFullyReturned
+          ? 'fully_returned'
+          : 'partial_return';
+      const logNote = isCreditAdjustmentMode
+        ? `Credit Note Adjustment (${returnNumber}): ${currSym}${(appliedCreditAmt || data.totalRefundValue).toFixed(2)} reduced from Customer Credit Balance`
+        : data.type === 'cash_refund'
+        ? `Cash refund issued (${returnNumber}): ${currSym}${data.totalRefundValue.toFixed(2)}`
+        : `Product exchanged (${returnNumber}): Net diff ${data.differenceAmount >= 0 ? '+' : ''}${currSym}${data.differenceAmount.toFixed(2)}`;
+      preparedUpdatedOrigSale = {
+        ...origSale,
+        returnStatus: nextReturnStatus,
+        trackingLogs: [
+          ...(origSale.trackingLogs || []),
+          { timestamp: dateStr, note: logNote, operator: data.processedBy },
+        ],
+      };
     }
 
-    // 5. Append to returns state & persist to Firestore
-    setReturns((prev) => [newRecord, ...prev]);
-    saveReturnToFirestore(newRecord).catch((e) =>
-      console.warn('Firestore saveReturnToFirestore:', e)
+    const preparedInterBranchSettlement: InterBranchSettlementEntry | undefined =
+      isCrossBranch && origSale
+        ? {
+            id: `ibs_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+            date: dateStr,
+            type: data.type === 'exchange' ? 'cross_branch_exchange' : 'cross_branch_return',
+            invoiceNumber: data.originalInvoiceNumber,
+            returnNumber,
+            customerName: data.customerName,
+            customerPhone: data.customerPhone,
+            originLocationId: origSale.locationId,
+            originLocationName: originLoc?.name || 'Origin Branch',
+            returningLocationId: returningLocId,
+            returningLocationName: returningLoc?.name || 'Returning Branch',
+            itemSummary: data.returnedItems.map((ri) => `${ri.fabricName} (${ri.quantity}m)`).join(', '),
+            amount: parseFloat(data.totalRefundValue.toFixed(2)),
+            status: 'pending',
+            notes: `Customer purchased at ${originLoc?.name || 'Origin Branch'} and returned at ${returningLoc?.name || 'Returning Branch'}.`,
+          }
+        : undefined;
+
+    const txRes = await executePosReturnOrExchange({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      returnRecord: newRecord,
+      origSale,
+      policy: { allowNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed) },
+      updatedOrigSale: preparedUpdatedOrigSale,
+      creditAccountFallback: preparedCreditFallback,
+      cashTx: preparedCashTx,
+      customerCreditTx: preparedCreditTx,
+      shiftUpdate: preparedShiftUpdate,
+      interBranchSettlement: preparedInterBranchSettlement,
+    });
+
+    if (!txRes.success) {
+      throw new Error(txRes.error || 'Return/Exchange transaction failed.');
+    }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+
+    // Apply stock updates locally from authoritative stockBalances + variants
+    const returnedIds = new Set((data.returnedItems || []).map((ri) => ri.fabricId));
+    const exchangeIds = new Set((data.exchangeItems || []).map((ei) => ei.fabric?.id).filter(Boolean) as string[]);
+    const newBalList = txRes.delta?.newBalances || [];
+    setFabrics((prev) =>
+      prev.map((fab) => {
+        if (!returnedIds.has(fab.id) && !exchangeIds.has(fab.id)) return fab;
+        let updatedFab = fab;
+        (data.returnedItems || [])
+          .filter((ri) => ri.fabricId === fab.id)
+          .forEach((rm) => {
+            updatedFab = applyVariantStockDelta(updatedFab, rm.variantId, returningLocId, Number(rm.quantity || 0));
+          });
+        (data.exchangeItems || [])
+          .filter((ei) => ei.fabric.id === fab.id)
+          .forEach((em) => {
+            updatedFab = applyVariantStockDelta(updatedFab, em.selectedVariantId, returningLocId, -Number(em.quantity || 0));
+          });
+        if (newBalList.some((b) => b.fabricId === fab.id)) {
+          const allForFab = stockBalancesRef.current.filter((b) => b.fabricId === fab.id);
+          updatedFab = {
+            ...updatedFab,
+            stockByLocation: deriveLegacyStockByLocation(fab.id, allForFab, updatedFab.stockByLocation),
+          };
+        }
+        if (!skipRemoteSync) ensureRemoteWrite('return.saveFabric', saveFabricToFirestore(updatedFab));
+        return updatedFab;
+      })
     );
 
-    // 6. Add Activity Log & ERP Stock Ledger + GL Return Reversal
-    const origSaleForReturn = data.originalSaleId
-      ? sales.find((s) => s.id === data.originalSaleId)
-      : data.originalInvoiceNumber
-      ? sales.find((s) => s.invoiceNumber === data.originalInvoiceNumber)
-      : undefined;
-    const returnErpDelta = orchestrateReturnErpEffects(getErpSnapshot(), newRecord, origSaleForReturn);
-    commitErpDelta(returnErpDelta);
-    if (isMySqlActive()) {
-      callMySqlTransactionalEndpoint('/api/erp/returns/post', { ret: newRecord }).catch(() => {});
+    if (preparedInterBranchSettlement) {
+      setInterBranchSettlements((prev) => [preparedInterBranchSettlement, ...prev]);
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('return.saveIbs', saveInterBranchSettlementToFirestore(preparedInterBranchSettlement));
+      }
     }
+
+    if (preparedCreditTx && matchedCustId && preparedCreditFallback) {
+      setCustomerCreditAccounts((prev) => {
+        const exists = prev.some((a) => a.customerId === matchedCustId);
+        return exists
+          ? prev.map((a) => (a.customerId === matchedCustId ? preparedCreditFallback! : a))
+          : [...prev, preparedCreditFallback!];
+      });
+      setCustomers((prev) =>
+        prev.map((c) =>
+          c.id === matchedCustId ? { ...c, outstandingBalance: preparedCreditFallback!.outstandingBalance } : c
+        )
+      );
+      setCustomerCreditTxs((prev) => [preparedCreditTx!, ...prev]);
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('return.saveCreditAcc', saveCustomerCreditAccountToFirestore(preparedCreditFallback));
+        ensureRemoteWrite('return.saveCreditTx', saveCustomerCreditTxToFirestore(preparedCreditTx));
+      }
+    }
+
+    if (preparedCashTx) {
+      setCashTransactions((prev) => {
+        const next = [preparedCashTx!, ...prev];
+        cashTransactionsRef.current = next;
+        return next;
+      });
+      if (!skipRemoteSync) ensureRemoteWrite('return.saveCashTx', saveCashTransactionToFirestore(preparedCashTx));
+    }
+    if (preparedShiftUpdate) {
+      setShifts((prev) => prev.map((s) => (s.id === preparedShiftUpdate!.id ? preparedShiftUpdate! : s)));
+      if (!skipRemoteSync) ensureRemoteWrite('return.saveShift', saveShiftToFirestore(preparedShiftUpdate));
+    }
+    if (preparedUpdatedOrigSale) {
+      setSales((prev) =>
+        prev.map((s) => (s.id === preparedUpdatedOrigSale!.id ? preparedUpdatedOrigSale! : s))
+      );
+      if (!skipRemoteSync) ensureRemoteWrite('return.saveOrigSale', saveSaleToFirestore(preparedUpdatedOrigSale));
+    }
+
+    setReturns((prev) => [newRecord, ...prev]);
+    if (!skipRemoteSync) ensureRemoteWrite('return.saveReturn', saveReturnToFirestore(newRecord));
+    if (txRes.mode === 'offline_queued') await refreshOfflineQueue();
 
     addActivityLog({
       actionType: data.type === 'exchange' ? 'product_exchanged' : 'product_returned',
@@ -8272,7 +8389,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? 'Refund Processed'
           : 'Exchange Completed'
       } (${returnNumber})`,
-      details: `${data.isManualReturn ? 'Manual Return (No Bill)' : `Original Bill: ${data.originalInvoiceNumber}`} • Handled by: ${data.processedBy} • Amount: ${currSym}${Math.abs(creditAdjustedAmount || data.differenceAmount || data.totalRefundValue).toFixed(2)}`,
+      details: `${data.isManualReturn ? 'Manual Return (No Bill)' : `Original Bill: ${data.originalInvoiceNumber}`} • Handled by: ${data.processedBy} • Amount: ${currSym}${Math.abs(appliedCreditAmt || data.differenceAmount || data.totalRefundValue).toFixed(2)}`,
       referenceId: returnNumber,
     });
 
@@ -8444,7 +8561,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             Number(ri.quantity || 0)
           );
         });
-        saveFabricToFirestore(updatedFab).catch(() => {});
+        ensureRemoteWrite('issueReturnVoucher.saveFabric', saveFabricToFirestore(updatedFab));
         return updatedFab;
       })
     );
@@ -8508,7 +8625,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notes: `Cross-branch return voucher #${voucherNumber} issued at ${operationalLocation.name} for bill #${origSale.invoiceNumber} (${originSaleLoc?.name || 'Origin Branch'}). Goods restocked into ${operationalLocation.name}.`,
       };
       setInterBranchSettlements((prev) => [ibsEntry, ...prev]);
-      saveInterBranchSettlementToFirestore(ibsEntry).catch(() => {});
+      ensureRemoteWrite('issueReturnVoucher.saveIbs', saveInterBranchSettlementToFirestore(ibsEntry));
     }
 
     // 3. Update original sale tracking log & returnStatus if bill-linked
@@ -8538,19 +8655,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               },
             ],
           };
-          saveSaleToFirestore(updatedSale).catch(() => {});
+          ensureRemoteWrite('issueReturnVoucher.saveOrigSale', saveSaleToFirestore(updatedSale));
           return updatedSale;
         })
       );
     }
 
     setReturns((prev) => [returnRecord, ...prev]);
-    saveReturnToFirestore(returnRecord).catch(() => {});
+    ensureRemoteWrite('issueReturnVoucher.saveReturn', saveReturnToFirestore(returnRecord));
 
     const nextVouchers = [newVoucher, ...returnVouchersRef.current];
     returnVouchersRef.current = nextVouchers;
     setReturnVouchers(nextVouchers);
-    saveReturnVoucherToFirestore(newVoucher).catch(() => {});
+    ensureRemoteWrite('issueReturnVoucher.saveVoucher', saveReturnVoucherToFirestore(newVoucher));
 
     addActivityLog({
       actionType: 'product_returned',
@@ -8620,7 +8737,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const nextList = returnVouchersRef.current.map((v) => (v.id === existing.id ? updatedVoucher : v));
     returnVouchersRef.current = nextList;
     setReturnVouchers(nextList);
-    saveReturnVoucherToFirestore(updatedVoucher).catch(() => {});
+    ensureRemoteWrite('redeemReturnVoucher.saveVoucher', saveReturnVoucherToFirestore(updatedVoucher));
 
     if (isCrossBranch) {
       const currSym = effectiveStoreSettings.currencySymbol || 'Rs';
@@ -8642,7 +8759,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notes: `Customer redeemed ${currSym}${redeemAmount.toFixed(2)} of Return Voucher #${existing.voucherNumber} (issued at ${existing.originLocationName}) on Bill #${params.invoiceNumber} at ${operationalLocation.name}. ${existing.originLocationName} owes ${operationalLocation.name} ${currSym}${redeemAmount.toFixed(2)}.`,
       };
       setInterBranchSettlements((prev) => [ibsEntry, ...prev]);
-      saveInterBranchSettlementToFirestore(ibsEntry).catch(() => {});
+      ensureRemoteWrite('redeemReturnVoucher.saveIbs', saveInterBranchSettlementToFirestore(ibsEntry));
     }
 
     const currSym = effectiveStoreSettings.currencySymbol || 'Rs';
@@ -8667,7 +8784,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const nextList = returnVouchersRef.current.map((v) => (v.id === voucherId ? updated : v));
     returnVouchersRef.current = nextList;
     setReturnVouchers(nextList);
-    saveReturnVoucherToFirestore(updated).catch(() => {});
+    ensureRemoteWrite('voidReturnVoucher.saveVoucher', saveReturnVoucherToFirestore(updated));
     addActivityLog({
       actionType: 'product_returned',
       summary: `Return Voucher Voided: ${existing.voucherNumber}`,
@@ -8755,15 +8872,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const deleteSale = (saleId: string) => {
+  const deleteSale = async (
+    saleId: string,
+    reason?: string
+  ): Promise<{ success: boolean; error?: string }> => {
     const sale = sales.find((s) => s.id === saleId);
-    if (!sale) return;
+    if (!sale) return { success: false, error: 'Sale invoice not found.' };
+    if ((sale as any).status === 'VOIDED' || (sale.paymentStatus as any) === 'VOIDED') {
+      return { success: false, error: `Invoice #${sale.invoiceNumber} is already voided.` };
+    }
+
+    const cleanReason =
+      String(reason || '').trim().length >= 3
+        ? String(reason).trim()
+        : `Invoice #${sale.invoiceNumber} voided by ${currentUser.name}`;
+
+    const txRes = await executePosSaleVoid({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      sale,
+      reason: cleanReason,
+      policy: { allowNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed) },
+    });
+
+    if (!txRes.success || !txRes.data?.voidedSale) {
+      return {
+        success: false,
+        error: txRes.error || `Failed to void invoice #${sale.invoiceNumber}.`,
+      };
+    }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
 
     const locId = sale.locationId || currentLocationId;
     const targetLoc = locations.find((l) => l.id === locId) || currentLocation;
     const restockedList: string[] = [];
 
-    // 1. Automatically restock fabric inventory for the items on the deleted sale
+    // 1. Update local fabric state from authoritative stockBalances
     if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
       const restockedFabricsToSync: FabricItem[] = [];
       setFabrics((prev) =>
@@ -8776,22 +8924,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           let qtyToRestock = 0;
           matchedItems.forEach((it) => {
-            if (!it.isReturn) {
-              // Sold items are replenished back into stock
-              qtyToRestock += (it.quantity || 0);
-            } else {
-              // Returns on this bill are reversed (re-deducted)
-              qtyToRestock -= (it.quantity || 0);
-            }
+            qtyToRestock += it.isReturn ? -(it.quantity || 0) : (it.quantity || 0);
           });
 
           if (qtyToRestock !== 0) {
-            const currentLocStock = fab.stockByLocation?.[locId] ?? 0;
-            const updatedStock = parseFloat(Math.max(0, currentLocStock + qtyToRestock).toFixed(2));
-            restockedList.push(`${fab.name} (+${qtyToRestock.toFixed(1)}${fab.unit || 'm'})`);
-
+            restockedList.push(`${fab.name} (${qtyToRestock > 0 ? '+' : ''}${qtyToRestock.toFixed(1)}${fab.unit || 'm'})`);
             let workingFab: FabricItem = fab;
-            let anyVariantMatched = false;
             matchedItems.forEach((it) => {
               if (
                 it.selectedVariantId &&
@@ -8801,104 +8939,90 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ) {
                 const delta = it.isReturn ? -(it.quantity || 0) : (it.quantity || 0);
                 workingFab = applyVariantStockDelta(workingFab, it.selectedVariantId, locId, delta);
-                anyVariantMatched = true;
               }
             });
-
-            const updatedFab: FabricItem = anyVariantMatched
-              ? workingFab
-              : {
-                  ...fab,
-                  stockByLocation: {
-                    ...fab.stockByLocation,
-                    [locId]: updatedStock,
-                  },
-                };
-            restockedFabricsToSync.push(updatedFab);
+            const fabBalances = stockBalancesRef.current.filter((b) => b.fabricId === fab.id);
+            const updatedFab: FabricItem =
+              fabBalances.length > 0
+                ? {
+                    ...workingFab,
+                    stockByLocation: deriveLegacyStockByLocation(
+                      fab.id,
+                      fabBalances,
+                      workingFab.stockByLocation
+                    ),
+                  }
+                : workingFab;
+            if (!skipRemoteSync) restockedFabricsToSync.push(updatedFab);
             return updatedFab;
           }
-
           return fab;
         })
       );
-      if (restockedFabricsToSync.length > 0) {
-        restockedFabricsToSync.forEach((f) => {
-          saveFabricToFirestore(f).catch((e) => console.warn('Firestore fabric restock sync on deleteSale:', e));
-        });
+      if (!skipRemoteSync && restockedFabricsToSync.length > 0) {
+        ensureRemoteWrite('deleteSale.saveFabrics', bulkSaveFabricsToFirestore(restockedFabricsToSync));
       }
     }
 
-    // 2. Remove linked Cash Flow transactions and reverse cash drawer counters on associated shift
-    const linkedCashTxs = cashTransactionsRef.current.filter(
-      (tx) =>
-        tx.referenceId === sale.invoiceNumber ||
-        tx.referenceId === sale.id
-    );
-    if (linkedCashTxs.length > 0) {
-      const removeIds = new Set(linkedCashTxs.map((t) => t.id));
-      setCashTransactions((prev) => {
-        const next = prev.filter((t) => !removeIds.has(t.id));
-        cashTransactionsRef.current = next;
-        safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
+    // 2. Reverse linked credit balances & shift cash drawer counters locally (authoritative server/Firestore TX already updated them)
+    const creditAmt = Number(sale.payments?.creditHandExchange || 0);
+    if (creditAmt > 0 && sale.customerId) {
+      setCustomers((prev) => {
+        const next = prev.map((c) =>
+          c.id === sale.customerId
+            ? { ...c, outstandingBalance: Math.max(0, Number(((c.outstandingBalance || 0) - creditAmt).toFixed(2))) }
+            : c
+        );
+        customersRef.current = next;
         return next;
       });
-      linkedCashTxs.forEach((t) => {
-        deleteCashTransactionFromFirestore(t.id).catch(() => {});
+      setCustomerCreditAccounts((prev) => {
+        const next = prev.map((a) =>
+          a.customerId === sale.customerId
+            ? { ...a, outstandingBalance: Math.max(0, Number(((a.outstandingBalance || 0) - creditAmt).toFixed(2))) }
+            : a
+        );
+        customerCreditAccountsRef.current = next;
+        return next;
       });
     }
 
-    const saleCashAmt = Number(sale.payments?.cash || 0);
-    if (saleCashAmt !== 0) {
-      const linkedShiftId =
-        linkedCashTxs.find((t) => t.shiftId)?.shiftId ||
-        shiftsRef.current.find((s) => s.status === 'open' && s.locationId === locId)?.id;
-      if (linkedShiftId) {
-        setShifts((prev) =>
-          prev.map((s) => {
-            if (s.id !== linkedShiftId) return s;
-            const nextCashSales =
-              saleCashAmt > 0
-                ? Math.max(0, parseFloat(((s.cashSales || 0) - saleCashAmt).toFixed(2)))
-                : (s.cashSales || 0);
-            const nextCashRefunds =
-              saleCashAmt < 0
-                ? Math.max(0, parseFloat(((s.cashRefunds || 0) - Math.abs(saleCashAmt)).toFixed(2)))
-                : (s.cashRefunds || 0);
-            const nextExpected = parseFloat(
-              (
-                (s.openingFloat || 0) +
-                nextCashSales +
-                ((s as any).nonSaleCashIn || 0) -
-                nextCashRefunds -
-                (s.cashExpenses || 0)
-              ).toFixed(2)
-            );
-            const updatedShift: PosShift = {
-              ...s,
-              cashSales: nextCashSales,
-              cashRefunds: nextCashRefunds,
-              expectedCashAtClose: nextExpected,
-            };
-            saveShiftToFirestore(updatedShift).catch(() => {});
-            return updatedShift;
-          })
-        );
-      }
+    const saleCashNet = Math.max(0, Number(sale.payments?.cash || 0) - Number(sale.balanceGiven || 0));
+    if (saleCashNet > 0 && sale.shiftId) {
+      setShifts((prev) =>
+        prev.map((s) => {
+          if (s.id !== sale.shiftId) return s;
+          const nextCashRefunds = parseFloat(((s.cashRefunds || 0) + saleCashNet).toFixed(2));
+          const nextExpected = parseFloat(Math.max(0, (s.expectedCashAtClose || 0) - saleCashNet).toFixed(2));
+          const updatedShift: PosShift = {
+            ...s,
+            cashRefunds: nextCashRefunds,
+            expectedCashAtClose: nextExpected,
+          };
+          if (!skipRemoteSync) ensureRemoteWrite('deleteSale.saveShift', saveShiftToFirestore(updatedShift));
+          return updatedShift;
+        })
+      );
     }
 
-    // 3. Remove sale from state and delete from Cloud Firestore
-    setSales((prev) => prev.filter((s) => s.id !== saleId));
-    deleteSaleFromFirestore(saleId).catch((e) => console.warn('Firestore sale delete:', e));
+    // 3. Replace sale in state with authoritative VOIDED sale (preserves audit trail)
+    const voidedSale = txRes.data.voidedSale;
+    setSales((prev) => prev.map((s) => (s.id === saleId ? voidedSale : s)));
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('deleteSale.saveVoidedSale', saveSaleToFirestore(voidedSale));
+    }
 
-    // 4. Log audit trail with restocking details
+    // 4. Log activity trail with restocking & reason details
     const currSym = getCurrencySymbol(storeSettings);
     addActivityLog({
       actionType: 'sale_voided',
-      summary: `Sale #${sale.invoiceNumber} deleted & inventory restocked`,
-      details: `Grand total: ${currSym} ${sale.grandTotal.toFixed(2)} removed from ledger. Restocked at ${targetLoc.name}: ${restockedList.length > 0 ? restockedList.join(', ') : 'None'}`,
+      summary: `Sale #${sale.invoiceNumber} voided & inventory restocked`,
+      details: `Grand total: ${currSym} ${sale.grandTotal.toFixed(2)} reversed (${cleanReason}). Restocked at ${targetLoc.name}: ${restockedList.length > 0 ? restockedList.join(', ') : 'None'}`,
       referenceId: sale.invoiceNumber,
       isDeletedAction: true,
     });
+
+    return { success: true };
   };
 
   const updateSale = (
@@ -8955,7 +9079,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   [locId]: newLocStock,
                 },
               };
-              saveFabricToFirestore(updatedFabric).catch(() => {});
+              ensureRemoteWrite('updateSale.saveFabric', saveFabricToFirestore(updatedFabric));
               return updatedFabric;
             }
             return f;
@@ -8980,7 +9104,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((s) => (s.id === saleId ? fullUpdatedSale : s))
     );
 
-    saveSaleToFirestore(fullUpdatedSale).catch(() => {});
+    ensureRemoteWrite('updateSale.saveSale', saveSaleToFirestore(fullUpdatedSale));
 
     addActivityLog({
       actionType: 'sale_completed',
@@ -9001,48 +9125,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  // Super Admin Credentials Management
-  const updateStaffCredentials = (
+  // Super Admin Credentials Management (salted SHA-256 in staffCredentialsPrivate; public user stays secret-free)
+  const updateStaffCredentials = async (
     staffId: string,
     updates: { username?: string; password?: string; pin?: string; role?: UserRole }
-  ) => {
+  ): Promise<void> => {
+    const targetUser = effectiveStaffUsers.find((u) => u.id === staffId);
+    if (!targetUser) return;
+
     if (isSandboxSession) {
-      const targetUser = effectiveStaffUsers.find((u) => u.id === staffId);
-      if (targetUser?.isStaged) {
-        setDummyStagedUsers((prev) => prev.map((u) => (u.id === staffId ? { ...u, ...updates } : u)));
+      const publicPatch: Partial<StaffUser> = {
+        ...(updates.username ? { username: updates.username } : {}),
+        ...(updates.role ? { role: updates.role } : {}),
+      };
+      if (updates.password || updates.pin) {
+        await persistStaffCredentialUpdate({ user: targetUser, updates });
+      }
+      if (targetUser.isStaged) {
+        setDummyStagedUsers((prev) =>
+          prev.map((u) => (u.id === staffId ? sanitizeStaffForCloud({ ...u, ...publicPatch }) : u))
+        );
       } else {
         enqueueDummyApproval({
           actionType: 'update_user',
-          title: `Update Credentials: ${targetUser?.name || staffId}`,
+          title: `Update Credentials: ${targetUser.name || staffId}`,
           description: `Updated attributes: ${Object.keys(updates).join(', ')}`,
           targetId: staffId,
-          payload: updates,
+          payload: publicPatch,
         });
       }
       return;
     }
 
-    setStaffUsers((prev) => {
-      const updated = prev.map((u) => {
-        if (u.id === staffId) {
-          return {
-            ...u,
-            ...updates,
-          };
-        }
-        return u;
-      });
-      const target = updated.find((u) => u.id === staffId);
-      if (target) {
-        saveStaffUserToFirestore(target).catch(() => {});
-      }
-      return updated;
-    });
+    const res = await persistStaffCredentialUpdate({ user: targetUser, updates });
+    setStaffUsers((prev) => prev.map((u) => (u.id === staffId ? res.sanitizedUser : u)));
 
-    const targetUser = staffUsers.find((u) => u.id === staffId);
     addActivityLog({
       actionType: 'password_changed',
-      summary: `Credentials updated for ${targetUser?.name || staffId}`,
+      summary: `Credentials updated for ${targetUser.name || staffId}`,
       details: `Updated attributes: ${Object.keys(updates).join(', ')}`,
       referenceId: staffId,
     });
@@ -9986,9 +10106,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let providerOk = true;
       let providerNote = '';
 
-      if (provider === 'mysql' && cfg?.host && cfg?.databaseName) {
-        const { sql } = generateDatabaseExport('mysql');
-        const res = await executeDirectMySqlMigration(sql, cfg);
+      if (provider === 'mysql') {
+        const res = await executeDirectMySqlMigration('latest', cfg);
         providerOk = res.success;
         providerNote = res.message;
       } else {
@@ -10080,8 +10199,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
-  // Complete Sale
-  const completeSale = (saleData: {
+  // Complete Sale (Authoritative Atomic Service Orchestration)
+  const completeSale = async (saleData: {
     customerId?: string;
     customerName: string;
     customerPhone: string;
@@ -10116,219 +10235,107 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       originLocationName: string;
     }>;
     returnVoucherCreditUsed?: number;
-  }): SaleTransaction => {
-    // Anti-double-return defense-in-depth for POS cart return lines tied to a bill OR manual returns
-    const inlineReturnGroups = new Map<string, typeof saleData.items>();
-    const manualReturnCartLines: typeof saleData.items = [];
-    saleData.items.forEach((it) => {
-      if (!it.isReturn || it.isReturnVoucherRedemption) return;
-      const srcInv = (it.returnSourceInvoice || saleData.returnedInvoiceRef || '').trim().replace(/^#/, '').toUpperCase();
-      if (!srcInv || srcInv.startsWith('MANUAL')) {
-        manualReturnCartLines.push(it);
-        return;
-      }
-      const list = inlineReturnGroups.get(srcInv) || [];
-      list.push(it);
-      inlineReturnGroups.set(srcInv, list);
+  }): Promise<SaleTransaction> => {
+    const returnCheck = validatePosCartReturns({
+      saleData,
+      sales,
+      returns,
+      returnVouchers: returnVouchersRef.current,
+      fabrics: fabricsRef.current,
+      vendorReturns,
+      inwardPurchaseOrders,
+      goodsReceivedNotes,
+      purchaseOrders,
+      supplierTransactions,
+      locations,
     });
-    for (const [srcInv, retLines] of inlineReturnGroups.entries()) {
-      const matchedOrig = sales.find(
-        (s) => (s.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase() === srcInv
-      );
-      if (matchedOrig) {
-        const check = validateBillReturnQuantities({
-          sale: matchedOrig,
-          requestedItems: retLines.map((rl) => ({
-            fabricId: rl.fabric?.id || '',
-            fabricCode: rl.fabric?.code || '',
-            fabricName: rl.fabric?.name || '',
-            variantId: rl.selectedVariantId,
-            quantity: Number(rl.quantity || 0),
-          })),
-          allSales: sales,
-          returns,
-          returnVouchers: returnVouchersRef.current,
-          locations,
+    if (!returnCheck.valid) {
+      if (returnCheck.anomaly) {
+        logSecurityAnomaly({
+          actionType: 'false_return_attempt',
+          severity: 'critical',
+          summary: returnCheck.anomaly.summary,
+          details: returnCheck.anomaly.details,
+          referenceId: returnCheck.anomaly.referenceId,
+          metadata: returnCheck.anomaly.metadata,
         });
-        if (!check.valid) {
-          logSecurityAnomaly({
-            actionType: 'false_return_attempt',
-            severity: 'critical',
-            summary: `Blocked duplicate POS bill return on #${matchedOrig.invoiceNumber}`,
-            details: check.error || `Blocked duplicate bill return during POS checkout.`,
-            referenceId: matchedOrig.invoiceNumber,
-            metadata: { invoiceNumber: matchedOrig.invoiceNumber },
-          });
-          throw new Error(check.error || `Duplicate return blocked for Bill #${matchedOrig.invoiceNumber}.`);
-        }
       }
+      throw new Error(returnCheck.error || 'Duplicate or invalid return blocked during POS checkout.');
     }
-
-    // Check Manual (No-Bill) POS cart return lines against barcode arrival / sold / current stock
-    for (const mLine of manualReturnCartLines) {
-      const targetFab = fabricsRef.current.find((f) => f.id === mLine.fabric?.id) || mLine.fabric;
-      if (targetFab) {
-        const manualCheck = validateManualReturnEligibility({
-          fabric: targetFab,
-          requestedQuantity: Number(mLine.quantity || 0),
-          fabrics: fabricsRef.current,
-          sales,
-          returns,
-          returnVouchers: returnVouchersRef.current,
-          vendorReturns,
-          inwardPurchaseOrders,
-          goodsReceivedNotes,
-          purchaseOrders,
-          supplierTransactions,
-          locations,
-        });
-        if (!manualCheck.valid) {
-          logSecurityAnomaly({
-            actionType: 'false_return_attempt',
-            severity: 'critical',
-            summary: `Blocked false POS manual return: ${targetFab.name} (Qty ${mLine.quantity})`,
-            details: `${manualCheck.error} | Sold: ${manualCheck.stats.totalSoldQty}, Arrived: ${manualCheck.stats.effectiveTotalArrivedQty}, Stock: ${manualCheck.stats.currentTotalStock}`,
-            referenceId: targetFab.barcode || targetFab.code || targetFab.id,
-            metadata: {
-              fabricId: targetFab.id,
-              fabricCode: targetFab.code,
-              barcode: targetFab.barcode,
-              anomalyReason: manualCheck.anomalyReason,
-            },
-          });
-          throw new Error(manualCheck.error || `False manual return blocked for "${targetFab.name}".`);
-        }
-      }
-    }
-
-    // Generate standard receipt number formatted as "branchcodeyymmddxxx" (e.g. MFS261110001)
-    const now = new Date();
-    const invoiceNumber = generateStandardInvoiceNumber(operationalLocation, sales, storeSettings, now);
-    const dateStr = now.toISOString().replace('T', ' ').slice(0, 19);
 
     const user = staffUsers.find((u) => u.id === currentUserId);
     const cashierName = user?.name || 'Active Cashier Terminal';
-
-    const trackingLogs = [
-      {
-        timestamp: dateStr,
-        note: `Receipt issued (${invoiceNumber}) by ${cashierName}`,
-        operator: cashierName,
-      },
-    ];
-
-    if (saleData.returnedInvoiceRef) {
-      trackingLogs.push({
-        timestamp: dateStr,
-        note: `Linked exchange/return from original receipt #${saleData.returnedInvoiceRef}`,
-        operator: cashierName,
-      });
-      // Also log tracking on the original invoice
-      addBillTrackingLog(saleData.returnedInvoiceRef, `Linked to replacement/exchange bill #${invoiceNumber}`);
-    }
-
-    if (saleData.customNotes || saleData.notes) {
-      trackingLogs.push({
-        timestamp: dateStr,
-        note: `Custom Note: ${saleData.customNotes || saleData.notes}`,
-        operator: cashierName,
-      });
-    }
-
-    const activeShift =
-      shifts.find((s) => s.id === currentShiftId && s.status === 'open') ||
-      shifts.find((s) => s.operatorId === currentUserId && s.locationId === operationalLocationId && s.status === 'open') ||
-      null;
-
-    // Loyalty points can only be earned on positive cash payments (never credit, card/bank, or refunds)
-    const isCashPaymentLoyaltyEligible =
-      Number(saleData.payments?.cash || 0) > 0 &&
-      Number(saleData.payments?.creditHandExchange || 0) <= 0 &&
-      saleData.paymentStatus !== 'credit' &&
-      saleData.paymentStatus !== 'refunded' &&
-      saleData.paymentStatus !== 'credit_adjusted';
-    const effectiveLoyaltyPointsEarned = isCashPaymentLoyaltyEligible
-      ? Math.max(0, Number(saleData.loyaltyPointsEarned || 0))
-      : 0;
-
-    const newSale: SaleTransaction = {
-      id: `sale_${Date.now()}`,
-      invoiceNumber,
-      locationId: operationalLocationId,
-      customerId: saleData.customerId,
-      customerName: saleData.customerName,
-      customerPhone: saleData.customerPhone,
-      date: dateStr,
-      items: saleData.items,
-      subtotal: saleData.subtotal,
-      discountTotal: saleData.discountTotal,
-      additionalDiscount: saleData.additionalDiscount,
-      taxTotal: saleData.taxTotal,
-      isTaxEnabled: saleData.isTaxEnabled !== undefined ? saleData.isTaxEnabled : saleData.taxTotal > 0,
-      appliedTaxCategoryId: saleData.appliedTaxCategoryId,
-      taxBreakdown: saleData.taxBreakdown,
-      loyaltyPointsUsed: saleData.loyaltyPointsUsed,
-      loyaltyDiscount: saleData.loyaltyDiscount,
-      loyaltyPointsEarned: effectiveLoyaltyPointsEarned,
-      grandTotal: saleData.grandTotal,
-      payments: saleData.payments,
-      paymentStatus: saleData.paymentStatus,
-      creditReturnAmount: saleData.creditReturnAmount,
-      notes: saleData.notes,
-      customNotes: saleData.customNotes || saleData.notes,
+    const {
+      newSale,
+      effectiveCustomerId,
+      effectiveLoyaltyPointsEarned,
+      activeShift,
+      preparedRedeemedVouchers,
+      preparedCustomerUpdate,
+      preparedCreditAccountUpdate,
+      preparedCreditTx,
+      preparedCashTx,
+      preparedChequeRecord,
+      allPreparedIbs,
+      crossBranchActivityLogs,
+      preparedOrigSaleUpdates,
+    } = buildPosSaleArtifacts({
+      saleData,
+      referencedInvoicesUpper: returnCheck.referencedInvoicesUpper,
+      operationalLocation,
+      locations,
+      sales,
+      returns,
+      returnVouchers: returnVouchersRef.current,
+      customers: customersRef.current,
+      customerCreditAccounts: customerCreditAccountsRef.current,
+      suppliers: suppliersRef.current,
+      shifts,
+      currentShiftId,
+      currentUserId,
       cashierName,
-      cashierId: currentUserId,
-      counterId: activeShift?.counterId || 'ctr_1',
-      counterName: activeShift?.counterName || 'Counter 1',
-      shiftId: activeShift?.id,
-      returnStatus: 'none',
-      trackingLogs,
-      totalPaidAmount: saleData.totalPaidAmount,
-      balanceGiven: saleData.balanceGiven,
-      returnedInvoiceRef: saleData.returnedInvoiceRef,
-      creditDueDate: saleData.creditDueDate,
-      customerCreditLimit: saleData.customerCreditLimit,
-      customerOutstandingBalance: saleData.customerOutstandingBalance,
-      appliedReturnVouchers: saleData.appliedReturnVouchers,
-      returnVoucherCreditUsed: saleData.returnVoucherCreditUsed,
-    };
+      storeSettings,
+      effectiveStoreSettings,
+    });
+    const invoiceNumber = newSale.invoiceNumber;
+    const dateStr = newSale.date;
 
-    // 1. Update inventory at current location (variant-aware: deduct sold items, restore returned items)
-    const deltasByFabricId: Record<string, number> = {};
-    const itemsWithVariant = new Set<string>();
-    saleData.items.forEach((item) => {
-      const fabId = item.fabric?.id;
-      if (!fabId) return;
-      const delta = item.isReturn ? Number(item.quantity || 0) : -Number(item.quantity || 0);
-      deltasByFabricId[fabId] = parseFloat(((deltasByFabricId[fabId] || 0) + delta).toFixed(2));
-      if (item.selectedVariantId) {
-        itemsWithVariant.add(fabId);
-      }
+    // 1. Execute authoritative ERP transaction FIRST (Firestore runTransaction, MySQL /api/erp/sales/post, or Offline Queue)
+    const txRes = await executePosSale({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      sale: { ...newSale, customerId: effectiveCustomerId },
+      policy: { allowNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed) },
+      activeShift,
+      cashTx: preparedCashTx,
+      customerCreditTx: preparedCreditTx,
+      customerUpdate: preparedCustomerUpdate,
+      creditAccountUpdate: preparedCreditAccountUpdate,
+      redeemedVouchers: preparedRedeemedVouchers.length > 0 ? preparedRedeemedVouchers : undefined,
+      chequeRecord: preparedChequeRecord,
+      interBranchSettlements: allPreparedIbs.length > 0 ? allPreparedIbs : undefined,
+      updatedOrigSales: preparedOrigSaleUpdates.length > 0 ? preparedOrigSaleUpdates : undefined,
     });
 
-    const fallbackFabricsById: Record<string, FabricItem> = {};
-    const variantUpdatedFabrics: FabricItem[] = [];
-    fabricsRef.current.forEach((fab) => {
-      const netDelta = deltasByFabricId[fab.id];
-      if (netDelta !== undefined && netDelta !== 0) {
-        let updatedFab = fab;
-        const matchedItems = saleData.items.filter((it) => it.fabric?.id === fab.id);
-        matchedItems.forEach((it) => {
-          const itemDelta = it.isReturn ? Number(it.quantity || 0) : -Number(it.quantity || 0);
-          updatedFab = applyVariantStockDelta(updatedFab, it.selectedVariantId, operationalLocationId, itemDelta);
-        });
-        fallbackFabricsById[fab.id] = updatedFab;
-        if (itemsWithVariant.has(fab.id) || fab.allowSingleBarcodeMultiVariant) {
-          variantUpdatedFabrics.push(updatedFab);
-        }
-      }
-    });
+    if (!txRes.success) {
+      throw new Error(txRes.error || 'Sale transaction failed.');
+    }
 
-    if (Object.keys(deltasByFabricId).length > 0) {
+    const skipRemoteSync = txRes.mode !== 'local';
+    const enrichedSale = txRes.data?.updatedSale || { ...newSale, customerId: effectiveCustomerId };
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+
+    // 2. Apply inventory updates locally from authoritative stockBalances + variants
+    const touchedFabricIds = new Set(
+      saleData.items.map((it) => it.fabric?.id).filter(Boolean) as string[]
+    );
+    if (touchedFabricIds.size > 0) {
+      const updatedFabricsToSave: FabricItem[] = [];
       setFabrics((prev) =>
         prev.map((fab) => {
-          const netDelta = deltasByFabricId[fab.id];
-          if (netDelta === undefined || netDelta === 0) return fab;
+          if (!touchedFabricIds.has(fab.id)) return fab;
           let updatedFab = fab;
           saleData.items
             .filter((it) => it.fabric?.id === fab.id)
@@ -10336,332 +10343,121 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               const itemDelta = it.isReturn ? Number(it.quantity || 0) : -Number(it.quantity || 0);
               updatedFab = applyVariantStockDelta(updatedFab, it.selectedVariantId, operationalLocationId, itemDelta);
             });
+          const fabBalances = stockBalancesRef.current.filter((b) => b.fabricId === fab.id);
+          if (fabBalances.length > 0) {
+            updatedFab = {
+              ...updatedFab,
+              stockByLocation: deriveLegacyStockByLocation(fab.id, fabBalances, updatedFab.stockByLocation),
+            };
+          }
+          if (!skipRemoteSync) updatedFabricsToSave.push(updatedFab);
           return updatedFab;
         })
       );
-
-      // Sync variant arrays + rolled stock directly for multi-variant products, and atomic delta for standard items
-      if (variantUpdatedFabrics.length > 0) {
-        variantUpdatedFabrics.forEach((vf) => {
-          saveFabricToFirestore(vf).catch((e) => console.warn('Firestore variant fabric sync on completeSale:', e));
-        });
-      }
-      const nonVariantDeltas: Record<string, number> = {};
-      Object.entries(deltasByFabricId).forEach(([id, delta]) => {
-        if (!itemsWithVariant.has(id)) {
-          nonVariantDeltas[id] = delta;
-        }
-      });
-      if (Object.keys(nonVariantDeltas).length > 0) {
-        applyAtomicFabricStockDeltasToFirestore(
-          nonVariantDeltas,
-          operationalLocationId,
-          fallbackFabricsById
-        ).catch((e) => console.warn('Firestore atomic fabric stock sync on completeSale:', e));
+      if (!skipRemoteSync && updatedFabricsToSave.length > 0) {
+        ensureRemoteWrite('completeSale.saveFabrics', bulkSaveFabricsToFirestore(updatedFabricsToSave));
       }
     }
 
-    // 1a-rv. Redeem any Deferred Return Credit Vouchers applied to this bill
-    if (saleData.appliedReturnVouchers && saleData.appliedReturnVouchers.length > 0) {
-      saleData.appliedReturnVouchers.forEach((rv) => {
-        redeemReturnVoucher({
-          voucherId: rv.voucherId,
-          redeemAmount: rv.redeemedAmount,
-          invoiceNumber,
-          saleId: newSale.id,
-          cashierName,
-        });
-      });
+    // 3. Apply redeemed return vouchers & inter-branch settlements locally
+    if (preparedRedeemedVouchers.length > 0) {
+      const voucherMap = new Map(preparedRedeemedVouchers.map((v) => [v.id, v]));
+      const nextList = returnVouchersRef.current.map((v) => voucherMap.get(v.id) || v);
+      returnVouchersRef.current = nextList;
+      setReturnVouchers(nextList);
+      if (!skipRemoteSync) {
+        preparedRedeemedVouchers.forEach((v) => ensureRemoteWrite('completeSale.saveVoucher', saveReturnVoucherToFirestore(v)));
+      }
     }
 
-    // 1b. If any returned item is a cross-branch return, automatically create Inter-Branch Settlement entries
-    const crossBranchItems = saleData.items.filter(
-      (item) => item.isReturn && (item.isCrossBranchReturn || (item.returnOriginLocationId && item.returnOriginLocationId !== operationalLocationId))
-    );
-    if (crossBranchItems.length > 0) {
-      const groupedByOrigin = crossBranchItems.reduce((acc, item) => {
-        const origId = item.returnOriginLocationId || 'unknown';
-        if (!acc[origId]) acc[origId] = [];
-        acc[origId].push(item);
-        return acc;
-      }, {} as Record<string, typeof crossBranchItems>);
-
-      Object.entries(groupedByOrigin).forEach(([originId, items]) => {
-        const originLoc = locations.find((l) => l.id === originId);
-        const originName = items[0]?.returnOriginLocationName || originLoc?.name || 'Origin Branch';
-        const totalCrossReturnVal = items.reduce((sum, it) => sum + (it.quantity * it.unitPrice), 0);
-        const itemSummary = items.map((it) => `${it.fabric.name} (${it.quantity}${it.fabric.unit || 'm'})`).join(', ');
-        const isExchange = saleData.items.some((it) => !it.isReturn);
-
-        const newIbsEntry: InterBranchSettlementEntry = {
-          id: `ibs_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-          date: dateStr,
-          type: isExchange ? 'cross_branch_exchange' : 'cross_branch_return',
-          invoiceNumber: items[0]?.returnSourceInvoice || invoiceNumber,
-          returnNumber: invoiceNumber,
-          customerName: saleData.customerName,
-          customerPhone: saleData.customerPhone,
-          originLocationId: originId,
-          originLocationName: originName,
-          returningLocationId: operationalLocationId,
-          returningLocationName: operationalLocation.name,
-          itemSummary,
-          amount: parseFloat(totalCrossReturnVal.toFixed(2)),
-          status: 'pending',
-          notes: `Customer bought at ${originName} and returned/exchanged at ${operationalLocation.name}. Goods restocked into ${operationalLocation.name}. Origin branch ${originName} owes ${operationalLocation.name} ${getCurrencySymbol(storeSettings)} ${totalCrossReturnVal.toFixed(2)}.`,
-        };
-
-        setInterBranchSettlements((prev) => [newIbsEntry, ...prev]);
-        saveInterBranchSettlementToFirestore(newIbsEntry).catch(() => {});
-
+    if (allPreparedIbs.length > 0) {
+      setInterBranchSettlements((prev) => [...allPreparedIbs, ...prev]);
+      if (!skipRemoteSync) {
+        allPreparedIbs.forEach((ibs) => ensureRemoteWrite('completeSale.saveIbs', saveInterBranchSettlementToFirestore(ibs)));
+      }
+      crossBranchActivityLogs.forEach((log) => {
         addActivityLog({
           actionType: 'cross_branch_settlement',
-          summary: `Cross-Branch ${isExchange ? 'Exchange' : 'Return'} Recorded (${originName} ➔ ${operationalLocation.name})`,
-          details: `Bill #${invoiceNumber} • ${itemSummary} • Total Value: ${getCurrencySymbol(storeSettings)} ${totalCrossReturnVal.toFixed(2)} restocked at ${operationalLocation.name}`,
+          summary: log.summary,
+          details: log.details,
           referenceId: invoiceNumber,
         });
       });
     }
 
-    // 2. Update customer loyalty points & credit balance (Accounts Receivable / Customer Ledger)
-    const creditAmount = saleData.payments.creditHandExchange || 0;
-    let effectiveCustomerId = saleData.customerId;
-    if (creditAmount !== 0 && !effectiveCustomerId && saleData.customerName) {
-      const matchCust = customers.find(
-        (c) => c.name.toLowerCase() === saleData.customerName.toLowerCase() || (saleData.customerPhone && c.phone === saleData.customerPhone)
-      );
-      if (matchCust) {
-        effectiveCustomerId = matchCust.id;
-      }
-    }
-
-    if (effectiveCustomerId) {
-      setCustomers((prev) =>
-        prev.map((cust) => {
-          if (cust.id === effectiveCustomerId) {
-            const nextPoints = Math.max(0, cust.loyaltyPoints - saleData.loyaltyPointsUsed + effectiveLoyaltyPointsEarned);
-            let nextTier = cust.loyaltyTier;
-            if (nextPoints >= LOYALTY_TIERS['Platinum Brocade'].minPoints) nextTier = 'Platinum Brocade';
-            else if (nextPoints >= LOYALTY_TIERS['Gold Silk'].minPoints) nextTier = 'Gold Silk';
-            else if (nextPoints >= LOYALTY_TIERS['Silver Loom'].minPoints) nextTier = 'Silver Loom';
-            else nextTier = 'Bronze Weaver';
-
-            // Note: negative creditAmount is handled via recordCustomerCreditReturn right below
-            const nextOutstanding =
-              creditAmount > 0
-                ? cust.outstandingBalance + creditAmount
-                : cust.outstandingBalance;
-
-            return {
-              ...cust,
-              loyaltyPoints: nextPoints,
-              loyaltyTier: nextTier,
-              totalPurchases: Math.max(0, cust.totalPurchases + saleData.grandTotal - (saleData.creditReturnAmount || 0)),
-              outstandingBalance: nextOutstanding,
-            };
-          }
-          return cust;
-        })
-      );
-
-      // Record in customer credit ledger
-      if (creditAmount > 0) {
-        recordCustomerCreditSale(
-          effectiveCustomerId,
-          invoiceNumber,
-          creditAmount,
-          saleData.notes,
-          saleData.creditDueDate
-        );
-      } else if (creditAmount < 0) {
-        recordCustomerCreditReturn(
-          effectiveCustomerId,
-          Math.abs(creditAmount),
-          invoiceNumber,
-          saleData.returnedInvoiceRef,
-          saleData.notes || `Credit Note Return on POS Receipt #${invoiceNumber}`
-        );
-      }
-    }
-
-    // 3. If physical cash paid or refunded, log cash transaction with from-to tracking and multi-cashier attribution
-    // (Notice: Pure credit sales have cashNet = 0 and leave physical cash drawer untouched)
-    const cashNet = saleData.payments.cash || 0;
-    if (cashNet > 0) {
-      addCashTransaction({
-        locationId: operationalLocationId,
-        type: 'cash_in',
-        category: 'sale',
-        amount: cashNet,
-        description: `POS sale invoice ${invoiceNumber} cash receipt (${activeShift?.counterName || 'Counter 1'}) from ${saleData.customerName}`,
-        handledBy: cashierName,
-        cashierId: currentUserId,
-        cashierName,
-        counterId: activeShift?.counterId || 'ctr_1',
-        counterName: activeShift?.counterName || 'Counter 1',
-        shiftId: activeShift?.id,
-        referenceId: invoiceNumber,
-        fromType: 'customer',
-        fromName: saleData.customerName || 'Walk-in Customer',
-        toType: 'cash_drawer',
-        toName: `${operationalLocation.name} Drawer (${activeShift?.counterName || 'Counter 1'})`,
+    // 5. Update customer, credit account, cash drawer & cheque local state (already persisted atomically when skipRemoteSync)
+    if (preparedCustomerUpdate) {
+      setCustomers((prev) => {
+        const next = prev.map((c) => (c.id === preparedCustomerUpdate!.id ? preparedCustomerUpdate! : c));
+        customersRef.current = next;
+        return next;
       });
-    } else if (cashNet < 0) {
-      const refundAmt = Math.abs(cashNet);
-      addCashTransaction({
-        locationId: operationalLocationId,
-        type: 'cash_out',
-        category: 'sale',
-        amount: refundAmt,
-        description: `POS return/exchange invoice ${invoiceNumber} cash refund (${activeShift?.counterName || 'Counter 1'}) to ${saleData.customerName}`,
-        handledBy: cashierName,
-        cashierId: currentUserId,
-        cashierName,
-        counterId: activeShift?.counterId || 'ctr_1',
-        counterName: activeShift?.counterName || 'Counter 1',
-        shiftId: activeShift?.id,
-        referenceId: invoiceNumber,
-        fromType: 'cash_drawer',
-        fromName: `${operationalLocation.name} Drawer (${activeShift?.counterName || 'Counter 1'})`,
-        toType: 'customer',
-        toName: saleData.customerName || 'Walk-in Customer',
+      if (!skipRemoteSync) ensureRemoteWrite('completeSale.saveCustomer', saveCustomerToFirestore(preparedCustomerUpdate));
+    }
+    if (preparedCreditAccountUpdate) {
+      setCustomerCreditAccounts((prev) => {
+        const exists = prev.some((a) => a.customerId === preparedCreditAccountUpdate!.customerId);
+        const next = exists
+          ? prev.map((a) => (a.customerId === preparedCreditAccountUpdate!.customerId ? preparedCreditAccountUpdate! : a))
+          : [...prev, preparedCreditAccountUpdate!];
+        customerCreditAccountsRef.current = next;
+        return next;
       });
+      if (!skipRemoteSync) ensureRemoteWrite('completeSale.saveCreditAccount', saveCustomerCreditAccountToFirestore(preparedCreditAccountUpdate));
+    }
+    if (preparedCreditTx) {
+      setCustomerCreditTxs((prev) => [preparedCreditTx!, ...prev]);
+      if (!skipRemoteSync) ensureRemoteWrite('completeSale.saveCreditTx', saveCustomerCreditTxToFirestore(preparedCreditTx));
+    }
+    if (preparedCashTx) {
+      setCashTransactions((prev) => {
+        const next = [preparedCashTx, ...prev];
+        cashTransactionsRef.current = next;
+        return next;
+      });
+      if (!skipRemoteSync) ensureRemoteWrite('completeSale.saveCashTx', saveCashTransactionToFirestore(preparedCashTx));
+    }
+    if (preparedChequeRecord) {
+      setCheques((prev) => {
+        const next = [preparedChequeRecord!, ...prev];
+        chequesRef.current = next;
+        safeLocalStorageSet('textile_cheques', JSON.stringify(next));
+        return next;
+      });
+      if (!skipRemoteSync) ensureRemoteWrite('completeSale.saveCheque', saveChequeToFirestore(preparedChequeRecord));
     }
 
-    // 4. If cheque provided, create cheque record linked to customer (recalculates on bounce)
-    if (saleData.payments.cheque > 0 && saleData.payments.chequeNumber) {
-      const matchedPosCustomerId =
-        effectiveCustomerId ||
-        customersRef.current.find(
-          (c) =>
-            c.name.toLowerCase() === (saleData.customerName || '').trim().toLowerCase() ||
-            (saleData.customerPhone && c.phone === saleData.customerPhone)
-        )?.id;
-      addCheque(
-        {
-          chequeNumber: saleData.payments.chequeNumber,
-          bankName: saleData.payments.chequeBank || 'Customer Bank',
-          type: 'received',
-          partyId: matchedPosCustomerId,
-          partyType: 'customer',
-          partyName: saleData.customerName,
-          amount: saleData.payments.cheque,
-          issueDate: now.toISOString().slice(0, 10),
-          dueDate: saleData.payments.chequeDueDate || now.toISOString().slice(0, 10),
-          status: 'pending',
-          locationId: operationalLocationId,
-          notes: `Cheque payment received for POS invoice ${invoiceNumber}`,
-          relatedInvoiceOrPo: invoiceNumber,
-        },
-        { isPosDirect: true }
-      );
+    // 6. Log tracking on original invoice & update local sales list
+    if (saleData.returnedInvoiceRef) {
+      addBillTrackingLog(saleData.returnedInvoiceRef, `Linked to replacement/exchange bill #${invoiceNumber}`);
     }
 
-    // 5. Accounting Integrity Note:
-    // Credit sales are strictly booked as Accounts Receivable (Customer Credit Ledger).
-    // The cash register drawer is left completely untouched since no physical cash entered,
-    // and Hand Exchanges are kept separate for contractor loans to prevent double counting.
-
-    // 6. Generate automated WhatsApp notification
-    const currSym = getCurrencySymbol(storeSettings);
-    const isTaxBill = (saleData.taxTotal || 0) > 0;
-    const taxLine = isTaxBill ? `\nTax: ${currSym} ${saleData.taxTotal.toFixed(2)}` : '';
-    const waText = `✨ *${currentLocation.name}*\n🧾 *${isTaxBill ? 'TAX INVOICE' : 'RETAIL INVOICE'}: ${invoiceNumber}*\nCustomer: ${saleData.customerName}\nItems: ${saleData.items.length} items (${saleData.items.map((i) => `${i.quantity}${i.fabric.unit} ${i.fabric.name}`).join(', ')})\nSubtotal: ${currSym} ${saleData.subtotal.toFixed(2)}${taxLine}\n*Grand Total: ${currSym} ${saleData.grandTotal.toFixed(2)}*\nLoyalty Points: +${effectiveLoyaltyPointsEarned}\nThank you for choosing our textile boutique!`;
-
-    sendWhatsAppNotification(
-      saleData.customerName,
-      saleData.customerPhone || '+1 (555) 000-0000',
-      'invoice',
-      waText,
-      invoiceNumber,
-      false
-    );
-
-    const erpSaleDelta = orchestrateSaleErpEffects(getErpSnapshot(), newSale);
-    const enrichedSale = erpSaleDelta.updatedSale;
-    commitErpDelta(erpSaleDelta);
-
-    const referencedInvoicesUpper = new Set<string>(inlineReturnGroups.keys());
+    const origStatusMap = new Map(preparedOrigSaleUpdates.map((u) => [u.id, u.returnStatus]));
     setSales((prev) => {
       const nextExisting =
-        referencedInvoicesUpper.size === 0
+        origStatusMap.size === 0
           ? prev
           : prev.map((orig) => {
-              const invUpper = (orig.invoiceNumber || '').trim().replace(/^#/, '').toUpperCase();
-              if (!referencedInvoicesUpper.has(invUpper)) return orig;
-              const postStatus = computeSaleReturnStatus({
-                sale: orig,
-                allSales: [enrichedSale, ...prev],
-                returns,
-                returnVouchers: returnVouchersRef.current,
-                locations,
-              });
+              const nextSt = origStatusMap.get(orig.id);
+              if (!nextSt) return orig;
               const updatedOrig: SaleTransaction = {
                 ...orig,
-                returnStatus: postStatus.isBillFullyReturned ? 'fully_returned' : 'partial_return',
+                returnStatus: nextSt,
               };
-              saveSaleToFirestore(updatedOrig).catch(() => {});
+              if (!skipRemoteSync) ensureRemoteWrite('completeSale.saveOrigSale', saveSaleToFirestore(updatedOrig));
               return updatedOrig;
             });
       return [enrichedSale, ...nextExisting];
     });
-
-    // Check if any item in this completed sale had effective net price strictly below cost price
-    const belowCostLines = detectBelowCostCartLines(
-      saleData.items,
-      fabricsRef.current,
-      Number(saleData.additionalDiscount?.amount || 0)
-    );
-    if (belowCostLines.length > 0) {
-      logBelowCostViolations(belowCostLines, `POS Bill #${invoiceNumber} by ${cashierName}`);
-    }
-    if (!isOnline) {
-      const offlineEnvelope = createOfflineQueueEnvelope({
-        actionType: 'sale',
-        referenceId: enrichedSale.invoiceNumber,
-        summary: `Sale ${enrichedSale.invoiceNumber} • ${enrichedSale.customerName} (${currSym} ${enrichedSale.grandTotal.toFixed(2)})`,
-        payload: enrichedSale,
-      });
-      enqueueOfflineAction({
-        ...offlineEnvelope,
-        locationId: enrichedSale.locationId,
-        cashierName: enrichedSale.cashierName,
-      }).then(() => refreshOfflineQueue());
-    } else if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
-      // Live ACID transactional sync to MySQL backend (sales + stock ledger + AVCO + GL journal)
-      callMySqlTransactionalEndpoint('/api/erp/sales/post', { sale: enrichedSale }).then((res) => {
-        if (!res.success && !res.conflict) {
-          const offlineEnvelope = createOfflineQueueEnvelope({
-            actionType: 'sale',
-            referenceId: enrichedSale.invoiceNumber,
-            summary: `Sale ${enrichedSale.invoiceNumber} • ${enrichedSale.customerName} (${currSym} ${enrichedSale.grandTotal.toFixed(2)})`,
-            payload: enrichedSale,
-          });
-          enqueueOfflineAction({
-            ...offlineEnvelope,
-            locationId: enrichedSale.locationId,
-            cashierName: enrichedSale.cashierName,
-          }).then(() => refreshOfflineQueue());
-        }
-      });
-    } else {
-      saveSaleToFirestore(enrichedSale).catch((e) => {
-        console.warn('Firestore sale save failed, enqueuing to offline cache:', e);
-        enqueueOfflineAction({
-          actionType: 'sale',
-          referenceId: enrichedSale.invoiceNumber,
-          summary: `Sale ${enrichedSale.invoiceNumber} • ${enrichedSale.customerName} (${currSym} ${enrichedSale.grandTotal.toFixed(2)})`,
-          payload: enrichedSale,
-          locationId: enrichedSale.locationId,
-          cashierName: enrichedSale.cashierName,
-        }).then(() => refreshOfflineQueue());
-      });
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('completeSale.saveSale', saveSaleToFirestore(enrichedSale));
     }
 
-    // Update active shift stats with full multi-channel payment calculation
+    // 7. Update active shift stats locally (persisted atomically in Firestore/MySQL)
     const targetShiftId = activeShift?.id || currentShiftId;
     if (targetShiftId) {
       let shiftToPersist: PosShift | null = null;
+      const cashNet = Number(saleData.payments.cash || 0);
       setShifts((prev) =>
         prev.map((s) => {
           if (s.id !== targetShiftId) return s;
@@ -10673,7 +10469,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const newExpectedCash = parseFloat(
             ((s.openingFloat || 0) + newCashSales + ((s as any).nonSaleCashIn || 0) - newCashRefunds - newCashExpenses).toFixed(2)
           );
-
           const updated: PosShift = {
             ...s,
             cashSales: newCashSales,
@@ -10689,11 +10484,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return updated;
         })
       );
-      if (shiftToPersist) {
-        saveShiftToFirestore(shiftToPersist).catch((err) => {
-          console.warn('[Cloud DB] Failed to sync updated shift to DB:', err);
-        });
+      if (shiftToPersist && !skipRemoteSync) {
+        ensureRemoteWrite('completeSale.saveShift', saveShiftToFirestore(shiftToPersist));
       }
+    }
+
+    // 8. Below-cost alert, WhatsApp notification & offline queue refresh
+    const currSym = getCurrencySymbol(storeSettings);
+    const isTaxBill = (saleData.taxTotal || 0) > 0;
+    const taxLine = isTaxBill ? `\nTax: ${currSym} ${saleData.taxTotal.toFixed(2)}` : '';
+    const waText = `✨ *${currentLocation.name}*\n🧾 *${isTaxBill ? 'TAX INVOICE' : 'RETAIL INVOICE'}: ${invoiceNumber}*\nCustomer: ${saleData.customerName}\nItems: ${saleData.items.length} items (${saleData.items.map((i) => `${i.quantity}${i.fabric.unit} ${i.fabric.name}`).join(', ')})\nSubtotal: ${currSym} ${saleData.subtotal.toFixed(2)}${taxLine}\n*Grand Total: ${currSym} ${saleData.grandTotal.toFixed(2)}*\nLoyalty Points: +${effectiveLoyaltyPointsEarned}\nThank you for choosing our textile boutique!`;
+
+    sendWhatsAppNotification(
+      saleData.customerName,
+      saleData.customerPhone || '+1 (555) 000-0000',
+      'invoice',
+      waText,
+      invoiceNumber,
+      false
+    );
+
+    const belowCostLines = detectBelowCostCartLines(
+      saleData.items,
+      fabricsRef.current,
+      Number(saleData.additionalDiscount?.amount || 0)
+    );
+    if (belowCostLines.length > 0) {
+      logBelowCostViolations(belowCostLines, `POS Bill #${invoiceNumber} by ${cashierName}`);
     }
 
     addActivityLog({
@@ -10702,6 +10519,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       details: `${saleData.customerName || 'Walk-in'} • Total: ${currSym} ${saleData.grandTotal.toFixed(2)} (${saleData.paymentStatus}) • Handled by ${cashierName}`,
       referenceId: invoiceNumber,
     });
+
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
 
     clearCart();
     return enrichedSale;
@@ -10745,7 +10566,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       totalPurchases: 0,
     };
     setCustomers((prev) => [newCust, ...prev]);
-    saveCustomerToFirestore(newCust).catch(() => {});
+    ensureRemoteWrite('addCustomer.saveCustomer', saveCustomerToFirestore(newCust));
 
     if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
       dispatchMySqlMutation(
@@ -10775,7 +10596,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isBlocked: false,
     };
     setCustomerCreditAccounts((prev) => [...prev, newCreditAcc]);
-    saveCustomerCreditAccountToFirestore(newCreditAcc).catch(() => {});
+    ensureRemoteWrite('addCustomer.saveCreditAccount', saveCustomerCreditAccountToFirestore(newCreditAcc));
 
     // Automatically register this customer in Vendors under category 'Customer'
     ensureCustomerInVendors(newCust, operationalLocation.name);
@@ -10788,7 +10609,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((c) => {
         if (c.id !== id) return c;
         const next = { ...c, ...updates };
-        saveCustomerToFirestore(next).catch(() => {});
+        ensureRemoteWrite('updateCustomer.saveCustomer', saveCustomerToFirestore(next));
         if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
           dispatchMySqlMutation(
             'customers',
@@ -10823,7 +10644,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             outstandingBalance: nextBal,
             totalCreditSales: nextSales,
           };
-          saveCustomerCreditAccountToFirestore(updated).catch(() => {});
+          ensureRemoteWrite('updateCustomer.saveCreditAccount', saveCustomerCreditAccountToFirestore(updated));
           return updated;
         })
       );
@@ -10831,10 +10652,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Cheques & Account Reconciliation
-  const applyChequeAccountingPlan = (plan: ChequeAccountingMutationPlan, mode: 'create' | 'update') => {
+  const applyChequeAccountingPlan = (
+    plan: ChequeAccountingMutationPlan,
+    mode: 'create' | 'update',
+    options?: { skipRemoteSync?: boolean }
+  ) => {
     const chq = plan.cheque;
+    const skipRemoteSync = Boolean(options?.skipRemoteSync);
 
-    // 1. Update Cheques state + storage + Firestore
+    // 1. Update Cheques state + storage (+ Firestore when not already persisted atomically)
     setCheques((prev) => {
       const exists = prev.some((c) => c.id === chq.id);
       const updated =
@@ -10845,7 +10671,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
       return updated;
     });
-    saveChequeToFirestore(chq).catch((err) => console.warn('Firestore saveCheque error:', err));
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('cheque.saveCheque', saveChequeToFirestore(chq));
+    }
 
     // 2. Update Customers if any balance recalculated
     if (plan.updatedCustomers.length > 0) {
@@ -10855,7 +10683,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customersRef.current = next;
         return next;
       });
-      plan.updatedCustomers.forEach((c) => saveCustomerToFirestore(c).catch(() => {}));
+      if (!skipRemoteSync) {
+        plan.updatedCustomers.forEach((c) => ensureRemoteWrite('cheque.saveCustomer', saveCustomerToFirestore(c)));
+      }
     }
 
     // 3. Update Customer Credit Accounts
@@ -10869,13 +10699,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customerCreditAccountsRef.current = next;
         return next;
       });
-      plan.updatedCreditAccounts.forEach((a) => saveCustomerCreditAccountToFirestore(a).catch(() => {}));
+      if (!skipRemoteSync) {
+        plan.updatedCreditAccounts.forEach((a) => ensureRemoteWrite('cheque.saveCreditAccount', saveCustomerCreditAccountToFirestore(a)));
+      }
     }
 
     // 4. Append new Customer Credit Transactions
     if (plan.newCreditTxs.length > 0) {
       setCustomerCreditTxs((prev) => [...plan.newCreditTxs, ...prev]);
-      plan.newCreditTxs.forEach((tx) => saveCustomerCreditTxToFirestore(tx).catch(() => {}));
+      if (!skipRemoteSync) {
+        plan.newCreditTxs.forEach((tx) => ensureRemoteWrite('cheque.saveCreditTx', saveCustomerCreditTxToFirestore(tx)));
+      }
     }
 
     // 5. Update Suppliers if any balance adjusted
@@ -10886,7 +10720,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         suppliersRef.current = next;
         return next;
       });
-      plan.updatedSuppliers.forEach((s) => saveSupplierToFirestore(s).catch(() => {}));
+      if (!skipRemoteSync) {
+        plan.updatedSuppliers.forEach((s) => ensureRemoteWrite('cheque.saveSupplier', saveSupplierToFirestore(s)));
+      }
     }
 
     // 6. Append new Supplier Transactions
@@ -10896,14 +10732,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         supplierTransactionsRef.current = next;
         return next;
       });
-      plan.newSupplierTxs.forEach((tx) => saveSupplierTransactionToFirestore(tx).catch(() => {}));
+      if (!skipRemoteSync) {
+        plan.newSupplierTxs.forEach((tx) => ensureRemoteWrite('cheque.saveSupplierTx', saveSupplierTransactionToFirestore(tx)));
+      }
     }
 
     // 7. Apply Bank Account balance changes
     if (plan.bankBalanceChanges.length > 0) {
-      plan.bankBalanceChanges.forEach(({ bankId, delta }) => {
-        updateBankAccountBalance(bankId, delta);
-      });
+      if (skipRemoteSync) {
+        const deltaMap = new Map<string, number>();
+        plan.bankBalanceChanges.forEach(({ bankId, delta }) => {
+          deltaMap.set(bankId, (deltaMap.get(bankId) || 0) + delta);
+        });
+        setBankAccounts((prev) => {
+          const next = prev.map((acc) => {
+            const d = deltaMap.get(acc.id);
+            return d ? { ...acc, currentBalance: Number((acc.currentBalance + d).toFixed(2)) } : acc;
+          });
+          bankAccountsRef.current = next;
+          return next;
+        });
+      } else {
+        plan.bankBalanceChanges.forEach(({ bankId, delta }) => {
+          updateBankAccountBalance(bankId, delta);
+        });
+      }
     }
 
     // 8. Audit Activity Log
@@ -11019,14 +10872,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true, cheque: res.plan.cheque };
   };
 
-  const updateChequeStatus = (
+  const updateChequeStatus = async (
     id: string,
     status: 'pending' | 'cleared' | 'bounced' | 'deposited' | 'cancelled',
     notes?: string,
     bankAccountIdOverride?: string
-  ) => {
+  ): Promise<{ success: boolean; error?: string }> => {
     const targeted = chequesRef.current.find((c) => c.id === id);
-    if (!targeted) return;
+    if (!targeted) return { success: false, error: 'Cheque record not found.' };
 
     const plan = computeChequeStatusTransitionPlan({
       cheque: targeted,
@@ -11043,8 +10896,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       defaultCreditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
     });
 
-    applyChequeAccountingPlan(plan, 'update');
-    commitErpDelta(orchestrateChequeStatusErpEffects(getErpSnapshot(), targeted, status));
+    const resolvedBankId = bankAccountIdOverride || plan.cheque.bankAccountId || bankAccountsRef.current[0]?.id;
+    const targetBank = resolvedBankId ? bankAccountsRef.current.find((b) => b.id === resolvedBankId) : undefined;
+
+    const txRes = await executeChequeStatusPost({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      cheque: targeted,
+      newStatus: status,
+      updatedCheque: plan.cheque,
+      bankAccount: targetBank,
+    });
+
+    if (!txRes.success) {
+      return { success: false, error: txRes.error || 'Failed to update cheque status.' };
+    }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    applyChequeAccountingPlan(plan, 'update', { skipRemoteSync });
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
 
     const partyCust = customersRef.current.find(
       (c) => c.id === targeted.partyId || c.name.toLowerCase() === targeted.partyName.toLowerCase()
@@ -11063,7 +10938,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       false
     );
 
-    // If a 3rd-party endorsed cheque clears or bounces, also notify the endorsed supplier
     if (targeted.isThirdPartyEndorsed && targeted.endorsedToSupplierId && (status === 'cleared' || status === 'bounced')) {
       const endSup = suppliersRef.current.find((s) => s.id === targeted.endorsedToSupplierId);
       if (endSup?.phone) {
@@ -11077,6 +10951,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       }
     }
+    return { success: true };
   };
 
   const updateCheque = (id: string, updates: Partial<ChequeRecord>) => {
@@ -11202,8 +11077,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  // Cash Transactions
-  const addCashTransaction = (tx: Omit<CashTransaction, 'id' | 'date'>): { success: boolean; error?: string } => {
+  // Cash Transactions (Authoritative GL & Shift Drawer)
+  const addCashTransaction = async (
+    tx: Omit<CashTransaction, 'id' | 'date'>
+  ): Promise<{ success: boolean; error?: string }> => {
     const resolvedLocId =
       tx.locationId && tx.locationId !== GLOBAL_LOCATION_ID ? tx.locationId : operationalLocationId;
 
@@ -11222,32 +11099,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: `csh_${Date.now()}`,
       date: dateStr,
     };
-    setCashTransactions((prev) => [newTx, ...prev]);
-    saveCashTransactionToFirestore(newTx).catch(() => {});
 
-    if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
-      dispatchMySqlMutation(
-        'cash_transactions',
-        'INSERT',
-        {
-          id: newTx.id,
-          date: newTx.date,
-          type: newTx.type,
-          amount: newTx.amount,
-          category: newTx.category || '',
-          referenceId: newTx.referenceId || '',
-          description: newTx.description || '',
-          handledBy: newTx.handledBy || '',
-          locationId: newTx.locationId || '',
-        },
-        storeSettings.databaseConfig
-      );
+    const targetShiftId = tx.shiftId || currentShiftId;
+    const activeShiftForTx =
+      targetShiftId && tx.category !== 'sale'
+        ? shiftsRef.current.find((s) => s.id === targetShiftId)
+        : undefined;
+    const bankRefId = tx.toBankId || tx.fromBankId;
+    const targetBank = bankRefId ? bankAccountsRef.current.find((b) => b.id === bankRefId) : undefined;
+
+    const txRes = await executeCashExpensePost({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      cashTx: newTx,
+      activeShift: activeShiftForTx,
+      bankAccount: targetBank,
+    });
+
+    if (!txRes.success) {
+      return { success: false, error: txRes.error || 'Cash transaction failed.' };
     }
 
-    // Update active shift for non-sale cash movements (e.g. petty cash, operational expenses, manual cash-in)
-    // Note: sales and returns update their shift line items directly to avoid double counting
-    const targetShiftId = tx.shiftId || currentShiftId;
+    const skipRemoteSync = txRes.mode !== 'local';
+    setCashTransactions((prev) => {
+      const next = [newTx, ...prev];
+      cashTransactionsRef.current = next;
+      return next;
+    });
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('cashTx.save', saveCashTransactionToFirestore(newTx));
+    }
+
     if (targetShiftId && tx.category !== 'sale') {
+      let shiftToPersist: PosShift | null = null;
       setShifts((prev) =>
         prev.map((s) => {
           if (s.id !== targetShiftId) return s;
@@ -11256,28 +11140,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const nextExpected = parseFloat(
               ((s.openingFloat || 0) + (s.cashSales || 0) + ((s as any).nonSaleCashIn || 0) - (s.cashRefunds || 0) - nextExpenses).toFixed(2)
             );
-            return {
+            shiftToPersist = {
               ...s,
               cashExpenses: nextExpenses,
               expectedCashAtClose: nextExpected,
             };
+            return shiftToPersist;
           } else if (tx.type === 'cash_in') {
             const nextCashIn = parseFloat((((s as any).nonSaleCashIn || 0) + tx.amount).toFixed(2));
             const nextExpected = parseFloat(
               ((s.openingFloat || 0) + (s.cashSales || 0) + nextCashIn - (s.cashRefunds || 0) - (s.cashExpenses || 0)).toFixed(2)
             );
-            return {
+            shiftToPersist = {
               ...s,
               nonSaleCashIn: nextCashIn,
               expectedCashAtClose: nextExpected,
             };
+            return shiftToPersist;
           }
           return s;
         })
       );
+      if (shiftToPersist && !skipRemoteSync) {
+        ensureRemoteWrite('cashTx.saveShift', saveShiftToFirestore(shiftToPersist));
+      }
     }
 
-    commitErpDelta(orchestrateCashExpenseErpEffects(getErpSnapshot(), newTx));
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
     return { success: true };
   };
 
@@ -11290,7 +11184,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
       return next;
     });
-    deleteCashTransactionFromFirestore(txId).catch((e) => console.warn('Firestore cashTransaction delete:', e));
+    ensureRemoteWrite('cashTx.delete', deleteCashTransactionFromFirestore(txId));
 
     // Zero shift opening float or reverse shift cash accumulator so Cash Flow computes 0.00 cleanly
     if (tx) {
@@ -11339,7 +11233,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               expectedCashAtClose: nextExpected,
               ...({ nonSaleCashIn: nextNonSaleCashIn } as any),
             };
-            saveShiftToFirestore(updatedShift).catch(() => {});
+            ensureRemoteWrite('deleteCashTx.saveShift', saveShiftToFirestore(updatedShift));
             return updatedShift;
           })
         );
@@ -11360,7 +11254,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     cashTransactionsRef.current = [];
     localStorage.setItem('textile_cash_tx', JSON.stringify([]));
     localStorage.removeItem('textile_cash_transactions');
-    idbDelete(STORES.KEYVAL, 'textile_cash_tx').catch(() => {});
+    idbDelete(STORES.KEYVAL, 'textile_cash_tx').catch((err) => {
+      console.warn('IDB clear textile_cash_tx warning:', err);
+    });
 
     // Zero openingFloat and cash accumulators across shifts so Cash Register Balance resets strictly to 0.00
     setShifts((prev) =>
@@ -11374,7 +11270,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           expectedCashAtClose: 0,
           ...({ nonSaleCashIn: 0 } as any),
         };
-        saveShiftToFirestore(zeroed).catch(() => {});
+        ensureRemoteWrite('clearCashTx.saveShift', saveShiftToFirestore(zeroed));
         return zeroed;
       })
     );
@@ -11524,7 +11420,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return next;
       });
       linkedHexCashIds.forEach((cid) => {
-        deleteCashTransactionFromFirestore(cid).catch(() => {});
+        ensureRemoteWrite('deleteHandExchange.deleteCashTx', deleteCashTransactionFromFirestore(cid));
       });
     }
 
@@ -11698,7 +11594,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               [newRtv.locationId]: Math.max(0, currentQty - item.metersOrUnits),
             },
           };
-          saveFabricToFirestore(updatedFabric).catch(() => {});
+          ensureRemoteWrite('createVendorReturn.saveFabric', saveFabricToFirestore(updatedFabric));
           return updatedFabric;
         }
         return f;
@@ -11767,7 +11663,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 Math.max(0, (s.outstandingPayable || 0) - (newRtv.totalDebitAmount || 0)).toFixed(2)
               ),
             };
-            saveSupplierToFirestore(updatedSup).catch(() => {});
+            ensureRemoteWrite('createVendorReturn.saveSupplier', saveSupplierToFirestore(updatedSup));
             return updatedSup;
           }
           return s;
@@ -11827,27 +11723,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Super Admin Approval Center Actions for Dummy Admin Staged Changes
   const commitSingleApproval = async (approval: DummyPendingApproval) => {
     if (approval.actionType === 'create_user' && approval.payload) {
-      const approvedUser: StaffUser = {
+      const approvedUser = sanitizeStaffForCloud({
         ...approval.payload,
         isStaged: false,
         stagedStatus: 'approved',
-      };
+      });
       setStaffUsers((prev) => {
         if (prev.some((u) => u.id === approvedUser.id)) return prev;
         return [...prev, approvedUser];
       });
       setDummyStagedUsers((prev) => prev.filter((u) => u.id !== approvedUser.id));
-      await saveStaffUserToFirestore(approvedUser).catch((e) => console.warn('Approve create user Firestore err:', e));
+      if (approval.payload.password || approval.payload.pin) {
+        await persistStaffCredentialUpdate({
+          user: approvedUser,
+          updates: {
+            username: approvedUser.username,
+            password: approval.payload.password,
+            pin: approval.payload.pin,
+          },
+        }).then((r) => {
+          if (!r.success) reportRemoteSyncFailure('approval.createStaffCredentials', r.error);
+        }).catch((err) => reportRemoteSyncFailure('approval.createStaffCredentials', err));
+      } else {
+        ensureRemoteWrite('approval.createStaff', saveStaffUserToFirestore(approvedUser));
+      }
     } else if (approval.actionType === 'update_user' && approval.targetId && approval.payload) {
+      const existingTarget = staffUsers.find((u) => u.id === approval.targetId);
       setStaffUsers((prev) => {
-        const updated = prev.map((u) => (u.id === approval.targetId ? { ...u, ...approval.payload } : u));
+        const updated = prev.map((u) =>
+          u.id === approval.targetId ? sanitizeStaffForCloud({ ...u, ...approval.payload }) : u
+        );
         const target = updated.find((u) => u.id === approval.targetId);
-        if (target) saveStaffUserToFirestore(target).catch(() => {});
+        if (target) ensureRemoteWrite('approval.updateStaff', saveStaffUserToFirestore(target));
         return updated;
       });
+      if (existingTarget && (approval.payload.password || approval.payload.pin)) {
+        await persistStaffCredentialUpdate({
+          user: existingTarget,
+          updates: {
+            username: approval.payload.username || existingTarget.username,
+            password: approval.payload.password,
+            pin: approval.payload.pin,
+          },
+        }).then((r) => {
+          if (!r.success) reportRemoteSyncFailure('approval.updateStaffCredentials', r.error);
+        }).catch((err) => reportRemoteSyncFailure('approval.updateStaffCredentials', err));
+      }
     } else if (approval.actionType === 'delete_user' && approval.targetId) {
       setStaffUsers((prev) => prev.filter((u) => u.id !== approval.targetId));
-      deleteStaffUserFromFirestore(approval.targetId).catch(() => {});
+      ensureRemoteWrite('approval.deleteStaff', deleteStaffUserFromFirestore(approval.targetId));
     } else if (approval.actionType === 'update_settings' && approval.payload) {
       const base = storeSettingsRef.current || storeSettings;
       const merged: StoreSettings = {
@@ -11876,7 +11800,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setStoreSettings(merged);
       safeLocalStorageSet('textile_settings', JSON.stringify(merged));
       idbSet(STORES.KEYVAL, 'textile_settings', merged);
-      await saveStoreSettingsToFirestore(merged).catch(() => {});
+      ensureRemoteWrite('approval.saveSettings', saveStoreSettingsToFirestore(merged));
     } else if (approval.actionType === 'general_change' && approval.payload) {
       const { entity, op, id, data } = approval.payload;
       if (entity === 'location') {
@@ -11886,12 +11810,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else if (entity === 'fabric') {
         if (op === 'add' && data) {
           setFabrics((prev) => [data, ...prev]);
-          saveFabricToFirestore(data).catch(() => {});
+          ensureRemoteWrite('approval.addFabric', saveFabricToFirestore(data));
         } else if (op === 'update' && id) {
           setFabrics((prev) => {
             const next = prev.map((f) => (f.id === id ? { ...f, ...data } : f));
             const t = next.find((f) => f.id === id);
-            if (t) saveFabricToFirestore(t).catch(() => {});
+            if (t) ensureRemoteWrite('approval.updateFabric', saveFabricToFirestore(t));
             return next;
           });
         } else if (op === 'delete' && id) {
@@ -11901,20 +11825,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             .then((ok) => {
               if (ok) {
                 persistTombstones(clearPendingCloudDeletes(tombstoneStateRef.current, 'fabrics', [id]));
+              } else {
+                reportRemoteSyncFailure('approval.deleteFabric', 'Remote fabric delete rejected');
               }
             })
-            .catch(() => {});
+            .catch((err) => reportRemoteSyncFailure('approval.deleteFabric', err));
         }
       } else if (entity === 'supplier') {
         if (op === 'add' && data) {
           setSuppliers((prev) => [data, ...prev]);
-          saveSupplierToFirestore(data).catch(() => {});
+          ensureRemoteWrite('approval.addSupplier', saveSupplierToFirestore(data));
         } else if (op === 'update' && id) {
           setSuppliers((prev) =>
             prev.map((s) => {
               if (s.id === id) {
                 const updated = sanitizeUpdatedSupplier(s, data || {});
-                saveSupplierToFirestore(updated).catch(() => {});
+                ensureRemoteWrite('approval.updateSupplier', saveSupplierToFirestore(updated));
                 return updated;
               }
               return s;
@@ -11966,8 +11892,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setDummyStagedSettings(null);
   };
 
-  // Stock Transfers
-  const createStockTransfer = (fromLocId: string, toLocId: string, items: { fabricId: string; fabricName: string; quantity: number; unit: any }[], notes?: string) => {
+  // Stock Transfers (Unified In-Transit Accounting DR 1210 / CR 1200 + Stock Ledger)
+  const createStockTransfer = async (
+    fromLocId: string,
+    toLocId: string,
+    items: { fabricId: string; fabricName: string; quantity: number; unit: any }[],
+    notes?: string
+  ): Promise<{ success: boolean; error?: string }> => {
     const transferNumber = `TRF-2026-${Math.floor(100 + Math.random() * 900)}`;
     const dateStr = new Date().toISOString().slice(0, 10);
     const newTrf: StockTransfer = {
@@ -11978,90 +11909,170 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       date: dateStr,
       status: 'in_transit',
       items,
-      transferredBy: 'Dispatch Coordinator',
+      transferredBy: currentUser?.name || 'Dispatch Coordinator',
       notes,
     };
 
-    // Deduct stock from origin immediately
-    const changedTransferFabrics: FabricItem[] = [];
-    setFabrics((prev) =>
-      prev.map((fab) => {
-        const matched = items.find((i) => i.fabricId === fab.id);
-        if (matched) {
-          const originStock = fab.stockByLocation[fromLocId] || 0;
-          const updatedFab: FabricItem = {
-            ...fab,
-            stockByLocation: {
-              ...fab.stockByLocation,
-              [fromLocId]: Math.max(0, originStock - matched.quantity),
-            },
-          };
-          changedTransferFabrics.push(updatedFab);
-          return updatedFab;
-        }
-        return fab;
-      })
+    const stn = convertLegacyTransferToStn(
+      newTrf,
+      effectiveLocations,
+      currentUser?.name || 'Dispatch Coordinator'
     );
-    if (changedTransferFabrics.length > 0) {
-      bulkSaveFabricsToFirestore(changedTransferFabrics).catch((err) =>
-        console.warn('Firestore createStockTransfer fabrics error:', err)
-      );
+
+    const txRes = await executeTransferStageDispatch({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      stn,
+      policy: { allowNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed) },
+      collectionName: 'stockTransfers',
+    });
+
+    if (!txRes.success) {
+      return { success: false, error: txRes.error || 'Stock transfer dispatch failed.' };
     }
 
+    const skipRemoteSync = txRes.mode === 'firestore' || txRes.mode === 'mysql';
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+
+    const touchedIds = new Set(items.map((i) => i.fabricId));
+    const changedFabrics: FabricItem[] = [];
+    setFabrics((prev) =>
+      prev.map((fab) => {
+        if (!touchedIds.has(fab.id)) return fab;
+        const fabBalances = stockBalancesRef.current.filter((b) => b.fabricId === fab.id);
+        const updatedFab: FabricItem = {
+          ...fab,
+          stockByLocation:
+            fabBalances.length > 0
+              ? deriveLegacyStockByLocation(fab.id, fabBalances, fab.stockByLocation)
+              : fab.stockByLocation,
+        };
+        if (!skipRemoteSync) changedFabrics.push(updatedFab);
+        return updatedFab;
+      })
+    );
+    if (!skipRemoteSync && changedFabrics.length > 0) {
+      ensureRemoteWrite('transferDispatch.saveFabrics', bulkSaveFabricsToFirestore(changedFabrics));
+    }
+
+    const stampedTrf: StockTransfer = {
+      ...newTrf,
+      ...(txRes.data?.updatedStn ? {
+        inTransitDispatched: true,
+        inTransitDispatchedAt: txRes.data.updatedStn.inTransitDispatchedAt,
+        inTransitTotalCost: txRes.data.updatedStn.inTransitTotalCost,
+      } : { inTransitDispatched: true }),
+    } as StockTransfer;
+
     setStockTransfers((prev) => {
-      const updated = [newTrf, ...prev];
+      const updated = [stampedTrf, ...prev];
       localStorage.setItem('textile_stock_transfers', JSON.stringify(updated));
       return updated;
     });
-    saveStockTransferToFirestore(newTrf).catch((err) =>
-      console.warn('Firestore saveStockTransfer error:', err)
-    );
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('transferDispatch.saveTransfer', saveStockTransferToFirestore(stampedTrf));
+    }
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
+    return { success: true };
   };
 
-  const receiveStockTransfer = (transferId: string) => {
+  const receiveStockTransfer = async (
+    transferId: string
+  ): Promise<{ success: boolean; error?: string }> => {
     const trf = stockTransfers.find((t) => t.id === transferId);
-    if (!trf || trf.status === 'received') return;
+    if (!trf) return { success: false, error: 'Stock transfer record not found.' };
+    if (trf.status === 'received' || (trf as any).receiptConfirmedAt) {
+      return { success: false, error: 'Transfer has already been received.' };
+    }
 
-    // Add to destination
+    let stn = convertLegacyTransferToStn(trf, effectiveLocations, currentUser?.name || 'Receiver');
+
+    // Ensure In-Transit dispatch is recorded atomically before clearing In-Transit on receipt
+    if (!stn.inTransitDispatched) {
+      const dispRes = await executeTransferStageDispatch({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        stn,
+        policy: { allowNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed) },
+        collectionName: 'stockTransfers',
+      });
+      if (!dispRes.success) {
+        return { success: false, error: dispRes.error || 'Origin dispatch validation failed.' };
+      }
+      const dispSkip = dispRes.mode === 'firestore' || dispRes.mode === 'mysql';
+      if (dispRes.delta) {
+        commitErpDelta(dispRes.delta, { skipRemoteSync: dispSkip });
+      }
+      if (dispRes.data?.updatedStn) {
+        stn = dispRes.data.updatedStn;
+      } else {
+        stn = { ...stn, inTransitDispatched: true };
+      }
+    }
+
+    const recRes = await executeTransferReceipt({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      stn,
+      collectionName: 'stockTransfers',
+    });
+
+    if (!recRes.success) {
+      return { success: false, error: recRes.error || 'Stock transfer receipt failed.' };
+    }
+
+    const skipRemoteSync = recRes.mode === 'firestore' || recRes.mode === 'mysql';
+    if (recRes.delta) {
+      commitErpDelta(recRes.delta, { skipRemoteSync });
+    }
+
+    const touchedIds = new Set(trf.items.map((i) => i.fabricId));
     const changedReceiveFabrics: FabricItem[] = [];
     setFabrics((prev) =>
       prev.map((fab) => {
-        const matched = trf.items.find((i) => i.fabricId === fab.id);
-        if (matched) {
-          const destStock = fab.stockByLocation[trf.toLocationId] || 0;
-          const updatedFab: FabricItem = {
-            ...fab,
-            stockByLocation: {
-              ...fab.stockByLocation,
-              [trf.toLocationId]: destStock + matched.quantity,
-            },
-          };
-          changedReceiveFabrics.push(updatedFab);
-          return updatedFab;
-        }
-        return fab;
+        if (!touchedIds.has(fab.id)) return fab;
+        const fabBalances = stockBalancesRef.current.filter((b) => b.fabricId === fab.id);
+        const updatedFab: FabricItem = {
+          ...fab,
+          stockByLocation:
+            fabBalances.length > 0
+              ? deriveLegacyStockByLocation(fab.id, fabBalances, fab.stockByLocation)
+              : fab.stockByLocation,
+        };
+        if (!skipRemoteSync) changedReceiveFabrics.push(updatedFab);
+        return updatedFab;
       })
     );
-    if (changedReceiveFabrics.length > 0) {
-      bulkSaveFabricsToFirestore(changedReceiveFabrics).catch((err) =>
-        console.warn('Firestore receiveStockTransfer fabrics error:', err)
-      );
+    if (!skipRemoteSync && changedReceiveFabrics.length > 0) {
+      ensureRemoteWrite('transferReceive.saveFabrics', bulkSaveFabricsToFirestore(changedReceiveFabrics));
     }
 
     setStockTransfers((prev) => {
       const updated = prev.map((t) => {
-        if (t.id === transferId) {
-          const updatedTrf = { ...t, status: 'received' as const };
-          saveStockTransferToFirestore(updatedTrf).catch((err) =>
-            console.warn('Firestore receiveStockTransfer error:', err)
-          );
-          return updatedTrf;
+        if (t.id !== transferId) return t;
+        const updatedTrf: StockTransfer = {
+          ...t,
+          status: 'received',
+          ...(recRes.data?.updatedStn?.receiptConfirmedAt
+            ? { receiptConfirmedAt: recRes.data.updatedStn.receiptConfirmedAt }
+            : {}),
+        } as StockTransfer;
+        if (!skipRemoteSync) {
+          ensureRemoteWrite('transferReceive.saveTransfer', saveStockTransferToFirestore(updatedTrf));
         }
-        return t;
+        return updatedTrf;
       });
       localStorage.setItem('textile_stock_transfers', JSON.stringify(updated));
       return updated;
     });
+    if (recRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
+    return { success: true };
   };
 
   const bulkStockTransfers = (
@@ -12377,7 +12388,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (savedAcc) {
-      saveCustomerCreditAccountToFirestore(savedAcc).catch(() => {});
+      ensureRemoteWrite('recordCustomerCreditSale.saveAccount', saveCustomerCreditAccountToFirestore(savedAcc));
     }
 
     // Also update customer outstandingBalance in customers collection
@@ -12388,7 +12399,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...c,
           outstandingBalance: finalBalance,
         };
-        saveCustomerToFirestore(updatedCust).catch(() => {});
+        ensureRemoteWrite('recordCustomerCreditSale.saveCustomer', saveCustomerToFirestore(updatedCust));
         return updatedCust;
       })
     );
@@ -12410,7 +12421,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       toDetails: `${customer?.name || 'Customer'} Credit Ledger`,
     };
     setCustomerCreditTxs((prev) => [newTx, ...prev]);
-    saveCustomerCreditTxToFirestore(newTx).catch(() => {});
+    ensureRemoteWrite('recordCustomerCreditSale.saveCreditTx', saveCustomerCreditTxToFirestore(newTx));
   };
 
   const updateCustomerCreditLimit = (customerId: string, newLimit: number, newPeriodDays?: number) => {
@@ -12424,7 +12435,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             creditLimit: newLimit,
             creditPeriodDays: newPeriodDays !== undefined ? newPeriodDays : acc.creditPeriodDays,
           };
-          saveCustomerCreditAccountToFirestore(updated).catch(() => {});
+          ensureRemoteWrite('updateCustomerCreditLimit.saveAccount', saveCustomerCreditAccountToFirestore(updated));
           return updated;
         });
       } else {
@@ -12441,7 +12452,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           outstandingBalance: currentBal,
           isBlocked: false,
         };
-        saveCustomerCreditAccountToFirestore(newAcc).catch(() => {});
+        ensureRemoteWrite('updateCustomerCreditLimit.createAccount', saveCustomerCreditAccountToFirestore(newAcc));
         return [...prev, newAcc];
       }
     });
@@ -12450,7 +12461,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((c) => {
         if (c.id !== customerId) return c;
         const updated = { ...c, creditLimit: newLimit };
-        saveCustomerToFirestore(updated).catch(() => {});
+        ensureRemoteWrite('updateCustomerCreditLimit.saveCustomer', saveCustomerToFirestore(updated));
         return updated;
       })
     );
@@ -12513,7 +12524,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (accToSave) {
-      saveCustomerCreditAccountToFirestore(accToSave).catch(() => {});
+      ensureRemoteWrite('recordCustomerCreditReturn.saveAccount', saveCustomerCreditAccountToFirestore(accToSave));
     }
 
     setCustomers((prev) =>
@@ -12523,7 +12534,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...c,
           outstandingBalance: newBalance,
         };
-        saveCustomerToFirestore(updatedCust).catch(() => {});
+        ensureRemoteWrite('recordCustomerCreditReturn.saveCustomer', saveCustomerToFirestore(updatedCust));
         return updatedCust;
       })
     );
@@ -12549,7 +12560,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         toDetails: `Credit Balance Adjustment (Bal: ${(storeSettings.currencySymbol || 'Rs')} ${newBalance.toFixed(2)})`,
       };
       setCustomerCreditTxs((prev) => [newTx, ...prev]);
-      saveCustomerCreditTxToFirestore(newTx).catch(() => {});
+      ensureRemoteWrite('recordCustomerCreditReturn.saveCreditTx', saveCustomerCreditTxToFirestore(newTx));
     }
 
     addActivityLog({
@@ -12562,7 +12573,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { appliedCredit, excessRefund, newBalance };
   };
 
-  const recordCustomerCreditPayment = (
+  const recordCustomerCreditPayment = async (
     customerId: string,
     amount: number,
     paymentMode: 'cash' | 'upi' | 'card' | 'bank_transfer' | 'cheque',
@@ -12573,178 +12584,147 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     fromDetails?: string,
     toDetails?: string,
     skipCashTransaction?: boolean
-  ) => {
-    const customer = customers.find((c) => c.id === customerId);
-    const dateStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    const recNo = receiptNumber || `CR-REC-${Math.floor(1000 + Math.random() * 9000)}`;
-    let remainingBalance = 0;
-    let savedAcc: CustomerCreditAccount | null = null;
+  ): Promise<{ success: boolean; error?: string }> => {
+    const customer = customersRef.current.find((c) => c.id === customerId);
+    if (!customer) {
+      return { success: false, error: 'Customer not found.' };
+    }
+
+    const existingAcc = customerCreditAccountsRef.current.find((a) => a.customerId === customerId);
+    const {
+      savedAcc,
+      newTx,
+      remainingBalance,
+      resolvedDest,
+      targetBank,
+      cashTxRecord,
+      activeShiftForTx,
+    } = buildCustomerCreditPaymentArtifacts({
+      customer,
+      existingAcc,
+      amount,
+      paymentMode,
+      receiptNumber,
+      notes,
+      destinationType,
+      bankAccountId,
+      bankAccounts: bankAccountsRef.current,
+      fromDetails,
+      toDetails,
+      skipCashTransaction,
+      shifts: shiftsRef.current,
+      currentShiftId,
+      currentUserId,
+      actorName: currentUser.name,
+      operationalLocationId,
+      storeSettings,
+    });
+    const dateStr = newTx.date;
+
+    const txRes = await executeCustomerCreditPayment({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      creditTx: newTx,
+      customer,
+      creditAccount: savedAcc,
+      locationId: operationalLocationId,
+      paymentMode,
+      destinationType: resolvedDest,
+      bankAccount: targetBank,
+      cashTx: cashTxRecord,
+      activeShift: cashTxRecord ? activeShiftForTx : undefined,
+    });
+
+    if (!txRes.success) {
+      return { success: false, error: txRes.error || 'Customer credit payment failed.' };
+    }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
 
     setCustomerCreditAccounts((prev) => {
-      let found = false;
-      const updated = prev.map((a) => {
-        if (a.customerId !== customerId) return a;
-        found = true;
-        const currentBal = Number(a.outstandingBalance !== undefined ? a.outstandingBalance : (customer?.outstandingBalance || 0));
-        const newOutstanding = Math.max(0, currentBal - amount);
-        remainingBalance = newOutstanding;
-        const newTotalRec = Number(a.totalPaymentsReceived || 0) + amount;
-        const totalSales = Math.max(Number(a.totalCreditSales || 0), newOutstanding + newTotalRec);
-        const accObj: CustomerCreditAccount = {
-          ...a,
-          customerName: customer?.name || a.customerName,
-          customerPhone: customer?.phone || a.customerPhone,
-          outstandingBalance: newOutstanding,
-          totalCreditSales: totalSales,
-          totalPaymentsReceived: newTotalRec,
-          lastPaymentDate: dateStr.slice(0, 10),
-          lastPaymentAmount: amount,
-        };
-        savedAcc = accObj;
-        return accObj;
-      });
-      if (!found && customer) {
-        const currentBal = Number(customer.outstandingBalance || 0);
-        const newOutstanding = Math.max(0, currentBal - amount);
-        remainingBalance = newOutstanding;
-        const newTotalRec = amount;
-        const totalSales = Math.max(currentBal, newOutstanding + newTotalRec);
-        const newAcc: CustomerCreditAccount = {
-          customerId,
-          customerName: customer.name,
-          customerPhone: customer.phone,
-          creditLimit: customer.creditLimit || storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
-          creditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
-          totalCreditSales: totalSales,
-          totalPaymentsReceived: newTotalRec,
-          outstandingBalance: newOutstanding,
-          isBlocked: false,
-          lastPaymentDate: dateStr.slice(0, 10),
-          lastPaymentAmount: amount,
-        };
-        savedAcc = newAcc;
-        return [...prev, newAcc];
-      }
-      return updated;
+      const exists = prev.some((a) => a.customerId === customerId);
+      const next = exists
+        ? prev.map((a) => (a.customerId === customerId ? savedAcc : a))
+        : [...prev, savedAcc];
+      customerCreditAccountsRef.current = next;
+      return next;
     });
-
-    if (savedAcc) {
-      saveCustomerCreditAccountToFirestore(savedAcc).catch(() => {});
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('recordCustomerCreditPayment.saveAccount', saveCustomerCreditAccountToFirestore(savedAcc));
     }
 
-    // Also update customer outstandingBalance in customers collection
-    setCustomers((prev) =>
-      prev.map((c) => {
-        if (c.id !== customerId) return c;
-        const updatedCust = {
-          ...c,
-          outstandingBalance: remainingBalance,
-        };
-        saveCustomerToFirestore(updatedCust).catch(() => {});
-        return updatedCust;
-      })
-    );
+    setCustomers((prev) => {
+      const next = prev.map((c) =>
+        c.id === customerId ? { ...c, outstandingBalance: remainingBalance } : c
+      );
+      customersRef.current = next;
+      return next;
+    });
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('recordCustomerCreditPayment.saveCustomer', saveCustomerToFirestore({ ...customer, outstandingBalance: remainingBalance }));
+    }
 
-    const targetBank = bankAccounts.find((b) => b.id === bankAccountId);
-    const resolvedFromDetails =
-      fromDetails || `${customer?.name || 'Customer'} (${customer?.phone || 'Credit Account'})`;
-    const resolvedToDetails =
-      toDetails ||
-      (destinationType === 'bank_account' && targetBank
-        ? `Bank: ${targetBank.bankName} (...${targetBank.accountNumber.slice(-4)})`
-        : 'Store Cash Drawer');
-
-    const txId = `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-    const resolvedDest = destinationType || (paymentMode === 'cash' ? 'cash_drawer' : 'bank_account');
-
-    const newTx: CustomerCreditTransaction = {
-      id: txId,
-      customerId,
-      date: dateStr,
-      type: 'payment_received',
-      amount,
-      balanceAfter: remainingBalance,
-      receiptNumber: recNo,
-      paymentMode,
-      notes: notes || `Credit payment received via ${paymentMode.toUpperCase()}`,
-      handledBy: currentUser.name,
-      fromType: 'customer',
-      fromDetails: resolvedFromDetails,
-      toType: resolvedDest,
-      toDetails: resolvedToDetails,
-      bankAccountId,
-    };
     setCustomerCreditTxs((prev) => [newTx, ...prev]);
-
-    // If destination is a Bank Account, update local bank balance
-    if (resolvedDest === 'bank_account' && bankAccountId) {
-      updateBankAccountBalance(bankAccountId, amount);
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('recordCustomerCreditPayment.saveCreditTx', saveCustomerCreditTxToFirestore(newTx));
     }
 
-    // Record synchronized accounting cash movement (unless already called from cash register)
-    if (!skipCashTransaction) {
-      addCashTransaction({
-        locationId: operationalLocationId,
-        type: 'cash_in',
-        category: 'customer_payment',
-        amount,
-        description: `Customer credit collection from ${customer?.name || 'Customer'} (Ref: ${recNo})`,
-        handledBy: currentUser.name,
-        fromType: 'customer',
-        fromName: resolvedFromDetails,
-        toType: resolvedDest === 'bank_account' ? 'bank' : 'cash_drawer',
-        toName: resolvedToDetails,
-        toBankId: bankAccountId,
+    if (resolvedDest === 'bank_account' && targetBank) {
+      setBankAccounts((prev) => {
+        const next = prev.map((b) =>
+          b.id === targetBank.id
+            ? { ...b, currentBalance: Number((b.currentBalance + amount).toFixed(2)) }
+            : b
+        );
+        bankAccountsRef.current = next;
+        return next;
       });
+      if (!skipRemoteSync) {
+        ensureRemoteWrite(
+          'recordCustomerCreditPayment.saveBankAccount',
+          saveBankAccountToFirestore({
+            ...targetBank,
+            currentBalance: Number((targetBank.currentBalance + amount).toFixed(2)),
+          })
+        );
+      }
     }
 
-    // Execute atomic multi-document transaction in Firestore to ensure customer account, ledger, shift, and bank are perfectly consistent
-    const activeShiftForTx =
-      shifts.find((s) => s.id === currentShiftId && s.status === 'open') ||
-      shifts.find((s) => s.operatorId === currentUserId && s.locationId === operationalLocationId && s.status === 'open');
-
-    executeAtomicCreditSettlement({
-      customerId,
-      amount,
-      paymentMode,
-      receiptNumber: recNo,
-      notes,
-      handledBy: currentUser.name,
-      destinationType: resolvedDest,
-      bankAccountId,
-      shiftId: activeShiftForTx?.id,
-      locationId: operationalLocationId,
-      fromDetails: resolvedFromDetails,
-      toDetails: resolvedToDetails,
-      creditTxId: txId,
-    }).catch((err) => {
-      console.warn('[Firestore Transaction] Atomic credit payment notice:', err);
-    });
-
-    commitErpDelta(
-      orchestrateCustomerPaymentErpEffects(getErpSnapshot(), {
-        txId,
-        customerId,
-        customerName: customer?.name || 'Customer',
-        locationId: operationalLocationId,
-        date: dateStr,
-        amount,
-        paymentMode,
-        referenceNumber: recNo,
-      })
-    );
-    if (isMySqlActive()) {
-      callMySqlTransactionalEndpoint('/api/erp/credit/payment', {
-        txId,
-        customerId,
-        customerName: customer?.name || 'Customer',
-        locationId: operationalLocationId,
-        date: dateStr,
-        amount,
-        paymentMode,
-        referenceNumber: recNo,
-      }).catch(() => {});
+    if (cashTxRecord) {
+      setCashTransactions((prev) => {
+        const next = [cashTxRecord, ...prev];
+        cashTransactionsRef.current = next;
+        return next;
+      });
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('recordCustomerCreditPayment.saveCashTx', saveCashTransactionToFirestore(cashTxRecord));
+      }
+      if (activeShiftForTx) {
+        let updatedShift: PosShift | null = null;
+        setShifts((prev) =>
+          prev.map((s) => {
+            if (s.id !== activeShiftForTx.id) return s;
+            const nextNonSale = parseFloat((((s as any).nonSaleCashIn || 0) + amount).toFixed(2));
+            const nextExp = parseFloat(
+              ((s.openingFloat || 0) + (s.cashSales || 0) + nextNonSale - (s.cashRefunds || 0) - (s.cashExpenses || 0)).toFixed(2)
+            );
+            updatedShift = { ...s, nonSaleCashIn: nextNonSale, expectedCashAtClose: nextExp } as PosShift;
+            return updatedShift;
+          })
+        );
+        if (updatedShift && !skipRemoteSync) {
+          ensureRemoteWrite('recordCustomerCreditPayment.saveShift', saveShiftToFirestore(updatedShift));
+        }
+      }
     }
+
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
+    return { success: true };
   };
 
   // -------------------------------------------------------------
@@ -12789,123 +12769,108 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const createGoodsReceivedNote = (grnData: Omit<GoodsReceivedNote, 'id' | 'grnNumber' | 'date'>): GoodsReceivedNote => {
-    const prefix = storeSettings.featureModules?.grnPrefix || 'GRN-';
-    const yr = new Date().getFullYear();
-    const count = goodsReceivedNotes.length + 1;
-    const grnNumber = `${prefix}${yr}-${String(count).padStart(3, '0')}`;
-    const dateStr = new Date().toISOString().slice(0, 10);
+  const createGoodsReceivedNote = async (
+    grnData: Omit<GoodsReceivedNote, 'id' | 'grnNumber' | 'date'>
+  ): Promise<GoodsReceivedNote> => {
+    const draftGrn = buildDraftGrnRecord({
+      grnData,
+      grnPrefix: storeSettings.featureModules?.grnPrefix || 'GRN-',
+      existingGrnCount: goodsReceivedNotes.length,
+    });
+    const grnNumber = draftGrn.grnNumber;
 
-    // 1. Stock increments: increment accepted meters into fabric stock
-    grnData.items.forEach((item) => {
-      if (item.fabricIdTarget && item.acceptedMeters > 0) {
-        const fab = fabrics.find((f) => f.id === item.fabricIdTarget);
-        if (fab) {
-          const curStock = fab.stockByLocation[grnData.locationId] || 0;
-          updateFabric(
-            item.fabricIdTarget,
-            {
-              stockByLocation: {
-                ...fab.stockByLocation,
-                [grnData.locationId]: curStock + item.acceptedMeters,
-              },
-            },
-            { skipStockAlert: true }
-          );
-        }
-      }
+    const linkedPo = grnData.purchaseOrderId
+      ? inwardPurchaseOrders.find((p) => p.id === grnData.purchaseOrderId)
+      : undefined;
+
+    const txRes = await executeGrnReceipt({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      grn: draftGrn,
+      linkedPo,
     });
 
-    // 2. Auto-generate RTV Debit Note on shortage if configured
+    if (!txRes.success) {
+      throw new Error(txRes.error || 'Goods Received Note failed.');
+    }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+
+    const touchedIds = new Set(
+      grnData.items.map((i) => i.fabricIdTarget).filter(Boolean) as string[]
+    );
+    if (touchedIds.size > 0) {
+      const updatedFabrics: FabricItem[] = [];
+      setFabrics((prev) => {
+        const res = projectFabricStockFromBalances(
+          prev,
+          touchedIds,
+          stockBalancesRef.current,
+          txRes.delta?.newBalances
+        );
+        if (!skipRemoteSync) updatedFabrics.push(...res.changedFabrics);
+        return res.nextFabrics;
+      });
+      if (!skipRemoteSync && updatedFabrics.length > 0) {
+        ensureRemoteWrite('createGrn.bulkSaveFabrics', bulkSaveFabricsToFirestore(updatedFabrics));
+      }
+    }
+
     let generatedRtvId: string | undefined = undefined;
     if (storeSettings.featureModules?.autoGenerateRtvOnShortage && grnData.totalShortageMeters > 0) {
-      const shortageItems = grnData.items.filter((i) => i.shortageMeters > 0);
-      if (shortageItems.length > 0) {
-        const rtvRecord = createVendorReturn({
-          supplierId: grnData.supplierId,
-          supplierName: grnData.supplierName,
-          locationId: grnData.locationId,
-          locationName: locations.find((l) => l.id === grnData.locationId)?.name || 'Showroom',
-          purchaseOrderId: grnData.poNumber,
-          originalBillNumber: grnData.vendorInvoiceNumber,
-          items: shortageItems.map((si) => ({
-            fabricId: si.fabricIdTarget || `fab_shortage_${Date.now()}`,
-            fabricName: si.fabricName,
-            fabricCode: 'SHORTAGE',
-            category: 'Inspection Discrepancy',
-            metersOrUnits: si.shortageMeters,
-            unit: 'meters',
-            costPrice: si.unitCostRate,
-            returnReason: 'short_shipment',
-            reasonNotes: `Short delivery recorded on ${grnNumber}: billed ${si.billedMeters}m vs received ${si.actualMetersReceived}m`,
-            totalDebitAmount: si.shortageMeters * si.unitCostRate,
-          })),
-          subtotal: shortageItems.reduce((s, i) => s + i.shortageMeters * i.unitCostRate, 0),
-          taxAdjustment: 0,
-          totalDebitAmount: shortageItems.reduce((s, i) => s + i.shortageMeters * i.unitCostRate, 0),
-          status: 'acknowledged_by_vendor',
-          settlementType: 'debit_note_payable_deduction',
-          notes: `Auto-generated RTV Debit Note from Goods Received Note ${grnNumber} against vendor bill ${grnData.vendorInvoiceNumber || 'N/A'}`,
-          createdBy: currentUser.name,
-        });
+      const rtvPayload = buildShortageRtvFromGrn({
+        grnData,
+        grnNumber,
+        locations,
+        actorName: currentUser.name,
+      });
+      if (rtvPayload) {
+        const rtvRecord = createVendorReturn(rtvPayload);
         generatedRtvId = rtvRecord.id;
       }
     }
 
-    // 3. Update PO received meters & status if linked
     if (grnData.purchaseOrderId) {
       setInwardPurchaseOrders((prev) =>
         prev.map((po) => {
           if (po.id !== grnData.purchaseOrderId) return po;
-          const updatedPoItems = po.items.map((pi) => {
-            const matchGrn = grnData.items.find(
-              (gi) => gi.poItemId === pi.id || (gi.fabricIdTarget && gi.fabricIdTarget === pi.fabricId) || (gi.fabricCode && gi.fabricCode === pi.fabricCode)
-            );
-            if (!matchGrn) return pi;
-            return {
-              ...pi,
-              receivedMeters: Number(((pi.receivedMeters || 0) + (matchGrn.actualMetersReceived || 0)).toFixed(4)),
-            };
-          });
-          const totalOrdered = updatedPoItems.reduce((s, i) => s + i.orderedMeters, 0);
-          const totalReceived = updatedPoItems.reduce((s, i) => s + (i.receivedMeters || 0), 0);
-          const nextStatus = totalReceived >= totalOrdered ? 'fully_received' : 'partially_received';
-          const updatedPo = { ...po, items: updatedPoItems, status: nextStatus as InwardPurchaseOrder['status'] };
-          saveInwardPurchaseOrderToFirestore(updatedPo).catch(() => {});
+          const updatedPo = computePoAfterGrnReceipt(po, grnData.items);
+          if (!skipRemoteSync) {
+            ensureRemoteWrite('createGrn.saveInwardPo', saveInwardPurchaseOrderToFirestore(updatedPo));
+          }
           return updatedPo;
         })
       );
     }
 
     const newGrn: GoodsReceivedNote = {
-      ...grnData,
-      id: `grn_${Date.now()}`,
-      grnNumber,
-      date: dateStr,
+      ...draftGrn,
       generatedRtvId,
     };
-
-    const grnDelta = orchestrateGrnErpEffects(getErpSnapshot(), newGrn);
-    commitErpDelta(grnDelta);
-    if (isMySqlActive()) {
-      callMySqlTransactionalEndpoint('/api/erp/purchasing/grn', { grn: newGrn }).catch(() => {});
-    }
 
     setGoodsReceivedNotes((prev) => {
       const updated = [newGrn, ...prev];
       localStorage.setItem('textile_goods_received_notes', JSON.stringify(updated));
       return updated;
     });
-    saveGoodsReceivedNoteToFirestore(newGrn).catch((err) =>
-      console.warn('Firestore saveGoodsReceivedNote error:', err)
-    );
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('createGrn.saveGrn', saveGoodsReceivedNoteToFirestore(newGrn));
+    }
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
     return newGrn;
   };
 
   // -------------------------------------------------------------
   // Operational Feature 4: Custom Tailoring Orders
   // -------------------------------------------------------------
-  const addTailoringOrder = (orderData: Omit<TailoringOrder, 'id' | 'orderNumber' | 'bookingDate'>): TailoringOrder => {
+  const addTailoringOrder = async (
+    orderData: Omit<TailoringOrder, 'id' | 'orderNumber' | 'bookingDate'>
+  ): Promise<TailoringOrder> => {
     const yr = new Date().getFullYear();
     const count = tailoringOrders.length + 1;
     const orderNumber = `TLR-${yr.toString().slice(-2)}${String(count).padStart(3, '0')}`;
@@ -12916,26 +12881,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       bookingDate: new Date().toISOString().slice(0, 10),
     };
 
-    // P2 Tailoring Inventory Integration: consume linked fabric meters at AVCO cost & post WIP GL entry
     let finalOrder = draftOrder;
+    let skipRemoteSync = false;
     const consumedMeters = Number(draftOrder.fabricMetersConsumed ?? draftOrder.storeFabricMeters ?? 0);
+
     if (draftOrder.linkedFabricId && consumedMeters > 0) {
-      const tlrDelta = orchestrateTailoringConsumptionErpEffects(getErpSnapshot(), draftOrder);
-      finalOrder = tlrDelta.updatedOrder;
-      commitErpDelta(tlrDelta);
+      const txRes = await executeTailoringOrderWithConsumption({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        order: draftOrder,
+        policy: { allowNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed) },
+      });
+
+      if (!txRes.success) {
+        throw new Error(txRes.error || 'Tailoring fabric consumption failed.');
+      }
+
+      skipRemoteSync = txRes.mode !== 'local';
+      finalOrder = txRes.data?.updatedOrder || draftOrder;
+      if (txRes.delta) {
+        commitErpDelta(txRes.delta, { skipRemoteSync });
+      }
 
       const fab = fabricsRef.current.find((f) => f.id === draftOrder.linkedFabricId);
       if (fab) {
-        const curQty = fab.stockByLocation?.[draftOrder.locationId] || 0;
-        const nextQty = Math.max(0, Number((curQty - consumedMeters).toFixed(4)));
-        updateFabric(
-          fab.id,
-          { stockByLocation: { ...fab.stockByLocation, [draftOrder.locationId]: nextQty } },
-          { skipStockAlert: true }
-        );
+        const fabBalances = stockBalancesRef.current.filter((b) => b.fabricId === fab.id);
+        const updatedFab: FabricItem = {
+          ...fab,
+          stockByLocation:
+            fabBalances.length > 0
+              ? deriveLegacyStockByLocation(fab.id, fabBalances, fab.stockByLocation)
+              : fab.stockByLocation,
+        };
+        setFabrics((prev) => prev.map((f) => (f.id === fab.id ? updatedFab : f)));
+        if (!skipRemoteSync) {
+          ensureRemoteWrite('addTailoringOrder.saveFabric', saveFabricToFirestore(updatedFab));
+        }
       }
-      if (isMySqlActive()) {
-        callMySqlTransactionalEndpoint('/api/erp/tailoring/consume', { order: finalOrder }).catch(() => {});
+      if (txRes.mode === 'offline_queued') {
+        await refreshOfflineQueue();
       }
     }
 
@@ -12944,9 +12928,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('textile_tailoring_orders', JSON.stringify(updated));
       return updated;
     });
-    saveTailoringOrderToFirestore(finalOrder).catch((err) =>
-      console.warn('Firestore addTailoringOrder error:', err)
-    );
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('addTailoringOrder.saveOrder', saveTailoringOrderToFirestore(finalOrder));
+    }
     return finalOrder;
   };
 
@@ -13131,7 +13115,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newStn;
   };
 
-  const updateStockTransferStage = (
+  const updateStockTransferStage = async (
     id: string,
     newStage: StockTransferStatus,
     details?: {
@@ -13141,70 +13125,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       vehicleNumber?: string;
       operatorName?: string;
     }
-  ) => {
+  ): Promise<{ success: boolean; error?: string }> => {
     const stn = stockTransferNotes.find((s) => s.id === id);
-    if (!stn || stn.status === 'confirmed_received' || stn.status === 'received') return;
+    if (!stn) return { success: false, error: 'Stock Transfer Note not found.' };
+    if (stn.status === 'confirmed_received' || stn.status === 'received') {
+      return { success: false, error: 'Transfer has already been confirmed and received.' };
+    }
 
-    const dateStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
     const opName = details?.operatorName || currentUser.name;
+    const { candidateStn, shouldDispatchInTransit } = buildTransferStageDispatchDraft({
+      stn,
+      newStage,
+      operatorName: opName,
+      details,
+    });
 
-    const event: StockTransferTimelineEvent = {
-      id: `evt_${Date.now()}`,
-      stage: newStage,
-      timestamp: dateStr,
-      performedBy: opName,
-      notes: details?.notes,
-      driverName: details?.driverOrCourierName || stn.driverOrCourierName,
-      driverPhone: details?.driverPhone || stn.driverPhone,
-      vehicleNumber: details?.vehicleNumber || stn.vehicleNumber,
-    };
+    let finalStn = candidateStn;
+    let skipRemoteSync = false;
 
-    let dispatchedStnForErp: StockTransferNote | null = null;
-    setStockTransferNotes((prev) => {
-      const updatedList = prev.map((s) => {
-        if (s.id !== id) return s;
-        const shouldDispatchInTransit =
-          (newStage === 'loaded_to_vehicle' || newStage === 'on_the_way') && !s.inTransitDispatched;
-        const updated: StockTransferNote = {
-          ...s,
-          status: newStage,
-          driverOrCourierName: details?.driverOrCourierName || s.driverOrCourierName,
-          driverPhone: details?.driverPhone || s.driverPhone,
-          vehicleNumber: details?.vehicleNumber || s.vehicleNumber,
-          notes: details?.notes ? `${s.notes ? s.notes + ' | ' : ''}[${newStage}]: ${details.notes}` : s.notes,
-          timeline: [...(s.timeline || []), event],
-          ...(shouldDispatchInTransit ? { inTransitDispatched: true } : {}),
-        };
-
-        if (newStage === 'packed') {
-          updated.packedDate = dateStr;
-          updated.packedBy = opName;
-        } else if (newStage === 'loaded_to_vehicle') {
-          updated.loadedDate = dateStr;
-          updated.loadedBy = opName;
-        } else if (newStage === 'on_the_way') {
-          updated.onWayDate = dateStr;
-        } else if (newStage === 'handing_over') {
-          updated.handingOverDate = dateStr;
-          updated.handedOverBy = opName;
-        }
-        if (shouldDispatchInTransit) {
-          dispatchedStnForErp = updated;
-        }
-        saveStockTransferNoteToFirestore(updated).catch((err) =>
-          console.warn('Firestore updateStockTransferStage error:', err)
-        );
-        return updated;
+    if (shouldDispatchInTransit) {
+      const txRes = await executeTransferStageDispatch({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        stn: candidateStn,
+        policy: { allowNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed) },
+        collectionName: 'stockTransferNotes',
       });
+
+      if (!txRes.success) {
+        return { success: false, error: txRes.error || 'Transfer dispatch failed.' };
+      }
+
+      skipRemoteSync = txRes.mode !== 'local';
+      finalStn = {
+        ...candidateStn,
+        ...(txRes.data?.updatedStn || {}),
+        inTransitDispatched: true,
+      };
+
+      if (txRes.delta) {
+        commitErpDelta(txRes.delta, { skipRemoteSync });
+      }
+
+      const touchedIds = new Set<string>(stn.items.map((i) => i.fabricId));
+      const changedFabrics: FabricItem[] = [];
+      setFabrics((prev) => {
+        const res = projectFabricStockFromBalances(prev, touchedIds, stockBalancesRef.current);
+        if (!skipRemoteSync) changedFabrics.push(...res.changedFabrics);
+        return res.nextFabrics;
+      });
+      if (!skipRemoteSync && changedFabrics.length > 0) {
+        ensureRemoteWrite('stnStage.saveFabrics', bulkSaveFabricsToFirestore(changedFabrics));
+      }
+      if (txRes.mode === 'offline_queued') {
+        await refreshOfflineQueue();
+      }
+    }
+
+    setStockTransferNotes((prev) => {
+      const updatedList = prev.map((s) => (s.id === id ? finalStn : s));
       localStorage.setItem('textile_stock_transfer_notes', JSON.stringify(updatedList));
       return updatedList;
     });
-
-    if (dispatchedStnForErp) {
-      commitErpDelta(orchestrateTransferDispatchErpEffects(getErpSnapshot(), dispatchedStnForErp));
-      if (isMySqlActive()) {
-        callMySqlTransactionalEndpoint('/api/erp/transfers/dispatch', { stn: dispatchedStnForErp }).catch(() => {});
-      }
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('stnStage.saveStn', saveStockTransferNoteToFirestore(finalStn));
     }
 
     addActivityLog({
@@ -13214,99 +13198,122 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       summary: `STN ${stn.stnNumber || stn.transferNumber} status updated to: ${newStage.replace(/_/g, ' ').toUpperCase()}`,
       details: details?.notes || `Logistics stage transition to ${newStage}`,
     });
+    return { success: true };
   };
 
-  const confirmDestinationBranchTransfer = (
+  const confirmDestinationBranchTransfer = async (
     id: string,
     managerName: string,
     inspectionNotes?: string,
     verifiedItems?: { fabricId: string; metersReceived: number }[],
     discrepancies?: StockTransferDiscrepancy[],
     receivingManagerPin?: string
-  ) => {
+  ): Promise<{ success: boolean; error?: string }> => {
     const stn = stockTransferNotes.find((s) => s.id === id);
-    if (!stn || stn.status === 'confirmed_received' || stn.status === 'received') return;
+    if (!stn) return { success: false, error: 'Stock Transfer Note not found.' };
+    if (stn.status === 'confirmed_received' || stn.status === 'received' || stn.receiptConfirmedAt) {
+      return { success: false, error: 'Transfer has already been confirmed and received.' };
+    }
 
-    const fromLocId = stn.fromLocationId || stn.sourceLocationId || '';
-    const toLocId = stn.toLocationId || stn.destinationLocationId || '';
     const fromLocName = stn.fromLocationName || stn.sourceLocationName || 'Origin Branch';
+    const toLocId = stn.toLocationId || stn.destinationLocationId || '';
     const toLocName = stn.toLocationName || stn.destinationLocationName || 'Destination Branch';
     const dateStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
-    let totalVarianceM = 0;
-    let totalVarianceC = 0;
-
-    // CRITICAL: Stock transfers ONLY HERE after destination manager confirmation
-    stn.items.forEach((item) => {
-      const fab = fabrics.find((f) => f.id === item.fabricId);
-      if (fab) {
-        const transferMeters = item.metersToTransfer ?? item.metersTransferred ?? 0;
-        const verifiedMatch = verifiedItems?.find((v) => v.fabricId === item.fabricId);
-        const actualReceivedMeters = verifiedMatch !== undefined ? verifiedMatch.metersReceived : transferMeters;
-
-        const curSourceStock = fab.stockByLocation[fromLocId] || 0;
-        const curDestStock = fab.stockByLocation[toLocId] || 0;
-
-        const variance = actualReceivedMeters - transferMeters;
-        totalVarianceM += variance;
-        totalVarianceC += Math.abs(variance) * (fab.costPrice || 0);
-
-        updateFabric(
-          item.fabricId,
-          {
-            stockByLocation: {
-              ...fab.stockByLocation,
-              [fromLocId]: Math.max(0, curSourceStock - transferMeters),
-              [toLocId]: curDestStock + actualReceivedMeters,
-            },
-          },
-          { skipStockAlert: true }
-        );
+    let workingStn = stn;
+    if (!workingStn.inTransitDispatched) {
+      const dispRes = await executeTransferStageDispatch({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        stn: workingStn,
+        policy: { allowNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed) },
+        collectionName: 'stockTransferNotes',
+      });
+      if (!dispRes.success) {
+        return { success: false, error: dispRes.error || 'Origin dispatch validation failed.' };
       }
+      const dispSkip = dispRes.mode !== 'local';
+      if (dispRes.delta) {
+        commitErpDelta(dispRes.delta, { skipRemoteSync: dispSkip });
+      }
+      workingStn = {
+        ...workingStn,
+        ...(dispRes.data?.updatedStn || {}),
+        inTransitDispatched: true,
+      };
+    }
+
+    const {
+      confirmedDraft,
+      totalVarianceM,
+      hasDisc,
+    } = buildConfirmedTransferReceiptDraft({
+      stn: workingStn,
+      fabrics: fabricsRef.current,
+      managerName,
+      inspectionNotes,
+      verifiedItems,
+      discrepancies,
+      receivingManagerPin,
+      dateStr,
     });
 
-    const hasDisc = Boolean(discrepancies && discrepancies.length > 0 && discrepancies.some((d) => d.varianceMeters !== 0));
+    const recRes = await executeTransferReceipt({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      stn: confirmedDraft,
+      verifiedItems,
+      collectionName: 'stockTransferNotes',
+    });
 
-    const timelineEvent: StockTransferTimelineEvent = {
-      id: `evt_${Date.now()}`,
-      stage: 'confirmed_received',
-      timestamp: dateStr,
-      performedBy: managerName,
-      destinationManagerName: managerName,
-      notes: inspectionNotes || (hasDisc ? `Received with variance: ${totalVarianceM.toFixed(1)}m. Manager sign-off completed.` : 'Destination Branch Manager verified physical stock and confirmed transfer receipt.'),
+    if (!recRes.success) {
+      return { success: false, error: recRes.error || 'Transfer receipt failed.' };
+    }
+
+    const skipRemoteSync = recRes.mode !== 'local';
+    if (recRes.delta) {
+      commitErpDelta(recRes.delta, { skipRemoteSync });
+    }
+
+    // Update fabrics from authoritative stockBalances ONLY (zero double deduction)
+    const touchedIds = new Set(workingStn.items.map((i) => i.fabricId));
+    const changedFabrics: FabricItem[] = [];
+    setFabrics((prev) =>
+      prev.map((fab) => {
+        if (!touchedIds.has(fab.id)) return fab;
+        const fabBalances = stockBalancesRef.current.filter((b) => b.fabricId === fab.id);
+        const updatedFab: FabricItem = {
+          ...fab,
+          stockByLocation:
+            fabBalances.length > 0
+              ? deriveLegacyStockByLocation(fab.id, fabBalances, fab.stockByLocation)
+              : fab.stockByLocation,
+        };
+        if (!skipRemoteSync) changedFabrics.push(updatedFab);
+        return updatedFab;
+      })
+    );
+    if (!skipRemoteSync && changedFabrics.length > 0) {
+      ensureRemoteWrite('stnConfirm.saveFabrics', bulkSaveFabricsToFirestore(changedFabrics));
+    }
+
+    const finalConfirmedStn: StockTransferNote = {
+      ...confirmedDraft,
+      ...(recRes.data?.updatedStn || {}),
+      status: 'confirmed_received',
+      destinationManagerConfirmed: true,
     };
 
     setStockTransferNotes((prev) => {
-      const updatedList = prev.map((s) => {
-        if (s.id !== id) return s;
-        const confirmedStn: StockTransferNote = {
-          ...s,
-          status: 'confirmed_received',
-          receivedDate: dateStr,
-          receivedBy: managerName,
-          destinationManagerConfirmed: true,
-          destinationManagerName: managerName,
-          destinationConfirmedDate: dateStr,
-          destinationInspectionNotes: inspectionNotes || 'Destination physical stock verified & confirmed.',
-          receivingManagerPin: receivingManagerPin || '',
-          discrepancies: discrepancies || [],
-          hasDiscrepancy: hasDisc,
-          totalVarianceMeters: totalVarianceM,
-          totalVarianceCost: totalVarianceC,
-          timeline: [...(s.timeline || []), timelineEvent],
-        };
-        saveStockTransferNoteToFirestore(confirmedStn).catch((err) =>
-          console.warn('Firestore confirmDestinationBranchTransfer error:', err)
-        );
-        return confirmedStn;
-      });
+      const updatedList = prev.map((s) => (s.id === id ? finalConfirmedStn : s));
       localStorage.setItem('textile_stock_transfer_notes', JSON.stringify(updatedList));
       return updatedList;
     });
-
-    commitErpDelta(orchestrateTransferReceiptErpEffects(getErpSnapshot(), stn, verifiedItems));
-    if (isMySqlActive()) {
-      callMySqlTransactionalEndpoint('/api/erp/transfers/receive', { stn, verifiedItems }).catch(() => {});
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('stnConfirm.saveStn', saveStockTransferNoteToFirestore(finalConfirmedStn));
+    }
+    if (recRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
     }
 
     addActivityLog({
@@ -13315,12 +13322,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       operatorName: managerName,
       locationId: toLocId,
       summary: `STN ${stn.stnNumber || stn.transferNumber} Confirmed by Destination Manager (${managerName}) - Stocks Transferred${hasDisc ? ` [Variance: ${totalVarianceM.toFixed(1)}m]` : ''}`,
-      details: `Stock deducted from ${fromLocName} and credited to ${toLocName} after managerial confirmation (${stn.totalMeters}m dispatched, variance: ${totalVarianceM.toFixed(1)}m).`,
+      details: `Stock moved atomically via In-Transit (1210) from ${fromLocName} to ${toLocName} (${stn.totalMeters}m dispatched, variance: ${totalVarianceM.toFixed(1)}m).`,
     });
+    return { success: true };
   };
 
-  const receiveStockTransferNote = (id: string, receivedBy: string) => {
-    confirmDestinationBranchTransfer(id, receivedBy);
+  const receiveStockTransferNote = async (
+    id: string,
+    receivedBy: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    return confirmDestinationBranchTransfer(id, receivedBy);
   };
 
   const wipeAllDataExceptSettings = async (): Promise<{
@@ -13410,13 +13421,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sessionStorage.removeItem('takkufy_active_session_seconds');
     } catch {}
 
-    // Preserve active super admin account (and default superadmin baseline)
-    const activeSuperUser =
+    // Preserve active super admin account (sanitized — never keep plaintext secrets)
+    const activeSuperUser = sanitizeStaffForCloud(
       (currentUser?.role === 'super_admin' && !currentUser.isDummyAdmin && !currentUser.isStaged
         ? currentUser
         : staffUsers.find((u) => u.id === 'usr_superadmin')) ||
       INITIAL_STAFF_USERS.find((u) => u.role === 'super_admin') ||
-      INITIAL_STAFF_USERS[0];
+      INITIAL_STAFF_USERS[0]
+    );
     const preservedStaff = [activeSuperUser];
 
     // Ensure preserved settings, locations, branch, and active superadmin remain intact in localStorage
@@ -13524,9 +13536,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let success = true;
 
     try {
-      await saveStaffUserToFirestore(activeSuperUser).catch(() => {});
+      await saveStaffUserToFirestore(activeSuperUser).catch((err) => {
+        reportRemoteSyncFailure('wipeData.saveSuperUser', err);
+        errors.push(`Staff session preserve failed: ${err?.message || err}`);
+      });
       await syncActiveTerminalSession(activeSuperUser);
-      await saveStoreSettingsToFirestore(cleanedSettings).catch(() => {});
+      await saveStoreSettingsToFirestore(cleanedSettings).catch((err) => {
+        reportRemoteSyncFailure('wipeData.saveSettings', err);
+        errors.push(`Store settings preserve failed: ${err?.message || err}`);
+      });
       const fsResult = await wipeFirestoreCollectionsExceptSettings(activeSuperUser.id);
       deletedCount += fsResult.deletedCount;
       if (!fsResult.success) {
@@ -13587,7 +13605,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }
 
-  function commitErpDelta(delta: ErpMutationDelta): void {
+  function commitErpDelta(
+    delta: ErpMutationDelta,
+    _options?: { skipRemoteSync?: boolean }
+  ): void {
+    // Client trust boundary: commitErpDelta ONLY applies authoritative server/atomic-TX deltas to React state & refs.
+    // Generic bulkSaveErpRecords writes to ledger collections are never triggered from client state updates.
     if (delta.newBalances.length > 0) {
       setStockBalances((prev) => {
         const map = new Map<string, StockBalance>(prev.map((b) => [b.id, b]));
@@ -13596,7 +13619,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         stockBalancesRef.current = next;
         return next;
       });
-      bulkSaveErpRecords('stockBalances', delta.newBalances).catch(() => {});
     }
     if (delta.newMovements.length > 0) {
       setStockMovements((prev) => {
@@ -13604,7 +13626,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         stockMovementsRef.current = next;
         return next;
       });
-      bulkSaveErpRecords('stockMovements', delta.newMovements).catch(() => {});
     }
     if (delta.newCostSnapshots.length > 0) {
       setInventoryCostSnapshots((prev) => {
@@ -13612,7 +13633,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         inventoryCostSnapshotsRef.current = next;
         return next;
       });
-      bulkSaveErpRecords('inventoryCostSnapshots', delta.newCostSnapshots).catch(() => {});
     }
     if (delta.newJournalEntries.length > 0) {
       setJournalEntries((prev) => {
@@ -13620,7 +13640,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         journalEntriesRef.current = next;
         return next;
       });
-      bulkSaveErpRecords('journalEntries', delta.newJournalEntries).catch(() => {});
     }
     if (delta.newJournalLines.length > 0) {
       setJournalLines((prev) => {
@@ -13628,7 +13647,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         journalLinesRef.current = next;
         return next;
       });
-      bulkSaveErpRecords('journalLines', delta.newJournalLines).catch(() => {});
     }
     if (delta.newAuditEvents.length > 0) {
       setAuditEvents((prev) => {
@@ -13636,7 +13654,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         auditEventsRef.current = next;
         return next;
       });
-      bulkSaveErpRecords('auditEvents', delta.newAuditEvents).catch(() => {});
     }
   }
 
@@ -13651,166 +13668,106 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     branchId?: string;
   }): Promise<{ authorized: boolean; overrideToken?: string; approverName?: string; error?: string }> => {
     const branchId = params.branchId || operationalLocationId;
-    if (isMySqlActive()) {
-      const serverRes = await requestMySqlOverrideToken({
-        staffIdOrUsername: params.usernameOrPin,
-        pin: params.usernameOrPin,
-        password: params.usernameOrPin,
-        action: params.action,
-        branchId,
-        userConfig: storeSettings.databaseConfig,
-      });
-      if (serverRes.success && serverRes.overrideToken) {
-        return {
-          authorized: true,
-          overrideToken: serverRes.overrideToken,
-          approverName: serverRes.approver?.name,
-        };
-      }
-      return { authorized: false, error: serverRes.error || 'Server denied override.' };
-    }
-
-    const input = (params.usernameOrPin || '').trim();
-    const approver = staffUsers.find(
-      (u) =>
-        u.active &&
-        (u.role === 'super_admin' || u.role === 'branch_manager' || u.role === 'accountant') &&
-        (u.assignedLocationId === 'all' || u.assignedLocationId === branchId || u.role === 'super_admin') &&
-        ((u.pin && u.pin === input) || (u.password && u.password === input))
-    );
-    if (!approver) {
-      return { authorized: false, error: 'Invalid manager credentials or insufficient branch authority.' };
-    }
-    const audit = buildImmutableAuditEvent({
-      actorId: currentUser.id,
-      actorName: currentUser.name,
-      actorRole: currentUser.role,
+    const res = await verifyManagerOverrideService({
+      usernameOrPin: params.usernameOrPin,
+      action: params.action,
       branchId,
-      action: `MANAGER_OVERRIDE_${params.action.toUpperCase()}`,
-      targetEntity: 'security_overrides',
-      targetId: `${Date.now()}`,
-      approvedById: approver.id,
-      approvedByName: approver.name,
-      reason: `Authorized override for ${params.action}`,
+      staffUsers,
+      currentUser,
+      dbConfig: storeSettings.databaseConfig,
     });
-    commitErpDelta({
-      newBalances: [],
-      newMovements: [],
-      newCostSnapshots: [],
-      newJournalEntries: [],
-      newJournalLines: [],
-      newAuditEvents: [audit],
-    });
-    return { authorized: true, approverName: approver.name };
-  };
-
-  const postBalancedJournal = (
-    input: CreatePostedJournalInput
-  ): { success: boolean; entry?: JournalEntry; error?: string } => {
-    try {
-      const res = postBalancedJournalEntry({
-        coa: chartOfAccountsRef.current,
-        fiscalPeriods: fiscalPeriodsRef.current,
-        existingEntries: journalEntriesRef.current,
-        input,
-      });
-      if (!res.isDuplicate) {
-        const audit = buildImmutableAuditEvent({
-          actorId: currentUser.id,
-          actorName: currentUser.name,
-          actorRole: currentUser.role,
-          branchId: input.locationId,
-          action: 'JOURNAL_ENTRY_POSTED',
-          targetEntity: 'journalEntries',
-          targetId: res.entry.id,
-          newValue: { entryNumber: res.entry.entryNumber, totalDebit: res.entry.totalDebit },
-          referenceTxId: res.entry.entryNumber,
-        });
-        commitErpDelta({
+    if (res.authorized && res.auditEvent) {
+      commitErpDelta(
+        {
           newBalances: [],
           newMovements: [],
           newCostSnapshots: [],
-          newJournalEntries: [res.entry],
-          newJournalLines: res.lines,
-          newAuditEvents: [audit],
-        });
+          newJournalEntries: [],
+          newJournalLines: [],
+          newAuditEvents: [res.auditEvent],
+        },
+        { skipRemoteSync: true }
+      );
+    }
+    return {
+      authorized: res.authorized,
+      overrideToken: res.overrideToken,
+      approverName: res.approverName,
+      error: res.error,
+    };
+  };
+
+  const postBalancedJournal = async (
+    input: CreatePostedJournalInput
+  ): Promise<{ success: boolean; entry?: JournalEntry; error?: string }> => {
+    try {
+      const txRes = await runAuthoritativeManualJournalTx({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        input,
+      });
+      if (!txRes.success) {
+        return { success: false, error: txRes.error || 'Journal posting failed' };
       }
-      return { success: true, entry: res.entry };
+      if (txRes.delta) {
+        commitErpDelta(txRes.delta, { skipRemoteSync: true });
+      }
+      return { success: true, entry: txRes.data?.entry };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Journal posting failed' };
     }
   };
 
-  const closeFiscalPeriod = (periodId: string): { success: boolean; error?: string } => {
+  const closeFiscalPeriod = async (
+    periodId: string
+  ): Promise<{ success: boolean; error?: string }> => {
     const period = fiscalPeriodsRef.current.find((p) => p.id === periodId);
     if (!period) return { success: false, error: 'Fiscal period not found.' };
     if (period.status === 'closed') return { success: false, error: 'Period is already closed.' };
 
-    try {
-      const closingRes = buildPeriodClosingJournalInput({
-        fiscalPeriod: period,
-        coa: chartOfAccountsRef.current,
-        entries: journalEntriesRef.current,
-        lines: journalLinesRef.current,
-        locationId: operationalLocationId,
-        closedBy: currentUser.name,
-      });
+    const txRes = await executeFiscalPeriodClose({
+      isOnline,
+      coa: chartOfAccountsRef.current,
+      fiscalPeriod: period,
+      entries: journalEntriesRef.current,
+      lines: journalLinesRef.current,
+      locationId: operationalLocationId,
+      closedBy: currentUser.name,
+      actorId: currentUser.id,
+    });
 
-      let closingEntryId: string | undefined;
-      if (closingRes.journalInput) {
-        const posted = postBalancedJournalEntry({
-          coa: chartOfAccountsRef.current,
-          fiscalPeriods: fiscalPeriodsRef.current,
-          existingEntries: journalEntriesRef.current,
-          input: closingRes.journalInput,
-        });
-        closingEntryId = posted.entry.id;
-        commitErpDelta({
+    if (!txRes.success || !txRes.data) {
+      return { success: false, error: txRes.error || 'Failed to close fiscal period' };
+    }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync: true });
+    } else if (txRes.data.closingEntry) {
+      commitErpDelta(
+        {
           newBalances: [],
           newMovements: [],
           newCostSnapshots: [],
-          newJournalEntries: posted.isDuplicate ? [] : [posted.entry],
-          newJournalLines: posted.isDuplicate ? [] : posted.lines,
+          newJournalEntries: [txRes.data.closingEntry],
+          newJournalLines: txRes.data.closingLines || [],
           newAuditEvents: [],
-        });
-      }
-
-      const closedPeriod: FiscalPeriod = {
-        ...period,
-        status: 'closed',
-        closedAt: new Date().toISOString(),
-        closedBy: currentUser.name,
-        closingJournalEntryId: closingEntryId,
-      };
-      setFiscalPeriods((prev) => {
-        const next = prev.map((p) => (p.id === periodId ? closedPeriod : p));
-        fiscalPeriodsRef.current = next;
-        return next;
-      });
-      saveErpRecord('fiscalPeriods', closedPeriod).catch(() => {});
-      const audit = buildImmutableAuditEvent({
-        actorId: currentUser.id,
-        actorName: currentUser.name,
-        actorRole: currentUser.role,
-        branchId: operationalLocationId,
-        action: 'FISCAL_PERIOD_CLOSED',
-        targetEntity: 'fiscalPeriods',
-        targetId: periodId,
-        previousValue: { status: period.status },
-        newValue: { status: 'closed', closingEntryId },
-      });
-      commitErpDelta({
-        newBalances: [],
-        newMovements: [],
-        newCostSnapshots: [],
-        newJournalEntries: [],
-        newJournalLines: [],
-        newAuditEvents: [audit],
-      });
-      return { success: true };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to close fiscal period' };
+        },
+        { skipRemoteSync: true }
+      );
     }
+
+    const closedPeriod = txRes.data.closedPeriod;
+    setFiscalPeriods((prev) => {
+      const next = prev.map((p) => (p.id === periodId ? closedPeriod : p));
+      fiscalPeriodsRef.current = next;
+      return next;
+    });
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('closeFiscalPeriod.savePeriod', saveErpRecord('fiscalPeriods', closedPeriod));
+    }
+
+    return { success: true };
   };
 
   const reconcileArApWithGl = (): SubledgerReconciliationReport => {
@@ -13821,6 +13778,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       creditAccounts: customerCreditAccounts,
       customers,
       suppliers,
+    });
+  };
+
+  const verifyErpMigration = () =>
+    verifyErpMigrationIntegrity({
+      chartOfAccounts: chartOfAccountsRef.current,
+      journalEntries: journalEntriesRef.current,
+      journalLines: journalLinesRef.current,
+      stockBalances: stockBalancesRef.current,
+      stockMovements: stockMovementsRef.current,
+      creditAccounts: customerCreditAccountsRef.current,
+      suppliers: suppliersRef.current,
+      syncIdempotencyKeys,
+    });
+
+  const runFullIntegrityCheck = async (): Promise<ErpIntegrityReport> => {
+    if (isMySqlActive() || isFirestoreActive()) {
+      const res = await callAuthoritativeErpEndpoint<{ report?: ErpIntegrityReport }>(
+        '/api/erp/integrity-check',
+        {}
+      );
+      if (res.success && res.data?.report) {
+        return res.data.report;
+      }
+      throw new Error(res.error || 'Server ERP integrity audit request failed.');
+    }
+    return runErpIntegrityCheck({
+      chartOfAccounts: chartOfAccountsRef.current,
+      fiscalPeriods: fiscalPeriodsRef.current,
+      journalEntries: journalEntriesRef.current,
+      journalLines: journalLinesRef.current,
+      stockBalances: stockBalancesRef.current,
+      stockMovements: stockMovementsRef.current,
+      fabrics: fabricsRef.current,
+      customers: customersRef.current,
+      creditAccounts: customerCreditAccountsRef.current,
+      suppliers: suppliersRef.current,
+      supplierInvoices: supplierInvoicesRef.current,
+      paymentAllocations,
+      sales,
+      returns,
+      stockTransferNotes,
+      goodsReceivedNotes,
+      syncIdempotencyKeys: syncIdempotencyKeysRef.current,
+      storeAllowsNegativeStock: Boolean(storeSettings.featureModules?.negativeStockAllowed),
     });
   };
 
@@ -13859,7 +13861,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const getBranchSkuStockSummary = (fabricId: string, branchId?: string) =>
     getBranchStockSummary(stockBalancesRef.current, fabricId, branchId || operationalLocationId);
 
-  const adjustStockWithLedger = (params: {
+  const adjustStockWithLedger = async (params: {
     fabricId: string;
     variantId?: string;
     branchId?: string;
@@ -13868,31 +13870,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     unitCost?: number;
     movementType: StockMovementType;
     reason: string;
-  }): { success: boolean; error?: string } => {
-    try {
-      const targetBranch = params.branchId || operationalLocationId;
-      const delta = orchestrateManualStockAdjustmentErpEffects(getErpSnapshot(), {
-        ...params,
-        branchId: targetBranch,
-      });
-      commitErpDelta(delta);
+    allowNegativeOverride?: boolean;
+    overrideToken?: string;
+  }): Promise<{ success: boolean; error?: string }> => {
+    const targetBranch = params.branchId || operationalLocationId;
+    const allowNegative =
+      Boolean(storeSettings.featureModules?.negativeStockAllowed) ||
+      Boolean(params.allowNegativeOverride);
 
-      const fab = fabricsRef.current.find((f) => f.id === params.fabricId);
-      if (fab) {
-        const curQty = Number(fab.stockByLocation?.[targetBranch] || 0);
-        const nextQty = Math.max(0, Number((curQty + params.deltaQty).toFixed(4)));
-        updateFabric(fab.id, { stockByLocation: { ...fab.stockByLocation, [targetBranch]: nextQty } }, { skipStockAlert: true });
-      }
-      if (isMySqlActive() && delta.newMovements[0]) {
-        callMySqlTransactionalEndpoint('/api/erp/stock/adjust', {
-          movement: delta.newMovements[0],
-          balance: delta.newBalances[0],
-        }).catch(() => {});
-      }
-      return { success: true };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Stock adjustment failed' };
+    const txRes = await executeManualStockAdjustment({
+      isOnline,
+      snapshot: getErpSnapshot(),
+      fabricId: params.fabricId,
+      variantId: params.variantId,
+      branchId: targetBranch,
+      warehouseLocationId: params.warehouseLocationId,
+      deltaQty: params.deltaQty,
+      unitCost: params.unitCost,
+      movementType: params.movementType,
+      reason: params.reason,
+      allowNegativeStock: allowNegative,
+      overrideToken: params.overrideToken,
+    });
+
+    if (!txRes.success) {
+      return { success: false, error: txRes.error || 'Stock adjustment failed' };
     }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+
+    const fab = fabricsRef.current.find((f) => f.id === params.fabricId);
+    if (fab) {
+      let updatedFab = applyVariantStockDelta(fab, params.variantId, targetBranch, params.deltaQty);
+      const fabBalances = stockBalancesRef.current.filter((b) => b.fabricId === fab.id);
+      if (fabBalances.length > 0) {
+        updatedFab = {
+          ...updatedFab,
+          stockByLocation: deriveLegacyStockByLocation(fab.id, fabBalances, updatedFab.stockByLocation),
+        };
+      }
+      setFabrics((prev) => prev.map((f) => (f.id === fab.id ? updatedFab : f)));
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('stockAdjust.saveFabric', saveFabricToFirestore(updatedFab));
+      }
+    }
+
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
+    return { success: true };
   };
 
   const addRfq = (rfqData: Omit<RfqRecord, 'id' | 'rfqNumber'>): RfqRecord => {
@@ -13903,7 +13932,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       rfqNumber,
     };
     setRfqs((prev) => [newRfq, ...prev]);
-    saveErpRecord('rfqs', newRfq).catch(() => {});
+    ensureRemoteWrite('addRfq.save', saveErpRecord('rfqs', newRfq));
     return newRfq;
   };
 
@@ -13915,7 +13944,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       quotationNumber,
     };
     setSupplierQuotations((prev) => [newQuote, ...prev]);
-    saveErpRecord('supplierQuotations', newQuote).catch(() => {});
+    ensureRemoteWrite('addSupplierQuotation.save', saveErpRecord('supplierQuotations', newQuote));
     if (newQuote.rfqId) {
       setRfqs((prev) => prev.map((r) => (r.id === newQuote.rfqId ? { ...r, status: 'quoted' } : r)));
     }
@@ -13943,10 +13972,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return createdPo;
   };
 
-  const postSupplierInvoice = (params: {
+  const postSupplierInvoice = async (params: {
     invoiceInput: Omit<SupplierInvoice, 'id' | 'invoiceNumber' | 'threeWayMatchStatus' | 'matchVarianceAmount' | 'createdAt' | 'createdBy' | 'journalEntryId'>;
     approveOverride?: boolean;
-  }): { invoice: SupplierInvoice; success: boolean } => {
+    overrideToken?: string;
+  }): Promise<{ invoice?: SupplierInvoice; success: boolean; error?: string }> => {
     const po = params.invoiceInput.purchaseOrderId
       ? unifiedPurchaseOrders.find((p) => p.id === params.invoiceInput.purchaseOrderId)
       : undefined;
@@ -13954,29 +13984,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ? goodsReceivedNotes.find((g) => g.id === params.invoiceInput.grnId)
       : undefined;
 
-    const invDelta = orchestrateSupplierInvoiceErpEffects(getErpSnapshot(), {
+    const txRes = await executeSupplierInvoicePost({
+      isOnline,
+      snapshot: getErpSnapshot(),
       invoiceInput: params.invoiceInput,
       existingCount: supplierInvoicesRef.current.length,
       po,
       grn,
+      existingInvoices: supplierInvoicesRef.current,
       approveOverride: params.approveOverride,
+      overrideToken: params.overrideToken,
     });
 
+    if (!txRes.success || !txRes.data?.invoice) {
+      return { success: false, error: txRes.error || 'Supplier invoice posting failed.' };
+    }
+
+    const skipRemoteSync = txRes.mode !== 'local';
+    const postedInv = txRes.data.invoice;
+
     setSupplierInvoices((prev) => {
-      const next = [invDelta.invoice, ...prev];
+      const next = [postedInv, ...prev];
       supplierInvoicesRef.current = next;
       return next;
     });
-    saveErpRecord('supplierInvoices', invDelta.invoice).catch(() => {});
-    commitErpDelta(invDelta);
-
-    // If posted & supplier payable not already booked via GRN, reflect supplier balance
-    if (invDelta.invoice.status === 'posted') {
-      if (isMySqlActive()) {
-        callMySqlTransactionalEndpoint('/api/erp/purchasing/invoice', { invoice: invDelta.invoice }).catch(() => {});
-      }
+    if (!skipRemoteSync) {
+      ensureRemoteWrite('postSupplierInvoice.save', saveErpRecord('supplierInvoices', postedInv));
     }
-    return { invoice: invDelta.invoice, success: true };
+    if (txRes.delta) {
+      commitErpDelta(txRes.delta, { skipRemoteSync });
+    }
+
+    if (postedInv.status === 'posted') {
+      setSuppliers((prev) => {
+        const next = prev.map((s) => {
+          if (s.id !== postedInv.supplierId) return s;
+          const updatedSup = {
+            ...s,
+            totalPurchases: Number(((s.totalPurchases || 0) + postedInv.grandTotal).toFixed(2)),
+            outstandingPayable: Number(((s.outstandingPayable || 0) + postedInv.grandTotal).toFixed(2)),
+          };
+          if (!skipRemoteSync) ensureRemoteWrite('postSupplierInvoice.saveSupplier', saveSupplierToFirestore(updatedSup));
+          return updatedSup;
+        });
+        suppliersRef.current = next;
+        return next;
+      });
+    }
+
+    if (txRes.mode === 'offline_queued') {
+      await refreshOfflineQueue();
+    }
+    return { invoice: postedInv, success: true };
   };
 
   const addPricingRule = (ruleData: Omit<PricingRule, 'id'>): PricingRule => {
@@ -13985,7 +14044,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: `prule_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
     };
     setPricingRules((prev) => [newRule, ...prev]);
-    saveErpRecord('pricingRules', newRule).catch(() => {});
+    ensureRemoteWrite('addPricingRule.save', saveErpRecord('pricingRules', newRule));
     return newRule;
   };
 
@@ -13994,7 +14053,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((r) => {
         if (r.id !== id) return r;
         const updated = { ...r, active: !r.active };
-        saveErpRecord('pricingRules', updated).catch(() => {});
+        ensureRemoteWrite('togglePricingRule.save', saveErpRecord('pricingRules', updated));
         return updated;
       })
     );
@@ -14011,7 +14070,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }): StorefrontOrder => {
     const order = buildStorefrontOrder(params);
     setStorefrontOrders((prev) => [order, ...prev]);
-    saveErpRecord('storefrontOrders', order).catch(() => {});
+    ensureRemoteWrite('createStorefrontOrder.save', saveErpRecord('storefrontOrders', order));
     addActivityLog({
       actionType: 'sale_completed',
       summary: `Web Storefront Order ${order.orderNumber} placed by ${order.customerName}`,
@@ -14026,7 +14085,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((o) => {
         if (o.id !== id) return o;
         const updated = { ...o, status };
-        saveErpRecord('storefrontOrders', updated).catch(() => {});
+        ensureRemoteWrite('updateStorefrontOrderStatus.save', saveErpRecord('storefrontOrders', updated));
         return updated;
       })
     );
@@ -14369,6 +14428,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         postBalancedJournal,
         closeFiscalPeriod,
         reconcileArApWithGl,
+        verifyErpMigration,
+        runFullIntegrityCheck,
         getTrialBalanceReport,
         getGlIncomeStatement,
         getGlBalanceSheet,

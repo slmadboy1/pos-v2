@@ -308,7 +308,7 @@ export interface SaleTransaction {
   loyaltyPointsEarned: number;
   grandTotal: number;
   payments: PaymentBreakdown;
-  paymentStatus: 'paid' | 'partial' | 'credit' | 'refunded' | 'credit_adjusted';
+  paymentStatus: 'paid' | 'partial' | 'credit' | 'refunded' | 'credit_adjusted' | 'VOIDED';
   creditReturnAmount?: number;
   notes?: string;
   customNotes?: string;
@@ -360,6 +360,9 @@ export interface SaleTransaction {
     unitCostAtSale: number;
     totalCost: number;
   }>;
+  voidReason?: string;
+  voidedAt?: string;
+  authorizedBy?: string;
 }
 
 export interface ReturnExchangeRecord {
@@ -1457,8 +1460,18 @@ export interface StaffUser {
   shiftTiming?: string; // e.g. "Morning: 09:00 - 18:00"
   createdAt: string;
   lastLogin?: string;
+  sessionVersion?: number;
   isStaged?: boolean; // When created by dummy admin awaiting Super Admin approval
   stagedStatus?: 'pending' | 'approved' | 'rejected';
+}
+
+export interface StaffPrivateCredentialRecord {
+  staffId: string;
+  username: string;
+  passwordHash?: string;
+  pinHash?: string;
+  credentialSalt: string;
+  updatedAt: string;
 }
 
 export interface DummyPendingApproval {
@@ -1740,6 +1753,7 @@ export interface StoreFeatureModules {
   enableTransferDiscrepancyResolution?: boolean; // In-transit shortage / dispute resolution on receive
   dummyAdminMaskOnlyCash?: boolean; // Mask only cash sales for audit, digital sales shown 100%
   dummyAdminHoneypotExport?: boolean; // Exports masked CSV for dummy admin accounts
+  negativeStockAllowed?: boolean; // Store-wide policy: blocks negative stock unless explicitly enabled or manager-overridden
 }
 
 // -------------------------------------------------------------
@@ -2077,6 +2091,7 @@ export interface StockTransferItem {
   metersTransferred?: number;
   rollsTransferredCount?: number;
   unitCostPrice?: number;
+  dispatchedUnitCost?: number;
   metersReceived?: number;
   discrepancyMeters?: number;
   condition?: 'good' | 'damaged' | 'shortage' | 'excess';
@@ -2133,6 +2148,11 @@ export interface StockTransferNote {
 
   // Audit timeline tracking
   timeline?: StockTransferTimelineEvent[];
+  // Atomic In-Transit ERP Lock Metadata
+  inTransitDispatched?: boolean;
+  inTransitDispatchedAt?: string;
+  inTransitTotalCost?: number;
+  receiptConfirmedAt?: string;
 }
 
 // -------------------------------------------------------------

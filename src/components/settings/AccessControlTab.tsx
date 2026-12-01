@@ -429,12 +429,12 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
 
   const handleOpenPasswordManager = (user: StaffUser) => {
     setPasswordModalUser(user);
-    setNewPassword(user.password || '');
-    setNewPin(user.pin || '');
+    setNewPassword('');
+    setNewPin('');
     setShowPasswordText(false);
   };
 
-  const handleSavePasswordModal = (e: React.FormEvent) => {
+  const handleSavePasswordModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!passwordModalUser) return;
     if (newPin && newPin.length !== 4) {
@@ -442,9 +442,9 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
       return;
     }
 
-    updateStaffCredentials(passwordModalUser.id, {
-      password: newPassword,
-      pin: newPin,
+    await updateStaffCredentials(passwordModalUser.id, {
+      ...(newPassword ? { password: newPassword } : {}),
+      ...(newPin ? { pin: newPin } : {}),
     });
 
     triggerSuccess(`Successfully updated credentials for ${passwordModalUser.name}.`);
@@ -597,7 +597,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
       name: user.name,
       username: user.username,
       role: user.role,
-      pin: user.pin,
+      pin: '',
       assignedLocationId: user.assignedLocationId || 'loc_main',
       email: user.email || '',
       phone: user.phone || '',
@@ -643,8 +643,13 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
       return;
     }
 
-    if (!userFormData.pin || userFormData.pin.length < 4 || !/^\d+$/.test(userFormData.pin)) {
-      setModalError('Validation Error: Security PIN must be exactly 4 to 6 numeric digits.');
+    if (!editingUser && (!userFormData.pin || userFormData.pin.length < 4 || !/^\d+$/.test(userFormData.pin))) {
+      setModalError('Validation Error: Security PIN must be 4 to 6 numeric digits.');
+      setModalSubTab('profile');
+      return;
+    }
+    if (editingUser && userFormData.pin && (userFormData.pin.length < 4 || !/^\d+$/.test(userFormData.pin))) {
+      setModalError('Validation Error: New Security PIN must be 4 to 6 numeric digits.');
       setModalSubTab('profile');
       return;
     }
@@ -677,8 +682,10 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
     }
 
     if (editingUser) {
+      const { pin: formPin, ...restProfile } = userFormData;
       updateStaffUser(editingUser.id, {
-        ...userFormData,
+        ...restProfile,
+        ...(formPin ? { pin: formPin } : {}),
         name: trimmedName,
         username: trimmedUsername,
       });
@@ -703,11 +710,13 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
     }));
   };
 
-  const handleQuickSwitchOperator = (userId: string) => {
-    const success = switchUser(userId);
+  const handleQuickSwitchOperator = async (userId: string) => {
+    const success = await switchUser(userId);
     if (success) {
       const user = staffUsers.find((u) => u.id === userId);
       triggerSuccess(`Switched active operator to ${user?.name} (${user?.role})`);
+    } else {
+      triggerSuccess('Account requires PIN verification — use the top-bar operator switcher.');
     }
   };
 
@@ -1682,13 +1691,13 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
 
                       <td className="p-3">
                         <div className="flex items-center gap-1.5 font-mono">
-                          <span className="px-1.5 py-0.5 bg-slate-100 rounded text-slate-800 border border-slate-200">
-                            {isPinRevealed ? user.pin : '••••'}
+                          <span className="px-1.5 py-0.5 bg-slate-100 rounded text-slate-700 border border-slate-200 text-[10px]">
+                            {isPinRevealed ? 'Hashed (SHA-256)' : '••••'}
                           </span>
                           <button
                             type="button"
                             onClick={() => togglePinReveal(user.id)}
-                            title={isPinRevealed ? 'Hide PIN' : 'Reveal PIN'}
+                            title={isPinRevealed ? 'Hide PIN status' : 'Show PIN protection status'}
                             className="text-slate-400 hover:text-slate-600"
                           >
                             {isPinRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -1932,14 +1941,16 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                     </div>
 
                     <div>
-                      <label className="font-semibold text-slate-700 block mb-1">Security PIN (4-6 digits) *</label>
+                      <label className="font-semibold text-slate-700 block mb-1">
+                        Security PIN (4-6 digits) {editingUser ? '(Optional override)' : '*'}
+                      </label>
                       <input
-                        type="text"
-                        required
+                        type="password"
+                        required={!editingUser}
                         maxLength={6}
                         value={userFormData.pin}
                         onChange={(e) => setUserFormData({ ...userFormData, pin: e.target.value.replace(/[^0-9]/g, '') })}
-                        placeholder="4-digit PIN"
+                        placeholder={editingUser ? 'Leave blank to keep existing PIN' : '4-digit PIN'}
                         className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono tracking-widest text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                       />
                     </div>

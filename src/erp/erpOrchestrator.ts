@@ -31,6 +31,7 @@ import {
   buildGrnJournalInput,
   buildPosSaleJournalInput,
   buildReturnJournalInput,
+  buildSaleVoidJournalInput,
   buildStockTransferDispatchJournalInput,
   buildStockTransferReceiptJournalInput,
   buildSupplierInvoiceJournalInput,
@@ -39,6 +40,12 @@ import {
   CreatePostedJournalInput,
   postBalancedJournalEntry,
 } from './accountingEngine';
+import {
+  normalizeGrnLineItem,
+  normalizeSaleLineItem,
+  normalizeTailoringOrderConsumption,
+  normalizeTransferLineItem,
+} from './canonicalContracts';
 import { buildImmutableAuditEvent } from './auditEngine';
 import { evaluateThreeWayMatch, allocatePaymentAcrossSupplierInvoices } from './purchasingEngine';
 import { InwardPurchaseOrder, Supplier } from '../types';
@@ -75,8 +82,8 @@ function mergeBalanceIntoWorkingList(list: StockBalance[], updated: StockBalance
 }
 
 /**
- * Ensures a StockBalance row exists in the working array for a fabric at a branch/warehouse
- * before applying an outbound movement, seeding from FabricItem.stockByLocation if needed.
+ * Seeds a StockBalance row ONLY when explicit migration seeding (`allowMigrationSeed: true`)
+ * is enabled during initial ERP cutover.
  */
 function ensureSeededBalance(
   balances: StockBalance[],
@@ -84,17 +91,19 @@ function ensureSeededBalance(
   fabricId: string,
   variantId: string,
   branchId: string,
-  warehouseLocationId: string
+  warehouseLocationId: string,
+  allowMigrationSeed: boolean
 ): StockBalance[] {
   const id = makeStockBalanceId(fabricId, variantId, warehouseLocationId);
   if (balances.some((b) => b.id === id)) return balances;
+  if (!allowMigrationSeed) return balances;
 
   const fab = fabrics.find((f) => f.id === fabricId);
   if (!fab) return balances;
 
-  // Compute unallocated stock on this branch from FabricItem if no balance rows exist yet for this SKU+branch
   const anyBranchRow = balances.some((b) => b.fabricId === fabricId && b.branchId === branchId);
   const initialOnHand = anyBranchRow ? 0 : Math.max(0, Number(fab.stockByLocation?.[branchId] || 0));
+  if (initialOnHand <= 0) return balances;
   const avgCost = Math.max(0, Number(fab.costPrice || 0));
   const seeded: StockBalance = {
     id,
@@ -113,28 +122,67 @@ function ensureSeededBalance(
   return [...balances, seeded];
 }
 
+function resolveBranchExistingAvgCost(
+  balances: StockBalance[],
+  fabricId: string,
+  variantId: string,
+  branchId: string
+): number | undefined {
+  const showroomId = makeStockBalanceId(fabricId, variantId, getDefaultWarehouseId(branchId, 'showroom'));
+  const returnsId = makeStockBalanceId(fabricId, variantId, getDefaultWarehouseId(branchId, 'returns'));
+  const backstoreId = makeStockBalanceId(fabricId, variantId, getDefaultWarehouseId(branchId, 'back_store'));
+  const match =
+    balances.find((b) => b.id === showroomId) ||
+    balances.find((b) => b.id === returnsId) ||
+    balances.find((b) => b.id === backstoreId) ||
+    balances.find((b) => b.fabricId === fabricId && b.branchId === branchId);
+  const val = match && Number.isFinite(Number(match.avgUnitCost)) ? Number(match.avgUnitCost) : 0;
+  return val > 0 ? val : undefined;
+}
+
+export interface ErpOverrideMetadata {
+  approvedById?: string;
+  approvedByName?: string;
+  approvedByRole?: string;
+  reason?: string;
+  overrideTokenId?: string;
+}
+
+export interface ErpExecutionPolicy {
+  allowNegativeStock?: boolean;
+  allowVarianceOverride?: boolean;
+  strictMissingBalance?: boolean;
+  allowMigrationSeed?: boolean;
+  overrideMetadata?: ErpOverrideMetadata;
+}
+
+export function postGlBundleOrThrow(
+  snapshot: ErpLedgerContextSnapshot,
+  input: CreatePostedJournalInput | null
+): { entry?: JournalEntry; lines: JournalLine[] } {
+  if (!input) return { lines: [] };
+  const res = postBalancedJournalEntry({
+    coa: snapshot.coa,
+    fiscalPeriods: snapshot.fiscalPeriods,
+    existingEntries: snapshot.journalEntries,
+    input,
+  });
+  if (res.isDuplicate) return { lines: [] };
+  return { entry: res.entry, lines: res.lines };
+}
+
+/** @deprecated Use postGlBundleOrThrow; retained strictly to fail loudly instead of silently dropping JEs */
 export function tryPostGlBundle(
   snapshot: ErpLedgerContextSnapshot,
   input: CreatePostedJournalInput | null
 ): { entry?: JournalEntry; lines: JournalLine[]; error?: string } {
-  if (!input) return { lines: [] };
-  try {
-    const res = postBalancedJournalEntry({
-      coa: snapshot.coa,
-      fiscalPeriods: snapshot.fiscalPeriods,
-      existingEntries: snapshot.journalEntries,
-      input,
-    });
-    if (res.isDuplicate) return { lines: [] };
-    return { entry: res.entry, lines: res.lines };
-  } catch (err: any) {
-    return { lines: [], error: err?.message || 'GL posting skipped' };
-  }
+  return postGlBundleOrThrow(snapshot, input);
 }
 
 export function orchestrateSaleErpEffects(
   snapshot: ErpLedgerContextSnapshot,
-  sale: SaleTransaction
+  sale: SaleTransaction,
+  policy: ErpExecutionPolicy = {}
 ): ErpMutationDelta & { updatedSale: SaleTransaction } {
   let workingBalances = [...snapshot.stockBalances];
   const workingMovements = [...snapshot.stockMovements];
@@ -143,13 +191,15 @@ export function orchestrateSaleErpEffects(
   const newCostSnapshots: InventoryCostSnapshot[] = [];
 
   let totalCogs = 0;
-  const enrichedItems = (sale.items || []).map((item) => {
-    const fabId = item.fabric?.id;
+  const allowLegacySeed = Boolean(policy.allowMigrationSeed && !policy.strictMissingBalance);
+  const enrichedItems = (sale.items || []).map((item, lineIdx) => {
+    const norm = normalizeSaleLineItem(item);
+    const fabId = norm.fabricId;
     if (!fabId) return item;
-    const variantId = item.selectedVariantId || 'base';
+    const variantId = norm.variantId;
     const whId = getDefaultWarehouseId(
       sale.locationId,
-      item.isReturn ? 'returns' : 'showroom'
+      norm.isReturn ? 'returns' : 'showroom'
     );
     workingBalances = ensureSeededBalance(
       workingBalances,
@@ -157,56 +207,72 @@ export function orchestrateSaleErpEffects(
       fabId,
       variantId,
       sale.locationId,
-      whId
+      whId,
+      allowLegacySeed
     );
-    const qty = Math.abs(Number(item.quantity || 0));
+    const qty = norm.quantity;
     if (qty <= 0) return item;
 
-    const deltaQty = item.isReturn ? qty : -qty;
-    try {
-      const movRes = applyStockMovement(
-        workingBalances,
-        workingMovements,
-        {
-          fabricId: fabId,
-          variantId,
-          branchId: sale.locationId,
-          warehouseLocationId: whId,
-          deltaQty,
-          movementType: item.isReturn ? 'return' : 'sale',
-          unitCost: item.isReturn ? Number(item.costAtSale ?? item.fabric?.costPrice ?? 0) : undefined,
-          referenceDocType: 'sale',
-          referenceDocId: sale.id,
-          referenceNumber: sale.invoiceNumber,
-          actorId: snapshot.actorId,
-          actorName: snapshot.actorName,
-          idempotencyKey: `${sale.idempotencyKey || sale.id}_${fabId}_${variantId}_${item.isReturn ? 'ret' : 'sale'}`,
-          allowNegativeStock: true, // POS UI already enforces physical checks / overrides
-        },
-        Number(item.fabric?.costPrice || 0)
-      );
-      if (!movRes.isDuplicate) {
-        workingBalances = mergeBalanceIntoWorkingList(workingBalances, movRes.updatedBalance);
-        workingMovements.push(movRes.movement);
-        newBalancesMap.set(movRes.updatedBalance.id, movRes.updatedBalance);
-        newMovements.push(movRes.movement);
-        if (movRes.costSnapshot) newCostSnapshots.push(movRes.costSnapshot);
-      }
-      const lineCogs = Math.abs(movRes.movement.totalCostImpact);
-      if (item.isReturn) {
-        totalCogs -= lineCogs;
+    let returnUnitCost: number | undefined;
+    if (norm.isReturn) {
+      if (norm.costAtSale !== undefined && Number.isFinite(Number(norm.costAtSale))) {
+        returnUnitCost = Number(norm.costAtSale);
       } else {
-        totalCogs += lineCogs;
+        returnUnitCost = resolveBranchExistingAvgCost(
+          workingBalances,
+          fabId,
+          variantId,
+          sale.locationId
+        );
       }
-      return {
-        ...item,
-        costAtSale: movRes.movement.unitCostAtEvent,
-      };
-    } catch {
-      const fallbackUnit = Number(item.fabric?.costPrice || 0);
-      totalCogs += (item.isReturn ? -1 : 1) * qty * fallbackUnit;
-      return { ...item, costAtSale: fallbackUnit };
+      if (returnUnitCost === undefined) {
+        throw new Error(
+          `MISSING_COST_DATA: Missing original costAtSale and StockBalance.avgUnitCost for returned SKU ${fabId}.`
+        );
+      }
     }
+
+    const deltaQty = norm.isReturn ? qty : -qty;
+    const movRes = applyStockMovement(
+      workingBalances,
+      workingMovements,
+      {
+        fabricId: fabId,
+        variantId,
+        branchId: sale.locationId,
+        warehouseLocationId: whId,
+        deltaQty,
+        movementType: norm.isReturn ? 'return' : 'sale',
+        unitCost: returnUnitCost,
+        referenceDocType: 'sale',
+        referenceDocId: sale.id,
+        referenceNumber: sale.invoiceNumber,
+        actorId: snapshot.actorId,
+        actorName: snapshot.actorName,
+        idempotencyKey: `${sale.idempotencyKey || sale.id}_${fabId}_${variantId}_${norm.isReturn ? 'ret' : 'sale'}_l${lineIdx}`,
+        allowNegativeStock: Boolean(policy.allowNegativeStock),
+        allowUninitializedBalance: Boolean(
+          norm.isReturn || (policy.allowNegativeStock && !policy.strictMissingBalance)
+        ),
+      }
+    );
+    if (!movRes.isDuplicate) {
+      workingBalances = mergeBalanceIntoWorkingList(workingBalances, movRes.updatedBalance);
+      workingMovements.push(movRes.movement);
+      newBalancesMap.set(movRes.updatedBalance.id, movRes.updatedBalance);
+      newMovements.push(movRes.movement);
+      if (movRes.costSnapshot) newCostSnapshots.push(movRes.costSnapshot);
+    }
+    const lineCogs = Math.abs(movRes.movement.totalCostImpact);
+    if (norm.isReturn) {
+      totalCogs -= lineCogs;
+    } else {
+      totalCogs += lineCogs;
+    }
+    return {
+      ...item,
+      costAtSale: movRes.movement.unitCostAtEvent,
+    };
   });
 
   const roundedCogs = Math.round((Math.max(0, totalCogs) + Number.EPSILON) * 100) / 100;
@@ -217,7 +283,7 @@ export function orchestrateSaleErpEffects(
   };
 
   const jeInput = buildPosSaleJournalInput(enrichedSale, roundedCogs, snapshot.actorName);
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
   if (posted.entry) {
     enrichedSale.journalEntryId = posted.entry.id;
   }
@@ -227,7 +293,7 @@ export function orchestrateSaleErpEffects(
     actorName: snapshot.actorName,
     actorRole: snapshot.actorRole,
     branchId: sale.locationId,
-    action: 'SALE_COMPLETED',
+    action: policy.allowNegativeStock && policy.overrideMetadata ? 'SALE_NEGATIVE_STOCK_OVERRIDE' : 'SALE_COMPLETED',
     targetEntity: 'sales',
     targetId: sale.id,
     newValue: {
@@ -236,7 +302,11 @@ export function orchestrateSaleErpEffects(
       taxTotal: sale.taxTotal,
       costOfGoodsSold: roundedCogs,
       journalEntryId: posted.entry?.id,
+      negativeStockOverride: Boolean(policy.allowNegativeStock),
     },
+    reason: policy.overrideMetadata?.reason,
+    approvedById: policy.overrideMetadata?.approvedById,
+    approvedByName: policy.overrideMetadata?.approvedByName,
     referenceTxId: sale.invoiceNumber,
   });
 
@@ -251,10 +321,125 @@ export function orchestrateSaleErpEffects(
   };
 }
 
+export function orchestrateSaleVoidErpEffects(
+  snapshot: ErpLedgerContextSnapshot,
+  sale: SaleTransaction,
+  reason: string,
+  policy: ErpExecutionPolicy = {}
+): ErpMutationDelta & { voidedSale: SaleTransaction } {
+  if ((sale as any).status === 'VOIDED' || sale.paymentStatus === 'VOIDED') {
+    throw new Error(`ALREADY_VOIDED: Sale ${sale.invoiceNumber} is already voided.`);
+  }
+  const cleanReason = String(reason || '').trim();
+  if (cleanReason.length < 3) {
+    throw new Error('VALIDATION_FAILED: A void reason (minimum 3 characters) is required.');
+  }
+
+  let workingBalances = [...snapshot.stockBalances];
+  const workingMovements = [...snapshot.stockMovements];
+  const newBalancesMap = new Map<string, StockBalance>();
+  const newMovements: StockMovement[] = [];
+  const newCostSnapshots: InventoryCostSnapshot[] = [];
+
+  (sale.items || []).forEach((item, lineIdx) => {
+    const norm = normalizeSaleLineItem(item);
+    if (!norm.fabricId || norm.quantity <= 0) return;
+    const whId = getDefaultWarehouseId(sale.locationId, norm.isReturn ? 'returns' : 'showroom');
+    const resolvedCost =
+      norm.costAtSale !== undefined && Number.isFinite(Number(norm.costAtSale))
+        ? Number(norm.costAtSale)
+        : resolveBranchExistingAvgCost(workingBalances, norm.fabricId, norm.variantId, sale.locationId);
+    if (resolvedCost === undefined) {
+      throw new Error(
+        `MISSING_COST_DATA: Cannot void sale ${sale.invoiceNumber}; missing costAtSale and StockBalance.avgUnitCost for SKU ${norm.fabricId}.`
+      );
+    }
+    const deltaQty = norm.isReturn ? -norm.quantity : norm.quantity;
+
+    const movRes = applyStockMovement(
+      workingBalances,
+      workingMovements,
+      {
+        fabricId: norm.fabricId,
+        variantId: norm.variantId,
+        branchId: sale.locationId,
+        warehouseLocationId: whId,
+        deltaQty,
+        unitCost: deltaQty > 0 ? resolvedCost : undefined,
+        movementType: deltaQty > 0 ? 'return' : 'stock_adjustment',
+        referenceDocType: 'sale_void',
+        referenceDocId: sale.id,
+        referenceNumber: sale.invoiceNumber,
+        reason: `Void ${sale.invoiceNumber}: ${cleanReason}`,
+        actorId: snapshot.actorId,
+        actorName: snapshot.actorName,
+        idempotencyKey: `void_${sale.id}_${norm.fabricId}_${norm.variantId}_l${lineIdx}`,
+        allowNegativeStock: true,
+        allowUninitializedBalance: deltaQty > 0,
+      }
+    );
+    if (!movRes.isDuplicate) {
+      workingBalances = mergeBalanceIntoWorkingList(workingBalances, movRes.updatedBalance);
+      workingMovements.push(movRes.movement);
+      newBalancesMap.set(movRes.updatedBalance.id, movRes.updatedBalance);
+      newMovements.push(movRes.movement);
+      if (movRes.costSnapshot) newCostSnapshots.push(movRes.costSnapshot);
+    }
+  });
+
+  const jeInput = buildSaleVoidJournalInput(sale, snapshot.actorName, cleanReason);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
+  const nowIso = new Date().toISOString();
+  const approverName = policy.overrideMetadata?.approvedByName || snapshot.actorName;
+
+  const voidedSale: SaleTransaction = {
+    ...sale,
+    status: 'VOIDED',
+    paymentStatus: 'VOIDED',
+    voidReason: cleanReason,
+    authorizedBy: approverName,
+    voidedAt: nowIso,
+  };
+
+  const audit = buildImmutableAuditEvent({
+    actorId: snapshot.actorId,
+    actorName: snapshot.actorName,
+    actorRole: snapshot.actorRole,
+    branchId: sale.locationId,
+    action: 'SALE_VOIDED',
+    targetEntity: 'sales',
+    targetId: sale.id,
+    previousValue: {
+      invoiceNumber: sale.invoiceNumber,
+      grandTotal: sale.grandTotal,
+      paymentStatus: sale.paymentStatus,
+    },
+    newValue: {
+      status: 'VOIDED',
+      journalEntryId: posted.entry?.id,
+    },
+    reason: cleanReason,
+    approvedById: policy.overrideMetadata?.approvedById || snapshot.actorId,
+    approvedByName: approverName,
+    referenceTxId: sale.invoiceNumber,
+  });
+
+  return {
+    voidedSale,
+    newBalances: Array.from(newBalancesMap.values()),
+    newMovements,
+    newCostSnapshots,
+    newJournalEntries: posted.entry ? [posted.entry] : [],
+    newJournalLines: posted.lines,
+    newAuditEvents: [audit],
+  };
+}
+
 export function orchestrateReturnErpEffects(
   snapshot: ErpLedgerContextSnapshot,
   ret: ReturnExchangeRecord,
-  originalSale?: SaleTransaction
+  originalSale?: SaleTransaction,
+  policy: ErpExecutionPolicy = {}
 ): ErpMutationDelta {
   let workingBalances = [...snapshot.stockBalances];
   const workingMovements = [...snapshot.stockMovements];
@@ -265,22 +450,29 @@ export function orchestrateReturnErpEffects(
   let restockedCostTotal = 0;
   let taxReversedTotal = 0;
 
-  for (const ri of ret.returnedItems || []) {
+  const allowLegacySeed = Boolean(policy.allowMigrationSeed && !policy.strictMissingBalance);
+  (ret.returnedItems || []).forEach((ri, rIdx) => {
     const variantId = ri.variantId || 'base';
     const whId = getDefaultWarehouseId(ret.locationId, 'returns');
-    workingBalances = ensureSeededBalance(
-      workingBalances,
-      snapshot.fabrics,
-      ri.fabricId,
-      variantId,
-      ret.locationId,
-      whId
-    );
     const origLine = originalSale?.items?.find(
       (i) => i.fabric?.id === ri.fabricId && (i.selectedVariantId || 'base') === variantId
     );
     const fab = snapshot.fabrics.find((f) => f.id === ri.fabricId);
-    const historicalCost = Number(origLine?.costAtSale ?? fab?.costPrice ?? 0);
+    const explicitRiCost =
+      (ri as any).costAtSale !== undefined && Number.isFinite(Number((ri as any).costAtSale))
+        ? Number((ri as any).costAtSale)
+        : undefined;
+    const historicalCost =
+      origLine?.costAtSale !== undefined && Number.isFinite(Number(origLine.costAtSale))
+        ? Number(origLine.costAtSale)
+        : explicitRiCost !== undefined
+        ? explicitRiCost
+        : resolveBranchExistingAvgCost(workingBalances, ri.fabricId, variantId, ret.locationId);
+    if (historicalCost === undefined) {
+      throw new Error(
+        `MISSING_COST_DATA: Cannot process return for SKU ${ri.fabricId} without original costAtSale or branch StockBalance.avgUnitCost.`
+      );
+    }
     const qty = Math.abs(Number(ri.quantity || 0));
     if (qty > 0) {
       const movRes = applyStockMovement(
@@ -299,9 +491,9 @@ export function orchestrateReturnErpEffects(
           referenceNumber: ret.returnNumber,
           actorId: snapshot.actorId,
           actorName: snapshot.actorName,
-          idempotencyKey: `ret_in_${ret.id}_${ri.fabricId}_${variantId}`,
-        },
-        historicalCost
+          idempotencyKey: `ret_in_${ret.id}_${ri.fabricId}_${variantId}_l${rIdx}`,
+          allowUninitializedBalance: true,
+        }
       );
       if (!movRes.isDuplicate) {
         workingBalances = mergeBalanceIntoWorkingList(workingBalances, movRes.updatedBalance);
@@ -316,12 +508,13 @@ export function orchestrateReturnErpEffects(
         taxReversedTotal += (Number(ri.refundAmount) * rate) / (100 + rate);
       }
     }
-  }
+  });
 
-  for (const ei of ret.exchangeItems || []) {
-    const fabId = ei.fabric?.id;
-    if (!fabId) continue;
-    const variantId = ei.selectedVariantId || 'base';
+  (ret.exchangeItems || []).forEach((ei, eIdx) => {
+    const norm = normalizeSaleLineItem(ei);
+    const fabId = norm.fabricId;
+    if (!fabId) return;
+    const variantId = norm.variantId;
     const whId = getDefaultWarehouseId(ret.locationId, 'showroom');
     workingBalances = ensureSeededBalance(
       workingBalances,
@@ -329,9 +522,10 @@ export function orchestrateReturnErpEffects(
       fabId,
       variantId,
       ret.locationId,
-      whId
+      whId,
+      allowLegacySeed
     );
-    const qty = Math.abs(Number(ei.quantity || 0));
+    const qty = norm.quantity;
     if (qty > 0) {
       const movRes = applyStockMovement(
         workingBalances,
@@ -348,10 +542,10 @@ export function orchestrateReturnErpEffects(
           referenceNumber: ret.returnNumber,
           actorId: snapshot.actorId,
           actorName: snapshot.actorName,
-          idempotencyKey: `ret_out_${ret.id}_${fabId}_${variantId}`,
-          allowNegativeStock: true,
-        },
-        Number(ei.fabric?.costPrice || 0)
+          idempotencyKey: `ret_out_${ret.id}_${fabId}_${variantId}_l${eIdx}`,
+          allowNegativeStock: Boolean(policy.allowNegativeStock),
+          allowUninitializedBalance: Boolean(policy.allowNegativeStock && !policy.strictMissingBalance),
+        }
       );
       if (!movRes.isDuplicate) {
         workingBalances = mergeBalanceIntoWorkingList(workingBalances, movRes.updatedBalance);
@@ -360,7 +554,7 @@ export function orchestrateReturnErpEffects(
         newMovements.push(movRes.movement);
       }
     }
-  }
+  });
 
   const jeInput = buildReturnJournalInput({
     ret,
@@ -368,7 +562,7 @@ export function orchestrateReturnErpEffects(
     taxReversedTotal: Math.round((taxReversedTotal + Number.EPSILON) * 100) / 100,
     createdBy: snapshot.actorName,
   });
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
 
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
@@ -408,36 +602,29 @@ export function orchestrateGrnErpEffects(
   const newCostSnapshots: InventoryCostSnapshot[] = [];
 
   let acceptedAmount = 0;
-  for (const item of grn.items || []) {
-    if (!item.fabricIdTarget || Number(item.acceptedMeters || 0) <= 0) continue;
+  for (const rawItem of grn.items || []) {
+    const norm = normalizeGrnLineItem(rawItem);
+    if (!norm.fabricId || norm.acceptedMeters <= 0) continue;
     const whId = getDefaultWarehouseId(grn.locationId, 'back_store');
-    workingBalances = ensureSeededBalance(
-      workingBalances,
-      snapshot.fabrics,
-      item.fabricIdTarget,
-      'base',
-      grn.locationId,
-      whId
-    );
     const movRes = applyStockMovement(
       workingBalances,
       workingMovements,
       {
-        fabricId: item.fabricIdTarget,
-        variantId: 'base',
+        fabricId: norm.fabricId,
+        variantId: norm.variantId,
         branchId: grn.locationId,
         warehouseLocationId: whId,
-        deltaQty: Number(item.acceptedMeters),
-        unitCost: Number(item.unitCostRate || 0),
+        deltaQty: norm.acceptedMeters,
+        unitCost: norm.unitCostRate,
         movementType: 'purchase_receipt',
         referenceDocType: 'grn',
         referenceDocId: grn.id,
         referenceNumber: grn.grnNumber,
         actorId: snapshot.actorId,
         actorName: snapshot.actorName,
-        idempotencyKey: `grn_${grn.id}_${item.fabricIdTarget}`,
-      },
-      Number(item.unitCostRate || 0)
+        idempotencyKey: `grn_${grn.id}_${norm.fabricId}_${norm.variantId}`,
+        allowUninitializedBalance: true,
+      }
     );
     if (!movRes.isDuplicate) {
       workingBalances = mergeBalanceIntoWorkingList(workingBalances, movRes.updatedBalance);
@@ -463,7 +650,7 @@ export function orchestrateGrnErpEffects(
         })
       : null;
 
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
     actorName: snapshot.actorName,
@@ -492,36 +679,51 @@ export function orchestrateGrnErpEffects(
 
 export function orchestrateTransferDispatchErpEffects(
   snapshot: ErpLedgerContextSnapshot,
-  stn: StockTransferNote
-): ErpMutationDelta {
+  stn: StockTransferNote,
+  policy: ErpExecutionPolicy = {}
+): ErpMutationDelta & { updatedStn: StockTransferNote } {
+  if (stn.status === 'confirmed_received' || stn.status === 'received' || stn.status === 'cancelled') {
+    throw new Error(`Cannot dispatch transfer ${stn.stnNumber}: status is already "${stn.status}".`);
+  }
+  if (stn.inTransitDispatched) {
+    throw new Error(`Transfer ${stn.stnNumber} has already been dispatched into In-Transit.`);
+  }
+
   const fromLoc = stn.fromLocationId || stn.sourceLocationId || '';
+  if (!fromLoc) {
+    throw new Error(`Transfer ${stn.stnNumber} is missing origin branch ID.`);
+  }
+
   let workingBalances = [...snapshot.stockBalances];
   const workingMovements = [...snapshot.stockMovements];
   const newBalancesMap = new Map<string, StockBalance>();
   const newMovements: StockMovement[] = [];
   let totalTransferCost = 0;
 
-  for (const item of stn.items || []) {
-    const qty = Number(item.metersToTransfer ?? item.metersTransferred ?? 0);
-    if (!item.fabricId || qty <= 0) continue;
+  const allowLegacySeed = Boolean(policy.allowMigrationSeed && !policy.strictMissingBalance);
+  const updatedItems = (stn.items || []).map((item, lineIdx) => {
+    const norm = normalizeTransferLineItem(item);
+    const qty = norm.dispatchedQty;
+    if (!norm.fabricId || qty <= 0) return item;
     const whOut = getDefaultWarehouseId(fromLoc, 'showroom');
     const whTransit = getDefaultWarehouseId(fromLoc, 'in_transit');
 
     workingBalances = ensureSeededBalance(
       workingBalances,
       snapshot.fabrics,
-      item.fabricId,
-      'base',
+      norm.fabricId,
+      norm.variantId,
       fromLoc,
-      whOut
+      whOut,
+      allowLegacySeed
     );
 
     const movRes = applyStockMovement(
       workingBalances,
       workingMovements,
       {
-        fabricId: item.fabricId,
-        variantId: 'base',
+        fabricId: norm.fabricId,
+        variantId: norm.variantId,
         branchId: fromLoc,
         warehouseLocationId: whOut,
         toWarehouseLocationId: whTransit,
@@ -532,10 +734,10 @@ export function orchestrateTransferDispatchErpEffects(
         referenceNumber: stn.stnNumber,
         actorId: snapshot.actorId,
         actorName: snapshot.actorName,
-        idempotencyKey: `stn_out_${stn.id}_${item.fabricId}`,
-        allowNegativeStock: true,
-      },
-      Number(snapshot.fabrics.find((f) => f.id === item.fabricId)?.costPrice || 0)
+        idempotencyKey: `stn_out_${stn.id}_${norm.fabricId}_l${lineIdx}`,
+        allowNegativeStock: Boolean(policy.allowNegativeStock),
+        allowUninitializedBalance: Boolean(policy.allowNegativeStock && !policy.strictMissingBalance),
+      }
     );
     if (!movRes.isDuplicate) {
       const withTransit: StockBalance = {
@@ -547,8 +749,12 @@ export function orchestrateTransferDispatchErpEffects(
       newBalancesMap.set(withTransit.id, withTransit);
       newMovements.push(movRes.movement);
     }
-    totalTransferCost += Math.abs(movRes.movement.totalCostImpact);
-  }
+    totalTransferCost = Math.round((totalTransferCost + Math.abs(movRes.movement.totalCostImpact) + Number.EPSILON) * 100) / 100;
+    return {
+      ...item,
+      unitCostPrice: movRes.movement.unitCostAtEvent,
+    };
+  });
 
   const jeInput =
     totalTransferCost > 0
@@ -562,7 +768,16 @@ export function orchestrateTransferDispatchErpEffects(
         })
       : null;
 
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
+  const nowIso = new Date().toISOString();
+  const updatedStn: StockTransferNote = {
+    ...stn,
+    items: updatedItems,
+    inTransitDispatched: true,
+    inTransitDispatchedAt: nowIso,
+    inTransitTotalCost: totalTransferCost,
+  };
+
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
     actorName: snapshot.actorName,
@@ -576,6 +791,7 @@ export function orchestrateTransferDispatchErpEffects(
   });
 
   return {
+    updatedStn,
     newBalances: Array.from(newBalancesMap.values()),
     newMovements,
     newCostSnapshots: [],
@@ -589,9 +805,20 @@ export function orchestrateTransferReceiptErpEffects(
   snapshot: ErpLedgerContextSnapshot,
   stn: StockTransferNote,
   verifiedItems?: { fabricId: string; metersReceived: number }[]
-): ErpMutationDelta {
+): ErpMutationDelta & { updatedStn: StockTransferNote } {
+  if (stn.status === 'confirmed_received' || stn.status === 'received' || Boolean(stn.receiptConfirmedAt)) {
+    throw new Error(`Transfer ${stn.stnNumber} has already been received and confirmed.`);
+  }
+  if (stn.status === 'cancelled') {
+    throw new Error(`Transfer ${stn.stnNumber} is cancelled and cannot be received.`);
+  }
+
   const fromLoc = stn.fromLocationId || stn.sourceLocationId || '';
   const toLoc = stn.toLocationId || stn.destinationLocationId || '';
+  if (!fromLoc || !toLoc) {
+    throw new Error(`Transfer ${stn.stnNumber} is missing origin or destination branch ID.`);
+  }
+
   let workingBalances = [...snapshot.stockBalances];
   const workingMovements = [...snapshot.stockMovements];
   const newBalancesMap = new Map<string, StockBalance>();
@@ -601,37 +828,57 @@ export function orchestrateTransferReceiptErpEffects(
   let receivedCost = 0;
   let shortageLossCost = 0;
 
-  for (const item of stn.items || []) {
+  (stn.items || []).forEach((item, lineIdx) => {
     const dispatchedQty = Number(item.metersToTransfer ?? item.metersTransferred ?? 0);
+    if (dispatchedQty <= 0) return;
+
     const verifiedMatch = verifiedItems?.find((v) => v.fabricId === item.fabricId);
     const receivedQty = verifiedMatch !== undefined ? Number(verifiedMatch.metersReceived) : dispatchedQty;
-    const fab = snapshot.fabrics.find((f) => f.id === item.fabricId);
-    const unitCost = Number(fab?.costPrice || 0);
+    if (receivedQty < 0) {
+      throw new Error(`Received quantity for ${item.fabricName} cannot be negative.`);
+    }
 
-    // Clear in-transit balance at origin
+    // Resolve exact dispatched AVCO unit cost (stamped item cost -> origin transfer_out movement -> origin balance AVCO)
     const whOut = getDefaultWarehouseId(fromLoc, 'showroom');
     const outBalanceId = makeStockBalanceId(item.fabricId, 'base', whOut);
     const existingOut = workingBalances.find((b) => b.id === outBalanceId);
-    if (existingOut && existingOut.inTransitQty > 0) {
-      const cleared: StockBalance = {
-        ...existingOut,
-        inTransitQty: Math.max(0, Number((existingOut.inTransitQty - dispatchedQty).toFixed(4))),
-        updatedAt: new Date().toISOString(),
-      };
-      workingBalances = mergeBalanceIntoWorkingList(workingBalances, cleared);
-      newBalancesMap.set(cleared.id, cleared);
+    const originMovement = workingMovements.find(
+      (m) =>
+        m.referenceDocId === stn.id &&
+        m.fabricId === item.fabricId &&
+        m.movementType === 'transfer_out'
+    );
+    const unitCost =
+      item.unitCostPrice !== undefined && Number.isFinite(Number(item.unitCostPrice)) && Number(item.unitCostPrice) >= 0
+        ? Number(item.unitCostPrice)
+        : originMovement
+        ? Number(originMovement.unitCostAtEvent)
+        : existingOut
+        ? Number(existingOut.avgUnitCost)
+        : undefined;
+
+    // Clear in-transit balance at origin atomically with strict >= dispatchedQty guard
+    if (!existingOut || Number(existingOut.inTransitQty || 0) + 0.0001 < dispatchedQty) {
+      throw new Error(
+        `Insufficient in-transit quantity at origin (${fromLoc}) for ${item.fabricName}: inTransit=${existingOut?.inTransitQty || 0}, expected=${dispatchedQty}. Dispatch must complete before receipt.`
+      );
     }
+    if (unitCost === undefined || !Number.isFinite(unitCost) || unitCost <= 0) {
+      throw new Error(
+        `MISSING_COST_DATA: Missing positive dispatched unit cost for transfer ${stn.stnNumber} SKU ${item.fabricId}.`
+      );
+    }
+
+    const cleared: StockBalance = {
+      ...existingOut,
+      inTransitQty: Math.max(0, Number((existingOut.inTransitQty - dispatchedQty).toFixed(4))),
+      updatedAt: new Date().toISOString(),
+    };
+    workingBalances = mergeBalanceIntoWorkingList(workingBalances, cleared);
+    newBalancesMap.set(cleared.id, cleared);
 
     if (receivedQty > 0) {
       const whIn = getDefaultWarehouseId(toLoc, 'showroom');
-      workingBalances = ensureSeededBalance(
-        workingBalances,
-        snapshot.fabrics,
-        item.fabricId,
-        'base',
-        toLoc,
-        whIn
-      );
       const movRes = applyStockMovement(
         workingBalances,
         workingMovements,
@@ -649,9 +896,9 @@ export function orchestrateTransferReceiptErpEffects(
           referenceNumber: stn.stnNumber,
           actorId: snapshot.actorId,
           actorName: snapshot.actorName,
-          idempotencyKey: `stn_in_${stn.id}_${item.fabricId}`,
-        },
-        unitCost
+          idempotencyKey: `stn_in_${stn.id}_${item.fabricId}_l${lineIdx}`,
+          allowUninitializedBalance: true,
+        }
       );
       if (!movRes.isDuplicate) {
         workingBalances = mergeBalanceIntoWorkingList(workingBalances, movRes.updatedBalance);
@@ -660,13 +907,15 @@ export function orchestrateTransferReceiptErpEffects(
         newMovements.push(movRes.movement);
         if (movRes.costSnapshot) newCostSnapshots.push(movRes.costSnapshot);
       }
-      receivedCost += Math.abs(movRes.movement.totalCostImpact);
+      receivedCost = Math.round((receivedCost + Math.abs(movRes.movement.totalCostImpact) + Number.EPSILON) * 100) / 100;
     }
 
+    const dispatchedCost = Math.round((dispatchedQty * unitCost + Number.EPSILON) * 100) / 100;
+    const lineReceivedCost = Math.round((receivedQty * unitCost + Number.EPSILON) * 100) / 100;
     if (dispatchedQty > receivedQty) {
-      shortageLossCost += (dispatchedQty - receivedQty) * unitCost;
+      shortageLossCost = Math.round((shortageLossCost + Math.max(0, dispatchedCost - lineReceivedCost) + Number.EPSILON) * 100) / 100;
     }
-  }
+  });
 
   const jeInput =
     receivedCost + shortageLossCost > 0
@@ -682,7 +931,15 @@ export function orchestrateTransferReceiptErpEffects(
         })
       : null;
 
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
+  const nowIso = new Date().toISOString();
+  const updatedStn: StockTransferNote = {
+    ...stn,
+    status: 'confirmed_received',
+    receivedDate: nowIso,
+    receiptConfirmedAt: nowIso,
+  };
+
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
     actorName: snapshot.actorName,
@@ -696,6 +953,7 @@ export function orchestrateTransferReceiptErpEffects(
   });
 
   return {
+    updatedStn,
     newBalances: Array.from(newBalancesMap.values()),
     newMovements,
     newCostSnapshots,
@@ -707,10 +965,10 @@ export function orchestrateTransferReceiptErpEffects(
 
 export function orchestrateTailoringConsumptionErpEffects(
   snapshot: ErpLedgerContextSnapshot,
-  order: TailoringOrder
+  order: TailoringOrder,
+  policy: ErpExecutionPolicy = {}
 ): ErpMutationDelta & { updatedOrder: TailoringOrder } {
-  const fabricId = order.linkedFabricId;
-  const meters = Number(order.fabricMetersConsumed ?? order.storeFabricMeters ?? 0);
+  const { fabricId, variantId, meters } = normalizeTailoringOrderConsumption(order);
   if (!fabricId || meters <= 0 || order.materialConsumedMovementId) {
     return {
       updatedOrder: order,
@@ -725,22 +983,23 @@ export function orchestrateTailoringConsumptionErpEffects(
 
   let workingBalances = [...snapshot.stockBalances];
   const whId = getDefaultWarehouseId(order.locationId, 'showroom');
+  const allowLegacySeed = Boolean(policy.allowMigrationSeed && !policy.strictMissingBalance);
   workingBalances = ensureSeededBalance(
     workingBalances,
     snapshot.fabrics,
     fabricId,
-    'base',
+    variantId,
     order.locationId,
-    whId
+    whId,
+    allowLegacySeed
   );
 
-  const fab = snapshot.fabrics.find((f) => f.id === fabricId);
   const movRes = applyStockMovement(
     workingBalances,
     snapshot.stockMovements,
     {
       fabricId,
-      variantId: 'base',
+      variantId,
       branchId: order.locationId,
       warehouseLocationId: whId,
       deltaQty: -meters,
@@ -752,9 +1011,9 @@ export function orchestrateTailoringConsumptionErpEffects(
       actorId: snapshot.actorId,
       actorName: snapshot.actorName,
       idempotencyKey: `tlr_cons_${order.id}_${fabricId}`,
-      allowNegativeStock: true,
-    },
-    Number(fab?.costPrice || 0)
+      allowNegativeStock: Boolean(policy.allowNegativeStock),
+      allowUninitializedBalance: Boolean(policy.allowNegativeStock && !policy.strictMissingBalance),
+    }
   );
 
   const actualMaterialCost = Math.abs(movRes.movement.totalCostImpact);
@@ -766,7 +1025,7 @@ export function orchestrateTailoringConsumptionErpEffects(
           createdBy: snapshot.actorName,
         })
       : null;
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
 
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
@@ -804,6 +1063,8 @@ export function orchestrateTailoringConsumptionErpEffects(
   };
 }
 
+let manualAdjustmentSeq = 0;
+
 export function orchestrateManualStockAdjustmentErpEffects(
   snapshot: ErpLedgerContextSnapshot,
   params: {
@@ -815,18 +1076,17 @@ export function orchestrateManualStockAdjustmentErpEffects(
     unitCost?: number;
     movementType: StockMovementType;
     reason: string;
+    idempotencyKey?: string;
+    allowNegativeStock?: boolean;
+    strictMissingBalance?: boolean;
+    overrideMetadata?: ErpOverrideMetadata;
   }
 ): ErpMutationDelta {
   const whId = params.warehouseLocationId || getDefaultWarehouseId(params.branchId, 'showroom');
-  const workingBalances = ensureSeededBalance(
-    snapshot.stockBalances,
-    snapshot.fabrics,
-    params.fabricId,
-    params.variantId || 'base',
-    params.branchId,
-    whId
-  );
+  const workingBalances = snapshot.stockBalances;
   const fab = snapshot.fabrics.find((f) => f.id === params.fabricId);
+  manualAdjustmentSeq += 1;
+  const uniqSuffix = `${Date.now()}_${manualAdjustmentSeq}_${Math.random().toString(36).slice(2, 6)}`;
   const input: RecordStockMovementInput = {
     fabricId: params.fabricId,
     variantId: params.variantId || 'base',
@@ -836,17 +1096,18 @@ export function orchestrateManualStockAdjustmentErpEffects(
     unitCost: params.unitCost,
     movementType: params.movementType,
     referenceDocType: 'manual_adjustment',
-    referenceDocId: `adj_${Date.now()}`,
+    referenceDocId: `adj_${uniqSuffix}`,
     reason: params.reason,
     actorId: snapshot.actorId,
     actorName: snapshot.actorName,
-    idempotencyKey: `adj_${params.fabricId}_${Date.now()}`,
+    idempotencyKey: params.idempotencyKey || `adj_${params.fabricId}_${uniqSuffix}`,
+    allowNegativeStock: Boolean(params.allowNegativeStock),
+    allowUninitializedBalance: params.deltaQty > 0 || Boolean(params.allowNegativeStock && !params.strictMissingBalance),
   };
   const movRes = applyStockMovement(
     workingBalances,
     snapshot.stockMovements,
-    input,
-    Number(fab?.costPrice || 0)
+    input
   );
 
   // Post Inventory / Shrinkage GL journal for non-zero cost impact
@@ -875,13 +1136,13 @@ export function orchestrateManualStockAdjustmentErpEffects(
         }
       : null;
 
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
     actorName: snapshot.actorName,
     actorRole: snapshot.actorRole,
     branchId: params.branchId,
-    action: 'STOCK_ADJUSTED',
+    action: params.overrideMetadata ? 'STOCK_ADJUSTED_WITH_OVERRIDE' : 'STOCK_ADJUSTED',
     targetEntity: 'stockBalances',
     targetId: movRes.updatedBalance.id,
     newValue: {
@@ -890,7 +1151,9 @@ export function orchestrateManualStockAdjustmentErpEffects(
       costImpact: movRes.movement.totalCostImpact,
       journalEntryId: posted.entry?.id,
     },
-    reason: params.reason,
+    reason: params.overrideMetadata?.reason || params.reason,
+    approvedById: params.overrideMetadata?.approvedById,
+    approvedByName: params.overrideMetadata?.approvedByName,
     referenceTxId: movRes.movement.movementNumber,
   });
 
@@ -919,7 +1182,7 @@ export function orchestrateCashExpenseErpEffects(
     };
   }
   const jeInput = buildCashExpenseJournalInput(tx, snapshot.actorName);
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
     actorName: snapshot.actorName,
@@ -959,7 +1222,7 @@ export function orchestrateCustomerPaymentErpEffects(
     ...params,
     createdBy: snapshot.actorName,
   });
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
     actorName: snapshot.actorName,
@@ -1072,7 +1335,7 @@ export function orchestrateChequeStatusErpEffects(
             ],
           };
   }
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,
     actorName: snapshot.actorName,
@@ -1101,9 +1364,14 @@ export function orchestrateSupplierInvoiceErpEffects(
     existingCount: number;
     po?: InwardPurchaseOrder;
     grn?: GoodsReceivedNote;
+    existingInvoices?: SupplierInvoice[];
     approveOverride?: boolean;
   }
 ): ErpMutationDelta & { invoice: SupplierInvoice } {
+  if (params.invoiceInput.grnId && params.existingInvoices?.some((inv) => inv.grnId === params.invoiceInput.grnId && inv.status !== 'voided')) {
+    throw new Error(`GRN ${params.invoiceInput.grnNumber || params.invoiceInput.grnId} already has an active supplier invoice linked.`);
+  }
+
   const draftInvoice: SupplierInvoice = {
     ...params.invoiceInput,
     id: `sinv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1135,7 +1403,7 @@ export function orchestrateSupplierInvoiceErpEffects(
   let posted: { entry?: JournalEntry; lines: JournalLine[] } = { lines: [] };
   if (finalInvoice.status === 'posted') {
     const jeInput = buildSupplierInvoiceJournalInput(finalInvoice, snapshot.actorName);
-    posted = tryPostGlBundle(snapshot, jeInput);
+    posted = postGlBundleOrThrow(snapshot, jeInput);
     if (posted.entry) {
       finalInvoice.journalEntryId = posted.entry.id;
     }
@@ -1202,7 +1470,7 @@ export function orchestrateSupplierPaymentErpEffects(
     referenceNumber: params.referenceNumber,
     createdBy: snapshot.actorName,
   });
-  const posted = tryPostGlBundle(snapshot, jeInput);
+  const posted = postGlBundleOrThrow(snapshot, jeInput);
 
   const audit = buildImmutableAuditEvent({
     actorId: snapshot.actorId,

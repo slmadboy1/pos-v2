@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import {
   Database,
@@ -41,7 +41,12 @@ import {
   isFirestoreActive,
   isMySqlActive,
 } from '../../lib/databaseRouter';
-import { executeDirectMySqlMigration, testMySqlConnection } from '../../lib/mysqlAdapter';
+import {
+  executeDirectMySqlMigration,
+  fetchSystemCapabilities,
+  SystemCapabilities,
+  testMySqlConnection,
+} from '../../lib/mysqlAdapter';
 import { pushAllLocalDataToFirestore } from '../../lib/firebase';
 import rawFirestoreRules from '../../../firestore.rules?raw';
 import {
@@ -49,6 +54,7 @@ import {
   isPresetSyncInterval,
   formatSyncIntervalLabel,
 } from '../../utils/autoSyncUtils';
+import { ErpIntegrityReport } from '../../erp/integrityChecker';
 
 interface DatabaseMigrationTabProps {
   onSave?: () => void;
@@ -85,6 +91,22 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     cheques,
     wholesaleOrders,
     purchaseOrders,
+    inwardPurchaseOrders,
+    goodsReceivedNotes,
+    supplierInvoices,
+    paymentAllocations,
+    rfqs,
+    supplierQuotations,
+    stockTransfers,
+    stockTransferNotes,
+    chartOfAccounts,
+    fiscalPeriods,
+    stockBalances,
+    stockMovements,
+    journalEntries,
+    journalLines,
+    auditEvents,
+    syncIdempotencyKeys,
     fabricRemnants,
     floatDiscrepancyAlerts,
     systemAlerts,
@@ -95,6 +117,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     lastAutoSyncTime,
     lastAutoSyncStatus,
     triggerAutoSyncNow,
+    runFullIntegrityCheck,
   } = useApp();
 
   const isSuperAdmin = currentUser.role === 'super_admin';
@@ -121,6 +144,38 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const [directMigrateStatus, setDirectMigrateStatus] = useState<{ success: boolean; message: string } | null>(null);
   const [isPushingToFirestore, setIsPushingToFirestore] = useState(false);
   const [firestorePushStatus, setFirestorePushStatus] = useState<{ success: boolean; message: string } | null>(null);
+  const [integrityReport, setIntegrityReport] = useState<ErpIntegrityReport | null>(null);
+  const [isRunningIntegrityAudit, setIsRunningIntegrityAudit] = useState(false);
+  const [integrityAuditError, setIntegrityAuditError] = useState<string | null>(null);
+  const [serverCapabilities, setServerCapabilities] = useState<SystemCapabilities | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetchSystemCapabilities().then((caps) => {
+      if (active && caps) {
+        setServerCapabilities(caps);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const isServerManagedMysql = !serverCapabilities?.selfHostedDbConfigEnabled;
+  const backendLock = serverCapabilities?.authoritativeBackendLock || null;
+
+  const handleRunIntegrityAudit = async () => {
+    setIsRunningIntegrityAudit(true);
+    setIntegrityAuditError(null);
+    try {
+      const report = await runFullIntegrityCheck();
+      setIntegrityReport(report);
+    } catch (err: any) {
+      setIntegrityAuditError(err?.message || 'Failed to execute 12-invariant integrity check.');
+    } finally {
+      setIsRunningIntegrityAudit(false);
+    }
+  };
 
   const handlePushAllToFirestore = async () => {
     if (!isSuperAdmin) {
@@ -145,6 +200,22 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
         cheques,
         wholesaleOrders,
         purchaseOrders,
+        inwardPurchaseOrders,
+        goodsReceivedNotes,
+        supplierInvoices,
+        paymentAllocations,
+        rfqs,
+        supplierQuotations,
+        stockTransfers,
+        stockTransferNotes,
+        chartOfAccounts,
+        fiscalPeriods,
+        stockBalances,
+        stockMovements,
+        journalEntries,
+        journalLines,
+        auditEvents,
+        syncIdempotencyKeys,
         fabricRemnants,
         floatDiscrepancyAlerts,
         systemAlerts,
@@ -176,6 +247,10 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const handleDirectSwitch = (provider: DatabaseConfig['activeProvider']) => {
     if (!isSuperAdmin) {
       triggerSuccess('Security Alert: Only Super Admin can modify database adapter parameters.');
+      return;
+    }
+    if (backendLock && provider !== backendLock) {
+      triggerSuccess(`Server lock prevents switching: ERP_AUTHORITATIVE_BACKEND is locked to "${backendLock.toUpperCase()}".`);
       return;
     }
     let port = 3306;
@@ -391,14 +466,13 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     setIsDirectMigrating(true);
     setDirectMigrateStatus(null);
     try {
-      const { sql } = generateDatabaseExport('mysql');
-      const res = await executeDirectMySqlMigration(sql, dbConfig);
+      const res = await executeDirectMySqlMigration('latest', dbConfig);
       setDirectMigrateStatus({
         success: res.success,
         message: res.message,
       });
       if (res.success) {
-        triggerSuccess(`Direct MySQL migration succeeded! Tables and data are live in MySQL.`);
+        triggerSuccess(`Server-controlled MySQL migration succeeded! Schema & tables are live in MySQL.`);
       }
     } catch (err: any) {
       setDirectMigrateStatus({
@@ -478,15 +552,18 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
           ].map((engine) => {
             const isSelected = dbConfig.activeProvider === engine.id;
             const isSystemActive = (storeSettings.databaseConfig?.activeProvider || 'firestore') === engine.id;
+            const isBlockedByLock = Boolean(backendLock && engine.id !== backendLock);
 
             return (
               <div
                 key={engine.id}
-                onClick={() => handleProviderChange(engine.id as any)}
-                className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
-                  isSelected
-                    ? 'border-indigo-600 bg-indigo-50/50 shadow-2xs ring-2 ring-indigo-500/20'
-                    : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                onClick={() => !isBlockedByLock && handleProviderChange(engine.id as any)}
+                className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between ${
+                  isBlockedByLock
+                    ? 'border-slate-200 bg-slate-100/70 opacity-60 cursor-not-allowed'
+                    : isSelected
+                    ? 'border-indigo-600 bg-indigo-50/50 shadow-2xs ring-2 ring-indigo-500/20 cursor-pointer'
+                    : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50 cursor-pointer'
                 }`}
               >
                 <div>
@@ -503,6 +580,11 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
                         ACTIVE SYSTEM DB
                       </span>
                     )}
+                    {isBlockedByLock && (
+                      <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-amber-100 text-amber-900 font-bold border border-amber-300">
+                        LOCKED ({backendLock?.toUpperCase()} ONLY)
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] text-slate-500 leading-snug">{engine.desc}</p>
                 </div>
@@ -511,7 +593,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
                   <span className="text-[10px] text-slate-400 font-mono">
                     {engine.id === 'firestore' ? 'Port 443' : engine.id === 'postgresql' ? 'Port 5432' : engine.id === 'mysql' ? 'Port 3306' : 'Port 0 (Local)'}
                   </span>
-                  {!isSystemActive && (
+                  {!isSystemActive && !isBlockedByLock && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -652,9 +734,28 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             <span>{dbConfig.activeProvider.toUpperCase()} Connection Parameters</span>
           </h3>
           <p className="text-xs text-slate-500">
-            Define host, port, database name, and credentials. These fields will be reflected in code generation.
+            {isServerManagedMysql
+              ? 'Server-Managed Mode: MySQL host, port, credentials, and TLS settings are controlled strictly by server environment configuration.'
+              : 'Define host, port, database name, and credentials for self-hosted testing or SQL export generation.'}
           </p>
         </div>
+
+        {isServerManagedMysql && (
+          <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl flex items-start gap-2.5 text-xs text-indigo-950">
+            <Lock className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-bold">
+                Server-Managed MySQL Mode Active ({serverCapabilities?.mysqlServerConfigured ? 'Server Credentials Configured' : 'Awaiting Server Env Vars'})
+              </div>
+              <p className="text-[11px] text-indigo-800 leading-relaxed">
+                Browser-entered MySQL hosts, usernames, and passwords are disabled while <code className="font-mono bg-white px-1 rounded">ERP_SELF_HOSTED_DB_CONFIG=false</code>.{' '}
+                {!serverCapabilities?.mysqlServerConfigured && serverCapabilities?.environment !== 'production'
+                  ? 'Development is running safely on Cloud Firestore while production MySQL and Redis credentials remain unset.'
+                  : 'Configure MYSQL_* environment variables on the server when deploying MySQL.'}
+              </p>
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
           {/* Host */}
@@ -662,17 +763,13 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             <label className="font-bold text-slate-700 block mb-1">Server Host / Endpoint *</label>
             <input
               type="text"
-              required
-              value={dbConfig.host || ''}
+              required={!isServerManagedMysql}
+              disabled={isServerManagedMysql}
+              value={isServerManagedMysql ? '(Managed on Server)' : dbConfig.host || ''}
               onChange={(e) => handleInputChange('host', e.target.value)}
-              placeholder="e.g. 127.0.0.1 or 0.tcp.ngrok.io"
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              placeholder="e.g. 127.0.0.1 or db.example.com"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
             />
-            {(dbConfig.host === '127.0.0.1' || dbConfig.host === 'localhost' || !dbConfig.host) && dbConfig.activeProvider === 'mysql' && (
-              <p className="mt-1 text-[11px] text-amber-700 leading-tight">
-                Tip: If running XAMPP/WAMP on your laptop, forward port 3306 via ngrok (<code>ngrok tcp 3306</code>) and enter the ngrok host here.
-              </p>
-            )}
           </div>
 
           {/* Port */}
@@ -680,10 +777,11 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             <label className="font-bold text-slate-700 block mb-1">Port Number *</label>
             <input
               type="number"
-              required
+              required={!isServerManagedMysql}
+              disabled={isServerManagedMysql}
               value={dbConfig.port || 3306}
               onChange={(e) => handleInputChange('port', Number(e.target.value))}
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -692,11 +790,12 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             <label className="font-bold text-slate-700 block mb-1">Database / Schema Name *</label>
             <input
               type="text"
-              required
-              value={dbConfig.databaseName || ''}
+              required={!isServerManagedMysql}
+              disabled={isServerManagedMysql}
+              value={isServerManagedMysql ? '(Managed on Server)' : dbConfig.databaseName || ''}
               onChange={(e) => handleInputChange('databaseName', e.target.value)}
               placeholder="textile_pos_erp"
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -705,10 +804,11 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             <label className="font-bold text-slate-700 block mb-1">Database Username</label>
             <input
               type="text"
-              value={dbConfig.username || ''}
+              disabled={isServerManagedMysql}
+              value={isServerManagedMysql ? '(Managed on Server)' : dbConfig.username || ''}
               onChange={(e) => handleInputChange('username', e.target.value)}
               placeholder="root or admin"
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -717,10 +817,11 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             <label className="font-bold text-slate-700 block mb-1">Database Password</label>
             <input
               type="password"
-              value={dbConfig.password || ''}
+              disabled={isServerManagedMysql}
+              value={isServerManagedMysql ? '' : dbConfig.password || ''}
               onChange={(e) => handleInputChange('password', e.target.value)}
-              placeholder="••••••••••••"
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              placeholder={isServerManagedMysql ? '(Managed on Server)' : '••••••••••••'}
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -834,15 +935,18 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
 
         {/* SSL Mode Toggle */}
         <div className="pt-2 flex items-center gap-3">
-          <label className="flex items-center gap-2 cursor-pointer">
+          <label className={`flex items-center gap-2 ${isServerManagedMysql ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'}`}>
             <input
               type="checkbox"
-              checked={dbConfig.sslMode || false}
+              disabled={isServerManagedMysql}
+              checked={isServerManagedMysql ? true : dbConfig.sslMode || false}
               onChange={(e) => handleInputChange('sslMode', e.target.checked)}
-              className="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"
+              className="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500 disabled:cursor-not-allowed"
             />
             <span className="font-semibold text-slate-800 text-xs">
-              Require SSL / TLS Encrypted Connection
+              {isServerManagedMysql
+                ? 'SSL / TLS Encrypted Connection (Enforced on Server via MYSQL_SSL)'
+                : 'Require SSL / TLS Encrypted Connection'}
             </span>
           </label>
         </div>
@@ -1248,6 +1352,85 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             </button>
           </div>
         </div>
+      </div>
+
+      {/* 12-Invariant ERP Integrity Verification Hub */}
+      <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-indigo-600" />
+              <span>12-Invariant ERP Integrity &amp; Migration Audit</span>
+            </h3>
+            <p className="text-xs text-slate-500">
+              Audits GL trial balance, journal equilibrium, stock balance vs movement sums, negative stock, AVCO, AR/AP controls, transit inventory, and idempotency keys against the active database.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {integrityReport && (
+              <span className={`px-2.5 py-1 rounded text-[11px] font-bold border ${
+                integrityReport.overallStatus === 'PASS'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : integrityReport.overallStatus === 'WARNING'
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : 'bg-rose-50 text-rose-700 border-rose-200'
+              }`}>
+                {integrityReport.overallStatus} &bull; {integrityReport.passedCount}/{integrityReport.invariants.length} Checks Passed
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleRunIntegrityAudit}
+              disabled={isRunningIntegrityAudit}
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRunningIntegrityAudit ? 'animate-spin' : ''}`} />
+              <span>{isRunningIntegrityAudit ? 'Running Integrity Audit...' : 'Run Full 12-Invariant Audit'}</span>
+            </button>
+          </div>
+        </div>
+
+        {integrityAuditError && (
+          <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+            {integrityAuditError}
+          </div>
+        )}
+
+        {integrityReport && (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+            {integrityReport.invariants.map((chk) => (
+              <div
+                key={chk.code}
+                className={`p-3 rounded-lg border space-y-1 ${
+                  chk.status === 'PASS'
+                    ? 'bg-emerald-50/50 border-emerald-200'
+                    : chk.status === 'WARNING'
+                    ? 'bg-amber-50/70 border-amber-200'
+                    : 'bg-rose-50 border-rose-200'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900">{chk.title}</span>
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                    chk.status === 'PASS'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : chk.status === 'WARNING'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-rose-100 text-rose-800'
+                  }`}>
+                    {chk.status}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 leading-snug">{chk.summary}</p>
+                {chk.affectedIds.length > 0 && (
+                  <p className="text-[10px] font-mono text-rose-700 truncate">
+                    Affected ({chk.affectedIds.length}): {chk.affectedIds.slice(0, 3).join(', ')}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

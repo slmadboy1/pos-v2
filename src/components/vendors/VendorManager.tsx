@@ -370,7 +370,7 @@ export const VendorManager: React.FC = () => {
   };
 
   // Submit payment (with cash drawer availability guard for physical cash & 3rd-party cheque endorsement)
-  const handleExecutePayment = (e: React.FormEvent) => {
+  const handleExecutePayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedSupplier) return;
     setPaymentError(null);
@@ -386,7 +386,7 @@ export const VendorManager: React.FC = () => {
     }
 
     const selectedBank = bankAccounts.find((b) => b.id === selectedBankId);
-    const res = recordSupplierPayment(
+    const res = await recordSupplierPayment(
       selectedSupplier.id,
       payAmount,
       payMethod,

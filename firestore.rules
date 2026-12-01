@@ -17,20 +17,15 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Check if the database is in initial first-time bootstrap mode (empty settings)
-    function isBootstrapMode() {
-      return !exists(/databases/$(database)/documents/storeSettings/global_config);
-    }
-
     // =========================================================================
-    // ROLE-BASED ACCESS CONTROL (RBAC) - DATABASE SESSION VERIFICATION
+    // ROLE-BASED ACCESS CONTROL (RBAC) - SERVER SESSION VERIFICATION
     // =========================================================================
-    // Check if current authenticated terminal has an active verified session document
+    // Check if current authenticated terminal has a server-minted verified session document
     function hasActiveSession() {
       return isAuthenticated() && exists(/databases/$(database)/documents/terminalSessions/$(request.auth.uid));
     }
 
-    // Retrieve active terminal role directly from server-side Firestore state
+    // Retrieve active terminal role directly from Admin SDK-controlled session state
     function getTerminalRole() {
       return hasActiveSession()
         ? get(/databases/$(database)/documents/terminalSessions/$(request.auth.uid)).data.role
@@ -40,85 +35,45 @@ service cloud.firestore {
     // Role Hierarchy Definitions:
     // 1. Super Admin: full unrestricted system, security, settings, and staff control
     function isSuperAdmin() {
-      return isAuthenticated() && (isBootstrapMode() || getTerminalRole() == 'super_admin');
+      return isAuthenticated() && getTerminalRole() == 'super_admin';
     }
 
     // 2. Managerial Tier: Super Admin, Branch Admin, Store Manager
     function isManager() {
-      return isAuthenticated() && (
-        isBootstrapMode() ||
-        getTerminalRole() in ['super_admin', 'branch_admin', 'store_manager']
-      );
+      return isAuthenticated() && getTerminalRole() in ['super_admin', 'branch_admin', 'store_manager'];
     }
 
     // 3. Operational Staff Tier: All verified roles including cashiers, accountants, and masters
     function isStaff() {
-      return isAuthenticated() && (
-        isBootstrapMode() ||
-        getTerminalRole() in [
-          'super_admin', 'branch_admin', 'store_manager', 'inventory_manager',
-          'cashier', 'accountant', 'wholesale_manager', 'cutting_master',
-          'tailor_master', 'auditor', 'staff'
-        ]
-      );
-    }
-
-    // Mandatory Audit Trail for Voided / Destructive actions
-    function hasValidVoidAudit(data) {
-      return (
-        (!('status' in data) || data.status != 'VOIDED') &&
-        (!('paymentStatus' in data) || data.paymentStatus != 'VOIDED')
-      ) || (
-        'voidReason' in data &&
-        data.voidReason is string &&
-        data.voidReason.size() >= 3 &&
-        'authorizedBy' in data &&
-        data.authorizedBy is string &&
-        data.authorizedBy.size() >= 1
-      );
+      return isAuthenticated() && getTerminalRole() in [
+        'super_admin', 'branch_admin', 'store_manager', 'inventory_manager',
+        'cashier', 'accountant', 'wholesale_manager', 'cutting_master',
+        'tailor_master', 'auditor', 'staff'
+      ];
     }
 
     // =========================================================================
-    // 0. TERMINAL SESSIONS (Cryptographic Bridge for Role Verification)
+    // 0. TERMINAL SESSIONS (Server-Minted Cryptographic Session Registry)
     // =========================================================================
-    // Each terminal registers its active staff session under /terminalSessions/{authUid}
-    // Anti-Spoofing Rule: Claimed role MUST match the official role in /staffUsers/{staffId}
+    // Only the backend Admin SDK (/api/auth/login, /api/auth/terminal-session) may mint or revoke
+    // terminal session documents after verifying staff credentials.
     match /terminalSessions/{authUid} {
-      allow read: if isAuthenticated();
-      allow write: if isAuthenticated()
-                   && request.auth.uid == authUid
-                   && (
-                     isBootstrapMode() || (
-                       request.resource.data.staffId is string
-                       && request.resource.data.role is string
-                       && exists(/databases/$(database)/documents/staffUsers/$(request.resource.data.staffId))
-                       && get(/databases/$(database)/documents/staffUsers/$(request.resource.data.staffId)).data.role == request.resource.data.role
-                       && request.resource.data.role in [
-                         'super_admin', 'branch_admin', 'store_manager',
-                         'cashier', 'accountant', 'inventory_manager',
-                         'wholesale_manager', 'tailor_master', 'cutting_master', 'auditor', 'staff'
-                       ]
-                     )
-                   );
+      allow read: if isAuthenticated() && (request.auth.uid == authUid || isManager());
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
-    // 1. STAFF ACCOUNTS (Strict RBAC: Super Admin Only - Zero Escalation)
+    // 1. STAFF ACCOUNTS & ISOLATED CREDENTIAL HASHES (Server-Only Writes)
     // =========================================================================
-    // Non-superadmins CANNOT create, update roles, or delete staff members via DevTools
+    // Public staff directory NEVER contains passwords, PINs, hashes, or salts.
     match /staffUsers/{userId} {
-      allow read: if isStaff();
-      allow create, update: if isSuperAdmin()
-                            && request.resource.data.username is string
-                            && request.resource.data.username.size() >= 2
-                            && request.resource.data.username.size() <= 60
-                            && request.resource.data.role in [
-                              'super_admin', 'branch_admin', 'store_manager',
-                              'cashier', 'accountant', 'inventory_manager',
-                              'wholesale_manager', 'cutting_master',
-                              'tailor_master', 'auditor', 'staff'
-                            ];
-      allow delete: if isSuperAdmin();
+      allow read: if isAuthenticated();
+      allow create, update, delete: if false;
+    }
+
+    // Isolated credential store: zero client read or write access (Admin SDK only).
+    match /staffCredentialsPrivate/{staffId} {
+      allow read, write: if false;
     }
 
     // =========================================================================
@@ -128,7 +83,8 @@ service cloud.firestore {
     // - Super Admin write ONLY (prevents rogue cashiers from altering tax, currency, or locks)
     match /storeSettings/{settingId} {
       allow read: if true;
-      allow write: if isSuperAdmin();
+      allow create, update: if isSuperAdmin();
+      allow delete: if false;
     }
 
     // =========================================================================
@@ -148,47 +104,24 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 4. SALES INVOICES
+    // 4. SALES INVOICES (Server-Only Authoritative ERP Writes)
     // =========================================================================
-    // - Staff can read and create sales
-    // - Editing sales allowed for staff with valid audit fields
-    // - Deleting an invoice strictly requires Super Admin authority (prevents sales scrubbing)
     match /sales/{saleId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && request.resource.data.invoiceNumber is string
-                    && request.resource.data.invoiceNumber.size() > 0
-                    && isValidPrice(request.resource.data.grandTotal)
-                    && isValidBranch(request.resource.data.locationId)
-                    && hasValidVoidAudit(request.resource.data);
-      allow update: if isStaff()
-                    && isValidPrice(request.resource.data.grandTotal)
-                    && hasValidVoidAudit(request.resource.data);
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
-    // 5. CUSTOMER CREDIT ACCOUNTS & REPAYMENT LEDGER
+    // 5. CUSTOMER CREDIT ACCOUNTS & REPAYMENT LEDGER (Server-Only Writes)
     // =========================================================================
-    // - Staff can read and adjust balances via official transactions
-    // - Deleting credit accounts strictly restricted to Super Admin (prevents wiping debt)
     match /customerCreditAccounts/{customerId} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && request.resource.data.customerId is string
-                            && request.resource.data.outstandingBalance is number
-                            && request.resource.data.outstandingBalance >= 0;
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     match /customerCreditTxs/{txId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && request.resource.data.customerId is string
-                    && isValidPrice(request.resource.data.amount)
-                    && request.resource.data.type in ['sale_credit', 'payment_received', 'adjustment', 'credit_note_return'];
-      allow update: if isManager();
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
@@ -204,16 +137,11 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 7. CASH REGISTER MOVEMENTS & OVERHEADS
+    // 7. CASH REGISTER MOVEMENTS & OVERHEADS (Server-Only Writes)
     // =========================================================================
     match /cashTransactions/{txId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && isValidPrice(request.resource.data.amount)
-                    && request.resource.data.type in ['cash_in', 'cash_out']
-                    && isValidBranch(request.resource.data.locationId);
-      allow update: if isManager() && hasValidVoidAudit(request.resource.data);
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
@@ -303,10 +231,7 @@ service cloud.firestore {
     // =========================================================================
     match /cheques/{id} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && request.resource.data.chequeNumber is string
-                            && isValidPrice(request.resource.data.amount);
-      allow delete: if isManager();
+      allow create, update, delete: if false;
     }
 
     match /handExchanges/{id} {
@@ -354,52 +279,27 @@ service cloud.firestore {
 
     match /inwardPurchaseOrders/{id} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && request.resource.data.poNumber is string
-                            && request.resource.data.poNumber.size() > 0
-                            && request.resource.data.poNumber.size() <= 80;
-      allow delete: if isManager();
+      allow create, update, delete: if false;
     }
 
     match /goodsReceivedNotes/{id} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && request.resource.data.grnNumber is string
-                            && request.resource.data.grnNumber.size() > 0
-                            && request.resource.data.grnNumber.size() <= 80;
-      allow delete: if isManager();
+      allow create, update, delete: if false;
     }
 
     match /stockTransferNotes/{id} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && request.resource.data.stnNumber is string
-                            && request.resource.data.stnNumber.size() > 0
-                            && request.resource.data.stnNumber.size() <= 80;
-      allow delete: if isManager();
+      allow create, update, delete: if false;
     }
 
     match /stockTransfers/{id} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && isValidBranch(request.resource.data.fromLocationId)
-                            && isValidBranch(request.resource.data.toLocationId);
-      allow delete: if isManager();
+      allow create, update, delete: if false;
     }
 
     match /returns/{id} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && request.resource.data.returnNumber is string
-                            && request.resource.data.returnNumber.size() > 0
-                            && request.resource.data.returnNumber.size() <= 80
-                            && isValidPrice(request.resource.data.totalRefundValue);
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     match /fabricRemnants/{id} {
@@ -414,23 +314,12 @@ service cloud.firestore {
 
     match /interBranchSettlements/{id} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && isValidBranch(request.resource.data.originLocationId)
-                            && isValidBranch(request.resource.data.returningLocationId)
-                            && isValidPrice(request.resource.data.amount);
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     match /supplierTransactions/{id} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && request.resource.data.supplierId is string
-                            && request.resource.data.supplierId.size() > 0
-                            && request.resource.data.supplierId.size() <= 128
-                            && isValidPrice(request.resource.data.amount);
-      allow delete: if isManager();
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
@@ -471,31 +360,11 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 17. DEFERRED RETURN CREDIT VOUCHERS (Cross-Branch Redeemable Barcodes)
+    // 17. DEFERRED RETURN CREDIT VOUCHERS (Server-Only Writes)
     // =========================================================================
     match /returnVouchers/{voucherId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && isValidDocId(voucherId)
-                    && request.resource.data.voucherNumber is string
-                    && request.resource.data.voucherNumber.size() >= 6
-                    && request.resource.data.voucherNumber.size() <= 40
-                    && isValidBranch(request.resource.data.originLocationId)
-                    && isValidPrice(request.resource.data.totalCreditAmount)
-                    && request.resource.data.remainingBalance is number
-                    && request.resource.data.remainingBalance >= 0
-                    && request.resource.data.remainingBalance <= request.resource.data.totalCreditAmount
-                    && request.resource.data.status in ['active', 'partially_redeemed', 'redeemed', 'voided', 'expired'];
-      allow update: if isStaff()
-                    && isValidDocId(voucherId)
-                    && request.resource.data.voucherNumber == resource.data.voucherNumber
-                    && request.resource.data.originLocationId == resource.data.originLocationId
-                    && request.resource.data.totalCreditAmount == resource.data.totalCreditAmount
-                    && request.resource.data.remainingBalance is number
-                    && request.resource.data.remainingBalance >= 0
-                    && request.resource.data.remainingBalance <= resource.data.totalCreditAmount
-                    && request.resource.data.status in ['active', 'partially_redeemed', 'redeemed', 'voided', 'expired'];
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
@@ -569,36 +438,22 @@ service cloud.firestore {
     // =========================================================================
     match /chartOfAccounts/{accountId} {
       allow read: if isStaff();
-      allow create, update: if isManager() || getTerminalRole() == 'accountant';
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /fiscalPeriods/{periodId} {
       allow read: if isStaff();
-      allow create, update: if isManager() || getTerminalRole() == 'accountant';
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /journalEntries/{entryId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && isValidDocId(entryId)
-                    && request.resource.data.totalDebit is number
-                    && request.resource.data.totalCredit is number
-                    && request.resource.data.totalDebit >= 0
-                    && request.resource.data.totalDebit == request.resource.data.totalCredit
-                    && isValidBranch(request.resource.data.locationId);
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /journalLines/{lineId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && isValidDocId(lineId)
-                    && request.resource.data.journalEntryId is string
-                    && isValidPrice(request.resource.data.debit)
-                    && isValidPrice(request.resource.data.credit);
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /warehouseLocations/{whId} {
@@ -609,30 +464,17 @@ service cloud.firestore {
 
     match /stockBalances/{balanceId} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && request.resource.data.fabricId is string
-                            && request.resource.data.onHandQty is number
-                            && request.resource.data.onHandQty >= 0
-                            && request.resource.data.reservedQty is number
-                            && request.resource.data.reservedQty >= 0
-                            && request.resource.data.inTransitQty is number
-                            && request.resource.data.inTransitQty >= 0;
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /stockMovements/{movId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && isValidDocId(movId)
-                    && request.resource.data.fabricId is string
-                    && request.resource.data.deltaQty is number;
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /inventoryCostSnapshots/{snapId} {
       allow read: if isStaff();
-      allow create: if isStaff() && isValidDocId(snapId);
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /rfqs/{rfqId} {
@@ -649,34 +491,22 @@ service cloud.firestore {
 
     match /supplierInvoices/{invId} {
       allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(invId)
-                            && isValidPrice(request.resource.data.grandTotal);
-      allow delete: if isManager();
+      allow create, update, delete: if false;
     }
 
     match /paymentAllocations/{allocId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && isValidDocId(allocId)
-                    && isValidPrice(request.resource.data.allocatedAmount);
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /auditEvents/{eventId} {
       allow read: if isStaff();
-      allow create: if isStaff()
-                    && isValidDocId(eventId)
-                    && request.resource.data.immutable == true
-                    && request.resource.data.action is string
-                    && request.resource.data.action.size() > 0;
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /syncIdempotencyKeys/{idemKey} {
       allow read: if isStaff();
-      allow create: if isStaff() && request.resource.data.idempotencyKey == idemKey;
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /pricingRules/{ruleId} {

@@ -388,6 +388,153 @@ export function buildPosSaleJournalInput(
 }
 
 /**
+ * Generates exact reversing double-entry GL lines for a voided POS Sale
+ * (reverses revenue, output tax, discounts, cash/bank/cheque/AR/voucher settlements, and COGS/Inventory).
+ */
+export function buildSaleVoidJournalInput(
+  sale: SaleTransaction,
+  createdBy: string,
+  reason?: string
+): CreatePostedJournalInput | null {
+  const lines: JournalDraftLine[] = [];
+  const loc = sale.locationId;
+  const voucherUsed = roundMoney(sale.returnVoucherCreditUsed || 0);
+  const cashNet = roundMoney(Math.max(0, (sale.payments?.cash || 0) - (sale.balanceGiven || 0)));
+  const bankAmt = roundMoney((sale.payments?.card || 0) + (sale.payments?.upiOnline || 0));
+  const chequeAmt = roundMoney(sale.payments?.cheque || 0);
+  const creditAmt = roundMoney(sale.payments?.creditHandExchange || 0);
+
+  const taxTotal = roundMoney(sale.taxTotal || 0);
+  const totalTenderedAndCredits = roundMoney(cashNet + bankAmt + chequeAmt + creditAmt + voucherUsed);
+  const discountGiven = roundMoney((sale.discountTotal || 0) + (sale.loyaltyDiscount || 0));
+  const netExTax = roundMoney(Math.max(0, totalTenderedAndCredits - taxTotal));
+  const grossExTax = roundMoney(netExTax + discountGiven);
+
+  if (grossExTax > 0) {
+    lines.push({
+      controlType: 'sales_revenue',
+      debit: grossExTax,
+      locationId: loc,
+      memo: `Void revenue ${sale.invoiceNumber}`,
+    });
+  }
+
+  if (taxTotal > 0) {
+    if (Array.isArray(sale.taxBreakdown) && sale.taxBreakdown.length > 0) {
+      let taxSum = 0;
+      sale.taxBreakdown.forEach((tb, idx) => {
+        const amt =
+          idx === sale.taxBreakdown.length - 1
+            ? roundMoney(taxTotal - taxSum)
+            : roundMoney(tb.taxAmount || 0);
+        taxSum = roundMoney(taxSum + amt);
+        if (amt > 0) {
+          lines.push({
+            controlType: 'output_tax',
+            debit: amt,
+            locationId: loc,
+            taxRateCode: `${tb.taxRate}%`,
+            memo: `Void tax ${tb.taxRate}% ${sale.invoiceNumber}`,
+          });
+        }
+      });
+    } else {
+      lines.push({
+        controlType: 'output_tax',
+        debit: taxTotal,
+        locationId: loc,
+        memo: `Void tax ${sale.invoiceNumber}`,
+      });
+    }
+  }
+
+  if (discountGiven > 0) {
+    lines.push({
+      controlType: 'sales_discount',
+      credit: discountGiven,
+      locationId: loc,
+      memo: `Void discount ${sale.invoiceNumber}`,
+    });
+  }
+  if (cashNet > 0) {
+    lines.push({
+      controlType: 'cash',
+      credit: cashNet,
+      locationId: loc,
+      memo: `Void cash ${sale.invoiceNumber}`,
+    });
+  }
+  if (bankAmt > 0) {
+    lines.push({
+      controlType: 'bank',
+      credit: bankAmt,
+      locationId: loc,
+      memo: `Void Card/UPI ${sale.invoiceNumber}`,
+    });
+  }
+  if (chequeAmt > 0) {
+    lines.push({
+      controlType: 'cheque_clearing',
+      credit: chequeAmt,
+      locationId: loc,
+      partyType: sale.customerId ? 'customer' : undefined,
+      partyId: sale.customerId,
+      memo: `Void cheque ${sale.invoiceNumber}`,
+    });
+  }
+  if (creditAmt > 0) {
+    lines.push({
+      controlType: 'ar',
+      credit: creditAmt,
+      locationId: loc,
+      partyType: 'customer',
+      partyId: sale.customerId,
+      memo: `Void AR credit ${sale.invoiceNumber}`,
+    });
+  }
+  if (voucherUsed > 0) {
+    lines.push({
+      controlType: 'voucher_liability',
+      credit: voucherUsed,
+      locationId: loc,
+      memo: `Restore voided voucher ${sale.invoiceNumber}`,
+    });
+  }
+
+  const cogsAmt = roundMoney(Math.max(0, Number(sale.costOfGoodsSold || 0)));
+  if (cogsAmt > 0) {
+    lines.push({
+      controlType: 'inventory',
+      debit: cogsAmt,
+      locationId: loc,
+      memo: `Restock void inventory ${sale.invoiceNumber}`,
+    });
+    lines.push({
+      controlType: 'cogs',
+      credit: cogsAmt,
+      locationId: loc,
+      memo: `Void COGS reversal ${sale.invoiceNumber}`,
+    });
+  }
+
+  if (lines.length < 2) {
+    return null;
+  }
+
+  return {
+    postingDate: new Date().toISOString().slice(0, 10),
+    locationId: loc,
+    sourceModule: 'sale_void',
+    sourceDocumentId: sale.id,
+    sourceReference: sale.invoiceNumber,
+    description: `Void Sale ${sale.invoiceNumber}${reason ? ` — ${reason}` : ''}`,
+    idempotencyKey: `je_void_${sale.id}`,
+    createdBy,
+    lines,
+  };
+}
+
+/**
  * Computes Trial Balance directly from posted journal_lines.
  */
 export function computeTrialBalance(

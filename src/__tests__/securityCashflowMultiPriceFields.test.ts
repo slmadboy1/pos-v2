@@ -33,8 +33,8 @@ describe('1. MySQL Security Parity with firestore.rules', () => {
     expect(ALLOWED_MYSQL_TABLES.has('return_vouchers')).toBe(true);
     expect(ALLOWED_MYSQL_TABLES.has('system_alerts')).toBe(true);
 
-    // Return voucher valid insert by staff
-    const validVoucher = authorizeMySqlOperation({
+    // Return voucher direct generic mutations are closed in favor of atomic /api/erp/sales/post
+    const genericVoucherWrite = authorizeMySqlOperation({
       table: 'return_vouchers',
       operation: 'INSERT',
       auth: { authenticated: true, role: 'cashier' },
@@ -47,10 +47,10 @@ describe('1. MySQL Security Parity with firestore.rules', () => {
         status: 'active',
       },
     });
-    expect(validVoucher.allowed).toBe(true);
+    expect(genericVoucherWrite.allowed).toBe(false);
+    expect(genericVoucherWrite.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
-    // Return voucher cannot tamper with voucherNumber/originLocationId/totalCreditAmount on UPDATE
-    const immutableUpdate = authorizeMySqlOperation({
+    const genericVoucherUpdate = authorizeMySqlOperation({
       table: 'return_vouchers',
       operation: 'UPDATE',
       auth: { authenticated: true, role: 'super_admin' },
@@ -71,8 +71,8 @@ describe('1. MySQL Security Parity with firestore.rules', () => {
         status: 'active',
       },
     });
-    expect(immutableUpdate.allowed).toBe(false);
-    expect(immutableUpdate.code).toBe('IMMUTABLE_FIELD');
+    expect(genericVoucherUpdate.allowed).toBe(false);
+    expect(genericVoucherUpdate.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
     // System alert immutable id/sourceType on UPDATE
     const alertBlocked = authorizeMySqlOperation({
@@ -116,22 +116,22 @@ describe('1. MySQL Security Parity with firestore.rules', () => {
       }).allowed
     ).toBe(false);
 
-    // sales & cash_transactions require super_admin for DELETE (branch_admin rejected)
+    // Generic DELETE on atomic ERP tables (sales, cash_transactions) is blocked for all roles
     expect(
       authorizeMySqlOperation({
         table: 'sales',
         operation: 'DELETE',
-        auth: { authenticated: true, role: 'branch_admin' },
-      }).allowed
-    ).toBe(false);
+        auth: { authenticated: true, role: 'super_admin' },
+      }).code
+    ).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
     expect(
       authorizeMySqlOperation({
         table: 'cash_transactions',
         operation: 'DELETE',
         auth: { authenticated: true, role: 'super_admin' },
-      }).allowed
-    ).toBe(true);
+      }).code
+    ).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
     // WIPE requires super_admin
     expect(

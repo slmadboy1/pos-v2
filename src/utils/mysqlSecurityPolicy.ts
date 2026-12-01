@@ -77,11 +77,91 @@ export const IMMUTABLE_LEDGER_TABLES = new Set<string>([
   'inventory_cost_snapshots',
 ]);
 
+/**
+ * Authoritative ERP ledger, financial, inventory balance, and credential tables
+ * that MUST NOT be mutated via generic `/api/db/mysql/mutate` calls.
+ * All writes to these tables must go through atomic `/api/erp/*` or `/api/auth/*` endpoints.
+ */
+export const ATOMIC_ERP_ONLY_TABLES = new Set<string>([
+  'journal_entries',
+  'journal_lines',
+  'stock_balances',
+  'stock_movements',
+  'inventory_cost_snapshots',
+  'audit_events',
+  'sync_idempotency_keys',
+  'payment_allocations',
+  'sales',
+  'returns',
+  'return_vouchers',
+  'customer_credit_accounts',
+  'customer_credit_txs',
+  'supplier_invoices',
+  'supplier_transactions',
+  'goods_received_notes',
+  'cash_transactions',
+  'pos_shifts',
+  'cheques',
+  'hand_exchanges',
+  'stock_transfer_notes',
+  'stock_transfers',
+  'inter_branch_settlements',
+  'staff_credentials_private',
+]);
+
+export function isAtomicErpOnlyTable(table: string): boolean {
+  return ATOMIC_ERP_ONLY_TABLES.has(normalizeMysqlTableName(table));
+}
+
 const PUBLIC_READ_TABLES = new Set<string>([
   'store_settings',
   'fabrics',
   'locations',
   'branch_chats',
+  'pricing_rules',
+]);
+
+export const BROAD_READ_DISABLED_TABLES = new Set<string>([
+  'sales',
+  'returns',
+  'return_vouchers',
+  'journal_entries',
+  'journal_lines',
+  'cash_transactions',
+  'bank_accounts',
+  'supplier_transactions',
+  'supplier_invoices',
+  'goods_received_notes',
+  'payment_allocations',
+  'audit_events',
+  'activity_logs',
+  'customers',
+  'customer_credit_accounts',
+  'customer_credit_txs',
+  'suppliers',
+  'cheques',
+  'hand_exchanges',
+  'day_closing_reports',
+  'pos_shifts',
+  'inventory_cost_snapshots',
+  'sync_idempotency_keys',
+  'stock_movements',
+  'stock_balances',
+  'staff_users',
+  'terminal_sessions',
+  'inter_branch_settlements',
+  'storefront_sessions',
+  'storefront_orders',
+  'wholesale_orders',
+  'purchase_orders',
+  'inward_purchase_orders',
+  'tailoring_orders',
+  'stock_transfer_notes',
+  'stock_transfers',
+  'rfqs',
+  'supplier_quotations',
+  'float_discrepancy_alerts',
+  'system_alerts',
 ]);
 
 export const SUPER_ADMIN_DELETE_TABLES = new Set<string>([
@@ -309,7 +389,7 @@ export function authorizeMySqlOperation(params: {
     };
   }
 
-  // READ operations (mirrors firestore.rules public vs isStaff() reads)
+  // READ operations (mirrors firestore.rules + restricts broad dumps of sensitive ERP tables)
   if (operation === 'READ') {
     if (normalizedTable === 'staff_credentials_private') {
       return {
@@ -330,7 +410,25 @@ export function authorizeMySqlOperation(params: {
         reason: `Staff terminal session required to read "${normalizedTable}".`,
       };
     }
+    if (BROAD_READ_DISABLED_TABLES.has(normalizedTable)) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        code: 'BROAD_TABLE_READ_DISABLED',
+        reason: `Broad client table reads of "${normalizedTable}" are disabled. Use role-restricted, branch-scoped /api/erp/query/* endpoints instead.`,
+      };
+    }
     return { allowed: true, statusCode: 200, code: 'OK' };
+  }
+
+  // Enforce atomic ERP/Auth endpoints: block generic INSERT/UPDATE/DELETE on ledger, financial, balance, and credential tables
+  if (ATOMIC_ERP_ONLY_TABLES.has(normalizedTable)) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
+      reason: `Direct mutations to "${normalizedTable}" are disabled. Use the authoritative /api/erp/* or /api/auth/* transactional endpoints.`,
+    };
   }
 
   // Strictly block UPDATE or DELETE on immutable accounting/stock/audit ledgers
@@ -471,6 +569,14 @@ export function authorizeMySqlOperation(params: {
           statusCode: 403,
           code: 'RBAC_FORBIDDEN',
           reason: 'Operational staff session required to modify inventory.',
+        };
+      }
+      if (operation === 'UPDATE' && data.stockByLocation !== undefined) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
+          reason: 'Direct stockByLocation updates on fabrics are forbidden. Use /api/erp/stock/adjust or atomic ERP transactions.',
         };
       }
       if (

@@ -1,0 +1,668 @@
+import mysql from 'mysql2/promise';
+import { buildDefaultChartOfAccounts, buildDefaultFiscalPeriod } from '../erp/accountingEngine';
+
+export interface RealMysqlTestConfig {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+  ssl?: { rejectUnauthorized: boolean };
+  source: 'MYSQL_TEST_URL' | 'MYSQL_TEST_ENV';
+}
+
+/**
+ * Parses real MySQL 8.x/InnoDB test credentials strictly from explicit test env vars:
+ * - MYSQL_TEST_URL (e.g. mysql://user:pass@127.0.0.1:3306/razt_erp_test)
+ * - OR MYSQL_TEST_HOST (+ optional MYSQL_TEST_PORT, MYSQL_TEST_USER, MYSQL_TEST_PASSWORD, MYSQL_TEST_DATABASE)
+ */
+export function parseRealMysqlTestConfig(
+  env: Record<string, string | undefined> = process.env
+): RealMysqlTestConfig | null {
+  const urlRaw = env.MYSQL_TEST_URL?.trim();
+  if (urlRaw) {
+    const parsed = new URL(urlRaw);
+    if (parsed.protocol !== 'mysql:') {
+      throw new Error(`Unsupported MYSQL_TEST_URL protocol "${parsed.protocol}"; expected "mysql:".`);
+    }
+    const sslParam = parsed.searchParams.get('ssl');
+    return {
+      host: parsed.hostname || '127.0.0.1',
+      port: parsed.port ? Number(parsed.port) : 3306,
+      user: decodeURIComponent(parsed.username || 'root'),
+      password: decodeURIComponent(parsed.password || ''),
+      database: parsed.pathname.replace(/^\//, '') || 'razt_erp_test',
+      ...(sslParam === 'true' || sslParam === '1' ? { ssl: { rejectUnauthorized: false } } : {}),
+      source: 'MYSQL_TEST_URL',
+    };
+  }
+
+  const host = env.MYSQL_TEST_HOST?.trim();
+  if (!host) return null;
+
+  return {
+    host,
+    port: Number(env.MYSQL_TEST_PORT || 3306),
+    user: env.MYSQL_TEST_USER?.trim() || 'root',
+    password: env.MYSQL_TEST_PASSWORD || '',
+    database: env.MYSQL_TEST_DATABASE?.trim() || 'razt_erp_test',
+    ...(env.MYSQL_TEST_SSL === 'true' ? { ssl: { rejectUnauthorized: false } } : {}),
+    source: 'MYSQL_TEST_ENV',
+  };
+}
+
+/**
+ * Complete MySQL 8.x InnoDB schema matching server/erpRoutes.ts and migrationBackfillEngine.ts.
+ * Includes strict PRIMARY KEYs, UNIQUE indexes, and FOREIGN KEY constraints.
+ */
+export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
+  {
+    name: 'store_settings',
+    ddl: `CREATE TABLE store_settings (
+      id VARCHAR(64) PRIMARY KEY,
+      featureModules JSON,
+      updatedAt VARCHAR(64)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'locations',
+    ddl: `CREATE TABLE locations (
+      id VARCHAR(64) PRIMARY KEY,
+      name VARCHAR(255) NOT NULL,
+      code VARCHAR(32) NOT NULL,
+      type VARCHAR(32),
+      address TEXT,
+      phone VARCHAR(64),
+      taxNumber VARCHAR(64)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'warehouse_locations',
+    ddl: `CREATE TABLE warehouse_locations (
+      id VARCHAR(128) PRIMARY KEY,
+      code VARCHAR(64) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      nodeType VARCHAR(32) NOT NULL,
+      purposeType VARCHAR(32) NOT NULL,
+      parentId VARCHAR(128),
+      branchId VARCHAR(64) NOT NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      pathLabel VARCHAR(500) NOT NULL,
+      INDEX idx_wh_branch (branchId)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'chart_of_accounts',
+    ddl: `CREATE TABLE chart_of_accounts (
+      id VARCHAR(64) PRIMARY KEY,
+      code VARCHAR(32) UNIQUE NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      classification VARCHAR(32) NOT NULL,
+      normalBalance VARCHAR(16) NOT NULL,
+      parentAccountId VARCHAR(64),
+      isControlAccount TINYINT(1) DEFAULT 0,
+      controlType VARCHAR(64),
+      isSystemLocked TINYINT(1) DEFAULT 1,
+      active TINYINT(1) DEFAULT 1,
+      branchId VARCHAR(64)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'fiscal_periods',
+    ddl: `CREATE TABLE fiscal_periods (
+      id VARCHAR(64) PRIMARY KEY,
+      code VARCHAR(32) UNIQUE NOT NULL,
+      name VARCHAR(128) NOT NULL,
+      startDate VARCHAR(20) NOT NULL,
+      endDate VARCHAR(20) NOT NULL,
+      status VARCHAR(24) NOT NULL,
+      closedAt VARCHAR(64),
+      closedBy VARCHAR(128),
+      closingJournalEntryId VARCHAR(64)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'journal_entries',
+    ddl: `CREATE TABLE journal_entries (
+      id VARCHAR(64) PRIMARY KEY,
+      entryNumber VARCHAR(64) UNIQUE NOT NULL,
+      postingDate VARCHAR(20) NOT NULL,
+      fiscalPeriodId VARCHAR(64) NOT NULL,
+      locationId VARCHAR(64) NOT NULL,
+      sourceModule VARCHAR(64) NOT NULL,
+      sourceDocumentId VARCHAR(128) NOT NULL,
+      sourceReference VARCHAR(128),
+      description TEXT,
+      status VARCHAR(24) NOT NULL,
+      reversedEntryId VARCHAR(64),
+      idempotencyKey VARCHAR(128) UNIQUE NOT NULL,
+      createdBy VARCHAR(128) NOT NULL,
+      createdAt VARCHAR(64) NOT NULL,
+      totalDebit DECIMAL(14,2) NOT NULL,
+      totalCredit DECIMAL(14,2) NOT NULL,
+      linesCount INT NOT NULL,
+      INDEX idx_je_date (postingDate),
+      CONSTRAINT fk_je_period FOREIGN KEY (fiscalPeriodId) REFERENCES fiscal_periods(id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'journal_lines',
+    ddl: `CREATE TABLE journal_lines (
+      id VARCHAR(96) PRIMARY KEY,
+      journalEntryId VARCHAR(64) NOT NULL,
+      lineNumber INT NOT NULL,
+      accountId VARCHAR(64) NOT NULL,
+      accountCode VARCHAR(32) NOT NULL,
+      accountName VARCHAR(255) NOT NULL,
+      debit DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+      credit DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+      locationId VARCHAR(64) NOT NULL,
+      partyType VARCHAR(24),
+      partyId VARCHAR(128),
+      taxRateCode VARCHAR(32),
+      memo VARCHAR(255),
+      INDEX idx_jl_entry (journalEntryId),
+      CONSTRAINT fk_jl_entry FOREIGN KEY (journalEntryId) REFERENCES journal_entries(id),
+      CONSTRAINT fk_jl_account FOREIGN KEY (accountId) REFERENCES chart_of_accounts(id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'fabrics',
+    ddl: `CREATE TABLE fabrics (
+      id VARCHAR(64) PRIMARY KEY,
+      code VARCHAR(64) NOT NULL,
+      barcode VARCHAR(64),
+      name VARCHAR(255) NOT NULL,
+      category VARCHAR(64),
+      weave VARCHAR(64),
+      color VARCHAR(64),
+      colorHex VARCHAR(32),
+      widthInches DECIMAL(10,2) DEFAULT 0,
+      gsm DECIMAL(10,2) DEFAULT 0,
+      rollId VARCHAR(64),
+      batchNumber VARCHAR(64),
+      unit VARCHAR(32),
+      costPrice DECIMAL(14,4) NOT NULL DEFAULT 0,
+      retailPrice DECIMAL(14,2) NOT NULL DEFAULT 0,
+      wholesalePrice DECIMAL(14,2) NOT NULL DEFAULT 0,
+      minWholesaleQty DECIMAL(14,2) DEFAULT 0,
+      taxRatePercent DECIMAL(6,2) NOT NULL DEFAULT 0,
+      hsnCode VARCHAR(32),
+      featuredImage TEXT,
+      description TEXT,
+      stockByLocation JSON,
+      variants JSON
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'stock_balances',
+    ddl: `CREATE TABLE stock_balances (
+      id VARCHAR(192) PRIMARY KEY,
+      fabricId VARCHAR(64) NOT NULL,
+      variantId VARCHAR(64) NOT NULL,
+      branchId VARCHAR(64) NOT NULL,
+      warehouseLocationId VARCHAR(128) NOT NULL,
+      onHandQty DECIMAL(14,4) NOT NULL DEFAULT 0,
+      reservedQty DECIMAL(14,4) NOT NULL DEFAULT 0,
+      inTransitQty DECIMAL(14,4) NOT NULL DEFAULT 0,
+      availableQty DECIMAL(14,4) NOT NULL DEFAULT 0,
+      avgUnitCost DECIMAL(14,4) NOT NULL DEFAULT 0,
+      totalValuation DECIMAL(14,2) NOT NULL DEFAULT 0,
+      updatedAt VARCHAR(64) NOT NULL,
+      INDEX idx_sb_fabric_branch (fabricId, branchId)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'stock_movements',
+    ddl: `CREATE TABLE stock_movements (
+      id VARCHAR(96) PRIMARY KEY,
+      movementNumber VARCHAR(64) UNIQUE NOT NULL,
+      timestamp VARCHAR(64) NOT NULL,
+      fabricId VARCHAR(64) NOT NULL,
+      variantId VARCHAR(64) NOT NULL,
+      branchId VARCHAR(64) NOT NULL,
+      fromWarehouseLocationId VARCHAR(128),
+      toWarehouseLocationId VARCHAR(128),
+      deltaQty DECIMAL(14,4) NOT NULL,
+      balanceAfter DECIMAL(14,4) NOT NULL,
+      movementType VARCHAR(48) NOT NULL,
+      unitCostAtEvent DECIMAL(14,4) NOT NULL,
+      totalCostImpact DECIMAL(14,2) NOT NULL,
+      referenceDocType VARCHAR(64) NOT NULL,
+      referenceDocId VARCHAR(128) NOT NULL,
+      referenceNumber VARCHAR(128),
+      reason TEXT,
+      actorId VARCHAR(64) NOT NULL,
+      actorName VARCHAR(128) NOT NULL,
+      idempotencyKey VARCHAR(128) UNIQUE NOT NULL,
+      INDEX idx_sm_fabric_time (fabricId, timestamp)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'inventory_cost_snapshots',
+    ddl: `CREATE TABLE inventory_cost_snapshots (
+      id VARCHAR(96) PRIMARY KEY,
+      timestamp VARCHAR(64) NOT NULL,
+      fabricId VARCHAR(64) NOT NULL,
+      variantId VARCHAR(64) NOT NULL,
+      branchId VARCHAR(64) NOT NULL,
+      previousAvgCost DECIMAL(14,4) NOT NULL,
+      newAvgCost DECIMAL(14,4) NOT NULL,
+      onHandAfter DECIMAL(14,4) NOT NULL,
+      triggerMovementId VARCHAR(96) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'staff_users',
+    ddl: `CREATE TABLE staff_users (
+      id VARCHAR(64) PRIMARY KEY,
+      name VARCHAR(255) NOT NULL,
+      username VARCHAR(64) UNIQUE NOT NULL,
+      role VARCHAR(64) NOT NULL,
+      assignedLocationId VARCHAR(64),
+      phone VARCHAR(64),
+      email VARCHAR(128),
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      sessionVersion INT NOT NULL DEFAULT 1,
+      customPermissions JSON
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'staff_credentials_private',
+    ddl: `CREATE TABLE staff_credentials_private (
+      staffId VARCHAR(64) PRIMARY KEY,
+      username VARCHAR(64) UNIQUE NOT NULL,
+      passwordHash VARCHAR(255),
+      pinHash VARCHAR(255),
+      credentialSalt VARCHAR(128) NOT NULL,
+      updatedAt VARCHAR(64)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'customers',
+    ddl: `CREATE TABLE customers (
+      id VARCHAR(64) PRIMARY KEY,
+      name VARCHAR(255) NOT NULL,
+      phone VARCHAR(64),
+      email VARCHAR(128),
+      loyaltyPoints INT DEFAULT 0,
+      creditLimit DECIMAL(14,2) DEFAULT 0,
+      outstandingBalance DECIMAL(14,2) DEFAULT 0,
+      totalPurchases DECIMAL(14,2) DEFAULT 0
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'customer_credit_accounts',
+    ddl: `CREATE TABLE customer_credit_accounts (
+      customerId VARCHAR(64) PRIMARY KEY,
+      customerName VARCHAR(255) NOT NULL,
+      customerPhone VARCHAR(64),
+      creditLimit DECIMAL(14,2) NOT NULL DEFAULT 0,
+      creditPeriodDays INT NOT NULL DEFAULT 30,
+      totalCreditSales DECIMAL(14,2) NOT NULL DEFAULT 0,
+      totalPaymentsReceived DECIMAL(14,2) NOT NULL DEFAULT 0,
+      outstandingBalance DECIMAL(14,2) NOT NULL DEFAULT 0,
+      isBlocked TINYINT(1) NOT NULL DEFAULT 0,
+      lastPaymentDate VARCHAR(64),
+      lastPaymentAmount DECIMAL(14,2)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'customer_credit_txs',
+    ddl: `CREATE TABLE customer_credit_txs (
+      id VARCHAR(96) PRIMARY KEY,
+      customerId VARCHAR(64) NOT NULL,
+      saleId VARCHAR(64),
+      invoiceNumber VARCHAR(64),
+      date VARCHAR(64) NOT NULL,
+      type VARCHAR(48) NOT NULL,
+      amount DECIMAL(14,2) NOT NULL,
+      balanceAfter DECIMAL(14,2) NOT NULL,
+      paymentMode VARCHAR(32),
+      referenceNumber VARCHAR(128),
+      notes TEXT
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'suppliers',
+    ddl: `CREATE TABLE suppliers (
+      id VARCHAR(64) PRIMARY KEY,
+      name VARCHAR(255) NOT NULL,
+      companyName VARCHAR(255),
+      category VARCHAR(64),
+      phone VARCHAR(64),
+      email VARCHAR(128),
+      totalPurchases DECIMAL(14,2) DEFAULT 0,
+      paidAmount DECIMAL(14,2) DEFAULT 0,
+      outstandingPayable DECIMAL(14,2) DEFAULT 0
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'supplier_transactions',
+    ddl: `CREATE TABLE supplier_transactions (
+      id VARCHAR(96) PRIMARY KEY,
+      supplierId VARCHAR(64) NOT NULL,
+      date VARCHAR(64) NOT NULL,
+      type VARCHAR(48) NOT NULL,
+      amount DECIMAL(14,2) NOT NULL,
+      paymentMethod VARCHAR(32),
+      referenceNumber VARCHAR(128),
+      notes TEXT
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'inward_purchase_orders',
+    ddl: `CREATE TABLE inward_purchase_orders (
+      id VARCHAR(64) PRIMARY KEY,
+      poNumber VARCHAR(64) UNIQUE NOT NULL,
+      supplierId VARCHAR(64) NOT NULL,
+      supplierName VARCHAR(255),
+      locationId VARCHAR(64) NOT NULL,
+      date VARCHAR(32),
+      subtotal DECIMAL(14,2) DEFAULT 0,
+      taxTotal DECIMAL(14,2) DEFAULT 0,
+      grandTotal DECIMAL(14,2) DEFAULT 0,
+      status VARCHAR(32) NOT NULL,
+      items JSON
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'goods_received_notes',
+    ddl: `CREATE TABLE goods_received_notes (
+      id VARCHAR(64) PRIMARY KEY,
+      grnNumber VARCHAR(64) UNIQUE NOT NULL,
+      purchaseOrderId VARCHAR(64),
+      poNumber VARCHAR(64),
+      supplierId VARCHAR(64) NOT NULL,
+      supplierName VARCHAR(255),
+      locationId VARCHAR(64) NOT NULL,
+      date VARCHAR(32) NOT NULL,
+      totalAcceptedAmount DECIMAL(14,2) NOT NULL DEFAULT 0,
+      status VARCHAR(32) NOT NULL,
+      items JSON
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'supplier_invoices',
+    ddl: `CREATE TABLE supplier_invoices (
+      id VARCHAR(64) PRIMARY KEY,
+      invoiceNumber VARCHAR(64) UNIQUE NOT NULL,
+      supplierBillNumber VARCHAR(64) NOT NULL,
+      supplierId VARCHAR(64) NOT NULL,
+      supplierName VARCHAR(255),
+      purchaseOrderId VARCHAR(64),
+      grnId VARCHAR(64),
+      locationId VARCHAR(64) NOT NULL,
+      invoiceDate VARCHAR(32) NOT NULL,
+      dueDate VARCHAR(32) NOT NULL,
+      subtotal DECIMAL(14,2) NOT NULL,
+      taxTotal DECIMAL(14,2) NOT NULL DEFAULT 0,
+      grandTotal DECIMAL(14,2) NOT NULL,
+      paidAmount DECIMAL(14,2) NOT NULL DEFAULT 0,
+      balanceDue DECIMAL(14,2) NOT NULL,
+      threeWayMatchStatus VARCHAR(32) NOT NULL,
+      matchVarianceAmount DECIMAL(14,2) NOT NULL DEFAULT 0,
+      status VARCHAR(32) NOT NULL,
+      journalEntryId VARCHAR(64),
+      lines JSON
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'payment_allocations',
+    ddl: `CREATE TABLE payment_allocations (
+      id VARCHAR(96) PRIMARY KEY,
+      paymentTransactionId VARCHAR(64) NOT NULL,
+      supplierInvoiceId VARCHAR(64) NOT NULL,
+      supplierId VARCHAR(64) NOT NULL,
+      allocatedAmount DECIMAL(14,2) NOT NULL,
+      allocatedDate VARCHAR(32) NOT NULL,
+      createdBy VARCHAR(128) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'sales',
+    ddl: `CREATE TABLE sales (
+      id VARCHAR(64) PRIMARY KEY,
+      invoiceNumber VARCHAR(64) UNIQUE NOT NULL,
+      locationId VARCHAR(64) NOT NULL,
+      customerId VARCHAR(64),
+      customerName VARCHAR(255),
+      customerPhone VARCHAR(64),
+      date VARCHAR(64) NOT NULL,
+      subtotal DECIMAL(14,2) NOT NULL,
+      discountTotal DECIMAL(14,2) NOT NULL DEFAULT 0,
+      taxTotal DECIMAL(14,2) NOT NULL DEFAULT 0,
+      grandTotal DECIMAL(14,2) NOT NULL,
+      costOfGoodsSold DECIMAL(14,2) NOT NULL DEFAULT 0,
+      paymentStatus VARCHAR(32) NOT NULL,
+      returnStatus VARCHAR(32) DEFAULT 'none',
+      journalEntryId VARCHAR(64),
+      idempotencyKey VARCHAR(128) UNIQUE,
+      cashierName VARCHAR(128),
+      items JSON,
+      taxBreakdown JSON,
+      payments JSON,
+      INDEX idx_sales_loc_date (locationId, date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'returns',
+    ddl: `CREATE TABLE returns (
+      id VARCHAR(64) PRIMARY KEY,
+      returnNumber VARCHAR(64) UNIQUE NOT NULL,
+      originalSaleId VARCHAR(64),
+      originalInvoiceNumber VARCHAR(64),
+      locationId VARCHAR(64),
+      date VARCHAR(64) NOT NULL,
+      type VARCHAR(32) NOT NULL,
+      taxReversedTotal DECIMAL(14,2) DEFAULT 0,
+      totalRefundValue DECIMAL(14,2) NOT NULL,
+      differenceAmount DECIMAL(14,2) DEFAULT 0,
+      settlementMethod VARCHAR(32),
+      returnedItems JSON
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'return_vouchers',
+    ddl: `CREATE TABLE return_vouchers (
+      id VARCHAR(128) PRIMARY KEY,
+      voucherNumber VARCHAR(64) UNIQUE NOT NULL,
+      originalInvoiceNumber VARCHAR(64),
+      originLocationId VARCHAR(64) NOT NULL,
+      originLocationName VARCHAR(128),
+      totalCreditAmount DECIMAL(14,2) NOT NULL,
+      remainingBalance DECIMAL(14,2) NOT NULL,
+      status VARCHAR(32) NOT NULL,
+      issuedAt VARCHAR(64) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'cheques',
+    ddl: `CREATE TABLE cheques (
+      id VARCHAR(96) PRIMARY KEY,
+      chequeNumber VARCHAR(64) UNIQUE NOT NULL,
+      type VARCHAR(32) NOT NULL,
+      partyId VARCHAR(64),
+      partyName VARCHAR(255),
+      locationId VARCHAR(64) NOT NULL,
+      amount DECIMAL(14,2) NOT NULL,
+      status VARCHAR(32) NOT NULL,
+      dueDate VARCHAR(32),
+      bankName VARCHAR(128)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'cash_transactions',
+    ddl: `CREATE TABLE cash_transactions (
+      id VARCHAR(96) PRIMARY KEY,
+      locationId VARCHAR(64) NOT NULL,
+      date VARCHAR(64) NOT NULL,
+      type VARCHAR(32) NOT NULL,
+      category VARCHAR(64) NOT NULL,
+      amount DECIMAL(14,2) NOT NULL,
+      description TEXT,
+      handledBy VARCHAR(128),
+      fromType VARCHAR(32)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'pos_shifts',
+    ddl: `CREATE TABLE pos_shifts (
+      id VARCHAR(96) PRIMARY KEY,
+      shiftNumber VARCHAR(64),
+      operatorId VARCHAR(64),
+      operatorName VARCHAR(128),
+      locationId VARCHAR(64),
+      status VARCHAR(32),
+      openingFloat DECIMAL(14,2) DEFAULT 0,
+      cashSales DECIMAL(14,2) DEFAULT 0
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'bank_accounts',
+    ddl: `CREATE TABLE bank_accounts (
+      id VARCHAR(64) PRIMARY KEY,
+      accountName VARCHAR(255),
+      accountNumber VARCHAR(64),
+      currentBalance DECIMAL(14,2) DEFAULT 0
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'stock_transfer_notes',
+    ddl: `CREATE TABLE stock_transfer_notes (
+      id VARCHAR(64) PRIMARY KEY,
+      stnNumber VARCHAR(64) UNIQUE NOT NULL,
+      sourceLocationId VARCHAR(64) NOT NULL,
+      destinationLocationId VARCHAR(64) NOT NULL,
+      status VARCHAR(32) NOT NULL,
+      inTransitDispatched TINYINT(1) NOT NULL DEFAULT 0,
+      dispatchedAt VARCHAR(64),
+      receivedAt VARCHAR(64),
+      items JSON
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'tailoring_orders',
+    ddl: `CREATE TABLE tailoring_orders (
+      id VARCHAR(64) PRIMARY KEY,
+      orderNumber VARCHAR(64),
+      locationId VARCHAR(64) NOT NULL,
+      actualMaterialCost DECIMAL(14,2) DEFAULT 0,
+      materialUnitCostAtConsumption DECIMAL(14,4) DEFAULT 0,
+      materialConsumedMovementId VARCHAR(96)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'inter_branch_settlements',
+    ddl: `CREATE TABLE inter_branch_settlements (
+      id VARCHAR(96) PRIMARY KEY,
+      fromLocationId VARCHAR(64),
+      toLocationId VARCHAR(64),
+      amount DECIMAL(14,2) DEFAULT 0,
+      status VARCHAR(32)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'audit_events',
+    ddl: `CREATE TABLE audit_events (
+      id VARCHAR(96) PRIMARY KEY,
+      timestamp VARCHAR(64) NOT NULL,
+      actorId VARCHAR(64) NOT NULL,
+      actorName VARCHAR(128) NOT NULL,
+      actorRole VARCHAR(64) NOT NULL,
+      branchId VARCHAR(64) NOT NULL,
+      action VARCHAR(128) NOT NULL,
+      targetEntity VARCHAR(64) NOT NULL,
+      targetId VARCHAR(128) NOT NULL,
+      previousValue JSON,
+      newValue JSON,
+      reason TEXT,
+      approvedById VARCHAR(64),
+      approvedByName VARCHAR(128),
+      referenceTxId VARCHAR(128),
+      INDEX idx_audit_time (timestamp)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+  {
+    name: 'sync_idempotency_keys',
+    ddl: `CREATE TABLE sync_idempotency_keys (
+      idempotencyKey VARCHAR(128) PRIMARY KEY,
+      operationType VARCHAR(64) NOT NULL,
+      status VARCHAR(32) NOT NULL,
+      resultDocId VARCHAR(128),
+      conflictReason TEXT,
+      resultPayload LONGTEXT,
+      processedAt VARCHAR(64) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  },
+];
+
+/**
+ * Ensures the test database exists, resets all InnoDB tables cleanly, verifies MySQL 8.x/InnoDB,
+ * and seeds chart_of_accounts + open fiscal_periods required by foreign keys.
+ */
+export async function resetAndSeedRealMysqlTestDb(
+  cfg: RealMysqlTestConfig,
+  postingDate = '2026-11-15'
+): Promise<{ mysqlVersion: string }> {
+  if (!/^[a-zA-Z0-9_]+$/.test(cfg.database)) {
+    throw new Error(`Invalid test database name: ${cfg.database}`);
+  }
+
+  const rootConn = await mysql.createConnection({
+    host: cfg.host,
+    port: cfg.port,
+    user: cfg.user,
+    password: cfg.password,
+    ssl: cfg.ssl,
+    connectTimeout: 8000,
+  });
+
+  try {
+    await rootConn.query(
+      `CREATE DATABASE IF NOT EXISTS \`${cfg.database}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
+    );
+    await rootConn.query(`USE \`${cfg.database}\``);
+
+    const [verRows]: any = await rootConn.query('SELECT VERSION() AS version');
+    const mysqlVersion = String(verRows?.[0]?.version || 'unknown');
+
+    await rootConn.query('SET FOREIGN_KEY_CHECKS = 0');
+    for (let i = REAL_MYSQL_INNODB_TABLES.length - 1; i >= 0; i--) {
+      await rootConn.query(`DROP TABLE IF EXISTS \`${REAL_MYSQL_INNODB_TABLES[i].name}\``);
+    }
+    for (const tbl of REAL_MYSQL_INNODB_TABLES) {
+      await rootConn.query(tbl.ddl);
+    }
+    await rootConn.query('SET FOREIGN_KEY_CHECKS = 1');
+
+    // Seed Chart of Accounts & Fiscal Period (required by MySQL InnoDB foreign keys)
+    const coa = buildDefaultChartOfAccounts();
+    for (const acct of coa) {
+      await rootConn.query(
+        'INSERT INTO `chart_of_accounts` (`id`, `code`, `name`, `classification`, `normalBalance`, `isControlAccount`, `controlType`, `isSystemLocked`, `active`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          acct.id,
+          acct.code,
+          acct.name,
+          acct.classification,
+          acct.normalBalance,
+          acct.isControlAccount ? 1 : 0,
+          acct.controlType || null,
+          acct.isSystemLocked ? 1 : 0,
+          acct.active ? 1 : 0,
+        ]
+      );
+    }
+
+    const fp = buildDefaultFiscalPeriod(postingDate);
+    await rootConn.query(
+      'INSERT INTO `fiscal_periods` (`id`, `code`, `name`, `startDate`, `endDate`, `status`) VALUES (?, ?, ?, ?, ?, ?)',
+      [fp.id, fp.code, fp.name, fp.startDate, fp.endDate, fp.status]
+    );
+
+    return { mysqlVersion };
+  } finally {
+    await rootConn.end();
+  }
+}

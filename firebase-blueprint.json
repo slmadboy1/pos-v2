@@ -26,15 +26,40 @@
     },
     "staffUsers": {
       "title": "StaffUser",
-      "description": "Staff users and terminal operators",
+      "description": "Public staff users and terminal operator profiles (zero credentials stored)",
       "type": "object",
       "properties": {
         "id": { "type": "string", "description": "User identifier" },
         "username": { "type": "string", "description": "Login username" },
         "name": { "type": "string", "description": "Full name" },
-        "role": { "type": "string", "description": "Role: super_admin | branch_admin | staff" },
-        "pin": { "type": "string", "description": "Security PIN" },
+        "role": { "type": "string", "description": "Role: super_admin | branch_admin | store_manager | cashier | accountant | inventory_manager | wholesale_manager | cutting_master | tailor_master | auditor | staff" },
         "active": { "type": "boolean", "description": "Account active flag" }
+      }
+    },
+    "terminalSessions": {
+      "title": "TerminalSession",
+      "description": "Server-minted active staff terminal session bindings (Admin SDK write-only)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Authenticated Firebase UID" },
+        "staffId": { "type": "string", "description": "Authoritative staff user ID" },
+        "username": { "type": "string", "description": "Staff username" },
+        "role": { "type": "string", "description": "Server-derived authoritative staff role" },
+        "assignedLocationId": { "type": "string", "description": "Server-derived branch assignment" },
+        "updatedAt": { "type": "string", "description": "Last server verification ISO timestamp" }
+      }
+    },
+    "staffCredentialsPrivate": {
+      "title": "StaffPrivateCredential",
+      "description": "Isolated scrypt/salted credential hashes (server Admin SDK access only; zero client read/write)",
+      "type": "object",
+      "properties": {
+        "staffId": { "type": "string", "description": "Linked staff user ID" },
+        "username": { "type": "string", "description": "Username" },
+        "passwordHash": { "type": "string", "description": "Cryptographic password hash" },
+        "pinHash": { "type": "string", "description": "Cryptographic PIN hash" },
+        "credentialSalt": { "type": "string", "description": "Per-user cryptographic salt" },
+        "updatedAt": { "type": "string", "description": "Last credential update timestamp" }
       }
     },
     "sales": {
@@ -48,7 +73,9 @@
         "customerName": { "type": "string", "description": "Customer name" },
         "date": { "type": "string", "description": "Sale timestamp" },
         "grandTotal": { "type": "number", "description": "Total amount" },
-        "paymentStatus": { "type": "string", "description": "Payment status" }
+        "paymentStatus": { "type": "string", "description": "Payment status" },
+        "status": { "type": "string", "description": "Invoice lifecycle status (ACTIVE | VOIDED)" },
+        "voidReason": { "type": "string", "description": "Mandatory reason when invoice is voided" }
       }
     },
     "storeSettings": {
@@ -283,7 +310,8 @@
         "id": { "type": "string", "description": "Journal entry ID" },
         "entryNumber": { "type": "string", "description": "Sequential JE number" },
         "totalDebit": { "type": "number", "description": "Total debit amount" },
-        "totalCredit": { "type": "number", "description": "Total credit amount" }
+        "totalCredit": { "type": "number", "description": "Total credit amount" },
+        "idempotencyKey": { "type": "string", "description": "Atomic transaction lock key" }
       }
     },
     "journalLines": {
@@ -295,7 +323,8 @@
         "journalEntryId": { "type": "string", "description": "Parent journal entry ID" },
         "accountCode": { "type": "string", "description": "GL account code" },
         "debit": { "type": "number", "description": "Debit amount" },
-        "credit": { "type": "number", "description": "Credit amount" }
+        "credit": { "type": "number", "description": "Credit amount" },
+        "idempotencyKey": { "type": "string", "description": "Atomic transaction lock key" }
       }
     },
     "warehouseLocations": {
@@ -319,7 +348,8 @@
         "onHandQty": { "type": "number", "description": "Physical on-hand units" },
         "reservedQty": { "type": "number", "description": "Reserved units" },
         "inTransitQty": { "type": "number", "description": "Units in transit between branches" },
-        "avgUnitCost": { "type": "number", "description": "Weighted average unit cost (AVCO)" }
+        "avgUnitCost": { "type": "number", "description": "Weighted average unit cost (AVCO)" },
+        "lastIdempotencyKey": { "type": "string", "description": "Latest atomic transaction lock key" }
       }
     },
     "stockMovements": {
@@ -330,7 +360,8 @@
         "id": { "type": "string", "description": "Movement ID" },
         "fabricId": { "type": "string", "description": "Fabric SKU ID" },
         "deltaQty": { "type": "number", "description": "Signed quantity delta" },
-        "movementType": { "type": "string", "description": "Movement category" }
+        "movementType": { "type": "string", "description": "Movement category" },
+        "idempotencyKey": { "type": "string", "description": "Atomic transaction lock key" }
       }
     },
     "supplierInvoices": {
@@ -350,7 +381,73 @@
       "properties": {
         "id": { "type": "string", "description": "Audit event ID" },
         "action": { "type": "string", "description": "Action identifier" },
-        "immutable": { "type": "boolean", "description": "Always true" }
+        "immutable": { "type": "boolean", "description": "Always true" },
+        "idempotencyKey": { "type": "string", "description": "Atomic transaction lock key" }
+      }
+    },
+    "syncIdempotencyKeys": {
+      "title": "SyncIdempotencyRecord",
+      "description": "Atomic transaction idempotency locks across retries and simultaneous terminals",
+      "type": "object",
+      "properties": {
+        "idempotencyKey": { "type": "string", "description": "Unique operation idempotency key" },
+        "operationType": { "type": "string", "description": "Transaction module type" },
+        "status": { "type": "string", "description": "applied | duplicate_ignored | conflict | failed" },
+        "resultDocId": { "type": "string", "description": "Authoritative document ID" },
+        "processedAt": { "type": "string", "description": "ISO timestamp" }
+      }
+    },
+    "paymentAllocations": {
+      "title": "PaymentAllocation",
+      "description": "Supplier payment allocations linked against supplier invoices",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Allocation ID" },
+        "paymentTransactionId": { "type": "string", "description": "Linked supplier payment ID" },
+        "supplierInvoiceId": { "type": "string", "description": "Linked supplier invoice ID" },
+        "allocatedAmount": { "type": "number", "description": "Amount applied" },
+        "idempotencyKey": { "type": "string", "description": "Atomic transaction lock key" }
+      }
+    },
+    "rfqs": {
+      "title": "RfqRecord",
+      "description": "Requests for Quotation sent to mills and vendors",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "RFQ ID" },
+        "rfqNumber": { "type": "string", "description": "RFQ reference number" },
+        "status": { "type": "string", "description": "draft | sent | quoted | converted_to_po | closed" }
+      }
+    },
+    "supplierQuotations": {
+      "title": "SupplierQuotation",
+      "description": "Vendor price quotes tied to RFQs",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Quotation ID" },
+        "quotationNumber": { "type": "string", "description": "Quotation number" },
+        "grandTotal": { "type": "number", "description": "Quoted total" }
+      }
+    },
+    "pricingRules": {
+      "title": "PricingRule",
+      "description": "Discount and wholesale tier pricing rules",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Rule ID" },
+        "name": { "type": "string", "description": "Rule name" },
+        "active": { "type": "boolean", "description": "Rule active flag" }
+      }
+    },
+    "inventoryCostSnapshots": {
+      "title": "InventoryCostSnapshot",
+      "description": "Historical branch AVCO cost valuation snapshots",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Snapshot ID" },
+        "fabricId": { "type": "string", "description": "Fabric SKU ID" },
+        "newAvgCost": { "type": "number", "description": "New branch AVCO" },
+        "idempotencyKey": { "type": "string", "description": "Atomic transaction lock key" }
       }
     },
     "storefrontOrders": {
@@ -369,9 +466,17 @@
       "schema": "fabrics",
       "description": "Textile fabric catalog and inventory roll items"
     },
+    "/terminalSessions/{authUid}": {
+      "schema": "terminalSessions",
+      "description": "Server-minted active terminal sessions mapping authUid to authoritative staff role and branch (Admin SDK write-only)"
+    },
     "/staffUsers/{userId}": {
       "schema": "staffUsers",
-      "description": "Staff and terminal user accounts"
+      "description": "Public staff and terminal user profiles (Admin SDK write-only)"
+    },
+    "/staffCredentialsPrivate/{staffId}": {
+      "schema": "staffCredentialsPrivate",
+      "description": "Isolated staff credential hashes (server Admin SDK only; zero client read or write)"
     },
     "/sales/{saleId}": {
       "schema": "sales",
@@ -472,6 +577,30 @@
     "/auditEvents/{eventId}": {
       "schema": "auditEvents",
       "description": "Append-only immutable audit log"
+    },
+    "/syncIdempotencyKeys/{idemKey}": {
+      "schema": "syncIdempotencyKeys",
+      "description": "Atomic transaction idempotency keys"
+    },
+    "/paymentAllocations/{allocId}": {
+      "schema": "paymentAllocations",
+      "description": "Supplier payment allocations"
+    },
+    "/rfqs/{rfqId}": {
+      "schema": "rfqs",
+      "description": "Supplier Requests for Quotation"
+    },
+    "/supplierQuotations/{quoteId}": {
+      "schema": "supplierQuotations",
+      "description": "Supplier quotations linked to RFQs"
+    },
+    "/pricingRules/{ruleId}": {
+      "schema": "pricingRules",
+      "description": "Catalog promotional and tier pricing rules"
+    },
+    "/inventoryCostSnapshots/{snapId}": {
+      "schema": "inventoryCostSnapshots",
+      "description": "AVCO cost valuation history snapshots"
     },
     "/storefrontOrders/{orderId}": {
       "schema": "storefrontOrders",

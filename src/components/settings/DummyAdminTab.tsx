@@ -103,13 +103,13 @@ export const DummyAdminTab: React.FC = () => {
     return targetUser;
   };
 
-  const handleTestSwitch = () => {
+  const handleTestSwitch = async () => {
     if (matchedStaffUser) {
-      switchUser(matchedStaffUser.id, matchedStaffUser.pin);
+      await switchUser(matchedStaffUser.id, config.pin || undefined);
     } else {
       const createdOrUpdatedUser = handleSaveAndSync();
       if (createdOrUpdatedUser) {
-        switchUser(createdOrUpdatedUser.id, createdOrUpdatedUser.pin);
+        await switchUser(createdOrUpdatedUser.id, config.pin || undefined);
       }
     }
   };

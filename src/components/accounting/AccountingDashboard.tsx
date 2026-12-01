@@ -11,6 +11,7 @@ import {
   isChequeAvailableForThirdPartyEndorsement,
 } from '../../utils/chequeAccountingUtils';
 import { aggregateAuthoritativeTaxSchedule } from '../../erp/taxEngine';
+import { ErpIntegrityReport } from '../../erp/integrityChecker';
 import {
   Banknote,
   Users,
@@ -256,6 +257,7 @@ export const AccountingDashboard: React.FC = () => {
     getGlBalanceSheet,
     reconcileArApWithGl,
     closeFiscalPeriod,
+    runFullIntegrityCheck,
   } = useApp();
 
   const [showClearCashConfirmModal, setShowClearCashConfirmModal] = useState(false);
@@ -270,6 +272,9 @@ export const AccountingDashboard: React.FC = () => {
     'customers' | 'sales' | 'purchases' | 'cheques' | 'cashflow' | 'expenses' | 'handexchange' | 'reports' | 'gl'
   >('customers');
   const [glActionNotice, setGlActionNotice] = useState<string | null>(null);
+  const [integrityReport, setIntegrityReport] = useState<ErpIntegrityReport | null>(null);
+  const [isRunningIntegrityCheck, setIsRunningIntegrityCheck] = useState(false);
+  const [integrityCheckError, setIntegrityCheckError] = useState<string | null>(null);
 
   // Auto fallback if activeTab is restricted
   React.useEffect(() => {
@@ -366,6 +371,9 @@ export const AccountingDashboard: React.FC = () => {
   const [showAddSaleModal, setShowAddSaleModal] = useState(false);
   const [editingSale, setEditingSale] = useState<SaleTransaction | null>(null);
   const [saleToDelete, setSaleToDelete] = useState<SaleTransaction | null>(null);
+  const [voidReason, setVoidReason] = useState<string>('');
+  const [isVoidingSale, setIsVoidingSale] = useState(false);
+  const [voidError, setVoidError] = useState<string | null>(null);
 
   // New Manual Sale Form State (Standardized branchcodeyymmddxxx format for invoiceNumber)
   const generateNextReceiptNumber = (targetDate?: Date) => {
@@ -1349,28 +1357,38 @@ export const AccountingDashboard: React.FC = () => {
     setEndorseModalCheque(null);
   };
 
-  const handleConfirmClearCheque = (e: React.FormEvent) => {
+  const handleConfirmClearCheque = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!clearModalCheque) return;
-    updateChequeStatus(
+    const res = await updateChequeStatus(
       clearModalCheque.id,
       'cleared',
       clearNotes.trim() || (clearModalCheque.isThirdPartyEndorsed ? 'Passed / Cleared directly between customer & supplier' : 'Cleared in business bank account'),
       clearModalCheque.isThirdPartyEndorsed ? undefined : clearBankAccountId || undefined
     );
+    if (!res.success) {
+      setAccountingPrintToast(res.error || 'Unable to clear cheque.');
+      setTimeout(() => setAccountingPrintToast(null), 4000);
+      return;
+    }
     setAccountingPrintToast(`Cheque #${clearModalCheque.chequeNumber} marked CLEARED & accounts updated.`);
     setTimeout(() => setAccountingPrintToast(null), 3500);
     setClearModalCheque(null);
   };
 
-  const handleConfirmBounceCheque = (e: React.FormEvent) => {
+  const handleConfirmBounceCheque = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bounceModalCheque) return;
-    updateChequeStatus(
+    const res = await updateChequeStatus(
       bounceModalCheque.id,
       'bounced',
       bounceReason.trim() || 'Marked bounced - insufficient balance'
     );
+    if (!res.success) {
+      setAccountingPrintToast(res.error || 'Unable to mark cheque bounced.');
+      setTimeout(() => setAccountingPrintToast(null), 4000);
+      return;
+    }
     setAccountingPrintToast(
       `Cheque #${bounceModalCheque.chequeNumber} marked BOUNCED & affected party accounts recalculated.`
     );
@@ -1378,7 +1396,7 @@ export const AccountingDashboard: React.FC = () => {
     setBounceModalCheque(null);
   };
 
-  const handleSaveCashTx = (e: React.FormEvent) => {
+  const handleSaveCashTx = async (e: React.FormEvent) => {
     e.preventDefault();
     setCashTxError(null);
     if (newCashTx.amount <= 0) return;
@@ -1405,7 +1423,7 @@ export const AccountingDashboard: React.FC = () => {
     const delegateSupplierPayment = Boolean(newCashTx.applyLedgerCalculation && isSupplierPayment && targetSupplier);
 
     if (delegateSupplierPayment && targetSupplier) {
-      const payResult = recordSupplierPayment(
+      const payResult = await recordSupplierPayment(
         targetSupplier.id,
         newCashTx.amount,
         newCashTx.fromType === 'bank' ? 'bank_transfer' : 'cash',
@@ -1422,7 +1440,7 @@ export const AccountingDashboard: React.FC = () => {
     }
 
     const resolvedBranchId = newCashTx.locationId || operationalLocation.id;
-    const txResult = addCashTransaction({
+    const txResult = await addCashTransaction({
       locationId: resolvedBranchId,
       type: newCashTx.type,
       category: normalizedCategory,
@@ -1459,7 +1477,7 @@ export const AccountingDashboard: React.FC = () => {
           c.name.toLowerCase() === newCashTx.toDetails.toLowerCase()
       );
       if (targetCustomer && isCustomerCollection) {
-        recordCustomerCreditPayment(
+        const creditRes = await recordCustomerCreditPayment(
           targetCustomer.id,
           newCashTx.amount,
           newCashTx.fromType === 'bank' ? 'bank_transfer' : 'cash',
@@ -1471,6 +1489,10 @@ export const AccountingDashboard: React.FC = () => {
           newCashTx.toDetails || (newCashTx.toType === 'bank' ? 'Bank Account' : 'POS Cash Drawer'),
           true // skipCashTransaction: true so it doesn't duplicate the cash transaction already registered above
         );
+        if (!creditRes.success) {
+          setCashTxError(creditRes.error || 'Failed to update customer credit ledger.');
+          return;
+        }
       }
     }
 
@@ -1516,7 +1538,7 @@ export const AccountingDashboard: React.FC = () => {
     setSettleNotes('');
   };
 
-  const handleReceiveCustomerPayment = (e: React.FormEvent) => {
+  const handleReceiveCustomerPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCustomerForPayment || receivedPaymentAmount <= 0) return;
 
@@ -1560,7 +1582,7 @@ export const AccountingDashboard: React.FC = () => {
       return;
     }
 
-    recordCustomerCreditPayment(
+    const payRes = await recordCustomerCreditPayment(
       selectedCustomerForPayment.id,
       receivedPaymentAmount,
       paymentMode,
@@ -1571,6 +1593,12 @@ export const AccountingDashboard: React.FC = () => {
       fromDetails,
       toDetails
     );
+
+    if (!payRes.success) {
+      setAccountingPrintToast(payRes.error || 'Unable to record customer credit payment.');
+      setTimeout(() => setAccountingPrintToast(null), 4000);
+      return;
+    }
 
     setAccountingPrintToast(
       `Received ${currency} ${receivedPaymentAmount.toFixed(2)} from ${selectedCustomerForPayment.name} (Routed to ${receivePaymentDestination === 'bank_account' ? selectedBank?.bankName || 'Bank' : 'Cash Drawer'})!`
@@ -1685,11 +1713,29 @@ export const AccountingDashboard: React.FC = () => {
     setAccountingPrintToast(`Invoice #${editSaleForm.invoiceNumber || editingSale.invoiceNumber} updated successfully!`);
   };
 
-  const handleConfirmDeleteSale = () => {
+  const handleConfirmDeleteSale = async () => {
     if (!saleToDelete) return;
-    deleteSale(saleToDelete.id);
-    setAccountingPrintToast(`Sale #${saleToDelete.invoiceNumber} deleted & fabric items restocked to inventory!`);
-    setSaleToDelete(null);
+    setIsVoidingSale(true);
+    setVoidError(null);
+    try {
+      const res = await deleteSale(
+        saleToDelete.id,
+        voidReason.trim() || 'Voided from Accounting Dashboard'
+      );
+      if (!res?.success) {
+        setVoidError(res?.error || 'Unable to void sale transaction.');
+        return;
+      }
+      setAccountingPrintToast(
+        `Sale #${saleToDelete.invoiceNumber} voided, GL reversed, & inventory restocked!`
+      );
+      setSaleToDelete(null);
+      setVoidReason('');
+    } catch (err: any) {
+      setVoidError(err?.message || 'Unexpected error while voiding sale.');
+    } finally {
+      setIsVoidingSale(false);
+    }
   };
 
   const handleConfirmDeleteSupplierTx = async () => {
@@ -2224,7 +2270,7 @@ export const AccountingDashboard: React.FC = () => {
                   Showing {filteredSales.length} of {sales.length} bills
                 </span>
                 <span className="px-2 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-md font-bold font-mono">
-                  Total: {currency} {filteredSales.reduce((acc, s) => acc + Number(s.grandTotal || 0), 0).toFixed(2)}
+                  Total: {currency} {filteredSales.filter((s) => s.status !== 'VOIDED' && s.paymentStatus !== 'VOIDED').reduce((acc, s) => acc + Number(s.grandTotal || 0), 0).toFixed(2)}
                 </span>
               </div>
             </div>
@@ -2427,11 +2473,16 @@ export const AccountingDashboard: React.FC = () => {
                         (sale.returnStatus && sale.returnStatus !== 'none') ||
                         returns.some((r) => r.originalInvoiceNumber === sale.invoiceNumber);
 
+                      const isVoided = sale.status === 'VOIDED' || sale.paymentStatus === 'VOIDED';
                       return (
-                        <tr key={sale.id} className="hover:bg-slate-50/70 transition-colors">
+                        <tr key={sale.id} className={`hover:bg-slate-50/70 transition-colors ${isVoided ? 'opacity-70 bg-rose-50/30' : ''}`}>
                           <td className="py-2 px-3">
                             <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded text-[11px]">
+                              <span className={`font-mono font-bold px-2 py-0.5 rounded text-[11px] border ${
+                                isVoided
+                                  ? 'text-rose-700 bg-rose-50 border-rose-200 line-through'
+                                  : 'text-indigo-700 bg-indigo-50 border-indigo-200'
+                              }`}>
                                 #{sale.invoiceNumber}
                               </span>
                             </div>
@@ -2471,7 +2522,11 @@ export const AccountingDashboard: React.FC = () => {
                           </td>
 
                           <td className="py-2 px-3">
-                            {hasReturn ? (
+                            {isVoided ? (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200 w-fit inline-block">
+                                VOIDED
+                              </span>
+                            ) : hasReturn ? (
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200 flex items-center gap-1 w-fit">
                                 <RotateCcw className="w-2.5 h-2.5" />
                                 {sale.returnStatus === 'fully_returned' ? 'Returned' : 'Exchanged'}
@@ -2483,7 +2538,7 @@ export const AccountingDashboard: React.FC = () => {
                             )}
                           </td>
 
-                          <td className="py-2 px-3 font-mono font-bold text-slate-900">
+                          <td className={`py-2 px-3 font-mono font-bold ${isVoided ? 'text-rose-700 line-through' : 'text-slate-900'}`}>
                             {currency} {(sale.grandTotal ?? 0).toFixed(2)}
                             {(sale.taxTotal ?? 0) > 0 && (
                               <div className="text-[10px] font-normal text-slate-500">
@@ -2499,14 +2554,16 @@ export const AccountingDashboard: React.FC = () => {
                               </span>
                               <span
                                 className={`px-1.5 py-0.2 rounded-full font-bold text-[9px] uppercase w-fit ${
-                                  sale.paymentStatus === 'paid'
+                                  isVoided
+                                    ? 'bg-rose-100 text-rose-800'
+                                    : sale.paymentStatus === 'paid'
                                     ? 'bg-emerald-100 text-emerald-800'
                                     : sale.paymentStatus === 'credit'
                                     ? 'bg-amber-100 text-amber-800'
                                     : 'bg-indigo-100 text-indigo-800'
                                 }`}
                               >
-                                {sale.paymentStatus}
+                                {isVoided ? 'VOIDED' : sale.paymentStatus}
                               </span>
                             </div>
                           </td>
@@ -2535,36 +2592,44 @@ export const AccountingDashboard: React.FC = () => {
                               </button>
 
                               {/* Edit Sale Button */}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingSale(sale);
-                                  setEditSaleForm({
-                                    invoiceNumber: sale.invoiceNumber || '',
-                                    customerName: sale.customerName || 'Walk-in Retail Customer',
-                                    customerPhone: sale.customerPhone || '',
-                                    date: sale.date || '',
-                                    grandTotal: sale.grandTotal ?? 0,
-                                    paymentStatus: sale.paymentStatus || 'paid',
-                                    customNotes: sale.customNotes || sale.notes || '',
-                                    notes: sale.notes || '',
-                                  });
-                                }}
-                                title="Edit invoice details"
-                                className="p-1 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded text-xs transition-colors border border-amber-200 cursor-pointer"
-                              >
-                                <Edit className="w-3.5 h-3.5" />
-                              </button>
+                              {!isVoided && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingSale(sale);
+                                    setEditSaleForm({
+                                      invoiceNumber: sale.invoiceNumber || '',
+                                      customerName: sale.customerName || 'Walk-in Retail Customer',
+                                      customerPhone: sale.customerPhone || '',
+                                      date: sale.date || '',
+                                      grandTotal: sale.grandTotal ?? 0,
+                                      paymentStatus: sale.paymentStatus || 'paid',
+                                      customNotes: sale.customNotes || sale.notes || '',
+                                      notes: sale.notes || '',
+                                    });
+                                  }}
+                                  title="Edit invoice details"
+                                  className="p-1 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded text-xs transition-colors border border-amber-200 cursor-pointer"
+                                >
+                                  <Edit className="w-3.5 h-3.5" />
+                                </button>
+                              )}
 
-                              {/* Delete Sale Button */}
-                              <button
-                                type="button"
-                                onClick={() => setSaleToDelete(sale)}
-                                title="Delete sale record"
-                                className="p-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded text-xs transition-colors border border-rose-200 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              {/* Void Sale Button */}
+                              {!isVoided && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setVoidError(null);
+                                    setVoidReason('');
+                                    setSaleToDelete(sale);
+                                  }}
+                                  title="Void sale invoice & restock inventory"
+                                  className="p-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded text-xs transition-colors border border-rose-200 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -3189,7 +3254,13 @@ export const AccountingDashboard: React.FC = () => {
                               {chq.status === 'pending' && !chq.isThirdPartyEndorsed && (
                                 <button
                                   type="button"
-                                  onClick={() => updateChequeStatus(chq.id, 'deposited', 'Deposited into clearing house')}
+                                  onClick={async () => {
+                                    const res = await updateChequeStatus(chq.id, 'deposited', 'Deposited into clearing house');
+                                    if (!res.success) {
+                                      setAccountingPrintToast(res.error || 'Unable to deposit cheque.');
+                                      setTimeout(() => setAccountingPrintToast(null), 4000);
+                                    }
+                                  }}
                                   className="px-2 py-0.5 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-300 rounded font-bold text-[10px] transition-colors"
                                 >
                                   Deposit
@@ -4070,8 +4141,8 @@ export const AccountingDashboard: React.FC = () => {
                         {fp.status === 'open' && (
                           <button
                             type="button"
-                            onClick={() => {
-                              const res = closeFiscalPeriod(fp.id);
+                            onClick={async () => {
+                              const res = await closeFiscalPeriod(fp.id);
                               setGlActionNotice(
                                 res.success
                                   ? `Fiscal Period ${fp.name} closed and net profit transferred to Retained Earnings.`
@@ -4088,6 +4159,96 @@ export const AccountingDashboard: React.FC = () => {
                   ))}
                 </div>
               </div>
+            </div>
+
+            {/* 12-Invariant ERP Integrity Audit */}
+            <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                <div>
+                  <h3 className="font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                    <span>12-Invariant ERP Ledger &amp; Stock Integrity Audit</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Verifies balanced journals, trial balance, stock movement vs balance parity, AVCO bounds, AR/AP controls, and transit clearing.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {integrityReport && (
+                    <span className={`px-2 py-0.5 rounded font-bold text-[10px] border ${
+                      integrityReport.overallStatus === 'PASS'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : integrityReport.overallStatus === 'WARNING'
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : 'bg-rose-50 text-rose-700 border-rose-200'
+                    }`}>
+                      {integrityReport.overallStatus} ({integrityReport.passedCount}/{integrityReport.invariants.length} Passed)
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isRunningIntegrityCheck}
+                    onClick={async () => {
+                      setIsRunningIntegrityCheck(true);
+                      setIntegrityCheckError(null);
+                      try {
+                        const report = await runFullIntegrityCheck();
+                        setIntegrityReport(report);
+                      } catch (err: any) {
+                        setIntegrityCheckError(err?.message || 'Unable to run ERP integrity check.');
+                      } finally {
+                        setIsRunningIntegrityCheck(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRunningIntegrityCheck ? 'animate-spin' : ''}`} />
+                    <span>{isRunningIntegrityCheck ? 'Auditing...' : 'Run 12-Invariant Audit'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {integrityCheckError && (
+                <div className="p-2 bg-rose-50 border border-rose-200 rounded text-rose-800 font-semibold">
+                  {integrityCheckError}
+                </div>
+              )}
+
+              {integrityReport && (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {integrityReport.invariants.map((chk) => (
+                    <div
+                      key={chk.code}
+                      className={`p-2 rounded border space-y-0.5 ${
+                        chk.status === 'PASS'
+                          ? 'bg-emerald-50/50 border-emerald-200'
+                          : chk.status === 'WARNING'
+                          ? 'bg-amber-50/70 border-amber-200'
+                          : 'bg-rose-50 border-rose-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-bold text-slate-900 truncate">{chk.title}</span>
+                        <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase ${
+                          chk.status === 'PASS'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : chk.status === 'WARNING'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-rose-100 text-rose-800'
+                        }`}>
+                          {chk.status}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600">{chk.summary}</div>
+                      {chk.affectedIds.length > 0 && (
+                        <div className="text-[10px] font-mono text-rose-700 truncate">
+                          Affected ({chk.affectedIds.length}): {chk.affectedIds.slice(0, 3).join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* GL-Derived Income Statement & Balance Sheet */}
@@ -6431,42 +6592,66 @@ export const AccountingDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL: DELETE SALE CONFIRMATION */}
+      {/* MODAL: VOID SALE CONFIRMATION */}
       {saleToDelete && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-lg max-w-sm w-full p-4 shadow-xl border border-rose-200 space-y-3 animate-in zoom-in duration-150">
             <div className="flex items-center gap-2 text-rose-600 border-b border-rose-100 pb-2.5">
               <AlertTriangle className="w-5 h-5" />
-              <h3 className="font-bold text-slate-900 text-sm">Delete Sale Record?</h3>
+              <h3 className="font-bold text-slate-900 text-sm">Void Sale Invoice?</h3>
             </div>
 
             <p className="text-xs text-slate-600 leading-relaxed">
-              Are you sure you want to permanently delete Invoice{' '}
+              Are you sure you want to void Invoice{' '}
               <strong className="font-mono text-slate-900">#{saleToDelete.invoiceNumber}</strong> for{' '}
               <strong className="text-slate-900">{saleToDelete.customerName || 'Retail Customer'}</strong> ({currency} {Number(saleToDelete.grandTotal || 0).toFixed(2)})?
             </p>
 
             <div className="p-2.5 bg-rose-50 border border-rose-200 rounded text-[11px] text-rose-800 space-y-1">
-              <div>This will remove the transaction from the sales register, P&L calculations, and customer ledger.</div>
+              <div>This posts an offsetting General Ledger reversal, removes the bill from active sales &amp; P&amp;L totals, and preserves an immutable VOIDED audit record.</div>
               <div className="text-emerald-800 font-bold flex items-center gap-1 pt-0.5">
                 <span>✓ All sold fabric items ({saleToDelete.items?.length || 0} item{saleToDelete.items?.length === 1 ? '' : 's'}) will automatically restock into showroom inventory.</span>
               </div>
             </div>
 
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
+                Void Reason (Audit Trail)
+              </label>
+              <input
+                type="text"
+                value={voidReason}
+                onChange={(e) => setVoidReason(e.target.value)}
+                placeholder="e.g. Duplicate entry or customer cancelled at counter"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs focus:ring-2 focus:ring-rose-400 focus:outline-hidden"
+              />
+            </div>
+
+            {voidError && (
+              <div className="p-2 bg-rose-100 border border-rose-300 rounded text-[11px] text-rose-900 font-semibold">
+                {voidError}
+              </div>
+            )}
+
             <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
               <button
                 type="button"
-                onClick={() => setSaleToDelete(null)}
-                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+                disabled={isVoidingSale}
+                onClick={() => {
+                  setVoidError(null);
+                  setSaleToDelete(null);
+                }}
+                className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer disabled:opacity-50"
               >
                 Keep Record
               </button>
               <button
                 type="button"
+                disabled={isVoidingSale}
                 onClick={handleConfirmDeleteSale}
-                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer disabled:opacity-50"
               >
-                Confirm Delete
+                {isVoidingSale ? 'Voiding...' : 'Confirm Void'}
               </button>
             </div>
           </div>

@@ -119,6 +119,7 @@ export const InwardPOManager: React.FC = () => {
   const [isCreateGrnOpen, setIsCreateGrnOpen] = useState(false);
   const [selectedGrnForPrint, setSelectedGrnForPrint] = useState<GoodsReceivedNote | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // New PO State
   const [poSupplierId, setPoSupplierId] = useState(suppliers[0]?.id || '');
@@ -247,10 +248,11 @@ export const InwardPOManager: React.FC = () => {
     setTimeout(() => setActionSuccess(null), 4000);
   };
 
-  const handleCreateGrnSubmit = (e: React.FormEvent) => {
+  const handleCreateGrnSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const sup = suppliers.find((s) => s.id === grnSupplierId);
     if (!sup) return;
+    setActionError(null);
 
     const totalBilled = grnItems.reduce((s, i) => s + i.billedMeters, 0);
     const totalRec = grnItems.reduce((s, i) => s + i.actualMetersReceived, 0);
@@ -258,34 +260,39 @@ export const InwardPOManager: React.FC = () => {
     const totalAccepted = grnItems.reduce((s, i) => s + i.acceptedMeters, 0);
     const totalDiscrepancy = grnItems.reduce((s, i) => s + i.shortageDebitAmount, 0);
 
-    const createdGrn = createGoodsReceivedNote({
-      supplierId: sup.id,
-      supplierName: sup.name,
-      locationId: currentLocation.id,
-      purchaseOrderId: grnPoNumber ? inwardPurchaseOrders.find((p) => p.poNumber === grnPoNumber)?.id : undefined,
-      poNumber: grnPoNumber || undefined,
-      vendorInvoiceNumber: grnVendorInvoice,
-      vendorInvoiceDate: new Date().toISOString().slice(0, 10),
-      transporterName: grnTransporter,
-      lrNumber: grnLrNumber,
-      items: grnItems,
-      totalBilledMeters: totalBilled,
-      totalReceivedMeters: totalRec,
-      totalShortageMeters: totalShort,
-      totalAcceptedMeters: totalAccepted,
-      totalDiscrepancyValue: totalDiscrepancy,
-      qualityInspectionStatus: totalShort > 0 ? 'accepted_with_shortage' : 'verified_passed',
-      inspectedBy: currentUser.name,
-      remarks: `Inward inspection at ${currentLocation.name}. Stock credited.`,
-    });
+    try {
+      const createdGrn = await createGoodsReceivedNote({
+        supplierId: sup.id,
+        supplierName: sup.name,
+        locationId: currentLocation.id,
+        purchaseOrderId: grnPoNumber ? inwardPurchaseOrders.find((p) => p.poNumber === grnPoNumber)?.id : undefined,
+        poNumber: grnPoNumber || undefined,
+        vendorInvoiceNumber: grnVendorInvoice,
+        vendorInvoiceDate: new Date().toISOString().slice(0, 10),
+        transporterName: grnTransporter,
+        lrNumber: grnLrNumber,
+        items: grnItems,
+        totalBilledMeters: totalBilled,
+        totalReceivedMeters: totalRec,
+        totalShortageMeters: totalShort,
+        totalAcceptedMeters: totalAccepted,
+        totalDiscrepancyValue: totalDiscrepancy,
+        qualityInspectionStatus: totalShort > 0 ? 'accepted_with_shortage' : 'verified_passed',
+        inspectedBy: currentUser.name,
+        remarks: `Inward inspection at ${currentLocation.name}. Stock credited.`,
+      });
 
-    setIsCreateGrnOpen(false);
-    setActionSuccess(
-      `Goods Received Note ${createdGrn.grnNumber} generated! ${totalAccepted}m added to stock.${
-        createdGrn.generatedRtvId ? ' Auto-generated Debit Note for short delivery!' : ''
-      }`
-    );
-    setTimeout(() => setActionSuccess(null), 5000);
+      setIsCreateGrnOpen(false);
+      setActionSuccess(
+        `Goods Received Note ${createdGrn.grnNumber} generated! ${totalAccepted}m added to stock.${
+          createdGrn.generatedRtvId ? ' Auto-generated Debit Note for short delivery!' : ''
+        }`
+      );
+      setTimeout(() => setActionSuccess(null), 5000);
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to post GRN. Stock and ledger were not updated.');
+      setTimeout(() => setActionError(null), 7000);
+    }
   };
 
   return (
@@ -379,6 +386,13 @@ export const InwardPOManager: React.FC = () => {
         <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-3 text-emerald-800 text-sm animate-fade-in">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
           <span>{actionSuccess}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-3 text-rose-800 text-sm animate-fade-in">
+          <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
+          <span>{actionError}</span>
         </div>
       )}
 
@@ -1419,16 +1433,22 @@ export const InwardPOManager: React.FC = () => {
                 const subtotal = Math.round(lineQty * lineRate * 100) / 100;
 
                 let approveOverride = false;
+                let overrideToken: string | undefined;
                 if (invOverridePin.trim()) {
-                  const auth = await verifyManagerOverride(invOverridePin.trim(), 'SUPPLIER_BILL_VARIANCE_OVERRIDE');
+                  const auth = await verifyManagerOverride({
+                    usernameOrPin: invOverridePin.trim(),
+                    action: 'SUPPLIER_BILL_VARIANCE_OVERRIDE',
+                    branchId: grn.locationId || currentLocation.id,
+                  });
                   if (!auth.authorized) {
                     setInvError(auth.error || 'Manager override PIN rejected.');
                     return;
                   }
                   approveOverride = true;
+                  overrideToken = auth.overrideToken;
                 }
 
-                const res = postSupplierInvoice({
+                const res = await postSupplierInvoice({
                   invoiceInput: {
                     vendorBillNumber: invVendorBillNo || grn.vendorInvoiceNumber || `VB-${Date.now()}`,
                     supplierId: grn.supplierId,
@@ -1458,7 +1478,13 @@ export const InwardPOManager: React.FC = () => {
                     status: 'open',
                   },
                   approveOverride,
+                  overrideToken,
                 });
+
+                if (!res.success || !res.invoice) {
+                  setInvError(res.error || 'Failed to post supplier invoice.');
+                  return;
+                }
 
                 setIsPostInvoiceOpen(false);
                 setInvOverridePin('');

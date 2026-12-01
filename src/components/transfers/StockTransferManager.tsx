@@ -86,6 +86,7 @@ export const StockTransferManager: React.FC = () => {
   const [selectedStnForTimeline, setSelectedStnForTimeline] = useState<StockTransferNote | null>(null);
   const [managerConfirmStn, setManagerConfirmStn] = useState<StockTransferNote | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [transferFormError, setTransferFormError] = useState<string | null>(null);
 
   // Stage Advance Modal state
@@ -218,17 +219,24 @@ export const StockTransferManager: React.FC = () => {
     setStageNotes('');
   };
 
-  const handleConfirmAdvanceStage = () => {
+  const handleConfirmAdvanceStage = async () => {
     if (!stageAdvanceStn) return;
     const { stn, targetStage } = stageAdvanceStn;
+    setActionError(null);
 
-    updateStockTransferStage(stn.id, targetStage, {
+    const res = await updateStockTransferStage(stn.id, targetStage, {
       notes: stageNotes,
       driverOrCourierName: advanceDriverName,
       driverPhone: advanceDriverPhone,
       vehicleNumber: advanceVehicleNumber,
       operatorName: currentUser.name,
     });
+
+    if (!res.success) {
+      setActionError(res.error || 'Unable to advance transfer stage.');
+      setTimeout(() => setActionError(null), 6000);
+      return;
+    }
 
     setStageAdvanceStn(null);
     setActionSuccess(`Transfer ${stn.stnNumber || stn.transferNumber} moved to "${targetStage.replace(/_/g, ' ').toUpperCase()}"!`);
@@ -251,8 +259,9 @@ export const StockTransferManager: React.FC = () => {
     setItemReceivedMeters(initialRec);
   };
 
-  const handleExecuteManagerConfirmation = () => {
+  const handleExecuteManagerConfirmation = async () => {
     if (!managerConfirmStn) return;
+    setActionError(null);
     const trimmedManagerName = managerName.trim() || currentUser.name || 'Branch Manager';
 
     let totalShortage = 0;
@@ -292,7 +301,7 @@ export const StockTransferManager: React.FC = () => {
       };
     });
 
-    confirmDestinationBranchTransfer(
+    const res = await confirmDestinationBranchTransfer(
       managerConfirmStn.id,
       trimmedManagerName,
       managerNotes.trim() + (discrepancies.length > 0 ? ` [DISCREPANCY AUDIT: Shortage -${totalShortage}m, Excess +${totalExcess}m recorded]` : ''),
@@ -300,6 +309,12 @@ export const StockTransferManager: React.FC = () => {
       discrepancies,
       managerPin.trim()
     );
+
+    if (!res.success) {
+      setActionError(res.error || 'Transfer receipt confirmation failed.');
+      setTimeout(() => setActionError(null), 7000);
+      return;
+    }
 
     const stnNum = managerConfirmStn.stnNumber || managerConfirmStn.transferNumber;
     const destName = managerConfirmStn.destinationLocationName || managerConfirmStn.toLocationName;
@@ -356,6 +371,13 @@ export const StockTransferManager: React.FC = () => {
         <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center gap-3 text-emerald-800 text-sm animate-fade-in shadow-xs">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
           <span className="font-medium">{actionSuccess}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-3 text-rose-800 text-sm animate-fade-in shadow-xs">
+          <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
+          <span className="font-medium">{actionError}</span>
         </div>
       )}
 
@@ -1284,6 +1306,12 @@ export const StockTransferManager: React.FC = () => {
                 />
               </div>
             </div>
+
+            {actionError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 font-semibold">
+                {actionError}
+              </div>
+            )}
 
             <div className="flex flex-col sm:flex-row justify-end gap-2 pt-3 border-t shrink-0">
               <button
