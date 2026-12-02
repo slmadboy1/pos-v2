@@ -610,15 +610,19 @@ export async function queryErpScopeFromServer<T = Record<string, any>>(
 async function safeParseResponse(res: Response): Promise<{ success: boolean; [key: string]: any }> {
   try {
     const text = await res.text();
-    if (!text || text.trim() === '') {
+    const contentType = res.headers.get('content-type') || '';
+    const isHtml = contentType.includes('text/html') || text.trim().startsWith('<!doctype') || text.trim().startsWith('<html');
+    if (!text || text.trim() === '' || isHtml) {
       const isSql = isMySqlActive();
       const statusNote =
         res.status === 405
           ? 'Server responded with status 405 (Method Not Allowed - server API route not available).'
+          : isHtml
+          ? `Server returned HTML page instead of JSON API response (Status: ${res.status}).`
           : `Server responded with status ${res.status} (${res.statusText || 'No Content'}) with an empty response.`;
       return {
         success: false,
-        statusCode: res.status,
+        statusCode: isHtml ? 404 : res.status,
         error: isSql
           ? `${statusNote} Remote MySQL connection timed out or was dropped.`
           : statusNote,
