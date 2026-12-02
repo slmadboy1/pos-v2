@@ -538,11 +538,13 @@ function RootAppRouter() {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 text-center">
-          <h1 className="text-base font-bold text-white">Server Database Check Unavailable</h1>
+          <h1 className="text-base font-bold text-white">Application Server Unavailable</h1>
           <p className="text-xs text-slate-400">
-            {capabilitiesError || 'Unable to verify authoritative database configuration from the server.'}
+            {capabilitiesError || 'Unable to reach the backend server to check database configuration.'}
           </p>
-          <p className="text-[11px] text-slate-500">Retrying automatically every few seconds...</p>
+          <p className="text-[11px] text-slate-500">
+            Retrying automatically every few seconds. Once connected, the Database Setup Wizard will open if no database is configured.
+          </p>
           <button
             type="button"
             onClick={() => void refreshServerCapabilities()}
