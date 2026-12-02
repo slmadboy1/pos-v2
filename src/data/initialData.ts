@@ -895,13 +895,13 @@ export const INITIAL_STORE_SETTINGS: StoreSettings = {
   // Database Migration & Connectivity (Super Admin Only)
   databaseConfig: {
     activeProvider: 'firestore',
-    host: 'localhost',
+    host: '',
     port: 3306,
-    databaseName: 'textile_pos_master',
-    username: 'admin',
+    databaseName: '',
+    username: '',
     password: '',
     sslMode: true,
-    connectionUri: 'mysql://admin@localhost:3306/textile_pos_master',
+    connectionUri: '',
     lastExportDate: '2026-09-08',
     autoSyncIntervalMinutes: 30,
   },

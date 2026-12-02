@@ -1,0 +1,390 @@
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import mysql from 'mysql2/promise';
+import {
+  getDefaultAuthorityFilePath,
+  resolveSystemDatabaseState,
+  writePersistedBackendAuthority,
+} from './backendAuthorityStore';
+import {
+  extractErpSessionFromRequest,
+  verifyServerBootstrapSecret,
+} from './erpAuth';
+import {
+  getFirebaseProjectConfig,
+  resetFirebaseAdminCache,
+  validateFirebaseConfigPayload,
+} from './firebaseAdmin';
+import {
+  buildServerOwnedMysqlConfig,
+  openPinnedMySqlConnection,
+  ServerOwnedMysqlConfig,
+} from './mysqlSecurityTransport';
+import {
+  isMysqlServerEnvConfigured,
+  isProductionNodeEnv,
+  isSelfHostedDbConfigEnabled,
+  resolveAuthoritativeBackendConstraint,
+} from './runtimeConfig';
+import { isValidSqlIdentifier } from '../utils/mysqlSecurityPolicy';
+
+function formatProvisioningMysqlError(err: any, cfg: ServerOwnedMysqlConfig): string {
+  if (err?.code === 'SSRF_BLOCKED' || err?.code === 'SSRF_DNS_PRIVATE_IP' || err?.code === 'SSRF_PORT_BLOCKED') {
+    return err.message;
+  }
+  if (err?.code === 'ER_ACCESS_DENIED_ERROR') {
+    return `Access denied for MySQL user "${cfg.user}". Verify credentials.`;
+  }
+  if (err?.code === 'ECONNREFUSED') {
+    return `Connection refused at ${cfg.host}:${cfg.port}. Ensure MySQL is running and accessible.`;
+  }
+  if (err?.code === 'ETIMEDOUT') {
+    return `Connection timed out to ${cfg.host}:${cfg.port}.`;
+  }
+  return err?.message || 'MySQL validation connection failed.';
+}
+
+export interface SystemProvisioningRouteDeps {
+  app: express.Express;
+  apiRateLimiter: express.RequestHandler;
+  signingSecret: string;
+  authorityFilePath?: string;
+  firebaseConfigPath?: string;
+  env?: Record<string, string | undefined>;
+  createConnection?: (
+    cfg: ServerOwnedMysqlConfig,
+    opts?: { includeDatabase?: boolean; env?: Record<string, string | undefined> }
+  ) => Promise<mysql.Connection>;
+  onFirebaseConfigured?: () => void;
+}
+
+function extractBootstrapSecretFromReq(req: express.Request): string {
+  const hdr = req.headers['x-erp-bootstrap-secret'];
+  const headerVal = Array.isArray(hdr) ? hdr[0] : hdr;
+  const bodyVal = req.body?.bootstrapSecret;
+  return String(headerVal || bodyVal || '').trim();
+}
+
+export function buildNonSensitiveCapabilities(params: {
+  env?: Record<string, string | undefined>;
+  firebaseConfigPath?: string;
+  authorityFilePath?: string;
+}) {
+  const env = params.env || process.env;
+  const proj = getFirebaseProjectConfig(params.firebaseConfigPath, env);
+  const state = resolveSystemDatabaseState({
+    env,
+    firebaseConfigured: proj.configured,
+    authorityFilePath: params.authorityFilePath || getDefaultAuthorityFilePath(),
+  });
+
+  return {
+    environment: isProductionNodeEnv(env) ? 'production' : 'development',
+    selfHostedDbConfigEnabled: isSelfHostedDbConfigEnabled(env),
+    authoritativeBackendLock: state.authoritativeBackendLock,
+    persistedAuthoritativeBackend: state.persistedAuthoritativeBackend,
+    effectiveAuthoritativeBackend: state.effectiveAuthoritativeBackend,
+    mysqlServerConfigured: state.mysqlServerConfigured,
+    firebaseConfigured: state.firebaseConfigured,
+    bootstrapEnabled: String(env.ERP_BOOTSTRAP_ENABLED || '').trim().toLowerCase() === 'true',
+    setupRequired: state.setupRequired,
+    conflict: state.conflict,
+  };
+}
+
+export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDeps): void {
+  const { app, apiRateLimiter, signingSecret } = deps;
+  const authorityFilePath = deps.authorityFilePath || getDefaultAuthorityFilePath();
+  const firebaseConfigPath =
+    deps.firebaseConfigPath || path.join(process.cwd(), 'firebase-applet-config.json');
+  const getEnv = () => deps.env || process.env;
+
+  app.get('/api/system/capabilities', (_req, res) => {
+    return res.json(
+      buildNonSensitiveCapabilities({
+        env: getEnv(),
+        firebaseConfigPath,
+        authorityFilePath,
+      })
+    );
+  });
+
+  app.post('/api/system/configure-firebase', apiRateLimiter, async (req, res) => {
+    try {
+      const env = getEnv();
+      const envLock = resolveAuthoritativeBackendConstraint(env);
+      if (envLock.error) {
+        return res.status(503).json({
+          success: false,
+          code: 'PRODUCTION_CONFIG_ERROR',
+          error: envLock.error,
+        });
+      }
+      if (envLock.backend === 'mysql') {
+        return res.status(409).json({
+          success: false,
+          code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+          error: 'Server is locked to MySQL authoritative backend; cannot configure Firebase.',
+        });
+      }
+
+      const currentProj = getFirebaseProjectConfig(firebaseConfigPath, env);
+      const currentState = resolveSystemDatabaseState({
+        env,
+        firebaseConfigured: currentProj.configured,
+        authorityFilePath,
+      });
+
+      const alreadyConfigured =
+        currentState.firebaseConfigured ||
+        currentState.mysqlServerConfigured ||
+        Boolean(currentState.persistedAuthoritativeBackend);
+
+      const reqSession = extractErpSessionFromRequest(req, signingSecret);
+      const providedBootstrap = extractBootstrapSecretFromReq(req);
+      const bootstrapValid = Boolean(
+        providedBootstrap &&
+          verifyServerBootstrapSecret({ providedSecret: providedBootstrap, env }).valid
+      );
+
+      if (alreadyConfigured && reqSession?.role !== 'super_admin' && !bootstrapValid) {
+        return res.status(403).json({
+          success: false,
+          code: 'SETUP_ALREADY_CONFIGURED',
+          error:
+            'Database configuration is already initialized. Super Admin authentication is required to modify Firebase configuration.',
+        });
+      }
+
+      const validation = validateFirebaseConfigPayload(req.body?.config);
+      if (!validation.valid || !validation.config) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_FIREBASE_CONFIG',
+          error: validation.error || 'Invalid Firebase configuration JSON.',
+        });
+      }
+
+      const dir = path.dirname(firebaseConfigPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const tmpPath = `${firebaseConfigPath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(validation.config, null, 2), 'utf8');
+      fs.renameSync(tmpPath, firebaseConfigPath);
+
+      resetFirebaseAdminCache();
+      deps.onFirebaseConfigured?.();
+
+      return res.json({
+        success: true,
+        message: 'Firebase configuration validated and saved on server.',
+        capabilities: buildNonSensitiveCapabilities({
+          env,
+          firebaseConfigPath,
+          authorityFilePath,
+        }),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to save Firebase configuration.',
+      });
+    }
+  });
+
+  app.post('/api/system/activate-backend', apiRateLimiter, async (req, res) => {
+    try {
+      const env = getEnv();
+      const rawProvider = String(req.body?.provider || '')
+        .trim()
+        .toLowerCase();
+      if (rawProvider !== 'mysql' && rawProvider !== 'firestore') {
+        return res.status(400).json({
+          success: false,
+          code: 'UNSUPPORTED_AUTHORITATIVE_PROVIDER',
+          error: 'Authoritative backend provider must be either "mysql" or "firestore".',
+        });
+      }
+      const targetProvider: 'mysql' | 'firestore' = rawProvider;
+
+      const envLock = resolveAuthoritativeBackendConstraint(env);
+      if (envLock.error) {
+        return res.status(503).json({
+          success: false,
+          code: 'PRODUCTION_CONFIG_ERROR',
+          error: envLock.error,
+        });
+      }
+      if (envLock.backend && envLock.backend !== targetProvider) {
+        return res.status(409).json({
+          success: false,
+          code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+          error: `Server authoritative backend is locked to "${envLock.backend}". Cannot activate "${targetProvider}".`,
+        });
+      }
+
+      const proj = getFirebaseProjectConfig(firebaseConfigPath, env);
+      const currentState = resolveSystemDatabaseState({
+        env,
+        firebaseConfigured: proj.configured,
+        authorityFilePath,
+      });
+
+      const reqSession = extractErpSessionFromRequest(req, signingSecret);
+      const providedBootstrap = extractBootstrapSecretFromReq(req);
+      const bootstrapValid = Boolean(
+        providedBootstrap &&
+          verifyServerBootstrapSecret({ providedSecret: providedBootstrap, env }).valid
+      );
+
+      // Once a backend is persisted on the server, switching to the other backend requires
+      // explicit Super Admin authorization + confirmCutover=true.
+      if (
+        currentState.persistedAuthoritativeBackend &&
+        currentState.persistedAuthoritativeBackend !== targetProvider
+      ) {
+        if (reqSession?.role !== 'super_admin') {
+          return res.status(403).json({
+            success: false,
+            code: 'AUTHORITATIVE_BACKEND_ALREADY_ACTIVE',
+            error: `Authoritative backend is already locked to "${currentState.persistedAuthoritativeBackend}". Switching engines requires Super Admin authorization and controlled cutover.`,
+          });
+        }
+        if (!req.body?.confirmCutover) {
+          return res.status(409).json({
+            success: false,
+            code: 'AUTHORITATIVE_BACKEND_ALREADY_ACTIVE',
+            error: `Authoritative backend is currently "${currentState.persistedAuthoritativeBackend}". Pass confirmCutover: true after migration verification to switch.`,
+          });
+        }
+      }
+
+      if (targetProvider === 'firestore') {
+        if (!proj.configured) {
+          return res.status(400).json({
+            success: false,
+            code: 'FIREBASE_NOT_CONFIGURED',
+            error:
+              proj.reason ||
+              'Firebase project configuration is not valid. Upload or configure valid Firebase credentials first.',
+          });
+        }
+
+        writePersistedBackendAuthority(
+          {
+            authoritativeBackend: 'firestore',
+            updatedBy: reqSession?.staffId || 'setup_wizard',
+            source: 'setup_wizard',
+          },
+          authorityFilePath
+        );
+
+        return res.json({
+          success: true,
+          authoritativeBackend: 'firestore',
+          message: 'Cloud Firestore validated and persisted as the sole authoritative backend.',
+          capabilities: buildNonSensitiveCapabilities({
+            env,
+            firebaseConfigPath,
+            authorityFilePath,
+          }),
+        });
+      }
+
+      // Target: MySQL
+      const userConfig = req.body?.config;
+      const cfgCheck = buildServerOwnedMysqlConfig({
+        bodyConfig: userConfig,
+        authRole: reqSession?.role,
+        isBootstrap: bootstrapValid,
+        env,
+      });
+
+      if (!cfgCheck.allowed || !cfgCheck.config) {
+        return res.status(cfgCheck.statusCode || 403).json({
+          success: false,
+          code: cfgCheck.code || 'CLIENT_MYSQL_CONFIG_FORBIDDEN',
+          error: cfgCheck.error || 'MySQL configuration rejected by security policy.',
+        });
+      }
+
+      const cfg = cfgCheck.config;
+      if (cfg.source === 'dev_default' && !isMysqlServerEnvConfigured(env)) {
+        return res.status(503).json({
+          success: false,
+          code: 'MYSQL_SERVER_NOT_CONFIGURED',
+          error:
+            'No server-side MySQL configuration (MYSQL_HOST, MYSQL_USER, MYSQL_PASSWORD) is configured and self-hosted browser config is disabled.',
+        });
+      }
+
+      if (!isValidSqlIdentifier(cfg.database)) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_DATABASE_IDENTIFIER',
+          error: 'Invalid MySQL database name identifier.',
+        });
+      }
+
+      let conn: mysql.Connection | null = null;
+      let dbExists = false;
+      try {
+        const connector = deps.createConnection || openPinnedMySqlConnection;
+        conn = await connector(cfg, { includeDatabase: false, env });
+        await conn.query('SELECT 1');
+        try {
+          await conn.query(`USE \`${cfg.database}\``);
+          dbExists = true;
+        } catch {
+          dbExists = false;
+        }
+        await conn.end();
+        conn = null;
+      } catch (err: any) {
+        if (conn) {
+          try {
+            await conn.end();
+          } catch {}
+        }
+        const isSsrf =
+          err?.code === 'SSRF_BLOCKED' ||
+          err?.code === 'SSRF_DNS_PRIVATE_IP' ||
+          err?.code === 'SSRF_PORT_BLOCKED';
+        return res.status(isSsrf ? 400 : 503).json({
+          success: false,
+          code: err?.code || 'MYSQL_VALIDATION_FAILED',
+          error: formatProvisioningMysqlError(err, cfg),
+        });
+      }
+
+      writePersistedBackendAuthority(
+        {
+          authoritativeBackend: 'mysql',
+          updatedBy: reqSession?.staffId || (bootstrapValid ? 'bootstrap_admin' : 'setup_wizard'),
+          source: 'setup_wizard',
+        },
+        authorityFilePath
+      );
+
+      // Return ONLY non-sensitive activation status (NEVER return password, host, username, or URI)
+      return res.json({
+        success: true,
+        authoritativeBackend: 'mysql',
+        dbExists,
+        message: 'MySQL connection validated and persisted as the sole authoritative backend.',
+        capabilities: buildNonSensitiveCapabilities({
+          env,
+          firebaseConfigPath,
+          authorityFilePath,
+        }),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to activate authoritative backend.',
+      });
+    }
+  });
+}

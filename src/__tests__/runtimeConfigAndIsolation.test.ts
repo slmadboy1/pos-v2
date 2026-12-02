@@ -1,3 +1,6 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import http from 'http';
 import express from 'express';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -19,7 +22,16 @@ import {
   parseTrustProxySetting,
   resolveTrustedClientIp,
 } from '../server/rateLimiter';
-import { getSafeClientDbConfig } from '../lib/mysqlAdapter';
+import {
+  readPersistedBackendAuthority,
+  resolveSystemDatabaseState,
+} from '../server/backendAuthorityStore';
+import { registerSystemProvisioningRoutes } from '../server/systemProvisioningRoutes';
+import { parseAndValidateFirebaseJson } from '../components/settings/DatabaseSetupWizardModal';
+import {
+  getSafeClientDbConfig,
+  sanitizeDatabaseConfigForStorage,
+} from '../lib/mysqlAdapter';
 import {
   isMySqlBootstrapEligible,
   issueSessionTokenForUser,
@@ -523,5 +535,274 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
     expect(prodClientOverride.allowed).toBe(false);
     expect(prodClientOverride.statusCode).toBe(403);
     expect(prodClientOverride.code).toBe('CLIENT_MYSQL_CONFIG_FORBIDDEN');
+  });
+
+  it('resolves all 4 database startup states and persists single authoritative backend across restarts', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'razt-prov-'));
+    try {
+      const authorityFilePath = path.join(tmpDir, 'erp-authority.json');
+      const firebaseConfigPath = path.join(tmpDir, 'firebase-applet-config.json');
+
+      // 1. Neither configured -> setupRequired
+      expect(
+        resolveSystemDatabaseState({
+          env: {},
+          firebaseConfigured: false,
+          authorityFilePath,
+        })
+      ).toMatchObject({
+        setupRequired: true,
+        conflict: false,
+        effectiveAuthoritativeBackend: null,
+      });
+
+      // 2. Firebase only -> Firestore authoritative
+      expect(
+        resolveSystemDatabaseState({
+          env: {},
+          firebaseConfigured: true,
+          authorityFilePath,
+        })
+      ).toMatchObject({
+        setupRequired: false,
+        conflict: false,
+        effectiveAuthoritativeBackend: 'firestore',
+      });
+
+      // 3. MySQL only -> MySQL authoritative
+      const mysqlOnlyEnv = {
+        MYSQL_HOST: 'db.prod.example.com',
+        MYSQL_USER: 'erp_user',
+        MYSQL_PASSWORD: 'StrongPassword!123',
+      };
+      expect(
+        resolveSystemDatabaseState({
+          env: mysqlOnlyEnv,
+          firebaseConfigured: false,
+          authorityFilePath,
+        })
+      ).toMatchObject({
+        setupRequired: false,
+        conflict: false,
+        effectiveAuthoritativeBackend: 'mysql',
+      });
+
+      // 4. Both configured without persisted choice -> conflict
+      expect(
+        resolveSystemDatabaseState({
+          env: mysqlOnlyEnv,
+          firebaseConfigured: true,
+          authorityFilePath,
+        })
+      ).toMatchObject({
+        setupRequired: false,
+        conflict: true,
+        effectiveAuthoritativeBackend: null,
+      });
+
+      // 5. Real HTTP provisioning lifecycle (JSON config -> MySQL fail-closed -> MySQL verified persistence -> enforcement)
+      let failMysqlConnect = true;
+      const cluster = new AcidSqlCluster();
+      const envState: Record<string, string | undefined> = {
+        NODE_ENV: 'production',
+        ERP_SELF_HOSTED_DB_CONFIG: 'false',
+        SESSION_SECRET: TEST_SECRET,
+      };
+      const app = express();
+      app.use(express.json({ limit: '2mb' }));
+      registerSystemProvisioningRoutes({
+        app,
+        apiRateLimiter: (_req, _res, next) => next(),
+        signingSecret: TEST_SECRET,
+        authorityFilePath,
+        firebaseConfigPath,
+        env: envState,
+        createConnection: async () => {
+          if (failMysqlConnect) {
+            throw Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' });
+          }
+          const conn = await cluster.createConnection();
+          const origQuery = conn.query.bind(conn);
+          (conn as any).query = async (sql: string, params?: any[]) => {
+            const trimmed = String(sql || '').trim().toUpperCase();
+            if (trimmed === 'SELECT 1') return [[{ '1': 1 }], []];
+            if (trimmed.startsWith('USE ')) return [[], []];
+            return origQuery(sql, params);
+          };
+          return conn;
+        },
+      });
+      registerErpServerRoutes({
+        app,
+        signingSecret: TEST_SECRET,
+        apiRateLimiter: (_req, _res, next) => next(),
+        getMysqlConfig: (bodyCfg, cfgOpts) =>
+          buildServerOwnedMysqlConfig({
+            bodyConfig: bodyCfg,
+            authRole: cfgOpts?.authRole,
+            isBootstrap: cfgOpts?.isBootstrap,
+            env: envState,
+          }).config,
+        resolvePersistedBackend: () =>
+          readPersistedBackendAuthority(authorityFilePath)?.authoritativeBackend || null,
+        isPrivateOrRestrictedHost: () => null,
+        formatMySqlError: (err) => err?.message || 'MySQL Error',
+        createConnection: cluster.createConnection,
+      });
+
+      const srv = http.createServer(app);
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') throw new Error('Port bind failed');
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      try {
+        // Initial capabilities: neither configured -> setupRequired, zero secrets leaked
+        const cap0 = await (await fetch(`${base}/api/system/capabilities`)).json();
+        expect(cap0.setupRequired).toBe(true);
+        expect(cap0.conflict).toBe(false);
+        expect(JSON.stringify(cap0)).not.toContain('StrongPassword');
+
+        // Reject invalid/placeholder Firebase JSON
+        const badFb = await fetch(`${base}/api/system/configure-firebase`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ config: { projectId: 'remixed-project-id' } }),
+        });
+        expect(badFb.status).toBe(400);
+
+        // Accept valid Firebase JSON on initial setup
+        const validFbRes = await fetch(`${base}/api/system/configure-firebase`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            config: {
+              apiKey: 'AIzaSyTestValidPublicWebKey123456',
+              authDomain: 'my-textile-erp.firebaseapp.com',
+              projectId: 'my-textile-erp',
+              storageBucket: 'my-textile-erp.firebasestorage.app',
+              messagingSenderId: '9988776655',
+              appId: '1:9988776655:web:abcdef123456',
+              firestoreDatabaseId: '(default)',
+            },
+          }),
+        });
+        expect(validFbRes.status).toBe(200);
+        const validFbData = await validFbRes.json();
+        expect(validFbData.capabilities.firebaseConfigured).toBe(true);
+
+        // Once configured, anonymous callers CANNOT overwrite Firebase config
+        const overwriteRes = await fetch(`${base}/api/system/configure-firebase`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            config: {
+              apiKey: 'AIzaSyAttackerOverwriteKey123456',
+              authDomain: 'evil-erp.firebaseapp.com',
+              projectId: 'evil-erp-id',
+              appId: '1:111:web:222',
+            },
+          }),
+        });
+        expect(overwriteRes.status).toBe(403);
+        expect((await overwriteRes.json()).code).toBe('SETUP_ALREADY_CONFIGURED');
+
+        // Reject browser-supplied MySQL creds when ERP_SELF_HOSTED_DB_CONFIG=false
+        const blockedBrowserMysql = await fetch(`${base}/api/system/activate-backend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'mysql',
+            config: { host: 'db.attacker.example', username: 'root', password: 'pw' },
+          }),
+        });
+        expect(blockedBrowserMysql.status).toBe(403);
+        expect((await blockedBrowserMysql.json()).code).toBe('CLIENT_MYSQL_CONFIG_FORBIDDEN');
+
+        // Configure server-side MYSQL_* env vars -> conflict state until explicitly activated
+        envState.MYSQL_HOST = 'db.prod.example.com';
+        envState.MYSQL_USER = 'erp_prod_rw';
+        envState.MYSQL_PASSWORD = 'StrongServerMysqlPassword!99';
+        envState.MYSQL_DATABASE = 'textile_pos_erp';
+        const capConflict = await (await fetch(`${base}/api/system/capabilities`)).json();
+        expect(capConflict.conflict).toBe(true);
+        expect(capConflict.mysqlServerConfigured).toBe(true);
+        expect(JSON.stringify(capConflict)).not.toContain('StrongServerMysqlPassword');
+        expect(JSON.stringify(capConflict)).not.toContain('db.prod.example.com');
+
+        // If MySQL connection test fails, authority MUST NOT persist
+        const failedActivate = await fetch(`${base}/api/system/activate-backend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: 'mysql' }),
+        });
+        expect(failedActivate.status).toBe(503);
+        expect(readPersistedBackendAuthority(authorityFilePath)).toBeNull();
+
+        // Once MySQL connection succeeds, authority persists server-side and locks capabilities
+        failMysqlConnect = false;
+        const okActivate = await fetch(`${base}/api/system/activate-backend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: 'mysql' }),
+        });
+        expect(okActivate.status).toBe(200);
+        const okActivateJson = await okActivate.json();
+        expect(okActivateJson.authoritativeBackend).toBe('mysql');
+        expect(okActivateJson.capabilities.persistedAuthoritativeBackend).toBe('mysql');
+        expect(okActivateJson.capabilities.conflict).toBe(false);
+        expect(JSON.stringify(okActivateJson)).not.toContain('StrongServerMysqlPassword');
+
+        // Subsequent ERP calls targeting Firestore are rejected due to persisted MySQL authority
+        const mismatchCall = await fetch(`${base}/api/erp/query/sales`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ config: { activeProvider: 'firestore' } }),
+        });
+        expect(mismatchCall.status).toBe(409);
+        expect((await mismatchCall.json()).code).toBe('AUTHORITATIVE_BACKEND_MISMATCH');
+
+        // Unauthenticated attempt to switch back to Firestore is blocked
+        const unauthSwitch = await fetch(`${base}/api/system/activate-backend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: 'firestore' }),
+        });
+        expect(unauthSwitch.status).toBe(403);
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates client Firebase JSON uploads and scrubs MySQL passwords from client storage objects', () => {
+    expect(parseAndValidateFirebaseJson('not-json').valid).toBe(false);
+    expect(parseAndValidateFirebaseJson('{"projectId":"placeholder"}').valid).toBe(false);
+
+    const okJson = parseAndValidateFirebaseJson(
+      JSON.stringify({
+        apiKey: 'AIzaSyValidPublicBrowserKey12345',
+        authDomain: 'shop-erp.firebaseapp.com',
+        projectId: 'shop-erp-prod',
+        appId: '1:123456:web:abcdef',
+      })
+    );
+    expect(okJson.valid).toBe(true);
+    expect(okJson.config?.firestoreDatabaseId).toBe('(default)');
+
+    const scrubbed = sanitizeDatabaseConfigForStorage({
+      activeProvider: 'mysql',
+      host: 'db.example.com',
+      port: 3306,
+      databaseName: 'erp_db',
+      username: 'erp_user',
+      password: 'SuperSecretPassword!123',
+      sslMode: true,
+      connectionUri: 'mysql://erp_user:SuperSecretPassword!123@db.example.com:3306/erp_db',
+    });
+    expect(scrubbed.password).toBe('');
+    expect(scrubbed.connectionUri).toBe('mysql://erp_user:***@db.example.com:3306/erp_db');
   });
 });

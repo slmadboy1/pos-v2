@@ -77,31 +77,72 @@ import {
 // Silence internal Firestore SDK retry and transient connection warnings so browser stays clean
 setLogLevel('silent');
 
-// Initialize Firebase App
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+export function isValidFirebaseClientConfig(cfg: any): boolean {
+  if (!cfg || typeof cfg !== 'object') return false;
+  const projectId = String(cfg.projectId || '').trim();
+  const apiKey = String(cfg.apiKey || '').trim();
+  if (!projectId || !apiKey) return false;
+  const lowerProj = projectId.toLowerCase();
+  const lowerKey = apiKey.toLowerCase();
+  if (
+    lowerProj === 'remixed-project-id' ||
+    lowerProj.includes('placeholder') ||
+    lowerKey.includes('placeholder')
+  ) {
+    return false;
+  }
+  return true;
+}
 
-// Initialize Firestore with specific database ID and auto-detected long-polling for proxy/iframe environments
-function initFirestore() {
-  const rawId = (firebaseConfig as any).firestoreDatabaseId;
+function createFirestoreInstance(appInstance: ReturnType<typeof initializeApp>, cfg: any) {
+  const rawId = cfg?.firestoreDatabaseId;
   const databaseId = rawId && rawId !== '(default)' ? rawId : undefined;
   try {
     return databaseId
-      ? initializeFirestore(app, { experimentalAutoDetectLongPolling: true }, databaseId)
-      : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+      ? initializeFirestore(appInstance, { experimentalAutoDetectLongPolling: true }, databaseId)
+      : initializeFirestore(appInstance, { experimentalAutoDetectLongPolling: true });
   } catch (_err) {
     try {
-      return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+      return databaseId ? getFirestore(appInstance, databaseId) : getFirestore(appInstance);
     } catch {
-      return getFirestore(app);
+      return getFirestore(appInstance);
     }
   }
 }
 
-export const db = initFirestore();
+let appInstance: ReturnType<typeof initializeApp> | null = isValidFirebaseClientConfig(firebaseConfig)
+  ? getApps().length > 0
+    ? getApp()
+    : initializeApp(firebaseConfig)
+  : null;
+
+export let db: ReturnType<typeof getFirestore> = appInstance
+  ? createFirestoreInstance(appInstance, firebaseConfig)
+  : (null as unknown as ReturnType<typeof getFirestore>);
+
+export let auth: ReturnType<typeof getAuth> = appInstance
+  ? getAuth(appInstance)
+  : (null as unknown as ReturnType<typeof getAuth>);
+
+let authInitPromise: Promise<any> | null = null;
+
+export function reinitializeFirebaseFromConfig(cfg: any): boolean {
+  if (!isValidFirebaseClientConfig(cfg)) return false;
+  try {
+    appInstance = getApps().length > 0 ? getApp() : initializeApp(cfg);
+    db = createFirestoreInstance(appInstance, cfg);
+    auth = getAuth(appInstance);
+    authInitPromise = null;
+    return true;
+  } catch (err) {
+    console.warn('[Firebase Client] Dynamic initialization notice:', err);
+    return false;
+  }
+}
 
 // Startup connectivity verification per Firestore SDK validation pattern
 export async function testConnection(): Promise<void> {
-  if (typeof window === 'undefined' || !isFirestoreActive()) return;
+  if (typeof window === 'undefined' || !isFirestoreActive() || !db) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -115,15 +156,12 @@ const isVitestRuntime =
   (typeof process !== 'undefined' && Boolean(process.env?.VITEST)) ||
   Boolean((import.meta as any)?.vitest);
 
-if (typeof window !== 'undefined' && !isVitestRuntime && isFirestoreActive()) {
+if (typeof window !== 'undefined' && !isVitestRuntime && isFirestoreActive() && db) {
   void testConnection();
 }
 
-// Initialize Firebase Auth for secure authenticated rules verification
-export const auth = getAuth(app);
-let authInitPromise: Promise<any> | null = null;
-
 export function ensureAuthReady(): Promise<any> {
+  if (!auth) return Promise.resolve(null);
   if (auth.currentUser) return Promise.resolve(auth.currentUser);
   if (!authInitPromise) {
     authInitPromise = signInAnonymously(auth)
@@ -139,8 +177,8 @@ export function ensureAuthReady(): Promise<any> {
   return authInitPromise;
 }
 
-// Trigger initial anonymous auth immediately (skip inside Vitest unit runs)
-if (!isVitestRuntime) {
+// Trigger initial anonymous auth immediately when configured (skip inside Vitest unit runs)
+if (!isVitestRuntime && auth) {
   ensureAuthReady();
 }
 

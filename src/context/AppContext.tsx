@@ -185,7 +185,17 @@ import {
   wipeMySqlOperationalTables,
   loginWithMySqlServer,
   requestMySqlOverrideToken,
+  sanitizeDatabaseConfigForStorage,
+  fetchSystemCapabilities,
 } from '../lib/mysqlAdapter';
+
+function sanitizeStoreSettingsForClientStorage(settings: StoreSettings): StoreSettings {
+  if (!settings?.databaseConfig) return settings;
+  return {
+    ...settings,
+    databaseConfig: sanitizeDatabaseConfigForStorage(settings.databaseConfig),
+  };
+}
 import {
   Location,
   FabricItem,
@@ -1134,7 +1144,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!saved) return INITIAL_STORE_SETTINGS;
     try {
       const parsed = JSON.parse(saved);
-      return {
+      return sanitizeStoreSettingsForClientStorage({
         ...INITIAL_STORE_SETTINGS,
         ...parsed,
         webCustomizer: {
@@ -1151,7 +1161,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...(INITIAL_STORE_SETTINGS.loyaltySettings || {}),
           ...(parsed.loyaltySettings || {}),
         },
-      };
+      });
     } catch {
       return INITIAL_STORE_SETTINGS;
     }
@@ -2159,35 +2169,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }));
           }
           if (idbSettings && typeof idbSettings === 'object') {
-            setStoreSettings((prev) => ({
-              ...INITIAL_STORE_SETTINGS,
-              ...prev,
-              ...idbSettings,
-              acknowledgedSecurityAlertIds: Array.from(new Set([...(prev.acknowledgedSecurityAlertIds || []), ...(idbSettings.acknowledgedSecurityAlertIds || [])])).slice(0, 2000),
-              resolvedSecurityAlertIds: Array.from(new Set([...(prev.resolvedSecurityAlertIds || []), ...(idbSettings.resolvedSecurityAlertIds || [])])).slice(0, 2000),
-              clearedSecurityAlertIds: Array.from(new Set([...(prev.clearedSecurityAlertIds || []), ...(idbSettings.clearedSecurityAlertIds || [])])).slice(0, 2000),
-              resolvedOperationalAlertIds: Array.from(new Set([...(prev.resolvedOperationalAlertIds || []), ...(idbSettings.resolvedOperationalAlertIds || [])])).slice(0, 2000),
-              clearedOperationalAlertIds: Array.from(new Set([...(prev.clearedOperationalAlertIds || []), ...(idbSettings.clearedOperationalAlertIds || [])])).slice(0, 2000),
-              resolvedFloatAlertIds: Array.from(new Set([...(prev.resolvedFloatAlertIds || []), ...(idbSettings.resolvedFloatAlertIds || [])])).slice(0, 2000),
-              clearedFloatAlertIds: Array.from(new Set([...(prev.clearedFloatAlertIds || []), ...(idbSettings.clearedFloatAlertIds || [])])).slice(0, 2000),
-              webCustomizer: {
-                ...DEFAULT_WEB_CUSTOMIZER,
-                ...(INITIAL_STORE_SETTINGS.webCustomizer || {}),
-                ...(prev.webCustomizer || {}),
-                ...(idbSettings.webCustomizer || {}),
-                ...(idbSettings.branchPhoneContacts ? { branchPhoneContacts: idbSettings.branchPhoneContacts } : {}),
-              },
-              invoiceHeader: {
-                ...(INITIAL_STORE_SETTINGS.invoiceHeader || {}),
-                ...(prev.invoiceHeader || {}),
-                ...(idbSettings.invoiceHeader || {}),
-              },
-              loyaltySettings: {
-                ...(INITIAL_STORE_SETTINGS.loyaltySettings || {}),
-                ...(prev.loyaltySettings || {}),
-                ...(idbSettings.loyaltySettings || {}),
-              },
-            }));
+            setStoreSettings((prev) =>
+              sanitizeStoreSettingsForClientStorage({
+                ...INITIAL_STORE_SETTINGS,
+                ...prev,
+                ...idbSettings,
+                acknowledgedSecurityAlertIds: Array.from(new Set([...(prev.acknowledgedSecurityAlertIds || []), ...(idbSettings.acknowledgedSecurityAlertIds || [])])).slice(0, 2000),
+                resolvedSecurityAlertIds: Array.from(new Set([...(prev.resolvedSecurityAlertIds || []), ...(idbSettings.resolvedSecurityAlertIds || [])])).slice(0, 2000),
+                clearedSecurityAlertIds: Array.from(new Set([...(prev.clearedSecurityAlertIds || []), ...(idbSettings.clearedSecurityAlertIds || [])])).slice(0, 2000),
+                resolvedOperationalAlertIds: Array.from(new Set([...(prev.resolvedOperationalAlertIds || []), ...(idbSettings.resolvedOperationalAlertIds || [])])).slice(0, 2000),
+                clearedOperationalAlertIds: Array.from(new Set([...(prev.clearedOperationalAlertIds || []), ...(idbSettings.clearedOperationalAlertIds || [])])).slice(0, 2000),
+                resolvedFloatAlertIds: Array.from(new Set([...(prev.resolvedFloatAlertIds || []), ...(idbSettings.resolvedFloatAlertIds || [])])).slice(0, 2000),
+                clearedFloatAlertIds: Array.from(new Set([...(prev.clearedFloatAlertIds || []), ...(idbSettings.clearedFloatAlertIds || [])])).slice(0, 2000),
+                webCustomizer: {
+                  ...DEFAULT_WEB_CUSTOMIZER,
+                  ...(INITIAL_STORE_SETTINGS.webCustomizer || {}),
+                  ...(prev.webCustomizer || {}),
+                  ...(idbSettings.webCustomizer || {}),
+                  ...(idbSettings.branchPhoneContacts ? { branchPhoneContacts: idbSettings.branchPhoneContacts } : {}),
+                },
+                invoiceHeader: {
+                  ...(INITIAL_STORE_SETTINGS.invoiceHeader || {}),
+                  ...(prev.invoiceHeader || {}),
+                  ...(idbSettings.invoiceHeader || {}),
+                },
+                loyaltySettings: {
+                  ...(INITIAL_STORE_SETTINGS.loyaltySettings || {}),
+                  ...(prev.loyaltySettings || {}),
+                  ...(idbSettings.loyaltySettings || {}),
+                },
+              })
+            );
           }
           if (idbLocations && Array.isArray(idbLocations) && idbLocations.length > 0) {
             setLocations(idbLocations);
@@ -2369,9 +2381,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     idbSet(STORES.KEYVAL, 'textile_interbranch_settlements', interBranchSettlements);
   }, [interBranchSettlements]);
 
+  // Align authoritative database provider with server-persisted capabilities on boot
   useEffect(() => {
-    safeLocalStorageSet('textile_settings', JSON.stringify(storeSettings));
-    idbSet(STORES.KEYVAL, 'textile_settings', storeSettings);
+    let active = true;
+    fetchSystemCapabilities(true).then((caps) => {
+      if (!active || !caps?.effectiveAuthoritativeBackend) return;
+      const serverBackend = caps.effectiveAuthoritativeBackend;
+      setActiveDatabaseProvider(serverBackend);
+      setStoreSettings((prev) => {
+        if (prev?.databaseConfig?.activeProvider === serverBackend) return prev;
+        const next = sanitizeStoreSettingsForClientStorage({
+          ...prev,
+          databaseConfig: {
+            ...(prev.databaseConfig || INITIAL_STORE_SETTINGS.databaseConfig),
+            activeProvider: serverBackend,
+          } as any,
+        });
+        storeSettingsRef.current = next;
+        return next;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const safeSettings = sanitizeStoreSettingsForClientStorage(storeSettings);
+    safeLocalStorageSet('textile_settings', JSON.stringify(safeSettings));
+    idbSet(STORES.KEYVAL, 'textile_settings', safeSettings);
   }, [storeSettings]);
 
   useEffect(() => {
@@ -2938,11 +2976,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           clearedOperationalAlertIds: Array.from(new Set([...(prev.clearedOperationalAlertIds || []), ...(remoteSettings.clearedOperationalAlertIds || [])])).slice(0, 2000),
           resolvedFloatAlertIds: Array.from(new Set([...(prev.resolvedFloatAlertIds || []), ...(remoteSettings.resolvedFloatAlertIds || [])])).slice(0, 2000),
           clearedFloatAlertIds: Array.from(new Set([...(prev.clearedFloatAlertIds || []), ...(remoteSettings.clearedFloatAlertIds || [])])).slice(0, 2000),
-          databaseConfig: {
+          databaseConfig: sanitizeDatabaseConfigForStorage({
             ...(prev.databaseConfig || {}),
             ...(remoteSettings.databaseConfig || {}),
-            password: prev.databaseConfig?.password || remoteSettings.databaseConfig?.password || '',
-          },
+            password: '',
+          }),
           dummyAdminSettings: {
             ...(prev.dummyAdminSettings || {}),
             ...(remoteSettings.dummyAdminSettings || {}),
@@ -2972,10 +3010,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...(remoteSettings.receiptColumns || {}),
           },
         };
-        safeLocalStorageSet('textile_settings', JSON.stringify(merged));
-        idbSet(STORES.KEYVAL, 'textile_settings', merged);
-        storeSettingsRef.current = merged;
-        return merged;
+        const safeMerged = sanitizeStoreSettingsForClientStorage(merged);
+        safeLocalStorageSet('textile_settings', JSON.stringify(safeMerged));
+        idbSet(STORES.KEYVAL, 'textile_settings', safeMerged);
+        storeSettingsRef.current = safeMerged;
+        return safeMerged;
       });
       setCloudDbSyncState('synced');
       setLastCloudDbSyncTime(new Date().toLocaleTimeString());
@@ -4682,10 +4721,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         : base.receiptColumns,
     };
 
-    storeSettingsRef.current = updated;
-    setStoreSettings(updated);
-    safeLocalStorageSet('textile_settings', JSON.stringify(updated));
-    idbSet(STORES.KEYVAL, 'textile_settings', updated);
+    const sanitizedUpdated = sanitizeStoreSettingsForClientStorage(updated);
+    storeSettingsRef.current = sanitizedUpdated;
+    setStoreSettings(sanitizedUpdated);
+    safeLocalStorageSet('textile_settings', JSON.stringify(sanitizedUpdated));
+    idbSet(STORES.KEYVAL, 'textile_settings', sanitizedUpdated);
 
     try {
       const ok = await saveStoreSettingsToFirestore(updated);
@@ -10049,11 +10089,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  // Database Migration & Connectivity (Super Admin Only)
+  // Database Migration & Connectivity (Super Admin Only — never stores MySQL password client-side)
   const updateDatabaseConfig = (configUpdates: Partial<DatabaseConfig>) => {
     const current = storeSettings.databaseConfig || INITIAL_STORE_SETTINGS.databaseConfig;
-    const updated = { ...current, ...configUpdates };
-    if (updated.activeProvider) {
+    const updated = sanitizeDatabaseConfigForStorage({ ...current, ...configUpdates });
+    if (updated?.activeProvider) {
       setActiveDatabaseProvider(updated.activeProvider);
     }
     updateStoreSettings({ databaseConfig: updated as DatabaseConfig });
@@ -10085,7 +10125,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addActivityLog({
       actionType: 'db_config_updated',
       summary: `Database adapter parameters updated: ${updated.activeProvider.toUpperCase()}`,
-      details: `Host: ${updated.host || 'default'}:${updated.port || 3306}, Database: ${updated.databaseName} (Interval: ${resolveAutoSyncIntervalMinutes(updated.autoSyncIntervalMinutes, updated.customSyncIntervalMinutes)}m)`,
+      details: `Provider: ${updated.activeProvider.toUpperCase()} (Sync Interval: ${resolveAutoSyncIntervalMinutes(updated.autoSyncIntervalMinutes, updated.customSyncIntervalMinutes)}m)`,
     });
   };
 
@@ -11796,11 +11836,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? { ...(base.roleModuleFeatures || {}), ...approval.payload.roleModuleFeatures }
           : base.roleModuleFeatures,
       };
-      storeSettingsRef.current = merged;
-      setStoreSettings(merged);
-      safeLocalStorageSet('textile_settings', JSON.stringify(merged));
-      idbSet(STORES.KEYVAL, 'textile_settings', merged);
-      ensureRemoteWrite('approval.saveSettings', saveStoreSettingsToFirestore(merged));
+      const safeApprovedMerged = sanitizeStoreSettingsForClientStorage(merged);
+      storeSettingsRef.current = safeApprovedMerged;
+      setStoreSettings(safeApprovedMerged);
+      safeLocalStorageSet('textile_settings', JSON.stringify(safeApprovedMerged));
+      idbSet(STORES.KEYVAL, 'textile_settings', safeApprovedMerged);
+      ensureRemoteWrite('approval.saveSettings', saveStoreSettingsToFirestore(safeApprovedMerged));
     } else if (approval.actionType === 'general_change' && approval.payload) {
       const { entity, op, id, data } = approval.payload;
       if (entity === 'location') {

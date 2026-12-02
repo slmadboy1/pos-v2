@@ -8,7 +8,12 @@
  */
 
 import { DatabaseConfig } from '../types';
-import { isFirestoreActive, isMySqlActive, recordBlockedCrossDatabaseAttempt } from './databaseRouter';
+import {
+  isFirestoreActive,
+  isMySqlActive,
+  recordBlockedCrossDatabaseAttempt,
+  setActiveDatabaseProvider,
+} from './databaseRouter';
 import { isAtomicErpOnlyTable } from '../utils/mysqlSecurityPolicy';
 
 export interface MySqlConnectionStatus {
@@ -26,9 +31,32 @@ export interface SystemCapabilities {
   environment: 'production' | 'development';
   selfHostedDbConfigEnabled: boolean;
   authoritativeBackendLock: 'mysql' | 'firestore' | null;
+  persistedAuthoritativeBackend?: 'mysql' | 'firestore' | null;
+  effectiveAuthoritativeBackend?: 'mysql' | 'firestore' | null;
   mysqlServerConfigured: boolean;
   firebaseConfigured: boolean;
   bootstrapEnabled: boolean;
+  setupRequired?: boolean;
+  conflict?: boolean;
+}
+
+/**
+ * Strips sensitive MySQL passwords and URI credentials before any client storage write
+ * (localStorage, IndexedDB, or storeSettings).
+ */
+export function sanitizeDatabaseConfigForStorage<
+  T extends Partial<DatabaseConfig> | undefined | null
+>(cfg: T): T {
+  if (!cfg || typeof cfg !== 'object') return cfg;
+  const cleanedUri =
+    typeof cfg.connectionUri === 'string' && cfg.connectionUri
+      ? cfg.connectionUri.replace(/:\/\/([^:@/]+):([^@/]+)@/, '://$1:***@')
+      : cfg.connectionUri || '';
+  return {
+    ...cfg,
+    password: '',
+    connectionUri: cleanedUri,
+  };
 }
 
 const LEGACY_SESSION_TOKEN_STORAGE_KEY = 'textile_mysql_session_token';
@@ -66,6 +94,78 @@ export async function fetchSystemCapabilities(forceRefresh = false): Promise<Sys
     }
   })();
   return capabilitiesPromise;
+}
+
+export async function activateServerBackend(params: {
+  provider: 'mysql' | 'firestore';
+  config?: Partial<DatabaseConfig>;
+  bootstrapSecret?: string;
+  confirmCutover?: boolean;
+}): Promise<{
+  success: boolean;
+  authoritativeBackend?: 'mysql' | 'firestore';
+  dbExists?: boolean;
+  capabilities?: SystemCapabilities;
+  error?: string;
+  code?: string;
+}> {
+  const caps = await fetchSystemCapabilities(true);
+  const allowSelfHosted = Boolean(
+    caps?.selfHostedDbConfigEnabled &&
+      params.provider === 'mysql' &&
+      params.config &&
+      (params.config.host || params.config.databaseName || params.config.username)
+  );
+  const safeConfig =
+    params.provider === 'mysql'
+      ? allowSelfHosted
+        ? { ...params.config, activeProvider: 'mysql' as const }
+        : { activeProvider: 'mysql' as const }
+      : { activeProvider: 'firestore' as const };
+
+  const headers = buildAuthorizedHeaders();
+  if (params.bootstrapSecret && params.bootstrapSecret.trim()) {
+    headers['X-Erp-Bootstrap-Secret'] = params.bootstrapSecret.trim();
+  }
+
+  try {
+    const res = await fetch('/api/system/activate-backend', {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({
+        provider: params.provider,
+        config: safeConfig,
+        confirmCutover: Boolean(params.confirmCutover),
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await safeParseResponse(res);
+    if (res.ok && data.success) {
+      if (data.capabilities) {
+        cachedCapabilities = data.capabilities as SystemCapabilities;
+      }
+      if (data.authoritativeBackend === 'mysql' || data.authoritativeBackend === 'firestore') {
+        setActiveDatabaseProvider(data.authoritativeBackend);
+      }
+      return {
+        success: true,
+        authoritativeBackend: data.authoritativeBackend,
+        dbExists: Boolean(data.dbExists),
+        capabilities: data.capabilities,
+      };
+    }
+    return {
+      success: false,
+      code: data.code,
+      error: data.error || 'Failed to validate and activate authoritative backend.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Backend activation endpoint unreachable.',
+    };
+  }
 }
 
 // Ensure no legacy session tokens remain persisted in browser storage
@@ -604,7 +704,7 @@ export async function fetchTableFromMySql<T>(
       return null;
     }
     if (parsed.isUnreachable) {
-      console.info(`[MySQL Adapter] Table "${table}": MySQL server at ${config.host || '127.0.0.1'}:${config.port || 3306} is currently offline/unreachable. Retaining local cached records.`);
+      console.info(`[MySQL Adapter] Table "${table}": MySQL server at ${config.host || 'server-managed'}:${config.port || 3306} is currently offline/unreachable. Retaining local cached records.`);
       return null;
     }
   } catch (err) {

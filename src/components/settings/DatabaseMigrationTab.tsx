@@ -42,8 +42,10 @@ import {
   isMySqlActive,
 } from '../../lib/databaseRouter';
 import {
+  activateServerBackend,
   executeDirectMySqlMigration,
   fetchSystemCapabilities,
+  sanitizeDatabaseConfigForStorage,
   SystemCapabilities,
   testMySqlConnection,
 } from '../../lib/mysqlAdapter';
@@ -55,6 +57,7 @@ import {
   formatSyncIntervalLabel,
 } from '../../utils/autoSyncUtils';
 import { ErpIntegrityReport } from '../../erp/integrityChecker';
+import { DatabaseSetupWizardModal } from './DatabaseSetupWizardModal';
 
 interface DatabaseMigrationTabProps {
   onSave?: () => void;
@@ -122,17 +125,19 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
 
   const isSuperAdmin = currentUser.role === 'super_admin';
 
-  const initialConfig: DatabaseConfig = storeSettings.databaseConfig || {
-    activeProvider: 'firestore',
-    host: 'localhost',
-    port: 3306,
-    databaseName: 'textile_pos_erp',
-    username: 'root',
-    password: '',
-    sslMode: false,
-    connectionUri: 'mysql://root@localhost:3306/textile_pos_erp',
-    autoSyncIntervalMinutes: 60,
-  };
+  const initialConfig: DatabaseConfig = sanitizeDatabaseConfigForStorage(
+    storeSettings.databaseConfig || {
+      activeProvider: 'firestore',
+      host: '',
+      port: 3306,
+      databaseName: '',
+      username: '',
+      password: '',
+      sslMode: true,
+      connectionUri: '',
+      autoSyncIntervalMinutes: 60,
+    }
+  );
 
   const [dbConfig, setDbConfig] = useState<DatabaseConfig>(initialConfig);
   const [testingConnection, setTestingConnection] = useState(false);
@@ -148,6 +153,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const [isRunningIntegrityAudit, setIsRunningIntegrityAudit] = useState(false);
   const [integrityAuditError, setIntegrityAuditError] = useState<string | null>(null);
   const [serverCapabilities, setServerCapabilities] = useState<SystemCapabilities | null>(null);
+  const [showSetupWizard, setShowSetupWizard] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -243,8 +249,8 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     }
   };
 
-  // Directly switch and activate engine with Single Database Protocol
-  const handleDirectSwitch = (provider: DatabaseConfig['activeProvider']) => {
+  // Directly switch and activate engine with Single Database Protocol (persisted on server for mysql/firestore)
+  const handleDirectSwitch = async (provider: DatabaseConfig['activeProvider']) => {
     if (!isSuperAdmin) {
       triggerSuccess('Security Alert: Only Super Admin can modify database adapter parameters.');
       return;
@@ -256,13 +262,14 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     let port = 3306;
     let uri = '';
     if (provider === 'mysql') {
-      port = 3306;
-      const passPart = dbConfig.password ? ':***' : '';
-      uri = `mysql://${dbConfig.username || 'root'}${passPart}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}`;
+      port = Number(dbConfig.port || 3306);
+      const safeHost = dbConfig.host || 'server-managed';
+      const safeUser = dbConfig.username || 'server-managed';
+      const safeDb = dbConfig.databaseName || 'textile_pos_erp';
+      uri = `mysql://${safeUser}@${safeHost}:${port}/${safeDb}`;
     } else if (provider === 'postgresql') {
       port = 5432;
-      const passPart = dbConfig.password ? ':***' : '';
-      uri = `postgresql://${dbConfig.username || 'postgres'}${passPart}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}?sslmode=disable`;
+      uri = `postgresql://${dbConfig.username || 'server-managed'}@${dbConfig.host || 'server-managed'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}?sslmode=require`;
     } else if (provider === 'sqlite') {
       port = 0;
       uri = `sqlite:///data/textile_pos_erp.sqlite`;
@@ -272,17 +279,32 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       uri = `firestore://cloud.google.com/project/${dbId}`;
     }
 
-    const nextConfig: DatabaseConfig = {
+    if (provider === 'mysql' || provider === 'firestore') {
+      const serverAct = await activateServerBackend({
+        provider,
+        config: provider === 'mysql' ? dbConfig : undefined,
+        confirmCutover: true,
+      });
+      if (!serverAct.success) {
+        triggerSuccess(`Could not switch backend: ${serverAct.error || 'Server activation rejected.'}`);
+        return;
+      }
+      if (serverAct.capabilities) {
+        setServerCapabilities(serverAct.capabilities);
+      }
+    }
+
+    const nextConfig: DatabaseConfig = sanitizeDatabaseConfigForStorage({
       ...dbConfig,
       activeProvider: provider,
       port,
       connectionUri: uri,
-    };
+    });
 
     setDbConfig(nextConfig);
     updateDatabaseConfig(nextConfig);
     triggerSuccess(
-      `Database switched to ${provider.toUpperCase()}! Single-DB Protocol active: All other databases are disconnected.`
+      `Database switched to ${provider.toUpperCase()}! Single-DB Protocol active and locked on server.`
     );
   };
 
@@ -291,13 +313,11 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     let port = 3306;
     let uri = '';
     if (provider === 'mysql') {
-      port = 3306;
-      const passPart = dbConfig.password ? ':***' : '';
-      uri = `mysql://${dbConfig.username || 'root'}${passPart}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}`;
+      port = Number(dbConfig.port || 3306);
+      uri = `mysql://${dbConfig.username || 'server-managed'}@${dbConfig.host || 'server-managed'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}`;
     } else if (provider === 'postgresql') {
       port = 5432;
-      const passPart = dbConfig.password ? ':***' : '';
-      uri = `postgresql://${dbConfig.username || 'postgres'}${passPart}@${dbConfig.host || 'localhost'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}?sslmode=disable`;
+      uri = `postgresql://${dbConfig.username || 'server-managed'}@${dbConfig.host || 'server-managed'}:${port}/${dbConfig.databaseName || 'textile_pos_erp'}?sslmode=require`;
     } else if (provider === 'sqlite') {
       port = 0;
       uri = `sqlite:///data/textile_pos_erp.sqlite`;
@@ -319,12 +339,10 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
   const handleInputChange = (field: keyof DatabaseConfig, value: any) => {
     setDbConfig((prev) => {
       const next = { ...prev, [field]: value };
-      // regenerate uri
-      const passPart = next.password ? ':***' : '';
       if (next.activeProvider === 'mysql') {
-        next.connectionUri = `mysql://${next.username || 'root'}${passPart}@${next.host || 'localhost'}:${next.port || 3306}/${next.databaseName || 'textile_pos_erp'}`;
+        next.connectionUri = `mysql://${next.username || 'server-managed'}@${next.host || 'server-managed'}:${next.port || 3306}/${next.databaseName || 'textile_pos_erp'}`;
       } else if (next.activeProvider === 'postgresql') {
-        next.connectionUri = `postgresql://${next.username || 'postgres'}${passPart}@${next.host || 'localhost'}:${next.port || 5432}/${next.databaseName || 'textile_pos_erp'}${next.sslMode ? '?sslmode=require' : ''}`;
+        next.connectionUri = `postgresql://${next.username || 'server-managed'}@${next.host || 'server-managed'}:${next.port || 5432}/${next.databaseName || 'textile_pos_erp'}${next.sslMode ? '?sslmode=require' : ''}`;
       }
       return next;
     });
@@ -336,8 +354,9 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       triggerSuccess('Security Alert: Only Super Admin can modify database adapter parameters.');
       return;
     }
-    updateDatabaseConfig(dbConfig);
-    triggerSuccess(`Database adapter configuration saved: ${dbConfig.activeProvider.toUpperCase()} active (Single Database Mode)!`);
+    const safeCfg = sanitizeDatabaseConfigForStorage(dbConfig);
+    updateDatabaseConfig(safeCfg);
+    triggerSuccess(`Database adapter configuration saved: ${safeCfg.activeProvider.toUpperCase()} active (Single Database Mode)!`);
     if (onSave) onSave();
   };
 
@@ -534,12 +553,22 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
               Switch database adapters or generate migration DDL/DML for enterprise deployments.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-slate-500">Current Active DB:</span>
-            <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 uppercase flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span>{storeSettings.databaseConfig?.activeProvider || 'firestore'}</span>
-            </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowSetupWizard(true)}
+              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>Launch Setup Wizard</span>
+            </button>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-slate-500">Current Active DB:</span>
+              <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 uppercase flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                <span>{storeSettings.databaseConfig?.activeProvider || 'firestore'}</span>
+              </span>
+            </div>
           </div>
         </div>
 
@@ -767,7 +796,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
               disabled={isServerManagedMysql}
               value={isServerManagedMysql ? '(Managed on Server)' : dbConfig.host || ''}
               onChange={(e) => handleInputChange('host', e.target.value)}
-              placeholder="e.g. 127.0.0.1 or db.example.com"
+              placeholder="e.g. db.example.com"
               className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
             />
           </div>
@@ -807,7 +836,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
               disabled={isServerManagedMysql}
               value={isServerManagedMysql ? '(Managed on Server)' : dbConfig.username || ''}
               onChange={(e) => handleInputChange('username', e.target.value)}
-              placeholder="root or admin"
+              placeholder="e.g. erp_service_user"
               className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
             />
           </div>
@@ -1275,7 +1304,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
               <span>Direct Push into MySQL Database (Instant Live Sync)</span>
             </div>
             <p className="text-xs text-indigo-800 leading-relaxed">
-              Directly connects to your MySQL instance at <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{dbConfig.host || 'localhost'}:{dbConfig.port || 3306}</code>, automatically connects to <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{dbConfig.databaseName || 'textile_pos_erp'}</code>, and synchronizes all tables and records. (Requires accessible external port 3306).
+              Directly connects to your MySQL instance at <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{isServerManagedMysql ? 'server-managed' : (dbConfig.host || 'server-managed')}:{dbConfig.port || 3306}</code>, automatically connects to <code className="font-mono bg-white px-1.5 py-0.5 rounded text-[11px] font-bold border border-indigo-200">{isServerManagedMysql ? 'server-managed' : (dbConfig.databaseName || 'textile_pos_erp')}</code>, and synchronizes all tables and records. (Requires accessible external port 3306).
             </p>
           </div>
 
@@ -1432,6 +1461,17 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
           </div>
         )}
       </div>
+
+      <DatabaseSetupWizardModal
+        isOpen={showSetupWizard}
+        allowCutover={true}
+        onComplete={(cfg) => {
+          updateDatabaseConfig(cfg);
+          setShowSetupWizard(false);
+          fetchSystemCapabilities(true).then((caps) => caps && setServerCapabilities(caps));
+          triggerSuccess('Database authority validated and locked on server!');
+        }}
+      />
     </div>
   );
 };

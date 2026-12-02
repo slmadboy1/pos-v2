@@ -9,6 +9,8 @@ import { RoleDashboard } from './components/dashboard/RoleDashboard';
 import { ModuleErrorBoundary } from './components/common/ModuleErrorBoundary';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { formatDocumentTitle } from './utils/systemBrand';
+import { DatabaseSetupWizardModal } from './components/settings/DatabaseSetupWizardModal';
+import { fetchSystemCapabilities } from './lib/mysqlAdapter';
 
 // Code-split secondary ERP modules so POS & Storefront load fast (with dynamic-import retry recovery)
 const InventoryManager = lazyWithRetry(() =>
@@ -158,15 +160,29 @@ interface MainAppContentProps {
 import { SETTINGS_TAB_CATALOG } from './data/moduleFeatures';
 
 function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
-  const { storeSettings, activeTab, setActiveTab, currentUser, checkPermission, checkModuleFeature } = useApp();
+  const { storeSettings, activeTab, setActiveTab, currentUser, checkPermission, checkModuleFeature, updateDatabaseConfig } = useApp();
   const [showWhatsAppCenter, setShowWhatsAppCenter] = useState(false);
   const [selectedBarcodeFabricId, setSelectedBarcodeFabricId] = useState<string | undefined>(undefined);
+  const [showSetupWizard, setShowSetupWizard] = useState(false);
+  const [wizardConflict, setWizardConflict] = useState(false);
+  const [wizardInitialSetup, setWizardInitialSetup] = useState(false);
 
   // Maintain active terminal view state in localStorage to ensure page refresh stays in POS/ERP
   React.useEffect(() => {
     try {
       localStorage.setItem('textile_current_view', 'pos');
     } catch {}
+    fetchSystemCapabilities(true).then((caps) => {
+      if (!caps) return;
+      if (caps.effectiveAuthoritativeBackend) {
+        updateDatabaseConfig({ activeProvider: caps.effectiveAuthoritativeBackend });
+      }
+      if (caps.setupRequired || caps.conflict) {
+        setWizardConflict(Boolean(caps.conflict));
+        setWizardInitialSetup(Boolean(caps.setupRequired));
+        setShowSetupWizard(true);
+      }
+    });
   }, []);
 
   const hasSettingsAccess =
@@ -328,13 +344,43 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
         isOpen={showWhatsAppCenter}
         onClose={() => setShowWhatsAppCenter(false)}
       />
+
+      <DatabaseSetupWizardModal
+        isOpen={showSetupWizard}
+        isConflict={wizardConflict}
+        isInitialSetup={wizardInitialSetup}
+        onComplete={(cfg) => {
+          updateDatabaseConfig(cfg);
+          setShowSetupWizard(false);
+        }}
+      />
     </div>
   );
 }
 
 function RootAppRouter() {
-  const { isAuthenticated, storeSettings } = useApp();
+  const { isAuthenticated, storeSettings, updateDatabaseConfig } = useApp();
   const [currentView, setCurrentView] = useState<AppRouteView>(() => getInitialRoute());
+  const [rootWizardOpen, setRootWizardOpen] = useState(false);
+  const [rootWizardConflict, setRootWizardConflict] = useState(false);
+  const [rootWizardInitial, setRootWizardInitial] = useState(false);
+
+  useEffect(() => {
+    fetchSystemCapabilities(true).then((caps) => {
+      if (!caps) return;
+      if (
+        caps.effectiveAuthoritativeBackend &&
+        storeSettings?.databaseConfig?.activeProvider !== caps.effectiveAuthoritativeBackend
+      ) {
+        updateDatabaseConfig({ activeProvider: caps.effectiveAuthoritativeBackend });
+      }
+      if (caps.setupRequired || caps.conflict) {
+        setRootWizardConflict(Boolean(caps.conflict));
+        setRootWizardInitial(Boolean(caps.setupRequired));
+        setRootWizardOpen(true);
+      }
+    });
+  }, []);
 
   // Global Theme Synchronization across entire application (Light / Dark / System OS)
   useEffect(() => {
@@ -458,11 +504,22 @@ function RootAppRouter() {
   // When user is viewing the website (DEFAULT on link visit/search, whether logged in or not)
   if (currentView === 'website') {
     return (
-      <CustomerStorefront
-        isLandingPage={true}
-        onNavigateToLogin={navigateToLogin}
-        onNavigateToTerminal={navigateToTerminal}
-      />
+      <>
+        <CustomerStorefront
+          isLandingPage={true}
+          onNavigateToLogin={navigateToLogin}
+          onNavigateToTerminal={navigateToTerminal}
+        />
+        <DatabaseSetupWizardModal
+          isOpen={rootWizardOpen}
+          isConflict={rootWizardConflict}
+          isInitialSetup={rootWizardInitial}
+          onComplete={(cfg) => {
+            updateDatabaseConfig(cfg);
+            setRootWizardOpen(false);
+          }}
+        />
+      </>
     );
   }
 
@@ -472,10 +529,21 @@ function RootAppRouter() {
       return <MainAppContent onNavigateToWebsite={navigateToWebsite} />;
     }
     return (
-      <LoginScreen
-        onBackToWebsite={navigateToWebsite}
-        onLoginSuccess={navigateToTerminal}
-      />
+      <>
+        <LoginScreen
+          onBackToWebsite={navigateToWebsite}
+          onLoginSuccess={navigateToTerminal}
+        />
+        <DatabaseSetupWizardModal
+          isOpen={rootWizardOpen}
+          isConflict={rootWizardConflict}
+          isInitialSetup={rootWizardInitial}
+          onComplete={(cfg) => {
+            updateDatabaseConfig(cfg);
+            setRootWizardOpen(false);
+          }}
+        />
+      </>
     );
   }
 
@@ -487,10 +555,21 @@ function RootAppRouter() {
 
   // If unauthenticated and attempted to access POS terminal directly, prompt login
   return (
-    <LoginScreen
-      onBackToWebsite={navigateToWebsite}
-      onLoginSuccess={navigateToTerminal}
-    />
+    <>
+      <LoginScreen
+        onBackToWebsite={navigateToWebsite}
+        onLoginSuccess={navigateToTerminal}
+      />
+      <DatabaseSetupWizardModal
+        isOpen={rootWizardOpen}
+        isConflict={rootWizardConflict}
+        isInitialSetup={rootWizardInitial}
+        onComplete={(cfg) => {
+          updateDatabaseConfig(cfg);
+          setRootWizardOpen(false);
+        }}
+      />
+    </>
   );
 }
 

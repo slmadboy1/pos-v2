@@ -170,7 +170,7 @@ export function getDatabaseAuthorityReport(): DatabaseAuthorityState {
     activeConnectionUri:
       currentProvider === 'firestore'
         ? `firestore://cloud.google.com/project/${firestoreId}`
-        : `${currentProvider}://localhost:${currentProvider === 'mysql' ? 3306 : currentProvider === 'postgresql' ? 5432 : 0}`,
+        : `${currentProvider}://server-managed:${currentProvider === 'mysql' ? 3306 : currentProvider === 'postgresql' ? 5432 : 0}`,
     blockedAttemptsCount: { ...blockedAttempts },
   };
 }

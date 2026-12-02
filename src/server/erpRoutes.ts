@@ -103,6 +103,7 @@ export interface ErpRouteDependencies {
     bodyConfig: any,
     opts?: { authRole?: string; isBootstrap?: boolean }
   ) => { allowed: boolean; config?: any; statusCode?: number; code?: string; error?: string };
+  resolvePersistedBackend?: () => 'mysql' | 'firestore' | null;
   isPrivateOrRestrictedHost: (host: string, port: number) => string | null;
   validateMysqlDestination?: (
     host: string,
@@ -861,6 +862,19 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return null;
       }
       return lock.backend;
+    }
+
+    const persistedBackend = deps.resolvePersistedBackend?.() || null;
+    if (persistedBackend) {
+      if (explicit && explicit !== persistedBackend) {
+        res.status(409).json({
+          success: false,
+          code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+          error: `Server authoritative backend is set to "${persistedBackend}". Requests targeting "${explicit}" are rejected to enforce single-database authority.`,
+        });
+        return null;
+      }
+      return persistedBackend;
     }
 
     if (explicit === 'firestore') return 'firestore';

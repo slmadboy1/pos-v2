@@ -60,13 +60,16 @@ import {
   parseTrustProxySetting,
 } from './src/server/rateLimiter';
 import {
-  isMysqlServerEnvConfigured,
   isProductionNodeEnv,
-  isSelfHostedDbConfigEnabled,
   resolveAuthoritativeBackendConstraint,
   resolveSessionSecret,
   validateProductionStartupConfig,
 } from './src/server/runtimeConfig';
+import {
+  readPersistedBackendAuthority,
+  resolveSystemDatabaseState,
+} from './src/server/backendAuthorityStore';
+import { registerSystemProvisioningRoutes } from './src/server/systemProvisioningRoutes';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -115,28 +118,47 @@ function enforceBackendExclusivity(
     });
     return null;
   }
-  const lock = resolveAuthoritativeBackendConstraint();
-  if (lock.error) {
+  const state = resolveSystemDatabaseState({
+    firebaseConfigured: getFirebaseProjectConfig().configured,
+  });
+  if (state.configError) {
     res.status(503).json({
       success: false,
       code: 'PRODUCTION_CONFIG_ERROR',
-      error: lock.error,
+      error: state.configError,
     });
     return null;
   }
-  if (lock.backend) {
-    if (raw && raw !== lock.backend) {
+  const enforcedBackend = state.authoritativeBackendLock || state.persistedAuthoritativeBackend;
+  if (enforcedBackend) {
+    if (raw && raw !== enforcedBackend) {
       res.status(409).json({
         success: false,
         code: 'AUTHORITATIVE_BACKEND_MISMATCH',
-        error: `Server authoritative backend is locked to "${lock.backend}". Requests targeting "${raw}" are rejected to prevent dual-backend writes.`,
+        error: `Server authoritative backend is set to "${enforcedBackend}". Requests targeting "${raw}" are rejected to prevent dual-backend writes.`,
       });
       return null;
     }
-    return lock.backend;
+    return enforcedBackend;
   }
   if (raw === 'mysql' || raw === 'firestore') return raw;
-  return getFirebaseProjectConfig().configured ? 'firestore' : 'mysql';
+  if (state.conflict) {
+    res.status(409).json({
+      success: false,
+      code: 'AUTHORITATIVE_BACKEND_CONFLICT',
+      error: 'Both Firebase and MySQL are configured. Complete authoritative backend selection in the Database Setup Wizard first.',
+    });
+    return null;
+  }
+  if (state.effectiveAuthoritativeBackend) {
+    return state.effectiveAuthoritativeBackend;
+  }
+  res.status(503).json({
+    success: false,
+    code: 'DATABASE_SETUP_REQUIRED',
+    error: 'No authoritative database backend is configured yet. Complete initial setup in the Database Setup Wizard.',
+  });
+  return null;
 }
 
 function extractBootstrapSecret(req: express.Request): string {
@@ -368,19 +390,11 @@ function sanitizePublicSettingsRow(row: Record<string, any>): Record<string, any
   return copy;
 }
 
-// Non-sensitive runtime capabilities endpoint for client UI / mode gating (never exposes secrets/hosts)
-app.get('/api/system/capabilities', (_req, res) => {
-  const proj = getFirebaseProjectConfig();
-  const backendLock = resolveAuthoritativeBackendConstraint();
-  return res.json({
-    environment: isProductionNodeEnv() ? 'production' : 'development',
-    selfHostedDbConfigEnabled: isSelfHostedDbConfigEnabled(),
-    authoritativeBackendLock: backendLock.backend,
-    mysqlServerConfigured: isMysqlServerEnvConfigured(),
-    firebaseConfigured: proj.configured,
-    bootstrapEnabled:
-      String(process.env.ERP_BOOTSTRAP_ENABLED || '').trim().toLowerCase() === 'true',
-  });
+// Non-sensitive capabilities, Firebase config setup, and server-persisted authoritative backend selection
+registerSystemProvisioningRoutes({
+  app,
+  apiRateLimiter,
+  signingSecret: SESSION_SIGNING_SECRET,
 });
 
 // -------------------------------------------------------------
@@ -555,9 +569,12 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
       }
     }
 
+    const bootstrapSecretValid = Boolean(
+      providedBootstrapSecret && verifyServerBootstrapSecret({ providedSecret: providedBootstrapSecret }).valid
+    );
     const cfgCheck = resolveMysqlConfigForRequest(userConfig, {
       authRole: reqSession?.role,
-      isBootstrap: Boolean(providedBootstrapSecret),
+      isBootstrap: bootstrapSecretValid,
     });
     if (!cfgCheck.allowed || !cfgCheck.config) {
       return res.status(cfgCheck.statusCode || 403).json({
@@ -784,9 +801,12 @@ app.post('/api/auth/staff-upsert', apiRateLimiter, async (req, res) => {
     }
   }
 
+  const bootstrapSecretValid = Boolean(
+    providedBootstrapSecret && verifyServerBootstrapSecret({ providedSecret: providedBootstrapSecret }).valid
+  );
   const cfgCheck = resolveMysqlConfigForRequest(userConfig, {
     authRole: reqSession?.role,
-    isBootstrap: Boolean(providedBootstrapSecret),
+    isBootstrap: bootstrapSecretValid,
   });
   if (!cfgCheck.allowed || !cfgCheck.config) {
     return res.status(cfgCheck.statusCode || 403).json({
@@ -968,6 +988,7 @@ registerErpServerRoutes({
   apiRateLimiter,
   getMysqlConfig,
   resolveMysqlConfig: resolveMysqlConfigForRequest,
+  resolvePersistedBackend: () => readPersistedBackendAuthority()?.authoritativeBackend || null,
   isPrivateOrRestrictedHost,
   validateMysqlDestination: resolveAndValidateMySqlDestination,
   createConnection: (cfg: ServerOwnedMysqlConfig) => openPinnedMySqlConnection(cfg),
@@ -984,9 +1005,12 @@ app.post('/api/db/mysql/test', apiRateLimiter, async (req, res) => {
   if (!activeProvider) return;
   const reqSession = extractRequestSession(req);
   const providedBootstrapSecret = extractBootstrapSecret(req);
+  const bootstrapSecretValid = Boolean(
+    providedBootstrapSecret && verifyServerBootstrapSecret({ providedSecret: providedBootstrapSecret }).valid
+  );
   const cfgCheck = resolveMysqlConfigForRequest(req.body?.config || req.body, {
     authRole: reqSession?.role,
-    isBootstrap: Boolean(providedBootstrapSecret),
+    isBootstrap: bootstrapSecretValid,
   });
   if (!cfgCheck.allowed || !cfgCheck.config) {
     return res.status(cfgCheck.statusCode || 403).json({
@@ -1095,9 +1119,12 @@ app.post('/api/db/mysql/migrate-now', apiRateLimiter, async (req, res) => {
     });
   }
 
+  const bootstrapSecretValid = Boolean(
+    providedBootstrapSecret && verifyServerBootstrapSecret({ providedSecret: providedBootstrapSecret }).valid
+  );
   const cfgCheck = resolveMysqlConfigForRequest(userConfig, {
     authRole: reqSession?.role,
-    isBootstrap: Boolean(providedBootstrapSecret),
+    isBootstrap: bootstrapSecretValid,
   });
   if (!cfgCheck.allowed || !cfgCheck.config) {
     return res.status(cfgCheck.statusCode || 403).json({
@@ -1251,9 +1278,12 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
     });
   }
 
+  const bootstrapSecretValid = Boolean(
+    providedBootstrapSecret && verifyServerBootstrapSecret({ providedSecret: providedBootstrapSecret }).valid
+  );
   const cfgCheck = resolveMysqlConfigForRequest(userConfig, {
     authRole: reqSession?.role,
-    isBootstrap: Boolean(providedBootstrapSecret),
+    isBootstrap: bootstrapSecretValid,
   });
   if (!cfgCheck.allowed || !cfgCheck.config) {
     return res.status(cfgCheck.statusCode || 403).json({
