@@ -31,6 +31,8 @@ import { getFirebaseProjectConfig } from '../server/firebaseAdmin';
 import { registerSystemProvisioningRoutes } from '../server/systemProvisioningRoutes';
 import { parseAndValidateFirebaseJson } from '../components/settings/DatabaseSetupWizardModal';
 import {
+  fetchSystemCapabilities,
+  getLastCapabilitiesError,
   getSafeClientDbConfig,
   sanitizeDatabaseConfigForStorage,
 } from '../lib/mysqlAdapter';
@@ -848,5 +850,48 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
     });
     expect(scrubbed.password).toBe('');
     expect(scrubbed.connectionUri).toBe('mysql://erp_user:***@db.example.com:3306/erp_db');
+  });
+
+  it('retries transient /api/system/capabilities errors during cold start and surfaces diagnostic messages on failure', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response('Service starting', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            environment: 'development',
+            selfHostedDbConfigEnabled: false,
+            authoritativeBackendLock: null,
+            mysqlServerConfigured: false,
+            firebaseConfigured: false,
+            bootstrapEnabled: false,
+            setupRequired: true,
+            conflict: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const recovered = await fetchSystemCapabilities(true);
+      expect(calls).toBe(2);
+      expect(recovered?.setupRequired).toBe(true);
+      expect(getLastCapabilitiesError()).toBeNull();
+
+      globalThis.fetch = (async () =>
+        new Response('<html>500</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        })) as typeof fetch;
+
+      const failedHtml = await fetchSystemCapabilities(true);
+      expect(failedHtml).toBeNull();
+      expect(getLastCapabilitiesError()).toContain('non-JSON');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

@@ -515,6 +515,14 @@ function RootAppRouter() {
     setCurrentView('website');
   }, []);
 
+  useEffect(() => {
+    if (!capabilitiesChecked || (!capabilitiesError && serverCapabilities)) return;
+    const timer = setTimeout(() => {
+      void refreshServerCapabilities();
+    }, 3500);
+    return () => clearTimeout(timer);
+  }, [capabilitiesChecked, capabilitiesError, serverCapabilities, refreshServerCapabilities]);
+
   if (!capabilitiesChecked) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center p-6">
@@ -534,6 +542,7 @@ function RootAppRouter() {
           <p className="text-xs text-slate-400">
             {capabilitiesError || 'Unable to verify authoritative database configuration from the server.'}
           </p>
+          <p className="text-[11px] text-slate-500">Retrying automatically every few seconds...</p>
           <button
             type="button"
             onClick={() => void refreshServerCapabilities()}

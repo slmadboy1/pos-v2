@@ -64,30 +64,95 @@ let inMemorySessionToken: string | null = null;
 let sessionSyncPromise: Promise<string | null> | null = null;
 let cachedCapabilities: SystemCapabilities | null = null;
 let capabilitiesPromise: Promise<SystemCapabilities | null> | null = null;
+let lastCapabilitiesError: string | null = null;
+
+export function getLastCapabilitiesError(): string | null {
+  return lastCapabilitiesError;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function fetchSystemCapabilities(forceRefresh = false): Promise<SystemCapabilities | null> {
   if (!forceRefresh && cachedCapabilities) {
     return cachedCapabilities;
   }
-  if (!forceRefresh && capabilitiesPromise) {
+  if (capabilitiesPromise) {
     return capabilitiesPromise;
   }
   if (typeof fetch !== 'function') return null;
   capabilitiesPromise = (async () => {
+    const retryDelaysMs = [400, 800, 1500, 2500];
+    const maxAttempts = retryDelaysMs.length + 1;
+    let failureReason = 'Unable to reach /api/system/capabilities.';
+
     try {
-      const res = await fetch('/api/system/capabilities', {
-        method: 'GET',
-        credentials: 'include',
-        signal: AbortSignal.timeout(4000),
-      });
-      if (!res.ok) return null;
-      const data = await res.json();
-      if (data && (data.environment === 'production' || data.environment === 'development')) {
-        cachedCapabilities = data as SystemCapabilities;
-        return cachedCapabilities;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+          const res = await fetchWithTimeout(
+            '/api/system/capabilities',
+            {
+              method: 'GET',
+              credentials: 'include',
+              cache: 'no-store',
+              headers: { Accept: 'application/json' },
+            },
+            10000
+          );
+
+          if (!res.ok) {
+            failureReason = `Server returned HTTP ${res.status} from /api/system/capabilities.`;
+            const transientStatus = res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429;
+            if (transientStatus && attempt < maxAttempts - 1) {
+              await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+              continue;
+            }
+            lastCapabilitiesError = failureReason;
+            return null;
+          }
+
+          const contentType = res.headers.get('content-type') || '';
+          if (contentType && !contentType.toLowerCase().includes('json')) {
+            lastCapabilitiesError =
+              'Backend /api/system/capabilities returned non-JSON content. Ensure the full-stack server is running.';
+            return null;
+          }
+
+          const data = await res.json();
+          if (data && (data.environment === 'production' || data.environment === 'development')) {
+            cachedCapabilities = data as SystemCapabilities;
+            lastCapabilitiesError = null;
+            return cachedCapabilities;
+          }
+
+          lastCapabilitiesError = 'Server returned an invalid database capability payload.';
+          return null;
+        } catch (err: any) {
+          const isAbort = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+          failureReason = isAbort
+            ? 'Timed out waiting for /api/system/capabilities while the server was starting.'
+            : err?.message || 'Network error while contacting /api/system/capabilities.';
+          if (attempt < maxAttempts - 1) {
+            await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+            continue;
+          }
+        }
       }
-      return null;
-    } catch {
+      lastCapabilitiesError = failureReason;
       return null;
     } finally {
       capabilitiesPromise = null;

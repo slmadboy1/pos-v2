@@ -175,25 +175,46 @@ export function initializeFirebaseFromServer(forceRefresh = false): Promise<bool
     return serverConfigLoadPromise;
   }
   serverConfigLoadPromise = (async () => {
+    const delays = [500, 1200];
     try {
-      const res = await fetch('/api/system/firebase-web-config', {
-        method: 'GET',
-        credentials: 'include',
-        signal: AbortSignal.timeout(4000),
-      });
-      if (!res.ok) return false;
-      const data = await res.json();
-      if (data?.configured && data?.config && isValidFirebaseClientConfig(data.config)) {
-        const ok = reinitializeFirebaseFromConfig(data.config);
-        if (ok && isFirestoreActive()) {
-          void ensureAuthReady();
-          void testConnection();
+      for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+        try {
+          const res = await fetch('/api/system/firebase-web-config', {
+            method: 'GET',
+            credentials: 'include',
+            cache: 'no-store',
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+          if (timer) clearTimeout(timer);
+          if (!res.ok) {
+            if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < delays.length) {
+              await new Promise((r) => setTimeout(r, delays[attempt]));
+              continue;
+            }
+            return false;
+          }
+          const data = await res.json();
+          if (data?.configured && data?.config && isValidFirebaseClientConfig(data.config)) {
+            const ok = reinitializeFirebaseFromConfig(data.config);
+            if (ok && isFirestoreActive()) {
+              void ensureAuthReady();
+              void testConnection();
+            }
+            return ok;
+          }
+          resetFirebaseClientState();
+          return false;
+        } catch {
+          if (timer) clearTimeout(timer);
+          if (attempt < delays.length) {
+            await new Promise((r) => setTimeout(r, delays[attempt]));
+            continue;
+          }
+          return false;
         }
-        return ok;
       }
-      resetFirebaseClientState();
-      return false;
-    } catch {
       return false;
     } finally {
       serverConfigLoadPromise = null;

@@ -189,6 +189,7 @@ import {
   requestMySqlOverrideToken,
   sanitizeDatabaseConfigForStorage,
   fetchSystemCapabilities,
+  getLastCapabilitiesError,
   SystemCapabilities,
 } from '../lib/mysqlAdapter';
 
@@ -2112,9 +2113,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const refreshServerCapabilities = useCallback(async (): Promise<SystemCapabilities | null> => {
+    setCapabilitiesError(null);
     const caps = await fetchSystemCapabilities(true);
     if (!caps) {
-      setCapabilitiesError('Unable to verify server database configuration.');
+      setCapabilitiesError(
+        getLastCapabilitiesError() || 'Unable to verify server database configuration.'
+      );
       setCapabilitiesChecked(true);
       return null;
     }

@@ -102,6 +102,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
   const getEnv = () => deps.env || process.env;
 
   app.get('/api/system/capabilities', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     return res.json(
       buildNonSensitiveCapabilities({
         env: getEnv(),
@@ -112,6 +113,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
   });
 
   app.get('/api/system/firebase-web-config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const env = getEnv();
     const proj = getFirebaseProjectConfig(firebaseConfigPath, env);
     if (!proj.configured) {
