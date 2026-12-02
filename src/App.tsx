@@ -10,7 +10,6 @@ import { ModuleErrorBoundary } from './components/common/ModuleErrorBoundary';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { formatDocumentTitle } from './utils/systemBrand';
 import { DatabaseSetupWizardModal } from './components/settings/DatabaseSetupWizardModal';
-import { fetchSystemCapabilities } from './lib/mysqlAdapter';
 
 // Code-split secondary ERP modules so POS & Storefront load fast (with dynamic-import retry recovery)
 const InventoryManager = lazyWithRetry(() =>
@@ -160,7 +159,17 @@ interface MainAppContentProps {
 import { SETTINGS_TAB_CATALOG } from './data/moduleFeatures';
 
 function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
-  const { storeSettings, activeTab, setActiveTab, currentUser, checkPermission, checkModuleFeature, updateDatabaseConfig } = useApp();
+  const {
+    storeSettings,
+    activeTab,
+    setActiveTab,
+    currentUser,
+    checkPermission,
+    checkModuleFeature,
+    updateDatabaseConfig,
+    serverCapabilities,
+    refreshServerCapabilities,
+  } = useApp();
   const [showWhatsAppCenter, setShowWhatsAppCenter] = useState(false);
   const [selectedBarcodeFabricId, setSelectedBarcodeFabricId] = useState<string | undefined>(undefined);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
@@ -172,18 +181,18 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
     try {
       localStorage.setItem('textile_current_view', 'pos');
     } catch {}
-    fetchSystemCapabilities(true).then((caps) => {
-      if (!caps) return;
-      if (caps.effectiveAuthoritativeBackend) {
-        updateDatabaseConfig({ activeProvider: caps.effectiveAuthoritativeBackend });
-      }
-      if (caps.setupRequired || caps.conflict) {
-        setWizardConflict(Boolean(caps.conflict));
-        setWizardInitialSetup(Boolean(caps.setupRequired));
-        setShowSetupWizard(true);
-      }
-    });
   }, []);
+
+  React.useEffect(() => {
+    if (!serverCapabilities) return;
+    if (serverCapabilities.setupRequired || serverCapabilities.conflict) {
+      setWizardConflict(Boolean(serverCapabilities.conflict));
+      setWizardInitialSetup(Boolean(serverCapabilities.setupRequired));
+      setShowSetupWizard(true);
+    } else {
+      setShowSetupWizard(false);
+    }
+  }, [serverCapabilities]);
 
   const hasSettingsAccess =
     checkPermission('canManageSettings') ||
@@ -349,7 +358,8 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
         isOpen={showSetupWizard}
         isConflict={wizardConflict}
         isInitialSetup={wizardInitialSetup}
-        onComplete={(cfg) => {
+        onComplete={async (cfg) => {
+          await refreshServerCapabilities();
           updateDatabaseConfig(cfg);
           setShowSetupWizard(false);
         }}
@@ -359,28 +369,16 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
 }
 
 function RootAppRouter() {
-  const { isAuthenticated, storeSettings, updateDatabaseConfig } = useApp();
+  const {
+    isAuthenticated,
+    storeSettings,
+    updateDatabaseConfig,
+    serverCapabilities,
+    capabilitiesChecked,
+    capabilitiesError,
+    refreshServerCapabilities,
+  } = useApp();
   const [currentView, setCurrentView] = useState<AppRouteView>(() => getInitialRoute());
-  const [rootWizardOpen, setRootWizardOpen] = useState(false);
-  const [rootWizardConflict, setRootWizardConflict] = useState(false);
-  const [rootWizardInitial, setRootWizardInitial] = useState(false);
-
-  useEffect(() => {
-    fetchSystemCapabilities(true).then((caps) => {
-      if (!caps) return;
-      if (
-        caps.effectiveAuthoritativeBackend &&
-        storeSettings?.databaseConfig?.activeProvider !== caps.effectiveAuthoritativeBackend
-      ) {
-        updateDatabaseConfig({ activeProvider: caps.effectiveAuthoritativeBackend });
-      }
-      if (caps.setupRequired || caps.conflict) {
-        setRootWizardConflict(Boolean(caps.conflict));
-        setRootWizardInitial(Boolean(caps.setupRequired));
-        setRootWizardOpen(true);
-      }
-    });
-  }, []);
 
   // Global Theme Synchronization across entire application (Light / Dark / System OS)
   useEffect(() => {
@@ -451,12 +449,28 @@ function RootAppRouter() {
 
   // Dynamic Browser Tab Title Sync (keeps org name dynamic when changed, paired with RAZT system name)
   useEffect(() => {
+    if (
+      !capabilitiesChecked ||
+      !serverCapabilities ||
+      serverCapabilities.setupRequired ||
+      serverCapabilities.conflict ||
+      !serverCapabilities.effectiveAuthoritativeBackend
+    ) {
+      document.title = 'RAZT — Database Setup';
+      return;
+    }
     const activeOrgName =
       currentView === 'website'
         ? storeSettings?.webCustomizer?.headerTitle || storeSettings?.businessName
         : storeSettings?.businessName;
     document.title = formatDocumentTitle(activeOrgName);
-  }, [storeSettings?.businessName, storeSettings?.webCustomizer?.headerTitle, currentView]);
+  }, [
+    capabilitiesChecked,
+    serverCapabilities,
+    storeSettings?.businessName,
+    storeSettings?.webCustomizer?.headerTitle,
+    currentView,
+  ]);
 
   useEffect(() => {
     const handleUrlChange = () => {
@@ -501,25 +515,65 @@ function RootAppRouter() {
     setCurrentView('website');
   }, []);
 
+  if (!capabilitiesChecked) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center p-6">
+        <div className="flex items-center gap-3 px-5 py-3 bg-slate-900 border border-slate-800 rounded-xl shadow-lg text-xs font-semibold">
+          <span className="w-2.5 h-2.5 rounded-full bg-indigo-500 animate-pulse" />
+          <span>Checking server database configuration...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (capabilitiesError || !serverCapabilities) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 text-center">
+          <h1 className="text-base font-bold text-white">Server Database Check Unavailable</h1>
+          <p className="text-xs text-slate-400">
+            {capabilitiesError || 'Unable to verify authoritative database configuration from the server.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void refreshServerCapabilities()}
+            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl cursor-pointer"
+          >
+            Retry Server Check
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (
+    serverCapabilities.setupRequired ||
+    serverCapabilities.conflict ||
+    !serverCapabilities.effectiveAuthoritativeBackend
+  ) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+        <DatabaseSetupWizardModal
+          isOpen={true}
+          isConflict={Boolean(serverCapabilities.conflict)}
+          isInitialSetup={Boolean(serverCapabilities.setupRequired)}
+          onComplete={async (cfg) => {
+            await refreshServerCapabilities();
+            updateDatabaseConfig(cfg);
+          }}
+        />
+      </div>
+    );
+  }
+
   // When user is viewing the website (DEFAULT on link visit/search, whether logged in or not)
   if (currentView === 'website') {
     return (
-      <>
-        <CustomerStorefront
-          isLandingPage={true}
-          onNavigateToLogin={navigateToLogin}
-          onNavigateToTerminal={navigateToTerminal}
-        />
-        <DatabaseSetupWizardModal
-          isOpen={rootWizardOpen}
-          isConflict={rootWizardConflict}
-          isInitialSetup={rootWizardInitial}
-          onComplete={(cfg) => {
-            updateDatabaseConfig(cfg);
-            setRootWizardOpen(false);
-          }}
-        />
-      </>
+      <CustomerStorefront
+        isLandingPage={true}
+        onNavigateToLogin={navigateToLogin}
+        onNavigateToTerminal={navigateToTerminal}
+      />
     );
   }
 
@@ -529,21 +583,10 @@ function RootAppRouter() {
       return <MainAppContent onNavigateToWebsite={navigateToWebsite} />;
     }
     return (
-      <>
-        <LoginScreen
-          onBackToWebsite={navigateToWebsite}
-          onLoginSuccess={navigateToTerminal}
-        />
-        <DatabaseSetupWizardModal
-          isOpen={rootWizardOpen}
-          isConflict={rootWizardConflict}
-          isInitialSetup={rootWizardInitial}
-          onComplete={(cfg) => {
-            updateDatabaseConfig(cfg);
-            setRootWizardOpen(false);
-          }}
-        />
-      </>
+      <LoginScreen
+        onBackToWebsite={navigateToWebsite}
+        onLoginSuccess={navigateToTerminal}
+      />
     );
   }
 
@@ -555,21 +598,10 @@ function RootAppRouter() {
 
   // If unauthenticated and attempted to access POS terminal directly, prompt login
   return (
-    <>
-      <LoginScreen
-        onBackToWebsite={navigateToWebsite}
-        onLoginSuccess={navigateToTerminal}
-      />
-      <DatabaseSetupWizardModal
-        isOpen={rootWizardOpen}
-        isConflict={rootWizardConflict}
-        isInitialSetup={rootWizardInitial}
-        onComplete={(cfg) => {
-          updateDatabaseConfig(cfg);
-          setRootWizardOpen(false);
-        }}
-      />
-    </>
+    <LoginScreen
+      onBackToWebsite={navigateToWebsite}
+      onLoginSuccess={navigateToTerminal}
+    />
   );
 }
 

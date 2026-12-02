@@ -208,8 +208,8 @@ export function validateProductionStartupConfig(
       'PRODUCTION_CONFIG_ERROR: ERP_AUTHORITATIVE_BACKEND=firestore requires valid Firebase project configuration.'
     );
   } else if (!backendCheck.backend && !mysqlServerConfigured && !firebaseConfigured && !selfHostedDbConfigEnabled) {
-    errors.push(
-      'PRODUCTION_CONFIG_ERROR: Neither MySQL server credentials nor Firebase project configuration is present.'
+    warnings.push(
+      'FIRST_RUN_SETUP_REQUIRED: Neither MySQL server credentials nor Firebase configuration is present yet. Server will boot into the Database Setup Wizard.'
     );
   }
 

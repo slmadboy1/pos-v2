@@ -141,7 +141,6 @@ function enforceBackendExclusivity(
     }
     return enforcedBackend;
   }
-  if (raw === 'mysql' || raw === 'firestore') return raw;
   if (state.conflict) {
     res.status(409).json({
       success: false,
@@ -150,15 +149,23 @@ function enforceBackendExclusivity(
     });
     return null;
   }
-  if (state.effectiveAuthoritativeBackend) {
-    return state.effectiveAuthoritativeBackend;
+  if (state.setupRequired || !state.effectiveAuthoritativeBackend) {
+    res.status(503).json({
+      success: false,
+      code: 'DATABASE_SETUP_REQUIRED',
+      error: 'No authoritative database backend is configured yet. Complete initial setup in the Database Setup Wizard.',
+    });
+    return null;
   }
-  res.status(503).json({
-    success: false,
-    code: 'DATABASE_SETUP_REQUIRED',
-    error: 'No authoritative database backend is configured yet. Complete initial setup in the Database Setup Wizard.',
-  });
-  return null;
+  if (raw && raw !== state.effectiveAuthoritativeBackend) {
+    res.status(409).json({
+      success: false,
+      code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+      error: `Server authoritative backend is auto-detected as "${state.effectiveAuthoritativeBackend}". Requests targeting "${raw}" are rejected to prevent dual-backend writes.`,
+    });
+    return null;
+  }
+  return state.effectiveAuthoritativeBackend;
 }
 
 function extractBootstrapSecret(req: express.Request): string {

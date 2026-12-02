@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { isSaleVisibleToDummyAdmin, isItemVisibleToDummyAdmin } from '../utils/dummyAdminUtils';
 import {
   mergeAndDedupeFabrics,
@@ -166,6 +166,8 @@ import {
   bulkSaveFabricsToFirestore,
   syncActiveTerminalSession,
   applyAtomicFabricStockDeltasToFirestore,
+  initializeFirebaseFromServer,
+  resetFirebaseClientState,
 } from '../lib/firebase';
 import {
   setActiveDatabaseProvider,
@@ -187,6 +189,7 @@ import {
   requestMySqlOverrideToken,
   sanitizeDatabaseConfigForStorage,
   fetchSystemCapabilities,
+  SystemCapabilities,
 } from '../lib/mysqlAdapter';
 
 function sanitizeStoreSettingsForClientStorage(settings: StoreSettings): StoreSettings {
@@ -507,6 +510,10 @@ interface AppContextType {
   lastAutoSyncStatus: string | null;
   isAutoSyncing: boolean;
   triggerAutoSyncNow: (isManual?: boolean) => Promise<{ success: boolean; message: string }>;
+  serverCapabilities: SystemCapabilities | null;
+  capabilitiesChecked: boolean;
+  capabilitiesError: string | null;
+  refreshServerCapabilities: () => Promise<SystemCapabilities | null>;
 
   // RBAC & Staff Management
   isAuthenticated: boolean;
@@ -1133,6 +1140,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const clearNavigationTarget = () => {
     setNavigationTarget(null);
   };
+
+  const [serverCapabilities, setServerCapabilities] = useState<SystemCapabilities | null>(null);
+  const [capabilitiesChecked, setCapabilitiesChecked] = useState<boolean>(false);
+  const [capabilitiesError, setCapabilitiesError] = useState<string | null>(null);
+  const isServerBackendReady =
+    capabilitiesChecked &&
+    Boolean(serverCapabilities) &&
+    !serverCapabilities?.setupRequired &&
+    !serverCapabilities?.conflict &&
+    Boolean(serverCapabilities?.effectiveAuthoritativeBackend);
 
   const [locations, setLocations] = useState<Location[]>(() => {
     const saved = localStorage.getItem('textile_locations');
@@ -2040,8 +2057,102 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // Run initial migration and storage inspection on boot
+  const purgeCachedClientDatabaseData = useCallback(() => {
+    resetFirebaseClientState();
+    try {
+      const keysToClear: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('textile_')) {
+          keysToClear.push(k);
+        }
+      }
+      keysToClear.forEach((k) => localStorage.removeItem(k));
+    } catch {}
+    if (isIndexedDBSupported()) {
+      void idbClear(STORES.KEYVAL);
+    }
+    setFabrics([]);
+    setSales([]);
+    setCustomers([]);
+    setSuppliers([]);
+    setSupplierTransactions([]);
+    setVendorReturns([]);
+    setShifts([]);
+    setCurrentShiftId(null);
+    setCashTransactions([]);
+    setCheques([]);
+    setHandExchanges([]);
+    setWholesaleOrders([]);
+    setPurchaseOrders([]);
+    setStockTransfers([]);
+    setBankAccounts([]);
+    setReturns([]);
+    setReturnVouchers([]);
+    setInterBranchSettlements([]);
+    setFloatDiscrepancyAlerts([]);
+    setSystemAlerts([]);
+    setBranchChats([]);
+    setStorefrontSessions([]);
+    setActivityLogs([]);
+    setWhatsAppNotifications([]);
+    setFabricRemnants([]);
+    setCustomerCreditAccounts([]);
+    setCustomerCreditTxs([]);
+    setInwardPurchaseOrders([]);
+    setGoodsReceivedNotes([]);
+    setTailoringOrders([]);
+    setDayClosingReports([]);
+    setStockTransferNotes([]);
+    setSupplierPaymentReminders([]);
+    setIsAuthenticated(false);
+    setLocations(INITIAL_LOCATIONS);
+    setStaffUsers(stripStaffCredentialsForClientState(INITIAL_STAFF_USERS));
+    setStoreSettings(INITIAL_STORE_SETTINGS);
+  }, []);
+
+  const refreshServerCapabilities = useCallback(async (): Promise<SystemCapabilities | null> => {
+    const caps = await fetchSystemCapabilities(true);
+    if (!caps) {
+      setCapabilitiesError('Unable to verify server database configuration.');
+      setCapabilitiesChecked(true);
+      return null;
+    }
+    setCapabilitiesError(null);
+    setServerCapabilities(caps);
+    if (caps.setupRequired) {
+      purgeCachedClientDatabaseData();
+    } else if (caps.effectiveAuthoritativeBackend) {
+      setActiveDatabaseProvider(caps.effectiveAuthoritativeBackend);
+      if (caps.effectiveAuthoritativeBackend === 'firestore') {
+        await initializeFirebaseFromServer(true);
+      } else {
+        resetFirebaseClientState();
+      }
+      setStoreSettings((prev) => {
+        if (prev?.databaseConfig?.activeProvider === caps.effectiveAuthoritativeBackend) {
+          return prev;
+        }
+        return sanitizeStoreSettingsForClientStorage({
+          ...prev,
+          databaseConfig: {
+            ...(prev.databaseConfig || INITIAL_STORE_SETTINGS.databaseConfig),
+            activeProvider: caps.effectiveAuthoritativeBackend!,
+          },
+        });
+      });
+    }
+    setCapabilitiesChecked(true);
+    return caps;
+  }, [purgeCachedClientDatabaseData]);
+
   useEffect(() => {
+    void refreshServerCapabilities();
+  }, [refreshServerCapabilities]);
+
+  // Run initial migration and storage inspection only once an authoritative backend is active
+  useEffect(() => {
+    if (!isServerBackendReady) return;
     migrateLocalStorageToIndexedDB().then((res) => {
       if (res.migratedKeys.length > 0) {
         console.log(`[IndexedDB] Auto-migrated ${res.migratedKeys.length} collections to IndexedDB.`);
@@ -2049,12 +2160,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       refreshStorageEstimate();
       refreshOfflineQueue();
     });
-  }, []);
+  }, [isServerBackendReady]);
 
   const isIdbHydratedRef = useRef<boolean>(false);
 
-  // Hydrate larger collections and settings from IndexedDB if available (prevents truncation on large volume / quota exceeded)
+  // Hydrate larger collections and settings from IndexedDB only once an authoritative backend is active
   useEffect(() => {
+    if (!isServerBackendReady) return;
     if (isIndexedDBSupported()) {
       Promise.all([
         idbGet<SaleTransaction[]>(STORES.KEYVAL, 'textile_sales'),
@@ -2212,7 +2324,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } else {
       isIdbHydratedRef.current = true;
     }
-  }, []);
+  }, [isServerBackendReady]);
 
   // -------------------------------------------------------------
   // Safe Dual-Write Synchronization (LocalStorage + IndexedDB)
@@ -2381,46 +2493,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     idbSet(STORES.KEYVAL, 'textile_interbranch_settlements', interBranchSettlements);
   }, [interBranchSettlements]);
 
-  // Align authoritative database provider with server-persisted capabilities on boot
   useEffect(() => {
-    let active = true;
-    fetchSystemCapabilities(true).then((caps) => {
-      if (!active || !caps?.effectiveAuthoritativeBackend) return;
-      const serverBackend = caps.effectiveAuthoritativeBackend;
-      setActiveDatabaseProvider(serverBackend);
-      setStoreSettings((prev) => {
-        if (prev?.databaseConfig?.activeProvider === serverBackend) return prev;
-        const next = sanitizeStoreSettingsForClientStorage({
-          ...prev,
-          databaseConfig: {
-            ...(prev.databaseConfig || INITIAL_STORE_SETTINGS.databaseConfig),
-            activeProvider: serverBackend,
-          } as any,
-        });
-        storeSettingsRef.current = next;
-        return next;
-      });
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
+    if (!isServerBackendReady) return;
     const safeSettings = sanitizeStoreSettingsForClientStorage(storeSettings);
     safeLocalStorageSet('textile_settings', JSON.stringify(safeSettings));
     idbSet(STORES.KEYVAL, 'textile_settings', safeSettings);
-  }, [storeSettings]);
+  }, [storeSettings, isServerBackendReady]);
 
   useEffect(() => {
+    if (!isServerBackendReady) return;
     const cleanStaff = stripStaffCredentialsForClientState(staffUsers);
     safeLocalStorageSet('textile_staff_users', JSON.stringify(cleanStaff));
     idbSet(STORES.KEYVAL, 'textile_staff_users', cleanStaff);
-  }, [staffUsers]);
+  }, [staffUsers, isServerBackendReady]);
 
   useEffect(() => {
+    if (!isServerBackendReady) return;
     safeLocalStorageSet('textile_current_user_id', currentUserId);
-  }, [currentUserId]);
+  }, [currentUserId, isServerBackendReady]);
 
   useEffect(() => {
     safeLocalStorageSet('textile_dummy_pending_approvals', JSON.stringify(dummyPendingApprovals));
@@ -2894,6 +2984,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Database Authority Sync & Single Active Engine Enforcement
   useEffect(() => {
+    if (!isServerBackendReady || !serverCapabilities?.effectiveAuthoritativeBackend) {
+      return;
+    }
+
     let isMounted = true;
     let unsubscribeSettings: (() => void) | null = null;
     let unsubscribeShifts: (() => void) | null = null;
@@ -2902,11 +2996,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let unsubscribeReturnVouchers: (() => void) | null = null;
     let unsubscribeSystemAlerts: (() => void) | null = null;
 
-    const activeProvider = storeSettings.databaseConfig?.activeProvider || 'firestore';
+    const activeProvider = serverCapabilities.effectiveAuthoritativeBackend;
     setActiveDatabaseProvider(activeProvider);
 
     // Strict Single-Database Protocol: If active database is not Firestore, do NOT connect to Firebase!
     if (activeProvider !== 'firestore') {
+      resetFirebaseClientState();
       console.info(
         `[Single Database Mode] Active DB authority is ${activeProvider.toUpperCase()}. All Firestore connections, listeners, and background synchronizations are strictly deactivated.`
       );
@@ -3886,7 +3981,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (unsubscribeReturnVouchers) unsubscribeReturnVouchers();
       if (unsubscribeSystemAlerts) unsubscribeSystemAlerts();
     };
-  }, [currentUserId, storeSettings.databaseConfig?.activeProvider]);
+  }, [
+    isServerBackendReady,
+    serverCapabilities?.effectiveAuthoritativeBackend,
+    currentUserId,
+    storeSettings.databaseConfig?.activeProvider,
+  ]);
 
   // Lightweight branch-switch shift selector (never reloads or overwrites inventory/customers)
   useEffect(() => {
@@ -14342,6 +14442,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         getFabricImageFromCache,
         clearImageCache,
 
+        serverCapabilities,
+        capabilitiesChecked,
+        capabilitiesError,
+        refreshServerCapabilities,
         updateDatabaseConfig,
         generateDatabaseExport,
         runDataHealthAudit,

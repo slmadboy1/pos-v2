@@ -29,6 +29,7 @@ export interface SanitizedFirebaseAppletConfig {
 let cachedApp: App | null = null;
 let cachedFirestore: Firestore | null = null;
 let cachedAuth: Auth | null = null;
+let cachedProjectKey: string | null = null;
 
 function isPlaceholderFirebaseValue(val: string): boolean {
   const lower = val.trim().toLowerCase();
@@ -101,6 +102,7 @@ export function resetFirebaseAdminCache(): void {
   cachedApp = null;
   cachedFirestore = null;
   cachedAuth = null;
+  cachedProjectKey = null;
   if (prevApp) {
     try {
       void deleteApp(prevApp).catch(() => {});
@@ -122,7 +124,7 @@ export function readFirebaseAppletConfig(
 
 export function getFirebaseProjectConfig(
   configPath?: string,
-  env: Record<string, string | undefined> = process.env
+  _env: Record<string, string | undefined> = process.env
 ): {
   configured: boolean;
   projectId?: string;
@@ -130,16 +132,19 @@ export function getFirebaseProjectConfig(
   reason?: string;
 } {
   const cfg = readFirebaseAppletConfig(configPath);
-  const envProjectId = configPath ? '' : String(env.GOOGLE_CLOUD_PROJECT || '').trim();
-  const projectId = String(cfg.projectId || envProjectId || '').trim();
-  if (!projectId || isPlaceholderFirebaseValue(projectId)) {
+  const projectId = String(cfg.projectId || '').trim();
+  const apiKey = String(cfg.apiKey || '').trim();
+  if (
+    !projectId ||
+    isPlaceholderFirebaseValue(projectId) ||
+    !/^[a-z][a-z0-9-]{3,62}$/.test(projectId)
+  ) {
     return {
       configured: false,
-      reason: 'Firebase project configuration is missing or contains placeholder values.',
+      reason: 'Firebase project configuration in firebase-applet-config.json is missing or invalid.',
     };
   }
-  // If config came from firebase-applet-config.json, verify apiKey is also populated when present
-  if (cfg.projectId && cfg.apiKey !== undefined && isPlaceholderFirebaseValue(String(cfg.apiKey))) {
+  if (!apiKey || apiKey.length < 10 || isPlaceholderFirebaseValue(apiKey)) {
     return {
       configured: false,
       reason: 'Firebase apiKey in firebase-applet-config.json is missing or a placeholder.',
@@ -151,27 +156,47 @@ export function getFirebaseProjectConfig(
 }
 
 export function getAdminApp(): App {
-  if (cachedApp) return cachedApp;
   const info = getFirebaseProjectConfig();
   if (!info.configured || !info.projectId) {
-    throw new Error(info.reason || 'Firebase Admin SDK cannot initialize without projectId.');
+    resetFirebaseAdminCache();
+    throw new Error(info.reason || 'Firebase Admin SDK cannot initialize without valid firebase-applet-config.json.');
   }
-  const existing = getApps();
-  cachedApp = existing.length > 0 ? existing[0] : initializeApp({ projectId: info.projectId });
+  const nextKey = `${info.projectId}:${info.databaseId || '(default)'}`;
+  if (cachedApp && cachedProjectKey === nextKey) {
+    return cachedApp;
+  }
+  if (cachedApp && cachedProjectKey !== nextKey) {
+    resetFirebaseAdminCache();
+  }
+  const matchingExisting = getApps().find((a) => a.options?.projectId === info.projectId);
+  cachedApp =
+    matchingExisting ||
+    (getApps().length === 0
+      ? initializeApp({ projectId: info.projectId })
+      : initializeApp({ projectId: info.projectId }, `erp-admin-${info.projectId}-${Date.now()}`));
+  cachedProjectKey = nextKey;
   return cachedApp;
 }
 
 export function getAdminFirestore(): Firestore {
-  if (cachedFirestore) return cachedFirestore;
-  const app = getAdminApp();
   const info = getFirebaseProjectConfig();
+  if (!info.configured || !info.projectId) {
+    resetFirebaseAdminCache();
+    throw new Error(info.reason || 'Firebase configuration is missing.');
+  }
+  const nextKey = `${info.projectId}:${info.databaseId || '(default)'}`;
+  if (cachedFirestore && cachedProjectKey === nextKey) {
+    return cachedFirestore;
+  }
+  const app = getAdminApp();
   cachedFirestore = info.databaseId ? getFirestore(app, info.databaseId) : getFirestore(app);
   return cachedFirestore;
 }
 
 export function getAdminAuth(): Auth {
+  const app = getAdminApp();
   if (cachedAuth) return cachedAuth;
-  cachedAuth = getAuth(getAdminApp());
+  cachedAuth = getAuth(app);
   return cachedAuth;
 }
 

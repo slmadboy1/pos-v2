@@ -3,6 +3,7 @@ import path from 'path';
 import {
   AuthoritativeBackend,
   isMysqlServerEnvConfigured,
+  isSelfHostedDbConfigEnabled,
   resolveAuthoritativeBackendConstraint,
 } from './runtimeConfig';
 
@@ -118,6 +119,29 @@ export function resolveSystemDatabaseState(params: {
   }
 
   // 2. Server-persisted setup choice enforces single authority across browser refreshes & restarts
+  //    (unless its underlying configuration was subsequently removed/cleared, which requires re-setup)
+  if (persistedBackend === 'firestore' && !firebaseConfigured) {
+    return {
+      authoritativeBackendLock: null,
+      persistedAuthoritativeBackend: null,
+      effectiveAuthoritativeBackend: null,
+      mysqlServerConfigured,
+      firebaseConfigured: false,
+      setupRequired: true,
+      conflict: false,
+    };
+  }
+  if (persistedBackend === 'mysql' && !mysqlServerConfigured && !isSelfHostedDbConfigEnabled(env)) {
+    return {
+      authoritativeBackendLock: null,
+      persistedAuthoritativeBackend: null,
+      effectiveAuthoritativeBackend: null,
+      mysqlServerConfigured: false,
+      firebaseConfigured,
+      setupRequired: true,
+      conflict: false,
+    };
+  }
   if (persistedBackend) {
     return {
       authoritativeBackendLock: null,

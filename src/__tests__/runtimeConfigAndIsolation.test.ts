@@ -25,7 +25,9 @@ import {
 import {
   readPersistedBackendAuthority,
   resolveSystemDatabaseState,
+  writePersistedBackendAuthority,
 } from '../server/backendAuthorityStore';
+import { getFirebaseProjectConfig } from '../server/firebaseAdmin';
 import { registerSystemProvisioningRoutes } from '../server/systemProvisioningRoutes';
 import { parseAndValidateFirebaseJson } from '../components/settings/DatabaseSetupWizardModal';
 import {
@@ -201,6 +203,17 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
     );
     expect(validFirestoreProd.valid).toBe(true);
     expect(validFirestoreProd.selfHostedDbConfigEnabled).toBe(false);
+
+    // Clean first-run production boot without DB config or backend lock boots into Setup Wizard (warning, not error)
+    const cleanFirstRunProd = validateProductionStartupConfig(
+      {
+        NODE_ENV: 'production',
+        SESSION_SECRET: '9f8e7d6c5b4a39281716151413121110_prod_entropy_ok',
+      },
+      { firebaseConfigured: false }
+    );
+    expect(cleanFirstRunProd.valid).toBe(true);
+    expect(cleanFirstRunProd.warnings.some((w) => w.includes('FIRST_RUN_SETUP_REQUIRED'))).toBe(true);
   });
 
   it('defaults ERP_SELF_HOSTED_DB_CONFIG to disabled and blocks client MySQL config/connectionUri in production', () => {
@@ -777,6 +790,29 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
           body: JSON.stringify({ provider: 'firestore' }),
         });
         expect(unauthSwitch.status).toBe(403);
+
+        // Clearing firebase-applet-config.json when persisted authority was firestore MUST fall back to setupRequired=true
+        const clearedAuthFile = path.join(tmpDir, 'cleared-authority.json');
+        const emptyFbFile = path.join(tmpDir, 'empty-firebase.json');
+        fs.writeFileSync(emptyFbFile, '{}', 'utf8');
+        writePersistedBackendAuthority({ authoritativeBackend: 'firestore' }, clearedAuthFile);
+        expect(
+          getFirebaseProjectConfig(emptyFbFile, { GOOGLE_CLOUD_PROJECT: 'cloud-run-env-project' }).configured
+        ).toBe(false);
+        expect(
+          resolveSystemDatabaseState({
+            env: { ERP_SELF_HOSTED_DB_CONFIG: 'false' },
+            firebaseConfigured: getFirebaseProjectConfig(emptyFbFile, {
+              GOOGLE_CLOUD_PROJECT: 'cloud-run-env-project',
+            }).configured,
+            authorityFilePath: clearedAuthFile,
+          })
+        ).toMatchObject({
+          setupRequired: true,
+          firebaseConfigured: false,
+          effectiveAuthoritativeBackend: null,
+          persistedAuthoritativeBackend: null,
+        });
       } finally {
         await new Promise<void>((r) => srv.close(() => r()));
       }

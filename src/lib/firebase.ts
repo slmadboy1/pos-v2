@@ -153,6 +153,17 @@ const isVitestRuntime =
   (typeof process !== 'undefined' && Boolean(process.env?.VITEST)) ||
   Boolean((import.meta as any)?.vitest);
 
+export function resetFirebaseClientState(): void {
+  activeFirebaseConfig = null;
+  appInstance = null;
+  db = null as unknown as ReturnType<typeof getFirestore>;
+  auth = null as unknown as ReturnType<typeof getAuth>;
+  authInitPromise = null;
+  terminalSessionSyncPromise = null;
+  terminalSessionSynced = false;
+  setFirebaseAuthorityMetadata({});
+}
+
 export function initializeFirebaseFromServer(forceRefresh = false): Promise<boolean> {
   if (typeof window === 'undefined' || isVitestRuntime || typeof fetch !== 'function') {
     return Promise.resolve(false);
@@ -180,6 +191,7 @@ export function initializeFirebaseFromServer(forceRefresh = false): Promise<bool
         }
         return ok;
       }
+      resetFirebaseClientState();
       return false;
     } catch {
       return false;
