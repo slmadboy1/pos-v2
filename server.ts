@@ -1,6 +1,7 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import fs from 'fs';
 import mysql from 'mysql2/promise';
 import {
@@ -1630,6 +1631,14 @@ async function startServer() {
     console.warn('[Textile POS Server] Config warning:', warnMsg);
   }
 
+  app.use('/api/*', (_req, res) => {
+    return res.status(404).json({
+      success: false,
+      code: 'API_ROUTE_NOT_FOUND',
+      error: 'API endpoint not found.',
+    });
+  });
+
   if (!isProd) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1637,7 +1646,8 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    const serverDir = path.dirname(fileURLToPath(import.meta.url));
+    const distPath = path.resolve(serverDir, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get('*', (_req, res) => {

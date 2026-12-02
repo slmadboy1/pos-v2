@@ -516,12 +516,12 @@ function RootAppRouter() {
   }, []);
 
   useEffect(() => {
-    if (!capabilitiesChecked || (!capabilitiesError && serverCapabilities)) return;
-    const timer = setTimeout(() => {
+    if (!capabilitiesChecked || serverCapabilities) return;
+    const timer = setInterval(() => {
       void refreshServerCapabilities();
-    }, 3500);
-    return () => clearTimeout(timer);
-  }, [capabilitiesChecked, capabilitiesError, serverCapabilities, refreshServerCapabilities]);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [capabilitiesChecked, serverCapabilities, refreshServerCapabilities]);
 
   if (!capabilitiesChecked) {
     return (

@@ -2113,7 +2113,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const refreshServerCapabilities = useCallback(async (): Promise<SystemCapabilities | null> => {
-    setCapabilitiesError(null);
     const caps = await fetchSystemCapabilities(true);
     if (!caps) {
       setCapabilitiesError(
