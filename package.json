@@ -25,7 +25,8 @@
     "motion": "^12.23.24",
     "mysql2": "^3.24.6",
     "react": "^19.0.1",
-    "react-dom": "^19.0.1"
+    "react-dom": "^19.0.1",
+    "tsx": "^4.21.0"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -35,7 +36,6 @@
     "esbuild": "^0.25.0",
     "eslint": "^10.14.0",
     "tailwindcss": "^4.1.14",
-    "tsx": "^4.21.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.3",
     "vitest": "^5.1.0"

@@ -1,8 +1,10 @@
+import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+import crypto from 'crypto';
 import mysql from 'mysql2/promise';
 import {
   authorizeMySqlOperation,
@@ -61,6 +63,7 @@ import {
   parseTrustProxySetting,
 } from './src/server/rateLimiter';
 import {
+  isMysqlServerEnvConfigured,
   isProductionNodeEnv,
   resolveAuthoritativeBackendConstraint,
   resolveSessionSecret,
@@ -89,14 +92,23 @@ if (trustProxyPolicy.enabled) {
 }
 
 // -------------------------------------------------------------
-// Cryptographic Terminal Session Secret (Fail-closed in production; ephemeral in dev)
+// Cryptographic Terminal Session Secret (Fail-closed in production; ephemeral in dev or first-run setup)
 // -------------------------------------------------------------
 let SESSION_SIGNING_SECRET = '';
 try {
   SESSION_SIGNING_SECRET = resolveSessionSecret().secret;
 } catch (err: any) {
-  console.error('[Textile POS Server] FATAL PRODUCTION CONFIGURATION ERROR:', err?.message || err);
-  process.exit(1);
+  const isFirstRun =
+    !getFirebaseProjectConfig().configured && !isMysqlServerEnvConfigured(process.env);
+  if (isFirstRun || !isProd) {
+    console.warn(
+      '[Textile POS Server] NOTICE: SESSION_SECRET is not set in environment. Using ephemeral session secret for setup. For persistent sessions across restarts, set SESSION_SECRET (>= 32 chars) in your platform settings.'
+    );
+    SESSION_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
+  } else {
+    console.error('[Textile POS Server] FATAL PRODUCTION CONFIGURATION ERROR:', err?.message || err);
+    process.exit(1);
+  }
 }
 
 function extractRequestSession(req: express.Request): ErpSessionUser | null {
@@ -1619,11 +1631,13 @@ async function startServer() {
     firebaseConfigured: getFirebaseProjectConfig().configured,
   });
   if (!startupValidation.valid) {
-    console.error('[Textile POS Server] Startup configuration validation failed:');
+    console.error('[Textile POS Server] Startup configuration validation report:');
     for (const errMsg of startupValidation.errors) {
       console.error('  -', errMsg);
     }
-    if (isProd) {
+    const isFirstRun =
+      !getFirebaseProjectConfig().configured && !isMysqlServerEnvConfigured(process.env);
+    if (isProd && !isFirstRun) {
       process.exit(1);
     }
   }

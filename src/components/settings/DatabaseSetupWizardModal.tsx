@@ -17,7 +17,10 @@ import {
   fetchSystemCapabilities,
   SystemCapabilities,
 } from '../../lib/mysqlAdapter';
-import { reinitializeFirebaseFromConfig } from '../../lib/firebase';
+import {
+  reinitializeFirebaseFromConfig,
+  setStoredClientFirebaseConfig,
+} from '../../lib/firebase';
 
 interface DatabaseSetupWizardModalProps {
   isOpen: boolean;
@@ -274,6 +277,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
         return;
       }
 
+      let serverSyncError: string | null = null;
       try {
         const res = await fetch('/api/system/configure-firebase', {
           method: 'POST',
@@ -287,21 +291,32 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
           credentials: 'include',
           body: JSON.stringify({ config: parsedCheck.config }),
         });
-        const data = await res.json();
-        if (!res.ok || !data.success) {
-          setTesting(false);
-          setTestResult({
-            success: false,
-            message: data.error || 'Server rejected Firebase configuration JSON.',
-          });
-          return;
+        if (!res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && data.error && !capabilities?.isStaticClientDeployment) {
+            serverSyncError = data.error;
+          }
         }
-        reinitializeFirebaseFromConfig(parsedCheck.config);
-      } catch (err: any) {
+      } catch {
+        // Backend absent on static hosting
+      }
+
+      if (serverSyncError && !capabilities?.isStaticClientDeployment) {
         setTesting(false);
         setTestResult({
           success: false,
-          message: err?.message || 'Failed to submit Firebase configuration to server.',
+          message: serverSyncError,
+        });
+        return;
+      }
+
+      setStoredClientFirebaseConfig(parsedCheck.config);
+      const initOk = reinitializeFirebaseFromConfig(parsedCheck.config);
+      if (!initOk) {
+        setTesting(false);
+        setTestResult({
+          success: false,
+          message: 'Failed to initialize Firebase SDK from the provided configuration.',
         });
         return;
       }
@@ -313,7 +328,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
     });
     setTesting(false);
 
-    if (!activateFs.success) {
+    if (!activateFs.success && !capabilities?.isStaticClientDeployment) {
       setTestResult({
         success: false,
         message: activateFs.error || 'Failed to activate Firestore authoritative backend.',
@@ -323,7 +338,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
 
     setTestResult({
       success: true,
-      message: 'Google Cloud Firestore validated and locked on the server as the sole authoritative backend.',
+      message: 'Google Cloud Firestore validated and activated as the sole authoritative backend.',
     });
     setTimeout(() => {
       onComplete({ activeProvider: 'firestore' });

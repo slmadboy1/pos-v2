@@ -379,6 +379,7 @@ function RootAppRouter() {
     refreshServerCapabilities,
   } = useApp();
   const [currentView, setCurrentView] = useState<AppRouteView>(() => getInitialRoute());
+  const [forceSetupWizard, setForceSetupWizard] = useState<boolean>(false);
 
   // Global Theme Synchronization across entire application (Light / Dark / System OS)
   useEffect(() => {
@@ -534,6 +535,23 @@ function RootAppRouter() {
     );
   }
 
+  if (forceSetupWizard) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+        <DatabaseSetupWizardModal
+          isOpen={true}
+          isConflict={false}
+          isInitialSetup={true}
+          onComplete={async (cfg) => {
+            await refreshServerCapabilities();
+            updateDatabaseConfig(cfg);
+            setForceSetupWizard(false);
+          }}
+        />
+      </div>
+    );
+  }
+
   if (capabilitiesError || !serverCapabilities) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
@@ -545,13 +563,22 @@ function RootAppRouter() {
           <p className="text-[11px] text-slate-500">
             Retrying automatically every few seconds. Once connected, the Database Setup Wizard will open if no database is configured.
           </p>
-          <button
-            type="button"
-            onClick={() => void refreshServerCapabilities()}
-            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl cursor-pointer"
-          >
-            Retry Server Check
-          </button>
+          <div className="flex flex-col sm:flex-row gap-2.5 justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => void refreshServerCapabilities()}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl cursor-pointer"
+            >
+              Retry Server Check
+            </button>
+            <button
+              type="button"
+              onClick={() => setForceSetupWizard(true)}
+              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold rounded-xl cursor-pointer"
+            >
+              Launch Setup Wizard (Client Mode)
+            </button>
+          </div>
         </div>
       </div>
     );

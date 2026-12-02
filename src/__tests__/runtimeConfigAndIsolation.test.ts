@@ -887,9 +887,19 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
           headers: { 'Content-Type': 'text/html' },
         })) as typeof fetch;
 
-      const failedHtml = await fetchSystemCapabilities(true);
-      expect(failedHtml).toBeNull();
-      expect(getLastCapabilitiesError()).toContain('non-JSON');
+      const staticHtmlFallback = await fetchSystemCapabilities(true);
+      expect(staticHtmlFallback?.setupRequired).toBe(true);
+      expect(staticHtmlFallback?.isStaticClientDeployment).toBe(true);
+
+      globalThis.fetch = (async () =>
+        new Response('Internal Server Error', {
+          status: 500,
+          headers: { 'Content-Type': 'text/plain' },
+        })) as typeof fetch;
+
+      const failed500 = await fetchSystemCapabilities(true);
+      expect(failed500).toBeNull();
+      expect(getLastCapabilitiesError()).toContain('HTTP 500');
     } finally {
       globalThis.fetch = origFetch;
     }

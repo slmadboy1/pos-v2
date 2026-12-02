@@ -15,6 +15,10 @@ import {
   setActiveDatabaseProvider,
 } from './databaseRouter';
 import { isAtomicErpOnlyTable } from '../utils/mysqlSecurityPolicy';
+import {
+  getStoredClientFirebaseConfig,
+  isValidFirebaseClientConfig,
+} from './firebase';
 
 export interface MySqlConnectionStatus {
   isConnected: boolean;
@@ -38,6 +42,7 @@ export interface SystemCapabilities {
   bootstrapEnabled: boolean;
   setupRequired?: boolean;
   conflict?: boolean;
+  isStaticClientDeployment?: boolean;
 }
 
 /**
@@ -121,15 +126,48 @@ export async function fetchSystemCapabilities(forceRefresh = false): Promise<Sys
               await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
               continue;
             }
+            if (res.status === 404 || res.status === 405) {
+              const storedClientFb = getStoredClientFirebaseConfig();
+              const hasValidStored = storedClientFb && isValidFirebaseClientConfig(storedClientFb);
+              cachedCapabilities = {
+                environment: 'production',
+                selfHostedDbConfigEnabled: false,
+                authoritativeBackendLock: null,
+                persistedAuthoritativeBackend: hasValidStored ? 'firestore' : null,
+                effectiveAuthoritativeBackend: hasValidStored ? 'firestore' : null,
+                mysqlServerConfigured: false,
+                firebaseConfigured: Boolean(hasValidStored),
+                bootstrapEnabled: false,
+                setupRequired: !hasValidStored,
+                conflict: false,
+                isStaticClientDeployment: true,
+              };
+              lastCapabilitiesError = null;
+              return cachedCapabilities;
+            }
             lastCapabilitiesError = failureReason;
             return null;
           }
 
           const contentType = res.headers.get('content-type') || '';
           if (contentType && !contentType.toLowerCase().includes('json')) {
-            lastCapabilitiesError =
-              'Backend /api/system/capabilities returned non-JSON content. Ensure the full-stack server is running.';
-            return null;
+            const storedClientFb = getStoredClientFirebaseConfig();
+            const hasValidStored = storedClientFb && isValidFirebaseClientConfig(storedClientFb);
+            cachedCapabilities = {
+              environment: 'production',
+              selfHostedDbConfigEnabled: false,
+              authoritativeBackendLock: null,
+              persistedAuthoritativeBackend: hasValidStored ? 'firestore' : null,
+              effectiveAuthoritativeBackend: hasValidStored ? 'firestore' : null,
+              mysqlServerConfigured: false,
+              firebaseConfigured: Boolean(hasValidStored),
+              bootstrapEnabled: false,
+              setupRequired: !hasValidStored,
+              conflict: false,
+              isStaticClientDeployment: true,
+            };
+            lastCapabilitiesError = null;
+            return cachedCapabilities;
           }
 
           const data = await res.json();
@@ -220,12 +258,56 @@ export async function activateServerBackend(params: {
         capabilities: data.capabilities,
       };
     }
+    if (!res.ok && (res.status === 404 || caps?.isStaticClientDeployment)) {
+      if (params.provider === 'firestore') {
+        setActiveDatabaseProvider('firestore');
+        cachedCapabilities = {
+          environment: 'production',
+          selfHostedDbConfigEnabled: false,
+          authoritativeBackendLock: null,
+          persistedAuthoritativeBackend: 'firestore',
+          effectiveAuthoritativeBackend: 'firestore',
+          mysqlServerConfigured: false,
+          firebaseConfigured: true,
+          bootstrapEnabled: false,
+          setupRequired: false,
+          conflict: false,
+          isStaticClientDeployment: true,
+        };
+        return {
+          success: true,
+          authoritativeBackend: 'firestore',
+          capabilities: cachedCapabilities,
+        };
+      }
+    }
     return {
       success: false,
       code: data.code,
       error: data.error || 'Failed to validate and activate authoritative backend.',
     };
   } catch (err: any) {
+    if (caps?.isStaticClientDeployment && params.provider === 'firestore') {
+      setActiveDatabaseProvider('firestore');
+      cachedCapabilities = {
+        environment: 'production',
+        selfHostedDbConfigEnabled: false,
+        authoritativeBackendLock: null,
+        persistedAuthoritativeBackend: 'firestore',
+        effectiveAuthoritativeBackend: 'firestore',
+        mysqlServerConfigured: false,
+        firebaseConfigured: true,
+        bootstrapEnabled: false,
+        setupRequired: false,
+        conflict: false,
+        isStaticClientDeployment: true,
+      };
+      return {
+        success: true,
+        authoritativeBackend: 'firestore',
+        capabilities: cachedCapabilities,
+      };
+    }
     return {
       success: false,
       error: err?.message || 'Backend activation endpoint unreachable.',

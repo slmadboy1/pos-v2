@@ -164,6 +164,36 @@ export function resetFirebaseClientState(): void {
   setFirebaseAuthorityMetadata({});
 }
 
+export const CLIENT_FIREBASE_STORAGE_KEY = 'textile_client_firebase_config';
+
+export function getStoredClientFirebaseConfig(): any {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(CLIENT_FIREBASE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return isValidFirebaseClientConfig(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredClientFirebaseConfig(cfg: any): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (isValidFirebaseClientConfig(cfg)) {
+      localStorage.setItem(CLIENT_FIREBASE_STORAGE_KEY, JSON.stringify(cfg));
+    }
+  } catch {}
+}
+
+export function clearStoredClientFirebaseConfig(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(CLIENT_FIREBASE_STORAGE_KEY);
+  } catch {}
+}
+
 export function initializeFirebaseFromServer(forceRefresh = false): Promise<boolean> {
   if (typeof window === 'undefined' || isVitestRuntime || typeof fetch !== 'function') {
     return Promise.resolve(false);
@@ -193,11 +223,29 @@ export function initializeFirebaseFromServer(forceRefresh = false): Promise<bool
               await new Promise((r) => setTimeout(r, delays[attempt]));
               continue;
             }
+            const stored = getStoredClientFirebaseConfig();
+            if (stored && isValidFirebaseClientConfig(stored)) {
+              const ok = reinitializeFirebaseFromConfig(stored);
+              if (ok && isFirestoreActive()) {
+                void ensureAuthReady();
+                void testConnection();
+              }
+              return ok;
+            }
             return false;
           }
           const data = await res.json();
           if (data?.configured && data?.config && isValidFirebaseClientConfig(data.config)) {
             const ok = reinitializeFirebaseFromConfig(data.config);
+            if (ok && isFirestoreActive()) {
+              void ensureAuthReady();
+              void testConnection();
+            }
+            return ok;
+          }
+          const stored = getStoredClientFirebaseConfig();
+          if (stored && isValidFirebaseClientConfig(stored)) {
+            const ok = reinitializeFirebaseFromConfig(stored);
             if (ok && isFirestoreActive()) {
               void ensureAuthReady();
               void testConnection();
@@ -211,6 +259,15 @@ export function initializeFirebaseFromServer(forceRefresh = false): Promise<bool
           if (attempt < delays.length) {
             await new Promise((r) => setTimeout(r, delays[attempt]));
             continue;
+          }
+          const stored = getStoredClientFirebaseConfig();
+          if (stored && isValidFirebaseClientConfig(stored)) {
+            const ok = reinitializeFirebaseFromConfig(stored);
+            if (ok && isFirestoreActive()) {
+              void ensureAuthReady();
+              void testConnection();
+            }
+            return ok;
           }
           return false;
         }
