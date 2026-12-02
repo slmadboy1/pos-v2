@@ -18,6 +18,7 @@ import {
 import { checkLoginLockout, recordFailedLogin, recordSuccessfulLogin } from '../../utils/securityUtils';
 import { safeImageSrc } from '../../utils/imageUtils';
 import { SYSTEM_NAME } from '../../utils/systemBrand';
+import { isMySqlActive } from '../../lib/databaseRouter';
 
 interface LoginScreenProps {
   onBackToWebsite?: () => void;
@@ -140,9 +141,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
               <h2 className="text-lg font-bold text-slate-900">Sign In to Terminal</h2>
               <p className="text-xs text-slate-500">Enter your assigned username & password</p>
             </div>
-            <div className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-mono">
+            <div
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono ${
+                isMySqlActive()
+                  ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                  : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+              }`}
+            >
               <Database className="w-3 h-3" />
-              <span>Firestore Active</span>
+              <span>{isMySqlActive() ? 'MySQL Active' : 'Firestore Active'}</span>
             </div>
           </div>
 

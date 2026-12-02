@@ -440,7 +440,14 @@ export async function loginWithMySqlServer(params: {
   pin?: string;
   firebaseIdToken?: string;
   userConfig?: Partial<DatabaseConfig>;
-}): Promise<{ success: boolean; token?: string; user?: any; terminalSessionSynced?: boolean; error?: string }> {
+}): Promise<{
+  success: boolean;
+  token?: string;
+  user?: any;
+  terminalSessionSynced?: boolean;
+  error?: string;
+  statusCode?: number;
+}> {
   const config = getSafeClientDbConfig(params.userConfig);
   try {
     const res = await fetch('/api/auth/login', {
@@ -467,11 +474,20 @@ export async function loginWithMySqlServer(params: {
         token: data.token,
         user: data.user,
         terminalSessionSynced: Boolean(data.terminalSessionSynced),
+        statusCode: res.status,
       };
     }
-    return { success: false, error: data.error || 'Server login failed.' };
+    return {
+      success: false,
+      error: data.error || 'Server login failed.',
+      statusCode: data.statusCode || res.status,
+    };
   } catch (err: any) {
-    return { success: false, error: err?.message || 'Login endpoint unreachable' };
+    return {
+      success: false,
+      error: err?.message || 'Login endpoint unreachable',
+      statusCode: 0,
+    };
   }
 }
 
@@ -595,15 +611,25 @@ async function safeParseResponse(res: Response): Promise<{ success: boolean; [ke
   try {
     const text = await res.text();
     if (!text || text.trim() === '') {
+      const isSql = isMySqlActive();
+      const statusNote =
+        res.status === 405
+          ? 'Server responded with status 405 (Method Not Allowed - server API route not available).'
+          : `Server responded with status ${res.status} (${res.statusText || 'No Content'}) with an empty response.`;
       return {
         success: false,
-        error: `Server responded with status ${res.status} (${res.statusText || 'No Content'}) with an empty response. Remote MySQL connection timed out or was dropped.`,
+        statusCode: res.status,
+        error: isSql
+          ? `${statusNote} Remote MySQL connection timed out or was dropped.`
+          : statusNote,
       };
     }
-    return JSON.parse(text);
+    const parsed = JSON.parse(text);
+    return { ...parsed, statusCode: res.status };
   } catch {
     return {
       success: false,
+      statusCode: res.status,
       error: `Could not parse server response (Status: ${res.status}).`,
     };
   }

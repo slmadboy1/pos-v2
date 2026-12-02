@@ -140,6 +140,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
   const [firebaseJsonText, setFirebaseJsonText] = useState('');
   const [firebaseJsonName, setFirebaseJsonName] = useState<string | null>(null);
   const [firebaseJsonPreview, setFirebaseJsonPreview] = useState<ValidatedFirebaseJson | null>(null);
+  const [showReplaceForm, setShowReplaceForm] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [testing, setTesting] = useState(false);
@@ -181,6 +182,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
     try {
       const content = await file.text();
       setFirebaseJsonName(file.name);
+      setShowReplaceForm(true);
       handleFirebaseJsonChange(content);
       const check = parseAndValidateFirebaseJson(content);
       if (!check.valid) {
@@ -266,7 +268,8 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
     }
 
     // Selected provider: Firestore
-    if (!capabilities?.firebaseConfigured) {
+    const hasUserProvidedJson = Boolean(firebaseJsonText.trim());
+    if (hasUserProvidedJson || !capabilities?.firebaseConfigured) {
       const parsedCheck = parseAndValidateFirebaseJson(firebaseJsonText);
       if (!parsedCheck.valid || !parsedCheck.config) {
         setTesting(false);
@@ -289,7 +292,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
               : {}),
           },
           credentials: 'include',
-          body: JSON.stringify({ config: parsedCheck.config }),
+          body: JSON.stringify({ config: parsedCheck.config, forceReplace: true }),
         });
         if (!res.ok) {
           const data = await res.json().catch(() => null);
@@ -502,12 +505,71 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
           )}
 
           {selectedProvider === 'firestore' && capabilities?.firebaseConfigured && (
-            <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-900 flex items-start gap-2.5">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-              <div className="leading-relaxed">
-                <span className="font-bold block">Firebase Configuration Detected</span>
-                Valid Firebase configuration was detected on the deployment. Activating Firestore will persist Cloud Firestore as the single authoritative backend on the server.
+            <div className="space-y-3">
+              <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-900 flex items-start justify-between gap-2.5">
+                <div className="flex items-start gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <div className="leading-relaxed">
+                    <span className="font-bold block">Firebase Configuration Detected</span>
+                    Current deployment has an active Firebase configuration file.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowReplaceForm((prev) => !prev)}
+                  className="px-2.5 py-1 bg-white hover:bg-emerald-100 border border-emerald-300 rounded-lg text-[11px] font-semibold text-emerald-800 shrink-0 cursor-pointer"
+                >
+                  {showReplaceForm ? 'Keep Current Config' : 'Replace / Upload New Config'}
+                </button>
               </div>
+
+              {showReplaceForm && (
+                <div className="space-y-3 p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                      <FileJson className="w-4 h-4 text-indigo-600" />
+                      <span>Upload or Paste Replacement Firebase JSON</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{firebaseJsonName ? 'Replace .json File' : 'Upload .json File'}</span>
+                    </button>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="application/json,.json"
+                      onChange={handleFirebaseFileUpload}
+                      className="hidden"
+                    />
+                  </div>
+
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Providing a new configuration here will replace <code className="font-mono">firebase-applet-config.json</code> in the project.
+                  </p>
+
+                  <textarea
+                    rows={6}
+                    value={firebaseJsonText}
+                    onChange={(e) => handleFirebaseJsonChange(e.target.value)}
+                    placeholder={`{\n  "apiKey": "AIzaSy...",\n  "authDomain": "your-project.firebaseapp.com",\n  "projectId": "your-project-id",\n  "storageBucket": "your-project.firebasestorage.app",\n  "messagingSenderId": "123456789",\n  "appId": "1:123456789:web:abcdef",\n  "firestoreDatabaseId": "(default)"\n}`}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-[11px] text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                  />
+
+                  {firebaseJsonPreview && (
+                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-[11px] text-emerald-900 flex items-center justify-between">
+                      <div>
+                        <span className="font-bold">Replacement Target:</span>{' '}
+                        <span className="font-mono">{firebaseJsonPreview.projectId}</span> ({firebaseJsonPreview.firestoreDatabaseId})
+                      </div>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

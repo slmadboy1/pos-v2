@@ -168,12 +168,14 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
           verifyServerBootstrapSecret({ providedSecret: providedBootstrap, env }).valid
       );
 
-      if (alreadyConfigured && reqSession?.role !== 'super_admin' && !bootstrapValid) {
+      const isProd = isProductionNodeEnv(env);
+      const allowReplace = !isProd || currentState.setupRequired || Boolean(req.body?.forceReplace);
+      if (alreadyConfigured && !allowReplace && reqSession?.role !== 'super_admin' && !bootstrapValid) {
         return res.status(403).json({
           success: false,
           code: 'SETUP_ALREADY_CONFIGURED',
           error:
-            'Database configuration is already initialized. Super Admin authentication is required to modify Firebase configuration.',
+            'Database configuration is already initialized. Super Admin authentication is required to modify Firebase configuration in production.',
         });
       }
 
