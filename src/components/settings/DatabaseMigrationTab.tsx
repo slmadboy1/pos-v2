@@ -34,7 +34,6 @@ import {
   Info,
 } from 'lucide-react';
 import { DatabaseConfig } from '../../types';
-import firebaseConfig from '../../../firebase-applet-config.json';
 import {
   getDatabaseAuthorityReport,
   getActiveDatabaseProvider,
@@ -49,7 +48,7 @@ import {
   SystemCapabilities,
   testMySqlConnection,
 } from '../../lib/mysqlAdapter';
-import { pushAllLocalDataToFirestore } from '../../lib/firebase';
+import { getActiveFirebaseConfig, pushAllLocalDataToFirestore } from '../../lib/firebase';
 import rawFirestoreRules from '../../../firestore.rules?raw';
 import {
   AUTO_SYNC_PRESET_MINUTES,
@@ -169,6 +168,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
 
   const isServerManagedMysql = !serverCapabilities?.selfHostedDbConfigEnabled;
   const backendLock = serverCapabilities?.authoritativeBackendLock || null;
+  const activeFirebaseConfig = getActiveFirebaseConfig();
 
   const handleRunIntegrityAudit = async () => {
     setIsRunningIntegrityAudit(true);
@@ -230,7 +230,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       if (result.success) {
         setFirestorePushStatus({
           success: true,
-          message: `Successfully synchronized ${result.pushedCount} records into Cloud Firestore (${firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId})!`,
+          message: `Successfully synchronized ${result.pushedCount} records into Cloud Firestore (${activeFirebaseConfig?.firestoreDatabaseId || activeFirebaseConfig?.projectId || 'unconfigured'})!`,
         });
         triggerSuccess(`Uploaded ${result.pushedCount} records to Firestore!`);
       } else {
@@ -275,7 +275,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       uri = `sqlite:///data/textile_pos_erp.sqlite`;
     } else if (provider === 'firestore') {
       port = 443;
-      const dbId = firebaseConfig.firestoreDatabaseId || firebaseConfig.projectId || 'cloud-firestore';
+      const dbId = activeFirebaseConfig?.firestoreDatabaseId || activeFirebaseConfig?.projectId || 'cloud-firestore';
       uri = `firestore://cloud.google.com/project/${dbId}`;
     }
 
@@ -323,8 +323,8 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
       uri = `sqlite:///data/textile_pos_erp.sqlite`;
     } else if (provider === 'firestore') {
       port = 443;
-      const projId = firebaseConfig.projectId || 'cloud-firestore';
-      const dbId = (firebaseConfig as any).firestoreDatabaseId || '(default)';
+      const projId = activeFirebaseConfig?.projectId || 'cloud-firestore';
+      const dbId = activeFirebaseConfig?.firestoreDatabaseId || '(default)';
       uri = `firestore://cloud.google.com/project/${projId}/databases/${dbId}`;
     }
 
@@ -367,8 +367,8 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
     if (dbConfig.activeProvider === 'firestore') {
       const res = await testCloudDbConnection();
       setTestingConnection(false);
-      const projId = firebaseConfig.projectId || 'cloud-firestore';
-      const dbId = (firebaseConfig as any).firestoreDatabaseId || '(default)';
+      const projId = activeFirebaseConfig?.projectId || 'cloud-firestore';
+      const dbId = activeFirebaseConfig?.firestoreDatabaseId || '(default)';
       if (res.success) {
         setTestResult({
           success: true,
@@ -1064,7 +1064,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
             <div className="flex items-center justify-between">
               <span className="font-bold text-slate-800 flex items-center gap-1.5">
                 <Cloud className="w-4 h-4 text-indigo-600" />
-                <span>Cloud Storage: {firebaseConfig.projectId}</span>
+                <span>Cloud Storage: {activeFirebaseConfig?.projectId || 'Not configured'}</span>
               </span>
               <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
                 (storeSettings.databaseConfig?.activeProvider || 'firestore') === 'firestore'
@@ -1075,7 +1075,7 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-600 leading-relaxed">
-              Target Database: <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200 text-indigo-900 font-bold">{firebaseConfig.firestoreDatabaseId || '(default)'}</code>.
+              Target Database: <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200 text-indigo-900 font-bold">{activeFirebaseConfig?.firestoreDatabaseId || '(default)'}</code>.
               {(storeSettings.databaseConfig?.activeProvider || 'firestore') !== 'firestore' && (
                 <span className="text-amber-800 block mt-1">
                   ⚠️ Cloud Firestore synchronization is currently muted because active authority is set to <strong>{(storeSettings.databaseConfig?.activeProvider || '').toUpperCase()}</strong>.
@@ -1201,13 +1201,13 @@ export const DatabaseMigrationTab: React.FC<DatabaseMigrationTabProps> = ({
                     Click the <strong>Copy Firestore Rules</strong> button above.
                   </li>
                   <li>
-                    Open your Firebase Console: <a href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/rules`} target="_blank" rel="noreferrer" className="underline font-mono text-indigo-700 hover:text-indigo-900">console.firebase.google.com/.../firestore/rules</a>
+                    Open your Firebase Console: <a href={`https://console.firebase.google.com/project/${activeFirebaseConfig?.projectId || ''}/firestore/rules`} target="_blank" rel="noreferrer" className="underline font-mono text-indigo-700 hover:text-indigo-900">console.firebase.google.com/.../firestore/rules</a>
                   </li>
                   <li>
                     Select all existing text in the Rules editor, paste the copied rules, and click <strong>Publish</strong>.
                   </li>
                   <li>
-                    Ensure <strong>Anonymous</strong> is enabled under <a href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`} target="_blank" rel="noreferrer" className="underline font-mono text-indigo-700 hover:text-indigo-900">Authentication → Sign-in method</a>.
+                    Ensure <strong>Anonymous</strong> is enabled under <a href={`https://console.firebase.google.com/project/${activeFirebaseConfig?.projectId || ''}/authentication/providers`} target="_blank" rel="noreferrer" className="underline font-mono text-indigo-700 hover:text-indigo-900">Authentication → Sign-in method</a>.
                   </li>
                 </ol>
               </div>

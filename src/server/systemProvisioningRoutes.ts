@@ -13,6 +13,7 @@ import {
 } from './erpAuth';
 import {
   getFirebaseProjectConfig,
+  readFirebaseAppletConfig,
   resetFirebaseAdminCache,
   validateFirebaseConfigPayload,
 } from './firebaseAdmin';
@@ -108,6 +109,23 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         authorityFilePath,
       })
     );
+  });
+
+  app.get('/api/system/firebase-web-config', (_req, res) => {
+    const env = getEnv();
+    const proj = getFirebaseProjectConfig(firebaseConfigPath, env);
+    if (!proj.configured) {
+      return res.json({ configured: false, config: null });
+    }
+    const raw = readFirebaseAppletConfig(firebaseConfigPath);
+    const validated = validateFirebaseConfigPayload(raw);
+    if (!validated.valid || !validated.config) {
+      return res.json({ configured: false, config: null });
+    }
+    return res.json({
+      configured: true,
+      config: validated.config,
+    });
   });
 
   app.post('/api/system/configure-firebase', apiRateLimiter, async (req, res) => {

@@ -1,4 +1,4 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps } from 'firebase/app';
 import {
   initializeFirestore,
   getFirestore,
@@ -20,11 +20,11 @@ import {
   where,
 } from 'firebase/firestore';
 import { getAuth, signInAnonymously } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
 import {
   isFirestoreActive,
   recordBlockedCrossDatabaseAttempt,
   getActiveDatabaseProvider,
+  setFirebaseAuthorityMetadata,
 } from './databaseRouter';
 import { getMySqlSessionToken } from './mysqlAdapter';
 import {
@@ -110,26 +110,35 @@ function createFirestoreInstance(appInstance: ReturnType<typeof initializeApp>, 
   }
 }
 
-let appInstance: ReturnType<typeof initializeApp> | null = isValidFirebaseClientConfig(firebaseConfig)
-  ? getApps().length > 0
-    ? getApp()
-    : initializeApp(firebaseConfig)
-  : null;
+let activeFirebaseConfig: Record<string, any> | null = null;
 
-export let db: ReturnType<typeof getFirestore> = appInstance
-  ? createFirestoreInstance(appInstance, firebaseConfig)
-  : (null as unknown as ReturnType<typeof getFirestore>);
+export function getActiveFirebaseConfig(): Record<string, any> | null {
+  return activeFirebaseConfig ? { ...activeFirebaseConfig } : null;
+}
 
-export let auth: ReturnType<typeof getAuth> = appInstance
-  ? getAuth(appInstance)
-  : (null as unknown as ReturnType<typeof getAuth>);
+let appInstance: ReturnType<typeof initializeApp> | null = null;
+
+export let db: ReturnType<typeof getFirestore> = null as unknown as ReturnType<typeof getFirestore>;
+
+export let auth: ReturnType<typeof getAuth> = null as unknown as ReturnType<typeof getAuth>;
 
 let authInitPromise: Promise<any> | null = null;
+let serverConfigLoadPromise: Promise<boolean> | null = null;
 
 export function reinitializeFirebaseFromConfig(cfg: any): boolean {
   if (!isValidFirebaseClientConfig(cfg)) return false;
   try {
-    appInstance = getApps().length > 0 ? getApp() : initializeApp(cfg);
+    activeFirebaseConfig = { ...cfg };
+    setFirebaseAuthorityMetadata({
+      projectId: cfg.projectId,
+      firestoreDatabaseId: cfg.firestoreDatabaseId,
+    });
+    const existingSameProject = getApps().find((a) => a.options?.projectId === cfg.projectId);
+    appInstance =
+      existingSameProject ||
+      (getApps().length === 0
+        ? initializeApp(cfg)
+        : initializeApp(cfg, `erp-${cfg.projectId}-${Date.now()}`));
     db = createFirestoreInstance(appInstance, cfg);
     auth = getAuth(appInstance);
     authInitPromise = null;
@@ -138,6 +147,47 @@ export function reinitializeFirebaseFromConfig(cfg: any): boolean {
     console.warn('[Firebase Client] Dynamic initialization notice:', err);
     return false;
   }
+}
+
+const isVitestRuntime =
+  (typeof process !== 'undefined' && Boolean(process.env?.VITEST)) ||
+  Boolean((import.meta as any)?.vitest);
+
+export function initializeFirebaseFromServer(forceRefresh = false): Promise<boolean> {
+  if (typeof window === 'undefined' || isVitestRuntime || typeof fetch !== 'function') {
+    return Promise.resolve(false);
+  }
+  if (!forceRefresh && activeFirebaseConfig && db) {
+    return Promise.resolve(true);
+  }
+  if (!forceRefresh && serverConfigLoadPromise) {
+    return serverConfigLoadPromise;
+  }
+  serverConfigLoadPromise = (async () => {
+    try {
+      const res = await fetch('/api/system/firebase-web-config', {
+        method: 'GET',
+        credentials: 'include',
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (data?.configured && data?.config && isValidFirebaseClientConfig(data.config)) {
+        const ok = reinitializeFirebaseFromConfig(data.config);
+        if (ok && isFirestoreActive()) {
+          void ensureAuthReady();
+          void testConnection();
+        }
+        return ok;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      serverConfigLoadPromise = null;
+    }
+  })();
+  return serverConfigLoadPromise;
 }
 
 // Startup connectivity verification per Firestore SDK validation pattern
@@ -152,17 +202,16 @@ export async function testConnection(): Promise<void> {
   }
 }
 
-const isVitestRuntime =
-  (typeof process !== 'undefined' && Boolean(process.env?.VITEST)) ||
-  Boolean((import.meta as any)?.vitest);
-
-if (typeof window !== 'undefined' && !isVitestRuntime && isFirestoreActive() && db) {
-  void testConnection();
+if (typeof window !== 'undefined' && !isVitestRuntime) {
+  void initializeFirebaseFromServer();
 }
 
-export function ensureAuthReady(): Promise<any> {
-  if (!auth) return Promise.resolve(null);
-  if (auth.currentUser) return Promise.resolve(auth.currentUser);
+export async function ensureAuthReady(): Promise<any> {
+  if (!auth && typeof window !== 'undefined' && !isVitestRuntime) {
+    await initializeFirebaseFromServer();
+  }
+  if (!auth) return null;
+  if (auth.currentUser) return auth.currentUser;
   if (!authInitPromise) {
     authInitPromise = signInAnonymously(auth)
       .then((cred) => cred.user)
@@ -175,11 +224,6 @@ export function ensureAuthReady(): Promise<any> {
       });
   }
   return authInitPromise;
-}
-
-// Trigger initial anonymous auth immediately when configured (skip inside Vitest unit runs)
-if (!isVitestRuntime && auth) {
-  ensureAuthReady();
 }
 
 export const TERMINAL_SESSIONS_COLLECTION = 'terminalSessions';
@@ -341,6 +385,7 @@ export async function fetchFabricsFromFirestore(): Promise<FabricItem[] | null> 
   try {
     await ensureAuthReady();
     await waitForTerminalSessionReady();
+    if (!db) return null;
     const colRef = collection(db, FABRICS_COLLECTION);
     const snap = await withTimeout(getDocs(colRef), 15000);
     if (snap.empty) return [];
@@ -417,6 +462,7 @@ export async function fetchStaffUsersFromFirestore(): Promise<StaffUser[] | null
   try {
     await ensureAuthReady();
     await waitForTerminalSessionReady();
+    if (!db) return null;
     const colRef = collection(db, STAFF_COLLECTION);
     const snap = await withTimeout(getDocs(colRef), 12000);
     if (snap.empty) return [];
@@ -558,10 +604,10 @@ export function decodeFirestoreRestValue(val: any): any {
 }
 
 async function fetchPublicDocViaFirestoreRest<T>(collectionName: string, docId: string, timeoutMs = 10000): Promise<T | null> {
-  if (typeof fetch !== 'function' || !firebaseConfig.projectId) return null;
-  const rawDb = (firebaseConfig as any).firestoreDatabaseId;
-  const dbName = rawDb && rawDb.trim() ? rawDb.trim() : '(default)';
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbName)}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`;
+  if (typeof fetch !== 'function' || !activeFirebaseConfig?.projectId) return null;
+  const rawDb = activeFirebaseConfig.firestoreDatabaseId;
+  const dbName = rawDb && String(rawDb).trim() ? String(rawDb).trim() : '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(activeFirebaseConfig.projectId)}/databases/${encodeURIComponent(dbName)}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
@@ -614,6 +660,9 @@ export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings |
     return null;
   }
 
+  await ensureAuthReady();
+  if (!db) return null;
+
   const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
   try {
     const snap = await withTimeout(getDoc(docRef), 15000);
@@ -646,13 +695,13 @@ export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings |
         operationType: OperationType.GET,
         path: `${SETTINGS_COLLECTION}/global_config`,
         authInfo: {
-          userId: auth.currentUser?.uid || null,
-          email: auth.currentUser?.email || null,
-          emailVerified: auth.currentUser?.emailVerified ?? null,
-          isAnonymous: auth.currentUser?.isAnonymous ?? null,
-          tenantId: auth.currentUser?.tenantId || null,
+          userId: auth?.currentUser?.uid || null,
+          email: auth?.currentUser?.email || null,
+          emailVerified: auth?.currentUser?.emailVerified ?? null,
+          isAnonymous: auth?.currentUser?.isAnonymous ?? null,
+          tenantId: auth?.currentUser?.tenantId || null,
           providerInfo:
-            auth.currentUser?.providerData?.map((provider) => ({
+            auth?.currentUser?.providerData?.map((provider) => ({
               providerId: provider.providerId,
               email: provider.email,
             })) || [],
@@ -740,6 +789,7 @@ export function sanitizeSettingsForCloud(settings: StoreSettings): StoreSettings
 export async function saveStoreSettingsToFirestore(settings: StoreSettings): Promise<boolean> {
   // Ensure anonymous auth is active before writing to satisfy security rules
   await ensureAuthReady();
+  if (!db) return false;
 
   try {
     const cleanSettings = sanitizeFirestorePayload({
@@ -807,26 +857,40 @@ export function subscribeStoreSettingsFromFirestore(
     recordBlockedCrossDatabaseAttempt('firestore');
     return () => {};
   }
-  try {
-    const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
-    const unsubscribe = onSnapshot(
-      docRef,
-      (docSnap) => {
-        if (docSnap.exists()) {
-          const data = docSnap.data() as StoreSettings;
-          onUpdate(data);
+  let disposed = false;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  (async () => {
+    try {
+      await ensureAuthReady();
+      if (disposed || !db) return;
+      const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
+      unsubscribeSnapshot = onSnapshot(
+        docRef,
+        (docSnap) => {
+          if (docSnap.exists()) {
+            const data = docSnap.data() as StoreSettings;
+            onUpdate(data);
+          }
+        },
+        (error) => {
+          if (onError) onError(error);
+          console.warn('[Firestore DB] Real-time settings listener notice:', error);
         }
-      },
-      (error) => {
-        if (onError) onError(error);
-        console.warn('[Firestore DB] Real-time settings listener notice:', error);
-      }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.warn('[Firestore DB] Subscribe settings error:', err);
-    return () => {};
-  }
+      );
+    } catch (err) {
+      if (onError) onError(err);
+      console.warn('[Firestore DB] Subscribe settings error:', err);
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (unsubscribeSnapshot) {
+      unsubscribeSnapshot();
+      unsubscribeSnapshot = null;
+    }
+  };
 }
 
 /**
@@ -844,6 +908,13 @@ export async function testFirestoreConnection(): Promise<{ success: boolean; lat
 
   // Attempt anonymous sign-in if not authenticated yet
   await ensureAuthReady();
+  if (!db) {
+    return {
+      success: false,
+      latencyMs: 0,
+      error: 'Firebase configuration is not yet configured on the server. Upload or configure Firebase JSON in the Database Setup Wizard.',
+    };
+  }
 
   const start = Date.now();
   try {
@@ -855,7 +926,8 @@ export async function testFirestoreConnection(): Promise<{ success: boolean; lat
     const rawMsg = err instanceof Error ? err.message : String(err);
     let friendlyError = rawMsg;
     if (rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('insufficient')) {
-      friendlyError = `Missing or insufficient permissions: Firestore rejected access because Security Rules on project "${firebaseConfig.projectId}" are currently blocking reads/writes. Please deploy firestore.rules and enable Anonymous Authentication.`;
+      const projLabel = activeFirebaseConfig?.projectId || 'unconfigured';
+      friendlyError = `Missing or insufficient permissions: Firestore rejected access because Security Rules on project "${projLabel}" are currently blocking reads/writes. Please deploy firestore.rules and enable Anonymous Authentication.`;
     }
     return {
       success: false,
@@ -955,7 +1027,7 @@ export function subscribeShiftsFromFirestore(
     try {
       await ensureAuthReady();
       await waitForTerminalSessionReady();
-      if (disposed) return;
+      if (disposed || !db) return;
       const colRef = collection(db, SHIFTS_COLLECTION);
       unsubscribeSnapshot = onSnapshot(
         colRef,
@@ -1083,7 +1155,7 @@ export function subscribeFloatDiscrepancyAlertsFromFirestore(
     try {
       await ensureAuthReady();
       await waitForTerminalSessionReady();
-      if (disposed) return;
+      if (disposed || !db) return;
       const colRef = collection(db, DISCREPANCY_ALERTS_COLLECTION);
       unsubscribeSnapshot = onSnapshot(
         colRef,
@@ -1133,6 +1205,7 @@ export async function fetchSystemAlertsFromFirestore(forceRetry = false): Promis
   try {
     await ensureAuthReady();
     await waitForTerminalSessionReady();
+    if (!db) return null;
     const colRef = collection(db, SYSTEM_ALERTS_COLLECTION);
     const snap = await withTimeout(getDocs(colRef), 5000);
     systemAlertsPermissionDeniedUntil = 0;
@@ -1235,25 +1308,26 @@ function logSystemAlertPermissionDiagnostic(err: unknown, operationType: Operati
     operationType,
     path: docId ? `${SYSTEM_ALERTS_COLLECTION}/${docId}` : SYSTEM_ALERTS_COLLECTION,
     authInfo: {
-      userId: auth.currentUser?.uid || null,
-      email: auth.currentUser?.email || null,
-      emailVerified: auth.currentUser?.emailVerified ?? null,
-      isAnonymous: auth.currentUser?.isAnonymous ?? null,
-      tenantId: auth.currentUser?.tenantId || null,
+      userId: auth?.currentUser?.uid || null,
+      email: auth?.currentUser?.email || null,
+      emailVerified: auth?.currentUser?.emailVerified ?? null,
+      isAnonymous: auth?.currentUser?.isAnonymous ?? null,
+      tenantId: auth?.currentUser?.tenantId || null,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
     },
   };
+  const projLabel = activeFirebaseConfig?.projectId || 'unconfigured';
   console.warn(
-    `[Firestore DB] systemAlerts ${operationType} ${isPerm ? '(cloud sync paused 60s — local DB active)' : 'notice'} [project=${firebaseConfig.projectId}, terminalSessionSynced=${terminalSessionSynced}]:`,
+    `[Firestore DB] systemAlerts ${operationType} ${isPerm ? '(cloud sync paused 60s — local DB active)' : 'notice'} [project=${projLabel}, terminalSessionSynced=${terminalSessionSynced}]:`,
     JSON.stringify({
       ...info,
-      hint: !auth.currentUser
-        ? `Enable Anonymous Sign-in in Firebase Console (Authentication → Sign-in method) and publish firestore.rules for project "${firebaseConfig.projectId}".`
-        : `Copy & publish updated firestore.rules (including /systemAlerts/{alertId}) in Settings → Database & Migration → Copy Firestore Rules for project "${firebaseConfig.projectId}".`,
+      hint: !auth?.currentUser
+        ? `Enable Anonymous Sign-in in Firebase Console (Authentication → Sign-in method) and publish firestore.rules for project "${projLabel}".`
+        : `Copy & publish updated firestore.rules (including /systemAlerts/{alertId}) in Settings → Database & Migration → Copy Firestore Rules for project "${projLabel}".`,
     })
   );
 }
@@ -1271,6 +1345,7 @@ export async function saveSystemAlertToFirestore(alert: SystemAlertRecord, force
   try {
     await ensureAuthReady();
     await waitForTerminalSessionReady();
+    if (!db) return false;
     const docRef = doc(db, SYSTEM_ALERTS_COLLECTION, cleanAlert.id);
     await withTimeout(setDoc(docRef, cleanAlert, { merge: true }), 4000);
     systemAlertsPermissionDeniedUntil = 0;
@@ -1303,6 +1378,7 @@ export async function bulkSaveSystemAlertsToFirestore(
   try {
     await ensureAuthReady();
     await waitForTerminalSessionReady();
+    if (!db) return 0;
     let saved = 0;
     const chunkSize = 350;
     for (let i = 0; i < cleanAlerts.length; i += chunkSize) {
@@ -1413,7 +1489,7 @@ export function subscribeSystemAlertsFromFirestore(
     try {
       await ensureAuthReady();
       await waitForTerminalSessionReady();
-      if (disposed) return;
+      if (disposed || !db) return;
       const colRef = collection(db, SYSTEM_ALERTS_COLLECTION);
       unsubscribeSnapshot = onSnapshot(
         colRef,
@@ -1516,26 +1592,40 @@ export function subscribeBranchChatsFromFirestore(
     recordBlockedCrossDatabaseAttempt('firestore');
     return () => {};
   }
-  try {
-    const colRef = collection(db, BRANCH_CHATS_COLLECTION);
-    const unsubscribe = onSnapshot(
-      colRef,
-      (snapshot) => {
-        const chats = snapshot.docs
-          .map((d) => d.data() as BranchChatInquiry)
-          .filter((c) => c.id !== 'chat_sample_1' && c.id !== 'chat_sample_2');
-        onUpdate(chats);
-      },
-      (error) => {
-        if (onError) onError(error);
-        console.warn('[Firestore DB] Real-time branchChats listener notice:', error);
-      }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.warn('[Firestore DB] Subscribe branchChats error:', err);
-    return () => {};
-  }
+  let disposed = false;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  (async () => {
+    try {
+      await ensureAuthReady();
+      if (disposed || !db) return;
+      const colRef = collection(db, BRANCH_CHATS_COLLECTION);
+      unsubscribeSnapshot = onSnapshot(
+        colRef,
+        (snapshot) => {
+          const chats = snapshot.docs
+            .map((d) => d.data() as BranchChatInquiry)
+            .filter((c) => c.id !== 'chat_sample_1' && c.id !== 'chat_sample_2');
+          onUpdate(chats);
+        },
+        (error) => {
+          if (onError) onError(error);
+          console.warn('[Firestore DB] Real-time branchChats listener notice:', error);
+        }
+      );
+    } catch (err) {
+      if (onError) onError(err);
+      console.warn('[Firestore DB] Subscribe branchChats error:', err);
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (unsubscribeSnapshot) {
+      unsubscribeSnapshot();
+      unsubscribeSnapshot = null;
+    }
+  };
 }
 
 // ============================================================================
@@ -1556,17 +1646,18 @@ function logStorefrontReadDiagnostic(operationType: 'get' | 'list', err: unknown
   storefrontReadPermissionDeniedUntil = Date.now() + 60_000;
   if (hasLoggedStorefrontReadWarning) return;
   hasLoggedStorefrontReadWarning = true;
+  const projLabel = activeFirebaseConfig?.projectId || 'unconfigured';
   console.warn('[Firestore DB] Real-time storefrontSessions read paused (using local analytics):', {
     error: msg,
-    projectId: firebaseConfig.projectId,
+    projectId: projLabel,
     path: STOREFRONT_SESSIONS_COLLECTION,
     operationType,
-    authUid: auth.currentUser?.uid || null,
-    isAnonymous: auth.currentUser?.isAnonymous ?? null,
+    authUid: auth?.currentUser?.uid || null,
+    isAnonymous: auth?.currentUser?.isAnonymous ?? null,
     terminalSessionSynced,
-    hint: !auth.currentUser
-      ? `Enable Anonymous Sign-in in Firebase Console (Authentication → Sign-in method) and publish firestore.rules for project "${firebaseConfig.projectId}".`
-      : `Publish firestore.rules (including /storefrontSessions/{sessionId}) in Firebase Console for project "${firebaseConfig.projectId}".`,
+    hint: !auth?.currentUser
+      ? `Enable Anonymous Sign-in in Firebase Console (Authentication → Sign-in method) and publish firestore.rules for project "${projLabel}".`
+      : `Publish firestore.rules (including /storefrontSessions/{sessionId}) in Firebase Console for project "${projLabel}".`,
   });
 }
 
@@ -1619,14 +1710,15 @@ export async function saveStorefrontSessionToFirestore(session: StorefrontVisito
       storefrontSyncPermissionDeniedUntil = Date.now() + 60_000;
       if (!hasLoggedStorefrontPermissionWarning) {
         hasLoggedStorefrontPermissionWarning = true;
+        const projLabel = activeFirebaseConfig?.projectId || 'unconfigured';
         console.warn('[Firestore DB] Failed to save storefrontSession to DB (paused cloud sync for 60s; local analytics active):', {
           error: msg,
-          projectId: firebaseConfig.projectId,
+          projectId: projLabel,
           path: `${STOREFRONT_SESSIONS_COLLECTION}/${session.id}`,
           operationType: 'write',
-          authUid: auth.currentUser?.uid || null,
-          isAnonymous: auth.currentUser?.isAnonymous ?? null,
-          hint: `Publish the /storefrontSessions/{sessionId} rule from firestore.rules to Firebase Console (project "${firebaseConfig.projectId}").`,
+          authUid: auth?.currentUser?.uid || null,
+          isAnonymous: auth?.currentUser?.isAnonymous ?? null,
+          hint: `Publish the /storefrontSessions/{sessionId} rule from firestore.rules to Firebase Console (project "${projLabel}").`,
         });
       }
     } else {
@@ -1658,7 +1750,7 @@ export function subscribeStorefrontSessionsFromFirestore(
     try {
       const firebaseUser = await ensureAuthReady();
       await waitForTerminalSessionReady();
-      if (disposed) return;
+      if (disposed || !db) return;
 
       if (!firebaseUser?.uid) {
         logStorefrontReadDiagnostic(
@@ -2549,7 +2641,7 @@ export function subscribeReturnVouchersFromFirestore(
     try {
       await ensureAuthReady();
       await waitForTerminalSessionReady();
-      if (disposed) return;
+      if (disposed || !db) return;
       const colRef = collection(db, RETURN_VOUCHERS_COLLECTION);
       unsubscribeSnapshot = onSnapshot(
         colRef,
@@ -3103,13 +3195,13 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -3138,6 +3230,7 @@ export async function applyAtomicFabricStockDeltasToFirestore(
   if (entries.length === 0) return true;
 
   await ensureAuthReady();
+  if (!db) return false;
 
   try {
     await withTimeout(

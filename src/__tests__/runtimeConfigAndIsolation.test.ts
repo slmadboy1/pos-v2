@@ -663,6 +663,10 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
         expect(cap0.conflict).toBe(false);
         expect(JSON.stringify(cap0)).not.toContain('StrongPassword');
 
+        // Runtime firebase web config must be unconfigured when no config file exists
+        const webCfg0 = await (await fetch(`${base}/api/system/firebase-web-config`)).json();
+        expect(webCfg0).toEqual({ configured: false, config: null });
+
         // Reject invalid/placeholder Firebase JSON
         const badFb = await fetch(`${base}/api/system/configure-firebase`, {
           method: 'POST',
@@ -690,6 +694,10 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
         expect(validFbRes.status).toBe(200);
         const validFbData = await validFbRes.json();
         expect(validFbData.capabilities.firebaseConfigured).toBe(true);
+
+        const webCfg1 = await (await fetch(`${base}/api/system/firebase-web-config`)).json();
+        expect(webCfg1.configured).toBe(true);
+        expect(webCfg1.config?.projectId).toBe('my-textile-erp');
 
         // Once configured, anonymous callers CANNOT overwrite Firebase config
         const overwriteRes = await fetch(`${base}/api/system/configure-firebase`, {

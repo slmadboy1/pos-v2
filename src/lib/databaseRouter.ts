@@ -151,14 +151,26 @@ export function onDatabaseAuthorityChange(callback: Listener): () => void {
   };
 }
 
-import firebaseConfig from '../../firebase-applet-config.json';
+let activeFirebaseMeta: { projectId?: string; firestoreDatabaseId?: string } = {};
+
+export function setFirebaseAuthorityMetadata(meta: {
+  projectId?: string;
+  firestoreDatabaseId?: string;
+}): void {
+  activeFirebaseMeta = {
+    projectId: meta.projectId ? String(meta.projectId).trim() : undefined,
+    firestoreDatabaseId: meta.firestoreDatabaseId
+      ? String(meta.firestoreDatabaseId).trim()
+      : undefined,
+  };
+}
 
 /**
  * Get comprehensive isolation state for UI status badges and diagnostics
  */
 export function getDatabaseAuthorityReport(): DatabaseAuthorityState {
-  const projId = firebaseConfig.projectId || 'default';
-  const rawDb = (firebaseConfig as any).firestoreDatabaseId;
+  const projId = activeFirebaseMeta.projectId || 'unconfigured';
+  const rawDb = activeFirebaseMeta.firestoreDatabaseId;
   const firestoreId = rawDb && rawDb !== '(default)' ? `${projId}/databases/${rawDb}` : `${projId}/(default)`;
   return {
     activeProvider: currentProvider,
