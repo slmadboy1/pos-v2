@@ -1,177 +1,203 @@
 ================================================================================
-FIRST-TIME FIRESTORE SETUP — CONFIG, FIREBASE CONSOLE & SUPER ADMIN GUIDE
+RAZT ERP — FIRST-TIME FIRESTORE & SUPER ADMIN SETUP GUIDE
 ================================================================================
 
-Use this guide when connecting the app to a brand-new Firebase project &
-Cloud Firestore database from scratch, configuring `firebase-applet-config.json`,
-and creating the very first Super Admin user before signing in.
+Use this guide when connecting a fresh deployment to Google Cloud Firestore
+(`(default)` or a named Firestore database), locking Firestore as the single
+authoritative backend, and provisioning your first verified Super Admin account.
+
+Important Architecture Note:
+  RAZT uses zero-trust Firestore rules (`firestore.rules`). Client browsers
+  CANNOT write directly to `staffUsers`, `staffCredentialsPrivate`,
+  `terminalSessions`, or any authoritative ERP/ledger collection.
+  All credential hashing (`scrypt`), session minting, and ledger mutations flow
+  through the Express backend using the Firebase Admin SDK.
 
 --------------------------------------------------------------------------------
-1. CONFIGURE `firebase-applet-config.json` (APP -> FIREBASE CONNECTION)
+STEP 1: PREPARE YOUR FIREBASE PROJECT (FIREBASE CONSOLE)
 --------------------------------------------------------------------------------
-The frontend initializes Firebase Auth & Cloud Firestore directly from the root
-file `/firebase-applet-config.json` (imported in `src/lib/firebase.ts`).
+1. Create or open a project at https://console.firebase.google.com
 
-How to get your Web App keys in Firebase Console:
-  1) Open https://console.firebase.google.com and create or open your project.
-  2) Click the Gear icon (Project Settings) -> General tab.
-  3) Scroll down to "Your apps" -> click the Web icon (</>) to register a
-     Web App (e.g., "Textile POS Web") if one does not exist yet.
-  4) Copy the `firebaseConfig` fields into `/firebase-applet-config.json` at
-     the repository root:
-
-{
-  "apiKey": "YOUR_FIREBASE_WEB_API_KEY",
-  "authDomain": "YOUR_PROJECT_ID.firebaseapp.com",
-  "projectId": "YOUR_PROJECT_ID",
-  "storageBucket": "YOUR_PROJECT_ID.firebasestorage.app",
-  "messagingSenderId": "YOUR_MESSAGING_SENDER_ID",
-  "appId": "1:YOUR_MESSAGING_SENDER_ID:web:YOUR_WEB_APP_ID",
-  "measurementId": "G-XXXXXXXXXX",
-  "firestoreDatabaseId": "(default)"
-}
-
-Field notes:
-  - `apiKey`, `authDomain`, `projectId`, `storageBucket`, `messagingSenderId`,
-    `appId`: Required standard Firebase Web SDK credentials.
-  - `measurementId`: Optional (Google Analytics for Firebase); omit or leave out
-    if Analytics is not enabled on your project.
-  - `firestoreDatabaseId`:
-      * Use `"(default)"` for the standard Firestore database (recommended).
-      * If you created a custom named Firestore database in Firebase Console,
-        set `"firestoreDatabaseId"` to that exact database ID — `src/lib/firebase.ts`
-        automatically routes `initializeFirestore(app, ..., databaseId)` to it.
-  - Note: Firebase Web API keys are public client identifiers protected by
-    `firestore.rules` and Authorized Domains — security relies on Anonymous
-    Auth + `/terminalSessions/{authUid}` + `firestore.rules`, never on hiding
-    client config.
-
---------------------------------------------------------------------------------
-2. PREREQUISITES IN FIREBASE CONSOLE
---------------------------------------------------------------------------------
-Before launching the app against your fresh Firebase project:
-
-1) Create the Cloud Firestore Database:
+2. Create Cloud Firestore Database:
    Firebase Console -> Build -> Firestore Database -> Create database
-   -> Choose Production mode -> Select your region -> Enable.
-   (Default database name is `(default)`.)
+   -> Choose "Production mode" -> Select region -> Enable.
+   (Leave Database ID as `(default)` unless deploying a named database.)
 
-2) Enable Anonymous Authentication (REQUIRED for staff terminal session RBAC):
-   Firebase Console -> Build -> Authentication -> Get started ->
-   Sign-in method -> Anonymous -> Enable -> Save.
+3. Enable Anonymous Authentication (REQUIRED for terminal session binding):
+   Firebase Console -> Build -> Authentication -> Get started
+   -> Sign-in method -> Anonymous -> Enable -> Save.
 
-3) Authorize Your Hosting / Preview Domain (if deploying to a custom domain):
-   Firebase Console -> Authentication -> Settings -> Authorized domains ->
-   Add any custom production/preview domain if needed (`localhost` is included
-   automatically for local dev).
+   Why: Signed-in staff browsers establish an anonymous Firebase Auth UID and
+   receive a server-minted `/terminalSessions/{uid}` role claim via
+   `/api/auth/login` or `/api/auth/terminal-session`.
 
-4) Publish Security Rules:
-   Firebase Console -> Firestore Database -> Rules -> paste the complete
-   contents of `/firestore.rules` from this repo -> Click "Publish".
+4. Add Authorized Domains (if hosted outside localhost):
+   Firebase Console -> Authentication -> Settings -> Authorized domains
+   -> Add your Cloud Run / custom production domain.
 
-   Note on Bootstrap Mode:
-   While `storeSettings/global_config` does NOT exist yet in Firestore,
-   `isBootstrapMode()` in `firestore.rules` temporarily permits creating the
-   initial `staffUsers` and `storeSettings` documents. Once `global_config` is
-   saved, strict database RBAC enforces that every terminal's role matches its
-   verified document in `/staffUsers/{staffId}`.
+5. Publish Hardened Security Rules:
+   Firebase Console -> Firestore Database -> Rules
+   -> Paste the complete contents of `/firestore.rules` from this repository
+   -> Click "Publish".
 
---------------------------------------------------------------------------------
-3. CREATE THE TEMPORARY SUPER ADMIN DOCUMENT IN FIRESTORE
---------------------------------------------------------------------------------
-Open: Firebase Console -> Firestore Database -> Data -> "+ Start collection"
+   (You can validate the rules locally anytime with: `npx eslint firestore.rules`)
 
-  Collection ID : staffUsers
-  Document ID   : usr_superadmin   (IMPORTANT: Document ID MUST match "id" field)
-
-Add the following fields with their exact Firestore data types:
-
-  Field Name          Firestore Type   Recommended Temp Value
-  ------------------- ---------------- -----------------------------------------
-  id                  string           "usr_superadmin"
-  name                string           "Primary Super Admin"
-  username            string           "superadmin"          (2 to 60 chars)
-  password            string           "TempAdmin@2026"      (CHANGE AFTER LOGIN)
-  pin                 string           "9999"                (CHANGE AFTER LOGIN)
-  role                string           "super_admin"         (EXACT value)
-  assignedLocationId  string           "all"
-  email               string           "owner@yourstore.com"
-  phone               string           "+10000000000"
-  active              boolean          true
-  isDummyAdmin        boolean          false
-  createdAt           string           "2026-01-01"
-  lastLogin           string           ""
+6. Ensure Backend Admin SDK IAM Access:
+   Your runtime environment (Cloud Run service account or `GOOGLE_APPLICATION_CREDENTIALS`
+   / `GOOGLE_CLOUD_PROJECT`) needs Cloud Datastore / Firestore access
+   (`roles/datastore.user`) so `server.ts` and `firestoreErpEngine.ts` can read
+   `staffCredentialsPrivate` and run atomic Admin SDK transactions.
 
 --------------------------------------------------------------------------------
-4. COPYABLE JSON TEMPLATE (FOR SCRIPTS / IMPORT / REFERENCE)
+STEP 2: CONFIGURE FIREBASE IN THE APP (`firebase-applet-config.json`)
 --------------------------------------------------------------------------------
-Document Path: /staffUsers/usr_superadmin
+You can configure Firebase either directly inside the app's Setup Wizard OR by
+editing the root JSON file before startup.
 
-{
-  "id": "usr_superadmin",
-  "name": "Primary Super Admin",
-  "username": "superadmin",
-  "password": "TempAdmin@2026",
-  "pin": "9999",
-  "role": "super_admin",
-  "assignedLocationId": "all",
-  "email": "owner@yourstore.com",
-  "phone": "+10000000000",
-  "active": true,
-  "isDummyAdmin": false,
-  "createdAt": "2026-01-01",
-  "lastLogin": ""
-}
+OPTION A — In-App Database Setup Wizard (Recommended):
+  1. Start the server (`npm run dev` or production `npm start`) without MySQL
+     secrets required.
+  2. When no authoritative backend is locked yet, the ERP Database Setup Wizard
+     opens automatically.
+  3. Select "Google Firestore".
+  4. Upload your `firebase-applet-config.json` file or paste your Firebase Web
+     App JSON into the editor:
 
---------------------------------------------------------------------------------
-5. IMPORTANT SECURITY RULES & FIRST-LOGIN STEPS
---------------------------------------------------------------------------------
-1. Start the app (`npm run dev` on http://localhost:3000) and navigate to `/login`
-   or click Staff Login from the storefront:
-     Username : superadmin
-     Password : TempAdmin@2026   (or PIN: 9999)
+     {
+       "apiKey": "YOUR_FIREBASE_WEB_API_KEY",
+       "authDomain": "YOUR_PROJECT_ID.firebaseapp.com",
+       "projectId": "YOUR_PROJECT_ID",
+       "storageBucket": "YOUR_PROJECT_ID.firebasestorage.app",
+       "messagingSenderId": "YOUR_MESSAGING_SENDER_ID",
+       "appId": "1:YOUR_MESSAGING_SENDER_ID:web:YOUR_WEB_APP_ID",
+       "measurementId": "G-XXXXXXXXXX",
+       "firestoreDatabaseId": "(default)"
+     }
 
-2. IMMEDIATELY change the temporary password and PIN:
-     Go to Settings -> Access Control (Staff & Users) -> Edit
-     "Primary Super Admin" -> Set a strong private password and PIN -> Save.
+  5. Click "Validate & Activate Authoritative Engine".
+     - The server validates all required fields (`projectId`, `apiKey`,
+       `authDomain`, `appId`), writes `/firebase-applet-config.json` cleanly,
+       re-initializes the SDK, and locks `authoritativeBackend: "firestore"`
+       in `data/erp-authority.json`.
 
-   Why this matters:
-   When you save from inside the app, `saveStaffUserToFirestore()` updates the
-   account and scrubs cleartext passwords/PINs (`[SECURED_...]`) before writing
-   to Firestore so raw credentials do not remain readable in cloud documents.
-
-3. Configure your organization & branches:
-     Go to Settings -> Company Profile / Branch Outlets -> Save.
-   Saving `storeSettings/global_config` completes bootstrap mode and locks all
-   31 database collections under full RBAC verification.
+OPTION B — Manual Root File Edit:
+  1. Copy `firebase-applet-config.example.json` to `/firebase-applet-config.json`
+     (or replace the placeholder values in `/firebase-applet-config.json`).
+  2. Get your Web App config from:
+     Firebase Console -> Project Settings (gear icon) -> General -> Your apps -> Web (</>).
+  3. Set `"firestoreDatabaseId"` to `"(default)"` (or your custom Firestore DB ID).
+  4. Start or restart the server (`npm run dev` / `npm start`) so
+     `/api/system/firebase-web-config` serves the active configuration.
 
 --------------------------------------------------------------------------------
-6. VALID ROLE VALUES IN `firestore.rules` & TROUBLESHOOTING
+STEP 3: BOOTSTRAP & SEAL THE FIRST SUPER ADMIN (`usr_superadmin`)
 --------------------------------------------------------------------------------
-Only these exact `role` strings are accepted by `firestore.rules` and
-`terminalSessions`:
+Because `/staffUsers` and `/staffCredentialsPrivate` are locked against client
+writes in `firestore.rules`, the initial Super Admin is provisioned safely
+through the server's secret-gated one-time bootstrap endpoint and then
+permanently sealed.
 
-  - super_admin
-  - branch_admin
-  - store_manager
-  - cashier
-  - accountant
-  - inventory_manager
-  - wholesale_manager
-  - cutting_master
-  - tailor_master
-  - auditor
-  - staff
+1. In your server `.env`, temporarily enable one-time bootstrap:
 
-Common First-Time Setup Checks:
-- "Missing or insufficient permissions" right after login:
-    1) Verify Anonymous Authentication is enabled in Firebase Console.
-    2) Verify `/staffUsers` Document ID (`usr_superadmin`) matches the `id` field.
-    3) Verify `firestore.rules` has been published cleanly to the same database
-       configured in `firebase-applet-config.json` (`firestoreDatabaseId`).
-- App connects to the wrong database or fails offline/live sync:
-    Check `projectId` and `firestoreDatabaseId` inside `/firebase-applet-config.json`
-    (then rebuild/restart the dev server if running in production).
-- Settings / Wipe actions appear restricted for Super Admin:
-    Ensure `isDummyAdmin` is strictly `false` (boolean) on `/staffUsers/usr_superadmin`.
+     ERP_BOOTSTRAP_ENABLED=true
+     ERP_BOOTSTRAP_SECRET=replace_with_a_strong_32_plus_char_random_secret
+
+   (In production, also ensure `SESSION_SECRET` is set to >= 32 random chars.)
+
+2. Restart/start the server, then call `POST /api/auth/staff-upsert` to create
+   `usr_superadmin` with hashed `scrypt` credentials and immediately seal
+   `systemSecurity/bootstrapState`:
+
+   curl -X POST http://localhost:3000/api/auth/staff-upsert \
+     -H "Content-Type: application/json" \
+     -H "X-Requested-With: XMLHttpRequest" \
+     -H "X-Erp-Bootstrap-Secret: YOUR_BOOTSTRAP_SECRET" \
+     -d '{
+       "config": { "activeProvider": "firestore" },
+       "staffUser": {
+         "id": "usr_superadmin",
+         "name": "Primary Super Admin",
+         "username": "superadmin",
+         "role": "super_admin",
+         "assignedLocationId": "all",
+         "email": "owner@yourstore.com",
+         "phone": "+10000000000",
+         "active": true,
+         "isDummyAdmin": false
+       },
+       "password": "StrongAdminPassword!2026",
+       "pin": "9999"
+     }'
+
+   What this creates atomically in Firestore:
+   - `/staffUsers/usr_superadmin` (public directory profile — zero passwords/PINs)
+   - `/staffCredentialsPrivate/usr_superadmin` (per-user salt + scrypt hashes)
+   - `/systemSecurity/bootstrapState` (`completed: true` — permanently seals bootstrap)
+
+3. IMMEDIATELY disable bootstrap in `.env` and restart the server:
+
+     ERP_BOOTSTRAP_ENABLED=false
+     ERP_BOOTSTRAP_SECRET=
+
+   Why: Even if `staffUsers` were later modified, sealed bootstrap state ensures
+   the setup backdoor cannot be re-triggered.
+
+Development Convenience Note (`NODE_ENV !== production` only):
+  In local non-production development with an unsealed empty Firestore database,
+  `authSessionService.ts` allows an initial `usr_superadmin` dev shortcut so
+  local sandboxes can boot quickly. In production (`NODE_ENV=production`), this
+  shortcut is strictly disabled and fail-closed.
+
+--------------------------------------------------------------------------------
+STEP 4: FIRST LOGIN & POST-SETUP CHECKLIST
+--------------------------------------------------------------------------------
+1. Open `/login` (or click "Staff Login" on the storefront).
+2. Sign in with the Super Admin `username` and `password` (or PIN) created in
+   Step 3.
+   - The server verifies your `scrypt` hash in `/staffCredentialsPrivate`, mints
+     an `HttpOnly` signed session cookie, and syncs `/terminalSessions/{uid}`.
+3. Configure Company Profile & Branch Outlets:
+   - Go to Settings -> Company Profile / Branch Outlets -> Save (`storeSettings/global_config`).
+4. Create Staff Accounts Safely:
+   - Go to Settings -> Access Control (Staff & Users) -> Add/Edit users.
+   - Only `super_admin` can create or reset staff passwords/PINs (`/api/auth/staff-upsert`),
+     which automatically increments `sessionVersion` to revoke older sessions.
+   - Ensure `isDummyAdmin` stays strictly `false` on real Super Admin accounts.
+
+--------------------------------------------------------------------------------
+REFERENCE: ALLOWED RBAC ROLES IN `firestore.rules`
+--------------------------------------------------------------------------------
+Only these exact `role` values are permitted by `firestore.rules` and server
+session validation:
+
+  - super_admin         - inventory_manager   - cutting_master
+  - branch_admin        - cashier             - tailor_master
+  - store_manager       - accountant          - auditor
+  - wholesale_manager   - staff
+
+--------------------------------------------------------------------------------
+TROUBLESHOOTING FIRST-TIME FIRESTORE SETUP
+--------------------------------------------------------------------------------
+1. Error: `FIRESTORE_ADMIN_IAM_REQUIRED` / `Missing or insufficient permissions`
+   - Ensure the server runtime has IAM permission `roles/datastore.user` for the
+     project matching `firebase-applet-config.json`.
+   - Confirm Anonymous Auth is enabled in Firebase Console -> Authentication.
+   - Confirm `/firestore.rules` was published to the same database ID set in
+     `firestoreDatabaseId` (usually `(default)`).
+
+2. Error: `BOOTSTRAP_SEALED` or `BOOTSTRAP_FORBIDDEN`
+   - `ERP_BOOTSTRAP_ENABLED=true` and `ERP_BOOTSTRAP_SECRET` must match on the
+     server AND `systemSecurity/bootstrapState` + `staffUsers` must still be empty.
+   - Once sealed, manage users from inside the app while signed in as `super_admin`.
+
+3. Error: `AUTHORITATIVE_BACKEND_MISMATCH` (409) or Setup Wizard Reappears
+   - RAZT enforces strict single-backend isolation (`firestore` OR `mysql`).
+   - Check `GET /api/system/capabilities` to verify `effectiveAuthoritativeBackend`
+     matches `"firestore"` and `firebaseConfigured` is `true`.
+
+4. Switching Later from Firestore to Self-Hosted MySQL
+   - Switching engines is a controlled Super Admin cutover (export/migrate data
+     first, then use Setup Wizard or Settings -> Database Migration with
+     `ERP_SELF_HOSTED_DB_CONFIG=true` + `ERP_CREDENTIAL_ENCRYPTION_KEY`, or
+     server `MYSQL_*` env vars). RAZT never dual-writes across backends.
 ================================================================================
