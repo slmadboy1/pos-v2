@@ -23,6 +23,10 @@ import {
   ServerOwnedMysqlConfig,
 } from './mysqlSecurityTransport';
 import {
+  resolveCredentialStoreKey,
+  writeEncryptedMysqlCredentials,
+} from './mysqlCredentialStore';
+import {
   isMysqlServerEnvConfigured,
   isProductionNodeEnv,
   isSelfHostedDbConfigEnabled,
@@ -52,6 +56,8 @@ export interface SystemProvisioningRouteDeps {
   signingSecret: string;
   authorityFilePath?: string;
   firebaseConfigPath?: string;
+  credentialStorePath?: string;
+  credentialKeyFilePath?: string;
   env?: Record<string, string | undefined>;
   createConnection?: (
     cfg: ServerOwnedMysqlConfig,
@@ -71,6 +77,8 @@ export function buildNonSensitiveCapabilities(params: {
   env?: Record<string, string | undefined>;
   firebaseConfigPath?: string;
   authorityFilePath?: string;
+  credentialStorePath?: string;
+  credentialKeyFilePath?: string;
 }) {
   const env = params.env || process.env;
   const proj = getFirebaseProjectConfig(params.firebaseConfigPath, env);
@@ -78,11 +86,22 @@ export function buildNonSensitiveCapabilities(params: {
     env,
     firebaseConfigured: proj.configured,
     authorityFilePath: params.authorityFilePath || getDefaultAuthorityFilePath(),
+    credentialStorePath: params.credentialStorePath,
+    credentialKeyFilePath: params.credentialKeyFilePath,
   });
+  const selfHosted = isSelfHostedDbConfigEnabled(env);
+  const selfHostedEncryptionConfigured = selfHosted
+    ? resolveCredentialStoreKey({
+        env,
+        credentialStorePath: params.credentialStorePath,
+        credentialKeyFilePath: params.credentialKeyFilePath,
+      }).ok
+    : false;
 
   return {
     environment: isProductionNodeEnv(env) ? 'production' : 'development',
-    selfHostedDbConfigEnabled: isSelfHostedDbConfigEnabled(env),
+    selfHostedDbConfigEnabled: selfHosted,
+    selfHostedEncryptionConfigured,
     authoritativeBackendLock: state.authoritativeBackendLock,
     persistedAuthoritativeBackend: state.persistedAuthoritativeBackend,
     effectiveAuthoritativeBackend: state.effectiveAuthoritativeBackend,
@@ -99,6 +118,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
   const authorityFilePath = deps.authorityFilePath || getDefaultAuthorityFilePath();
   const firebaseConfigPath =
     deps.firebaseConfigPath || path.join(process.cwd(), 'firebase-applet-config.json');
+  const { credentialStorePath, credentialKeyFilePath } = deps;
   const getEnv = () => deps.env || process.env;
 
   app.get('/api/system/capabilities', (_req, res) => {
@@ -108,6 +128,8 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         env: getEnv(),
         firebaseConfigPath,
         authorityFilePath,
+        credentialStorePath,
+        credentialKeyFilePath,
       })
     );
   });
@@ -154,6 +176,8 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         env,
         firebaseConfigured: currentProj.configured,
         authorityFilePath,
+        credentialStorePath,
+        credentialKeyFilePath,
       });
 
       const alreadyConfigured =
@@ -206,6 +230,8 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
           env,
           firebaseConfigPath,
           authorityFilePath,
+          credentialStorePath,
+          credentialKeyFilePath,
         }),
       });
     } catch (err: any) {
@@ -252,6 +278,8 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         env,
         firebaseConfigured: proj.configured,
         authorityFilePath,
+        credentialStorePath,
+        credentialKeyFilePath,
       });
 
       const reqSession = extractErpSessionFromRequest(req, signingSecret);
@@ -311,6 +339,8 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
             env,
             firebaseConfigPath,
             authorityFilePath,
+            credentialStorePath,
+            credentialKeyFilePath,
           }),
         });
       }
@@ -322,6 +352,8 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         authRole: reqSession?.role,
         isBootstrap: bootstrapValid,
         env,
+        credentialStorePath,
+        credentialKeyFilePath,
       });
 
       if (!cfgCheck.allowed || !cfgCheck.config) {
@@ -348,6 +380,25 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
           code: 'INVALID_DATABASE_IDENTIFIER',
           error: 'Invalid MySQL database name identifier.',
         });
+      }
+
+      const requiresEncryptedStore =
+        cfg.source === 'self_hosted_super_admin' && !isMysqlServerEnvConfigured(env);
+      if (requiresEncryptedStore) {
+        const keyCheck = resolveCredentialStoreKey({
+          env,
+          credentialStorePath,
+          credentialKeyFilePath,
+        });
+        if (!keyCheck.ok) {
+          return res.status(503).json({
+            success: false,
+            code: keyCheck.code || 'CREDENTIAL_ENCRYPTION_KEY_MISSING',
+            error:
+              keyCheck.error ||
+              'Self-hosted MySQL activation requires ERP_CREDENTIAL_ENCRYPTION_KEY (or ERP_CREDENTIAL_KEY_FILE) configured separately on the server.',
+          });
+        }
       }
 
       let conn: mysql.Connection | null = null;
@@ -381,6 +432,30 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         });
       }
 
+      if (requiresEncryptedStore) {
+        const storeRes = writeEncryptedMysqlCredentials(
+          {
+            host: cfg.host,
+            port: cfg.port,
+            user: cfg.user,
+            password: cfg.password,
+            database: cfg.database,
+            sslRequested: Boolean(cfg.ssl),
+            updatedBy: reqSession?.staffId || (bootstrapValid ? 'bootstrap_admin' : 'setup_wizard'),
+          },
+          { env, credentialStorePath, credentialKeyFilePath }
+        );
+        if (!storeRes.ok) {
+          return res.status(503).json({
+            success: false,
+            code: storeRes.code || 'CREDENTIAL_ENCRYPTION_KEY_MISSING',
+            error:
+              storeRes.error ||
+              'Failed to persist encrypted self-hosted MySQL credentials on the server.',
+          });
+        }
+      }
+
       writePersistedBackendAuthority(
         {
           authoritativeBackend: 'mysql',
@@ -400,6 +475,8 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
           env,
           firebaseConfigPath,
           authorityFilePath,
+          credentialStorePath,
+          credentialKeyFilePath,
         }),
       });
     } catch (err: any) {

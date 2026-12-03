@@ -6,6 +6,7 @@ import {
   isSelfHostedDbConfigEnabled,
   resolveAuthoritativeBackendConstraint,
 } from './runtimeConfig';
+import { hasPersistedEncryptedMysqlCredentials } from './mysqlCredentialStore';
 
 export interface PersistedBackendAuthority {
   authoritativeBackend: AuthoritativeBackend;
@@ -84,10 +85,20 @@ export function resolveSystemDatabaseState(params: {
   env?: Record<string, string | undefined>;
   firebaseConfigured: boolean;
   authorityFilePath?: string;
+  credentialStorePath?: string;
+  credentialKeyFilePath?: string;
 }): SystemDatabaseResolution {
   const env = params.env || process.env;
   const firebaseConfigured = Boolean(params.firebaseConfigured);
-  const mysqlServerConfigured = isMysqlServerEnvConfigured(env);
+  const mysqlEnvConfigured = isMysqlServerEnvConfigured(env);
+  const mysqlEncryptedStoreConfigured =
+    isSelfHostedDbConfigEnabled(env) &&
+    hasPersistedEncryptedMysqlCredentials({
+      env,
+      credentialStorePath: params.credentialStorePath,
+      credentialKeyFilePath: params.credentialKeyFilePath,
+    });
+  const mysqlServerConfigured = mysqlEnvConfigured || mysqlEncryptedStoreConfigured;
   const envLock = resolveAuthoritativeBackendConstraint(env);
   const persisted = readPersistedBackendAuthority(params.authorityFilePath);
   const persistedBackend = persisted?.authoritativeBackend || null;
@@ -131,7 +142,7 @@ export function resolveSystemDatabaseState(params: {
       conflict: false,
     };
   }
-  if (persistedBackend === 'mysql' && !mysqlServerConfigured && !isSelfHostedDbConfigEnabled(env)) {
+  if (persistedBackend === 'mysql' && !mysqlServerConfigured) {
     return {
       authoritativeBackendLock: null,
       persistedAuthoritativeBackend: null,

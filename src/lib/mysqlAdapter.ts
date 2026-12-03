@@ -34,6 +34,7 @@ export interface MySqlConnectionStatus {
 export interface SystemCapabilities {
   environment: 'production' | 'development';
   selfHostedDbConfigEnabled: boolean;
+  selfHostedEncryptionConfigured?: boolean;
   authoritativeBackendLock: 'mysql' | 'firestore' | null;
   persistedAuthoritativeBackend?: 'mysql' | 'firestore' | null;
   effectiveAuthoritativeBackend?: 'mysql' | 'firestore' | null;

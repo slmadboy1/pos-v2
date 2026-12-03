@@ -73,6 +73,7 @@ import {
   readPersistedBackendAuthority,
   resolveSystemDatabaseState,
 } from './src/server/backendAuthorityStore';
+import { hasPersistedEncryptedMysqlCredentials } from './src/server/mysqlCredentialStore';
 import { registerSystemProvisioningRoutes } from './src/server/systemProvisioningRoutes';
 
 const app = express();
@@ -99,7 +100,9 @@ try {
   SESSION_SIGNING_SECRET = resolveSessionSecret().secret;
 } catch (err: any) {
   const isFirstRun =
-    !getFirebaseProjectConfig().configured && !isMysqlServerEnvConfigured(process.env);
+    !getFirebaseProjectConfig().configured &&
+    !isMysqlServerEnvConfigured(process.env) &&
+    !hasPersistedEncryptedMysqlCredentials({ env: process.env });
   if (isFirstRun || !isProd) {
     console.warn(
       '[Textile POS Server] NOTICE: SESSION_SECRET is not set in environment. Using ephemeral session secret for setup. For persistent sessions across restarts, set SESSION_SECRET (>= 32 chars) in your platform settings.'
@@ -1636,7 +1639,9 @@ async function startServer() {
       console.error('  -', errMsg);
     }
     const isFirstRun =
-      !getFirebaseProjectConfig().configured && !isMysqlServerEnvConfigured(process.env);
+      !getFirebaseProjectConfig().configured &&
+      !isMysqlServerEnvConfigured(process.env) &&
+      !hasPersistedEncryptedMysqlCredentials({ env: process.env });
     if (isProd && !isFirstRun) {
       process.exit(1);
     }

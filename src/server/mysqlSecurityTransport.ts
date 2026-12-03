@@ -8,6 +8,7 @@ import {
   isProductionNodeEnv,
   isSelfHostedDbConfigEnabled,
 } from './runtimeConfig';
+import { readEncryptedMysqlCredentials } from './mysqlCredentialStore';
 
 export interface ServerOwnedMysqlConfig {
   host: string;
@@ -17,7 +18,7 @@ export interface ServerOwnedMysqlConfig {
   database: string;
   ssl?: tls.ConnectionOptions;
   connectTimeout: number;
-  source: 'server_env' | 'self_hosted_super_admin' | 'dev_default';
+  source: 'server_env' | 'self_hosted_super_admin' | 'self_hosted_encrypted_store' | 'dev_default';
 }
 
 export interface DnsLookupEntry {
@@ -425,6 +426,8 @@ export function buildServerOwnedMysqlConfig(params: {
   authRole?: string;
   isBootstrap?: boolean;
   env?: Record<string, string | undefined>;
+  credentialStorePath?: string;
+  credentialKeyFilePath?: string;
 }): {
   allowed: boolean;
   config?: ServerOwnedMysqlConfig;
@@ -506,6 +509,33 @@ export function buildServerOwnedMysqlConfig(params: {
     const port = Number(env.MYSQL_PORT || 3306);
 
     if (!host || !user || !password) {
+      if (isSelfHostedMode) {
+        const stored = readEncryptedMysqlCredentials({
+          env,
+          credentialStorePath: params.credentialStorePath,
+          credentialKeyFilePath: params.credentialKeyFilePath,
+        });
+        if (stored) {
+          const ssl = buildMysqlTlsConfig({
+            sslRequested: stored.sslRequested,
+            env,
+            originalHost: stored.host,
+          });
+          return {
+            allowed: true,
+            config: {
+              host: stored.host,
+              port: stored.port,
+              user: stored.user,
+              password: stored.password,
+              database: stored.database,
+              ssl,
+              connectTimeout: 5000,
+              source: 'self_hosted_encrypted_store',
+            },
+          };
+        }
+      }
       return {
         allowed: false,
         statusCode: 503,
@@ -573,13 +603,40 @@ export function buildServerOwnedMysqlConfig(params: {
     };
   }
 
-  // No client overrides: use server env if configured, otherwise isolated dev defaults (never reachable in production)
+  // No client overrides: use server env if configured, then encrypted self-hosted store, otherwise isolated dev defaults (never reachable in production)
   const devDefaults = buildDevMysqlFallbackDefaults(env);
   const hasServerEnv = Boolean(
     String(env.MYSQL_HOST || '').trim() &&
       String(env.MYSQL_USER || '').trim() &&
       String(env.MYSQL_PASSWORD || '').length > 0
   );
+  if (!hasServerEnv && isSelfHostedMode) {
+    const stored = readEncryptedMysqlCredentials({
+      env,
+      credentialStorePath: params.credentialStorePath,
+      credentialKeyFilePath: params.credentialKeyFilePath,
+    });
+    if (stored) {
+      const ssl = buildMysqlTlsConfig({
+        sslRequested: stored.sslRequested,
+        env,
+        originalHost: stored.host,
+      });
+      return {
+        allowed: true,
+        config: {
+          host: stored.host,
+          port: stored.port,
+          user: stored.user,
+          password: stored.password,
+          database: stored.database,
+          ssl,
+          connectTimeout: 5000,
+          source: 'self_hosted_encrypted_store',
+        },
+      };
+    }
+  }
   const ssl = buildMysqlTlsConfig({ env, originalHost: devDefaults.host });
 
   return {

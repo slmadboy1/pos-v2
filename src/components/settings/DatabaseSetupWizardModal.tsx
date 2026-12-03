@@ -679,6 +679,15 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                   />
                 </div>
               </div>
+
+              {capabilities?.selfHostedEncryptionConfigured === false && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-900 leading-relaxed">
+                  Server encryption key is not configured yet. Set{' '}
+                  <code className="font-mono bg-white px-1 rounded">ERP_CREDENTIAL_ENCRYPTION_KEY</code>{' '}
+                  (32+ chars) or <code className="font-mono bg-white px-1 rounded">ERP_CREDENTIAL_KEY_FILE</code>{' '}
+                  in the server environment before activating self-hosted MySQL.
+                </div>
+              )}
             </div>
           )}
 
