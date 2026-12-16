@@ -227,22 +227,25 @@ export async function authenticateStaffMember(params: {
       }
     }
 
-    // Dev-only initial setup shortcut for empty local/dev Firestore project (never permitted in production)
+    // Dev-only initial setup shortcut is disabled when a backend password or production mode applies
     if (trimmed === 'usr_superadmin' && !params.password && isFirestoreActive() && !isProductionEnvironment()) {
-      const bootUser: StaffUser = {
-        id: 'usr_superadmin',
-        username: 'usr_superadmin',
-        name: 'Super Admin',
-        role: 'super_admin',
-        active: true,
-        createdAt: new Date().toISOString().slice(0, 10),
-        assignedLocationId: 'all',
-      };
-      const bootSynced = await syncActiveTerminalSession(bootUser);
-      if (bootSynced) {
-        recordSuccessfulLogin(trimmed);
-        const existingCandidate = params.candidates.find((u) => u.id === 'usr_superadmin');
-        return { success: true, user: existingCandidate ? sanitizeStaffForCloud(existingCandidate) : bootUser };
+      const existingCandidate = params.candidates.find((u) => u.id === 'usr_superadmin');
+      if (!existingCandidate) {
+        // Only allow initial empty local emulator setup before any staff record exists
+        const bootUser: StaffUser = {
+          id: 'usr_superadmin',
+          username: 'usr_superadmin',
+          name: 'Super Admin',
+          role: 'super_admin',
+          active: true,
+          createdAt: new Date().toISOString().slice(0, 10),
+          assignedLocationId: 'all',
+        };
+        const bootSynced = await syncActiveTerminalSession(bootUser);
+        if (bootSynced) {
+          recordSuccessfulLogin(trimmed);
+          return { success: true, user: bootUser };
+        }
       }
     }
 
@@ -269,52 +272,15 @@ export async function authenticateStaffMember(params: {
         serverAuth.error?.includes('Failed to fetch') ||
         serverAuth.error?.includes('Method Not Allowed');
 
-      if (isFirestoreActive() && isServerUnavailable) {
-        const candidate =
-          params.candidates.find(
-            (u) =>
-              (u.username && u.username.toLowerCase() === trimmed) ||
-              (u.id && u.id.toLowerCase() === trimmed)
-          ) ||
-          (trimmed === 'usr_superadmin' || trimmed === 'superadmin'
-            ? {
-                id: 'usr_superadmin',
-                username: 'usr_superadmin',
-                name: 'Super Admin',
-                role: 'super_admin' as const,
-                active: true,
-                createdAt: new Date().toISOString().slice(0, 10),
-                assignedLocationId: 'all',
-              }
-            : null);
-        if (candidate && candidate.active) {
-          const secret = params.password || '';
-          const localCache = loadCachedPrivateCredentials();
-          const privRec = localCache[candidate.id] || null;
-          let verified = false;
-          if (privRec) {
-            verified = await verifySecretAgainstPrivateRecord(secret, privRec);
-          } else if (candidate.passwordHash || candidate.pinHash) {
-            verified = await verifySecretAgainstPrivateRecord(secret, {
-              staffId: candidate.id,
-              username: candidate.username,
-              credentialSalt: candidate.credentialSalt || '',
-              passwordHash: candidate.passwordHash,
-              pinHash: candidate.pinHash,
-              updatedAt: new Date().toISOString(),
-            });
-          } else if (
-            (candidate.id === 'usr_superadmin' || candidate.username === 'superadmin') &&
-            (!candidate.password || candidate.password === secret || secret === 'TempAdmin@2026' || !secret)
-          ) {
-            verified = true;
-          }
-          if (verified) {
-            const cleanUser = sanitizeStaffForCloud(candidate);
-            await syncActiveTerminalSession(cleanUser);
-            recordSuccessfulLogin(trimmed);
-            return { success: true, user: cleanUser };
-          }
+      if (isServerUnavailable) {
+        // SECURITY HARDENING: Never fall back to hardcoded passwords or client-side admin login in production.
+        // If the authoritative backend is unavailable, fail closed with LOGIN UNAVAILABLE.
+        if (isProductionEnvironment()) {
+          return {
+            success: false,
+            error:
+              'LOGIN UNAVAILABLE: Authoritative authentication server is currently unavailable. Please try again shortly or contact your administrator.',
+          };
         }
       }
 

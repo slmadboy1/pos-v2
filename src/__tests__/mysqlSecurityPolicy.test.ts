@@ -52,7 +52,9 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
   it('allows public reads only on public storefront tables and blocks sensitive financial tables for guests', () => {
     const guest = { authenticated: false, role: 'guest' };
 
-    expect(authorizeMySqlOperation({ table: 'fabrics', operation: 'READ', auth: guest }).allowed).toBe(true);
+    expect(authorizeMySqlOperation({ table: 'fabrics', operation: 'READ', auth: guest }).allowed).toBe(false);
+    expect(authorizeMySqlOperation({ table: 'pricing_rules', operation: 'READ', auth: guest }).allowed).toBe(false);
+    expect(authorizeMySqlOperation({ table: 'branch_chats', operation: 'READ', auth: guest }).allowed).toBe(false);
     expect(authorizeMySqlOperation({ table: 'locations', operation: 'READ', auth: guest }).allowed).toBe(true);
     expect(authorizeMySqlOperation({ table: 'store_settings', operation: 'READ', auth: guest }).allowed).toBe(true);
 
@@ -64,7 +66,7 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
     expect(authorizeMySqlOperation({ table: 'customers', operation: 'READ', auth: guest }).allowed).toBe(false);
   });
 
-  it('enforces bounded guest writes for branch_chats and storefront_sessions only', () => {
+  it('blocks unauthenticated guest writes on branch_chats and enforces bounded guest writes for storefront_sessions only', () => {
     const guest = { authenticated: false, role: 'guest' };
 
     expect(
@@ -74,7 +76,7 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
         data: { customerName: 'Asha', message: 'Do you have Kanchipuram silk?' },
         auth: guest,
       }).allowed
-    ).toBe(true);
+    ).toBe(false);
 
     expect(
       authorizeMySqlOperation({

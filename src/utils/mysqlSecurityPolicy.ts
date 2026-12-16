@@ -115,10 +115,7 @@ export function isAtomicErpOnlyTable(table: string): boolean {
 
 const PUBLIC_READ_TABLES = new Set<string>([
   'store_settings',
-  'fabrics',
   'locations',
-  'branch_chats',
-  'pricing_rules',
 ]);
 
 export const BROAD_READ_DISABLED_TABLES = new Set<string>([
@@ -162,6 +159,8 @@ export const BROAD_READ_DISABLED_TABLES = new Set<string>([
   'supplier_quotations',
   'float_discrepancy_alerts',
   'system_alerts',
+  'branch_chats',
+  'pricing_rules',
 ]);
 
 export const SUPER_ADMIN_DELETE_TABLES = new Set<string>([
@@ -579,6 +578,20 @@ export function authorizeMySqlOperation(params: {
           reason: 'Direct stockByLocation updates on fabrics are forbidden. Use /api/erp/stock/adjust or atomic ERP transactions.',
         };
       }
+      const touchesCostOrSupplier =
+        data.costPrice !== undefined ||
+        data.avgUnitCost !== undefined ||
+        data.wholesalePrice !== undefined ||
+        data.supplierId !== undefined ||
+        data.supplier !== undefined;
+      if (touchesCostOrSupplier && !managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Manager, Inventory Manager, or Accountant privileges required to modify product cost, wholesale, or supplier fields.',
+        };
+      }
       if (
         typeof data.name !== 'string' ||
         data.name.trim().length === 0 ||
@@ -759,6 +772,14 @@ export function authorizeMySqlOperation(params: {
     }
 
     case 'branch_chats': {
+      if (!staffAllowed) {
+        return {
+          allowed: false,
+          statusCode: auth.authenticated ? 403 : 401,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Authenticated staff or customer inquiry endpoint required for branch_chats.',
+        };
+      }
       if (data.customerName !== undefined && (typeof data.customerName !== 'string' || data.customerName.length > 150)) {
         return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Invalid customerName length.' };
       }

@@ -93,6 +93,20 @@ import {
   executeFirestoreOperationalBatch,
   runAdminFirestoreIntegrityCheck,
 } from './firestoreErpEngine';
+import {
+  buildServerSaleCashTx,
+  buildServerSaleCreditTx,
+  reconcileSaleAgainstServerAuthority,
+  SaleValidationSecurityError,
+} from './saleSecurityEngine';
+import {
+  createCustomerCreditTxSql,
+  insertSaleStrictSql,
+  recordCashMovementSql,
+  redeemReturnVoucherSql,
+  updateOriginalSaleReturnStatusSql,
+  updateShiftSalesSql,
+} from './mysqlDomainWrites';
 
 export interface ErpRouteDependencies {
   app: express.Express;
@@ -1655,19 +1669,33 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
       const message = err?.message || 'Transactional ERP operation failed';
       const status =
-        message.startsWith('INSUFFICIENT_') ||
-        message.startsWith('UNBALANCED_') ||
-        message.startsWith('ALREADY_') ||
-        message.startsWith('DUPLICATE_') ||
-        message.startsWith('CREDIT_LIMIT_') ||
-        message.startsWith('OVER_RECEIPT_') ||
-        message.startsWith('MISSING_STOCK_BALANCE') ||
-        message.startsWith('MISSING_COST_DATA') ||
-        message.startsWith('VARIANCE_HOLD') ||
-        err?.code === 'ER_DUP_ENTRY'
+        err instanceof SaleValidationSecurityError
+          ? err.statusCode
+          : message.startsWith('PRICE_TAMPERING_DETECTED') ||
+            message.startsWith('DISCOUNT_OVERRIDE_REQUIRED') ||
+            message.startsWith('RBAC_FORBIDDEN') ||
+            message.startsWith('BRANCH_SCOPE_DENIED') ||
+            message.startsWith('IMMUTABLE_')
+          ? 403
+          : message.startsWith('INSUFFICIENT_') ||
+            message.startsWith('UNBALANCED_') ||
+            message.startsWith('ALREADY_') ||
+            message.startsWith('DUPLICATE_') ||
+            message.startsWith('CREDIT_LIMIT_') ||
+            message.startsWith('OVER_RECEIPT_') ||
+            message.startsWith('MISSING_STOCK_BALANCE') ||
+            message.startsWith('MISSING_COST_DATA') ||
+            message.startsWith('VARIANCE_HOLD') ||
+            message.startsWith('VOUCHER_INSUFFICIENT_BALANCE') ||
+            message.startsWith('SHIFT_CLOSED') ||
+            err?.code === 'ER_DUP_ENTRY'
           ? 409
           : 400;
-      return res.status(status).json({ success: false, error: message, code: err?.code });
+      return res.status(status).json({
+        success: false,
+        error: message,
+        code: err instanceof SaleValidationSecurityError ? err.code : err?.code,
+      });
     }
   }
 
@@ -1681,14 +1709,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey,
       allowNegativeOverride,
       overrideReason,
-      cashTx,
       activeShift,
-      customerUpdate,
-      creditAccountUpdate,
-      customerCreditTx,
-      redeemedVouchers,
       chequeRecord,
-      interBranchSettlements,
       updatedOrigSales,
     } = req.body || {};
 
@@ -1699,8 +1721,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return res.status(400).json({ success: false, error: valErr?.message || 'Invalid sale payload.' });
     }
 
+    const lineRequestsDiscount = validatedSale.lines.some((l) => Number(l.discountPercent || 0) > 0);
     const requiresDiscountOverride =
-      Number(sale.discountTotal || sale.discountAmount || 0) > 0;
+      Number(sale.discountTotal || sale.discountAmount || 0) > 0 || lineRequestsDiscount;
     const actionRequired: SensitiveActionType | undefined = allowNegativeOverride
       ? 'stock_adjustment'
       : requiresDiscountOverride
@@ -1734,47 +1757,120 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       'sale',
       async (conn, session, overrideClaims) => {
         const delta = createEmptyDelta();
+
+        // Load authoritative catalog, pricing rules, settings, and referenced vouchers from DB
+        const uniqueFabIds: string[] = Array.from(
+          new Set(validatedSale.lines.map((l) => String(l.fabricId || '')).filter(Boolean))
+        );
+        const fabricsById = new Map<string, Record<string, any>>();
+        for (const fabId of uniqueFabIds) {
+          const [fabRows]: any = await conn.query(
+            'SELECT * FROM `fabrics` WHERE `id` = ? LIMIT 1',
+            [fabId]
+          );
+          if (fabRows?.[0]) {
+            const fabRow = { ...fabRows[0] };
+            for (const k of Object.keys(fabRow)) {
+              if (typeof fabRow[k] === 'string' && (fabRow[k].startsWith('{') || fabRow[k].startsWith('['))) {
+                try { fabRow[k] = JSON.parse(fabRow[k]); } catch {}
+              }
+            }
+            fabricsById.set(fabId, fabRow);
+          }
+        }
+
+        let pricingRules: Array<Record<string, any>> = [];
+        try {
+          const [prRows]: any = await conn.query('SELECT * FROM `pricing_rules`');
+          if (Array.isArray(prRows)) pricingRules = prRows;
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+
+        let storeSettingsRow: Record<string, any> | null = null;
+        try {
+          const [stRows]: any = await conn.query(
+            'SELECT * FROM `store_settings` WHERE `id` = ? LIMIT 1',
+            ['global_config']
+          );
+          storeSettingsRow = stRows?.[0] || null;
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+
+        const vouchersById = new Map<string, Record<string, any>>();
+        if (Array.isArray(sale.appliedReturnVouchers)) {
+          for (const av of sale.appliedReturnVouchers) {
+            const vId = String(av?.voucherId || av?.id || '').trim();
+            if (!vId) continue;
+            try {
+              const [vRows]: any = await conn.query(
+                'SELECT * FROM `return_vouchers` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+                [vId]
+              );
+              if (vRows?.[0]) vouchersById.set(vId, vRows[0]);
+            } catch (err: any) {
+              if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+            }
+          }
+        }
+
+        const hasDiscountOverride = Boolean(
+          rolePermitsAction(session.role, 'discount_override') ||
+            (overrideClaims && overrideClaims.action === 'discount_override')
+        );
+
+        // Reconcile EVERY price, tier, discount, tax, grand total, payment tender, and voucher on the server
+        const reconciled = reconcileSaleAgainstServerAuthority(sale, {
+          fabricsById,
+          pricingRules,
+          storeSettings: storeSettingsRow,
+          vouchersById,
+          hasDiscountOverride,
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          branchId: validatedSale.locationId,
+        });
+
         const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
         const canOverrideNegative = Boolean(
           allowNegativeOverride &&
-            (rolePermitsAction(session.role, 'stock_adjustment') || overrideClaims)
+            (rolePermitsAction(session.role, 'stock_adjustment') ||
+              (overrideClaims && overrideClaims.action === 'stock_adjustment'))
         );
         const allowNegative = storeAllowsNegative || canOverrideNegative;
 
         let totalCogs = 0;
         const enrichedItems: any[] = [];
-        for (let idx = 0; idx < validatedSale.lines.length; idx += 1) {
-          const norm = validatedSale.lines[idx];
+        for (let idx = 0; idx < reconciled.sale.items.length; idx += 1) {
+          const item = reconciled.sale.items[idx] as any;
           const whId = getDefaultWarehouseId(
             validatedSale.locationId,
-            norm.isReturn ? 'returns' : 'showroom'
+            item.isReturn ? 'returns' : 'showroom'
           );
           let returnCost: number | undefined;
-          if (norm.isReturn) {
-            if (norm.costAtSale !== undefined && Number.isFinite(Number(norm.costAtSale))) {
-              returnCost = Number(norm.costAtSale);
-            } else {
-              returnCost = await resolveBranchExistingAvgCostSql(
-                conn,
-                norm.fabricId,
-                norm.variantId,
-                validatedSale.locationId
-              );
-            }
+          if (item.isReturn) {
+            // Never trust client-submitted costAtSale: resolve from live branch stock ledger AVCO
+            returnCost = await resolveBranchExistingAvgCostSql(
+              conn,
+              item.fabricId,
+              item.variantId,
+              validatedSale.locationId
+            );
             if (returnCost === undefined) {
               throw new Error(
-                `MISSING_COST_DATA: Missing original costAtSale and StockBalance.avgUnitCost for returned SKU ${norm.fabricId}.`
+                `MISSING_COST_DATA: Missing authoritative StockBalance.avgUnitCost for returned SKU ${item.fabricId}.`
               );
             }
           }
           const mov = await applyStockMovementSql(conn, {
-            fabricId: norm.fabricId,
-            variantId: norm.variantId,
+            fabricId: item.fabricId,
+            variantId: item.variantId,
             branchId: validatedSale.locationId,
-            warehouseLocationId: norm.raw?.warehouseLocationId || whId,
-            deltaQty: norm.isReturn ? norm.quantity : -norm.quantity,
-            unitCostIncoming: norm.isReturn ? returnCost : undefined,
-            movementType: norm.isReturn ? 'return' : 'sale',
+            warehouseLocationId: item.warehouseLocationId || whId,
+            deltaQty: item.isReturn ? item.quantity : -item.quantity,
+            unitCostIncoming: item.isReturn ? returnCost : undefined,
+            movementType: item.isReturn ? 'return' : 'sale',
             referenceDocType: 'sale',
             referenceDocId: validatedSale.saleId,
             referenceNumber: validatedSale.invoiceNumber,
@@ -1783,32 +1879,36 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             idempotencyKey: idempotencyKey || validatedSale.saleId,
             lineIndex: idx,
             allowNegative,
-            allowUninitializedBalance: norm.isReturn,
+            allowUninitializedBalance: item.isReturn,
           });
           mergeBalanceIntoDelta(delta, mov.balance);
           if (mov.movement) delta.newMovements.push(mov.movement);
           if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
 
-          if (norm.isReturn) {
+          if (item.isReturn) {
             totalCogs = roundMoney(totalCogs - mov.totalCostImpact);
           } else {
             totalCogs = roundMoney(totalCogs + mov.totalCostImpact);
           }
           enrichedItems.push({
-            ...norm.raw,
+            ...item,
             costAtSale: mov.unitCostAtEvent,
           });
         }
 
         const finalCogs = Math.max(0, roundMoney(totalCogs));
         const resolvedIdem = idempotencyKey || sale.idempotencyKey || `sale_${validatedSale.saleId}`;
-        const stampedSale = {
-          ...sale,
+        const stampedSale: any = {
+          ...reconciled.sale,
           items: enrichedItems,
           costOfGoodsSold: finalCogs,
           idempotencyKey: resolvedIdem,
           cashierName: session.name || session.username,
+          paymentStatus: reconciled.serverCreditTotal > 0 ? 'partial' : 'paid',
         };
+        if (reconciled.serverCreditTotal >= reconciled.serverGrandTotal && reconciled.serverGrandTotal > 0) {
+          stampedSale.paymentStatus = 'credit';
+        }
 
         const journalInput = buildPosSaleJournalInput(
           {
@@ -1823,37 +1923,35 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         delta.newJournalLines.push(...je.lines);
         stampedSale.journalEntryId = je.journalEntryId;
 
-        await conn.query(
-          'REPLACE INTO `sales` (`id`, `invoiceNumber`, `locationId`, `customerId`, `customerName`, `customerPhone`, `date`, `subtotal`, `discountTotal`, `taxTotal`, `grandTotal`, `costOfGoodsSold`, `paymentStatus`, `journalEntryId`, `idempotencyKey`, `cashierName`, `items`, `taxBreakdown`, `payments`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [
-            stampedSale.id,
-            stampedSale.invoiceNumber,
-            stampedSale.locationId,
-            stampedSale.customerId || null,
-            stampedSale.customerName || 'Walk-in',
-            stampedSale.customerPhone || null,
-            stampedSale.date,
-            Number(stampedSale.subtotal || 0),
-            Number(stampedSale.discountTotal ?? stampedSale.discountAmount ?? 0),
-            Number(stampedSale.taxTotal || 0),
-            Number(stampedSale.grandTotal || 0),
-            finalCogs,
-            stampedSale.paymentStatus || 'paid',
-            je.journalEntryId,
-            resolvedIdem,
-            stampedSale.cashierName,
-            JSON.stringify(stampedSale.items || []),
-            JSON.stringify(stampedSale.taxBreakdown || []),
-            JSON.stringify(stampedSale.payments || {}),
-          ]
-        );
+        await insertSaleStrictSql(conn, {
+          id: stampedSale.id,
+          invoiceNumber: stampedSale.invoiceNumber,
+          locationId: stampedSale.locationId,
+          customerId: stampedSale.customerId || null,
+          customerName: stampedSale.customerName || 'Walk-in',
+          customerPhone: stampedSale.customerPhone || null,
+          date: stampedSale.date || new Date().toISOString(),
+          subtotal: reconciled.serverSubtotal,
+          discountTotal: reconciled.serverDiscountTotal,
+          taxTotal: reconciled.serverTaxTotal,
+          grandTotal: reconciled.serverGrandTotal,
+          costOfGoodsSold: finalCogs,
+          paymentStatus: stampedSale.paymentStatus,
+          journalEntryId: je.journalEntryId,
+          idempotencyKey: resolvedIdem,
+          cashierName: stampedSale.cashierName,
+          items: stampedSale.items || [],
+          taxBreakdown: stampedSale.taxBreakdown || [],
+          payments: stampedSale.payments || {},
+        });
 
-        const creditAmt = roundMoney(Number(stampedSale.payments?.creditHandExchange || 0));
+        // Authoritative customer & AR credit ledger updates (never trusts client balance/limit/tx)
+        const creditAmt = reconciled.serverCreditTotal;
         let serverCreditBalanceAfter: number | undefined;
         if (stampedSale.customerId) {
           const ptsDelta =
-            Number(stampedSale.loyaltyPointsEarned || 0) -
-            Number(stampedSale.loyaltyPointsUsed || 0);
+            Math.max(0, Number(stampedSale.loyaltyPointsEarned || 0)) -
+            Math.max(0, Number(stampedSale.loyaltyPointsUsed || 0));
           let liveCustomerRow: any = null;
           try {
             const [cRows]: any = await conn.query(
@@ -1914,12 +2012,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               } catch (err: any) {
                 if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
               }
-            } else if (creditAccountUpdate) {
-              await safeUpsertRow(conn, 'customer_credit_accounts', {
-                ...creditAccountUpdate,
-                customerId: stampedSale.customerId,
-                totalCreditSales: roundMoney(Number(creditAccountUpdate.totalCreditSales || 0) || creditAmt),
-                outstandingBalance: nextAccBal,
+            }
+
+            const derivedCreditTx = buildServerSaleCreditTx({
+              sale: stampedSale,
+              creditAmount: creditAmt,
+              balanceAfter: nextAccBal,
+              actorName: session.name || session.username,
+            });
+            if (derivedCreditTx) {
+              await createCustomerCreditTxSql(conn, {
+                id: derivedCreditTx.id,
+                customerId: derivedCreditTx.customerId,
+                locationId: (derivedCreditTx as any).locationId || stampedSale.locationId,
+                type: 'sale_credit',
+                amount: derivedCreditTx.amount,
+                balanceAfter: nextAccBal,
+                referenceNumber: stampedSale.invoiceNumber,
+                description: (derivedCreditTx as any).description || `Credit Sale ${stampedSale.invoiceNumber}`,
+                createdBy: session.name || session.username,
+                date: stampedSale.date,
               });
             }
           }
@@ -1927,59 +2039,95 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           if (liveCustomerRow) {
             const nextCustOut = roundMoney(Number(liveCustomerRow.outstandingBalance || 0) + creditAmt);
             const nextCustTotal = roundMoney(
-              Number(liveCustomerRow.totalPurchases || 0) + Number(stampedSale.grandTotal || 0)
+              Number(liveCustomerRow.totalPurchases || 0) + reconciled.serverGrandTotal
             );
             const nextPts = Math.max(0, Number(liveCustomerRow.loyaltyPoints || 0) + ptsDelta);
             await conn.query(
               'UPDATE `customers` SET `outstandingBalance` = ?, `totalPurchases` = ?, `loyaltyPoints` = ? WHERE `id` = ?',
               [nextCustOut, nextCustTotal, nextPts, stampedSale.customerId]
             );
-          } else if (customerUpdate) {
-            await safeUpsertRow(conn, 'customers', customerUpdate);
-          }
-
-          if (customerCreditTx) {
-            await safeUpsertRow(conn, 'customer_credit_txs', {
-              ...customerCreditTx,
-              ...(serverCreditBalanceAfter !== undefined
-                ? { balanceAfter: serverCreditBalanceAfter }
-                : {}),
-            });
           }
         }
 
-        if (activeShift) {
-          await safeUpsertRow(conn, 'pos_shifts', activeShift);
+        // Server-derived shift delta update (never accepts client activeShift totals!)
+        const shiftId = typeof activeShift?.id === 'string' ? activeShift.id.trim() : undefined;
+        if (shiftId) {
+          await updateShiftSalesSql(conn, {
+            shiftId,
+            locationId: stampedSale.locationId,
+            cashDelta: reconciled.serverNetCashReceived,
+            cardDelta: roundMoney(reconciled.serverCardTotal + reconciled.serverUpiTotal),
+            creditDelta: reconciled.serverCreditTotal,
+            chequeDelta: reconciled.serverChequeTotal,
+            totalSalesDelta: reconciled.serverGrandTotal,
+            billsDelta: 1,
+          });
         }
-        if (cashTx) {
-          await safeUpsertRow(conn, 'cash_transactions', cashTx);
+
+        // Server-derived cash transaction (never accepts client cashTx!)
+        const derivedCashTx = buildServerSaleCashTx({
+          sale: stampedSale,
+          netCashAmount: reconciled.serverNetCashReceived,
+          shiftId,
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+        });
+        if (derivedCashTx) {
+          await recordCashMovementSql(conn, {
+            id: derivedCashTx.id,
+            locationId: derivedCashTx.locationId,
+            shiftId,
+            type: 'cash_in',
+            category: 'sale',
+            amount: derivedCashTx.amount,
+            description: derivedCashTx.description,
+            referenceId: stampedSale.id,
+            paymentMode: 'cash',
+            performedBy: session.name || session.username,
+            operatorId: session.staffId,
+            date: derivedCashTx.date,
+          });
         }
-        if (chequeRecord) {
-          await upsertUniqueChequeSql(conn, chequeRecord);
+
+        // Server-validated cheque record locked to reconciled cheque payment amount
+        if (reconciled.serverChequeTotal > 0 && chequeRecord?.id && chequeRecord?.chequeNumber) {
+          await upsertUniqueChequeSql(conn, {
+            id: String(chequeRecord.id),
+            chequeNumber: String(chequeRecord.chequeNumber).trim(),
+            bankName: String(chequeRecord.bankName || '').slice(0, 120),
+            amount: reconciled.serverChequeTotal,
+            dueDate: chequeRecord.dueDate || stampedSale.date,
+            status: 'pending',
+            type: 'received',
+            partyName: stampedSale.customerName || 'Walk-in',
+            customerId: stampedSale.customerId || null,
+            referenceId: stampedSale.id,
+            locationId: stampedSale.locationId,
+            createdAt: new Date().toISOString(),
+          });
         }
-        if (Array.isArray(redeemedVouchers)) {
-          for (const rv of redeemedVouchers) {
-            await safeUpsertRow(conn, 'return_vouchers', rv);
-          }
+
+        // Server-verified return voucher redemptions (never trusts client redeemedVouchers array)
+        for (const vr of reconciled.verifiedVoucherRedemptions) {
+          await redeemReturnVoucherSql(conn, {
+            voucherId: vr.voucherId,
+            redeemedAmount: vr.redeemedAmount,
+            saleId: stampedSale.id,
+            invoiceNumber: stampedSale.invoiceNumber,
+            actorName: session.name || session.username,
+          });
         }
-        if (Array.isArray(interBranchSettlements)) {
-          for (const ibs of interBranchSettlements) {
-            await safeUpsertRow(conn, 'inter_branch_settlements', ibs);
-          }
-        }
+
+        // Allow updating original sale returnStatus strictly within same branch and allowlisted status enum
         if (Array.isArray(updatedOrigSales)) {
           for (const origUpd of updatedOrigSales) {
             if (origUpd?.id && origUpd?.returnStatus) {
-              try {
-                await conn.query(
-                  'UPDATE `sales` SET `returnStatus` = ? WHERE `id` = ?',
-                  [origUpd.returnStatus, origUpd.id]
-                );
-              } catch (err: any) {
-                if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') {
-                  throw err;
-                }
-              }
+              await updateOriginalSaleReturnStatusSql(
+                conn,
+                String(origUpd.id),
+                String(origUpd.returnStatus),
+                stampedSale.locationId
+              );
             }
           }
         }
@@ -1995,10 +2143,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             targetEntity: 'sales',
             targetId: stampedSale.id,
             newValue: {
-              grandTotal: stampedSale.grandTotal,
+              subtotal: reconciled.serverSubtotal,
+              discountTotal: reconciled.serverDiscountTotal,
+              taxTotal: reconciled.serverTaxTotal,
+              grandTotal: reconciled.serverGrandTotal,
               cogs: finalCogs,
               journalEntryId: je.journalEntryId,
               negativeStockOverride: canOverrideNegative,
+              discountOverride: reconciled.requiresDiscountOverride,
             },
             reason: overrideReason || (canOverrideNegative ? 'Manager negative stock override' : undefined),
             approvedById:
@@ -2017,6 +2169,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             sale: stampedSale,
             costOfGoodsSold: finalCogs,
             journalEntryId: je.journalEntryId,
+            creditBalanceAfter: serverCreditBalanceAfter,
             delta,
           },
         };
@@ -4569,17 +4722,35 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           error: liveCheck.error || 'Staff account disabled or session revoked.',
         });
       }
-      const inserted = await insertAuditEventSql(conn, {
-        ...auditEvent,
+      const serverStamped = buildImmutableAuditEvent({
         actorId: liveCheck.user.id,
         actorName: liveCheck.user.name,
         actorRole: liveCheck.user.role,
-        immutable: true,
+        branchId: liveCheck.user.assignedLocationId || 'all',
+        action: String(auditEvent.action || 'CLIENT_AUDIT_EVENT').slice(0, 100),
+        targetEntity: String(auditEvent.targetEntity || 'general').slice(0, 80),
+        targetId: String(auditEvent.targetId || auditEvent.id).slice(0, 128),
+        previousValue: auditEvent.previousValue,
+        newValue: auditEvent.newValue,
+        reason: typeof auditEvent.reason === 'string' ? auditEvent.reason.slice(0, 500) : undefined,
+        referenceTxId: typeof auditEvent.referenceTxId === 'string' ? auditEvent.referenceTxId.slice(0, 128) : undefined,
+        // Never accept client-supplied approvedById/approvedByName/timestamp
+      });
+      const inserted = await insertAuditEventSql(conn, {
+        ...serverStamped,
+        id: String(auditEvent.id),
       });
       await conn.end();
       return res.json({ success: true, status: 'applied', auditEvent: inserted });
     } catch (err: any) {
       if (conn) try { await conn.end(); } catch {}
+      if (err?.code === 'ER_DUP_ENTRY') {
+        return res.status(409).json({
+          success: false,
+          code: 'DUPLICATE_AUDIT_EVENT',
+          error: 'Audit events are append-only and cannot be overwritten.',
+        });
+      }
       return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
     }
   });

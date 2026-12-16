@@ -119,7 +119,11 @@ function seedFixtureCluster() {
   cluster.seedTable('fiscal_periods', [buildDefaultFiscalPeriod('2026-11-15')]);
 
   const fabSale = makeFabric('fab_sale_1', 'FS-01', 'Merino Suiting', 1000);
-  const fabExch = makeFabric('fab_exch_1', 'FE-01', 'Linen Exch', 1000);
+  const fabExch: FabricItem = {
+    ...makeFabric('fab_exch_1', 'FE-01', 'Linen Exch', 1000),
+    retailPrice: 1500,
+    taxRatePercent: 0,
+  };
   cluster.seedTable('fabrics', [fabSale, fabExch]);
   cluster.seedTable('stock_balances', [
     {
@@ -266,9 +270,10 @@ function assertCleanCommittedPostSaleState(cluster: AcidSqlCluster) {
     .find((b) => b.id === 'fab_exch_1__base__wh_loc_main_returns');
   expect(showroomBal?.onHandQty).toBe(8);
   expect(returnsBal?.onHandQty).toBe(2);
-  expect(returnsBal?.avgUnitCost).toBe(1200);
+  // Client-supplied costAtSale (1400) MUST be ignored; server uses authoritative DB avgUnitCost (1000)
+  expect(returnsBal?.avgUnitCost).toBe(1000);
   expect(cluster.getRows('stock_movements').length).toBe(2);
-  expect(cluster.getRows('inventory_cost_snapshots').length).toBe(1);
+  expect(cluster.getRows('inventory_cost_snapshots').length).toBe(0);
   expect(cluster.getRows('journal_entries').length).toBe(1);
   expect(cluster.getRows('journal_lines').length).toBeGreaterThanOrEqual(4);
   expect(cluster.getRows('sales').length).toBe(1);
@@ -338,11 +343,11 @@ describe('Complete 12-Stage Sale Failure-Injection Matrix (Pre-Commit Rollback &
       },
     },
     {
-      name: 'Stage 04: failure at INVENTORY COST SNAPSHOT write (inventory_cost_snapshots INSERT)',
+      name: 'Stage 04: failure at SALES INSERT with tampered costAtSale ignored (verifies strict INSERT fault boundary)',
       setupFault: (cluster) => {
         cluster.addFault({
-          id: 'inj_cost_snap',
-          table: 'inventory_cost_snapshots',
+          id: 'inj_sales_stage04',
+          table: 'sales',
           op: 'INSERT',
           errorCode: 'ER_DISK_FULL',
           once: true,
@@ -375,36 +380,36 @@ describe('Complete 12-Stage Sale Failure-Injection Matrix (Pre-Commit Rollback &
       },
     },
     {
-      name: 'Stage 06: failure at SALES RECORD write (sales REPLACE)',
+      name: 'Stage 06: failure at SALES RECORD write (sales INSERT)',
       setupFault: (cluster) => {
         cluster.addFault({
           id: 'inj_sales',
           table: 'sales',
-          op: 'REPLACE',
+          op: 'INSERT',
           errorCode: 'ER_DISK_FULL',
           once: true,
         });
       },
     },
     {
-      name: 'Stage 07: failure at CUSTOMER CREDIT TRANSACTION write (customer_credit_txs REPLACE)',
+      name: 'Stage 07: failure at CUSTOMER CREDIT TRANSACTION write (customer_credit_txs INSERT)',
       setupFault: (cluster) => {
         cluster.addFault({
           id: 'inj_credit_tx',
           table: 'customer_credit_txs',
-          op: 'REPLACE',
+          op: 'INSERT',
           errorCode: 'ER_LOCK_DEADLOCK',
           once: true,
         });
       },
     },
     {
-      name: 'Stage 08: failure at CASH TRANSACTION write (cash_transactions REPLACE)',
+      name: 'Stage 08: failure at CASH TRANSACTION write (cash_transactions INSERT)',
       setupFault: (cluster) => {
         cluster.addFault({
           id: 'inj_cash_tx',
           table: 'cash_transactions',
-          op: 'REPLACE',
+          op: 'INSERT',
           errorCode: 'ER_DISK_FULL',
           once: true,
         });
@@ -510,7 +515,7 @@ describe('Complete 12-Stage Sale Failure-Injection Matrix (Pre-Commit Rollback &
     expect(retry1.data.status).toBe('duplicate_ignored');
     expect(retry1.data.resultDocId).toBe(committedSale.id);
     expect(retry1.data.journalEntryId).toBe(committedJe.id);
-    expect(retry1.data.costOfGoodsSold).toBe(600); // (2 * 1000) outgoing - (1 * 1400) exchange return = 600
+    expect(retry1.data.costOfGoodsSold).toBe(1000); // (2 * 1000) outgoing - (1 * 1000) server DB avgUnitCost return = 1000 (client costAtSale 1400 ignored)
     expect(retry1.data.sale?.id).toBe(committedSale.id);
     expect(retry1.data.delta?.newJournalEntries?.[0]?.id).toBe(committedJe.id);
 

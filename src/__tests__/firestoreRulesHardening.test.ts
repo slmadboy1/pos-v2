@@ -65,7 +65,8 @@ describe('Firestore Security Rules Trust-Boundary Verification', () => {
     expect(terminalBlock).toContain('allow create, update, delete: if false;');
 
     const staffBlock = extractMatchBlock(rulesText, 'staffUsers');
-    expect(staffBlock).toContain('allow read: if isAuthenticated();');
+    expect(staffBlock).toContain('allow read: if isStaff()');
+    expect(staffBlock).not.toContain('allow read: if isAuthenticated();');
     expect(staffBlock).toContain('allow create, update, delete: if false;');
   });
 

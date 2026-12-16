@@ -75,6 +75,11 @@ import {
 } from './src/server/backendAuthorityStore';
 import { hasPersistedEncryptedMysqlCredentials } from './src/server/mysqlCredentialStore';
 import { registerSystemProvisioningRoutes } from './src/server/systemProvisioningRoutes';
+import {
+  sanitizeFabricForPublicCatalog,
+  sanitizeStoreSettingsForPublic,
+} from './src/server/saleSecurityEngine';
+import { insertActivityLogAppendOnlySql } from './src/server/mysqlDomainWrites';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -394,24 +399,55 @@ function formatMySqlError(err: any, config: any): string {
 }
 
 function sanitizePublicSettingsRow(row: Record<string, any>): Record<string, any> {
-  const copy = { ...row };
-  if (copy.databaseConfig && typeof copy.databaseConfig === 'object') {
-    const {
-      password: _p,
-      connectionUri: _u,
-      username: _usr,
-      host: _h,
-      port: _pt,
-      ...safeDbConfig
-    } = copy.databaseConfig;
-    copy.databaseConfig = safeDbConfig;
-  }
-  if (copy.dummyAdminSettings && typeof copy.dummyAdminSettings === 'object') {
-    const { password: _dp, pin: _dpin, ...safeDummy } = copy.dummyAdminSettings;
-    copy.dummyAdminSettings = safeDummy;
-  }
-  return copy;
+  return sanitizeStoreSettingsForPublic(row);
 }
+
+// Sanitized public storefront catalog projection (strips costPrice, wholesalePrice, supplierId, margins, branch stock)
+app.get('/api/public/catalog', apiRateLimiter, async (_req, res) => {
+  const state = resolveSystemDatabaseState({
+    firebaseConfigured: Boolean(getFirebaseProjectConfig()),
+  });
+  if (state.effectiveAuthoritativeBackend === 'firestore') {
+    try {
+      const fsDb = getAdminFirestore();
+      const snap = await fsDb.collection('fabrics').get();
+      const items = snap.docs.map((d) =>
+        sanitizeFabricForPublicCatalog({ id: d.id, ...(d.data() || {}) })
+      );
+      return res.json({ success: true, data: items });
+    } catch (err: any) {
+      if (isFirestoreAdminPermissionError(err)) {
+        return res.status(503).json({ success: false, data: [], error: 'Catalog temporarily unavailable.' });
+      }
+      return res.status(500).json({ success: false, data: [], error: 'Failed to load public catalog.' });
+    }
+  }
+  const cfgCheck = resolveMysqlConfigForRequest(undefined, {});
+  if (!cfgCheck.allowed || !cfgCheck.config) {
+    return res.json({ success: true, data: [] });
+  }
+  let conn: mysql.Connection | null = null;
+  try {
+    conn = await openPinnedMySqlConnection(cfgCheck.config);
+    const [rows]: any = await conn.query('SELECT * FROM `fabrics` LIMIT 1000');
+    await conn.end();
+    conn = null;
+    const sanitized = (Array.isArray(rows) ? rows : []).map((raw: any) => {
+      const copy = { ...raw };
+      for (const k of Object.keys(copy)) {
+        if (typeof copy[k] === 'string' && (copy[k].startsWith('{') || copy[k].startsWith('['))) {
+          try { copy[k] = JSON.parse(copy[k]); } catch {}
+        }
+      }
+      return sanitizeFabricForPublicCatalog(copy);
+    });
+    return res.json({ success: true, data: sanitized });
+  } catch (err: any) {
+    if (conn) try { await conn.end(); } catch {}
+    if (err?.code === 'ER_NO_SUCH_TABLE') return res.json({ success: true, data: [] });
+    return res.status(500).json({ success: false, data: [], error: 'Failed to load public catalog.' });
+  }
+});
 
 // Non-sensitive capabilities, Firebase config setup, and server-persisted authoritative backend selection
 registerSystemProvisioningRoutes({
@@ -1393,6 +1429,20 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
 
     if (normalizedOp === 'DELETE' && sanitizedWriteData.id) {
       await conn.query(`DELETE FROM \`${safeTable}\` WHERE id = ?`, [sanitizedWriteData.id]);
+    } else if (safeTable === 'activity_logs') {
+      // Append-only, server-stamped audit log: NEVER accept client-forged actor, timestamp, or REPLACE INTO overwrite
+      await insertActivityLogAppendOnlySql(conn, {
+        id: String(sanitizedWriteData.id || `act_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`),
+        action: String(sanitizedWriteData.action || sanitizedWriteData.actionType || 'STAFF_ACTIVITY'),
+        summary: sanitizedWriteData.summary ? String(sanitizedWriteData.summary) : undefined,
+        actorId: resolvedAuth.staffId || 'unknown',
+        actorName: resolvedAuth.staffId || 'unknown',
+        actorRole: resolvedAuth.role || 'staff',
+        branchId: String(sanitizedWriteData.locationId || 'all'),
+        targetEntity: sanitizedWriteData.targetEntity ? String(sanitizedWriteData.targetEntity) : undefined,
+        targetId: sanitizedWriteData.targetId ? String(sanitizedWriteData.targetId) : undefined,
+        amount: sanitizedWriteData.amount !== undefined ? Number(sanitizedWriteData.amount) : undefined,
+      });
     } else {
       const values = keys.map((k) => {
         const v = sanitizedWriteData[k];

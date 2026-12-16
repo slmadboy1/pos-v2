@@ -311,7 +311,7 @@ describe('Real Database ACID Concurrency, Failure Rollback & Fail-Closed Securit
   it('3. Concurrent customer credit sales enforce creditLimit atomically and stamp authoritative balanceAfter', async () => {
     const cluster = new AcidSqlCluster();
     seedBaseStaffAndSettings(cluster);
-    const fab = makeFabric();
+    const fab = makeFabric({ taxRatePercent: 0 });
     cluster.seedTable('fabrics', [{ ...fab, stockByLocation: { loc_main: 20 } }]);
     cluster.seedTable('stock_balances', [
       {
@@ -779,7 +779,7 @@ describe('Real Database ACID Concurrency, Failure Rollback & Fail-Closed Securit
   it('9. Missing costing rejects normal sale and return loudly with 409 (MISSING_STOCK_BALANCE / MISSING_COST_DATA)', async () => {
     const cluster = new AcidSqlCluster();
     seedBaseStaffAndSettings(cluster);
-    const fab = makeFabric({ costPrice: 1250 }); // Non-zero catalog costPrice must NOT be silently used!
+    const fab = makeFabric({ costPrice: 1250, taxRatePercent: 0 }); // Non-zero catalog costPrice must NOT be silently used!
     cluster.seedTable('fabrics', [fab]);
 
     const harness = await createHttpErpHarness(cluster);

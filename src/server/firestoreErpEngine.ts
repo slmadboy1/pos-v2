@@ -33,6 +33,11 @@ import {
 } from '../erp/erpOrchestrator';
 import { runErpIntegrityCheck } from '../erp/integrityChecker';
 import { deriveLegacyStockByLocation, makeStockBalanceId } from '../erp/stockLedgerEngine';
+import {
+  buildServerSaleCashTx,
+  buildServerSaleCreditTx,
+  reconcileSaleAgainstServerAuthority,
+} from './saleSecurityEngine';
 import { getDefaultWarehouseId } from '../erp/warehouseEngine';
 import {
   AuditEvent,
@@ -375,14 +380,8 @@ export async function executeAdminFirestoreSale(params: {
     idempotencyKey,
     allowNegativeOverride,
     overrideReason,
-    cashTx,
     activeShift,
-    customerUpdate,
-    creditAccountUpdate,
-    customerCreditTx,
-    redeemedVouchers,
     chequeRecord,
-    interBranchSettlements,
     updatedOrigSales,
     snapshot,
   } = body;
@@ -399,7 +398,9 @@ export async function executeAdminFirestoreSale(params: {
     throw new Error('Invalid saleId or idempotencyKey format.');
   }
 
-  const requiresDiscountOverride = Number(sale.discountTotal || sale.discountAmount || 0) > 0;
+  const lineRequestsDiscount = validatedSale.lines.some((l) => Number(l.discountPercent || 0) > 0);
+  const requiresDiscountOverride =
+    Number(sale.discountTotal || sale.discountAmount || 0) > 0 || lineRequestsDiscount;
   const expectedOverrideAction: SensitiveActionType | undefined = allowNegativeOverride
     ? 'stock_adjustment'
     : requiresDiscountOverride
@@ -440,16 +441,18 @@ export async function executeAdminFirestoreSale(params: {
       ? db.collection('customerCreditAccounts').doc(String(sale.customerId))
       : null;
     const shiftRef = activeShift?.id ? db.collection('posShifts').doc(String(activeShift.id)) : null;
-    const voucherRefs = Array.isArray(redeemedVouchers)
-      ? redeemedVouchers
-          .filter((v: any) => v?.id && isValidFirestoreDocId(v.id))
-          .map((v: any) => db.collection('returnVouchers').doc(v.id))
+    const rawAppliedVouchers = Array.isArray(sale.appliedReturnVouchers)
+      ? sale.appliedReturnVouchers
       : [];
+    const voucherRefs = rawAppliedVouchers
+      .map((v: any) => String(v?.voucherId || v?.id || '').trim())
+      .filter((id: string) => id && isValidFirestoreDocId(id))
+      .map((id: string) => db.collection('returnVouchers').doc(id));
     const chqGuardRef = chequeRecord?.chequeNumber
       ? db.collection('syncIdempotencyKeys').doc(`chq_num_${chequeRecord.chequeNumber}`)
       : null;
 
-    // Read idempotency & override first / together
+    // Read idempotency, override, authoritative catalog, vouchers, and pricing rules inside tx
     const [
       idemSnap,
       settingsSnap,
@@ -460,6 +463,7 @@ export async function executeAdminFirestoreSale(params: {
       creditAccSnap,
       shiftSnap,
       voucherSnaps,
+      pricingRulesSnap,
       chqGuardSnap,
       ovrInfo,
     ] = await Promise.all([
@@ -472,6 +476,7 @@ export async function executeAdminFirestoreSale(params: {
       creditAccRef ? tx.get(creditAccRef) : Promise.resolve(null),
       shiftRef ? tx.get(shiftRef) : Promise.resolve(null),
       Promise.all(voucherRefs.map((r) => tx.get(r))),
+      db.collection('pricingRules').get(),
       chqGuardRef ? tx.get(chqGuardRef) : Promise.resolve(null),
       verifyAndConsumeOverrideAdminTx(db, tx, session, {
         overrideToken,
@@ -508,9 +513,46 @@ export async function executeAdminFirestoreSale(params: {
     );
     const canOverrideNegative = Boolean(
       allowNegativeOverride &&
-        (rolePermitsAction(session.role, 'stock_adjustment') || ovrInfo.claims)
+        (rolePermitsAction(session.role, 'stock_adjustment') ||
+          (ovrInfo.claims && ovrInfo.claims.action === 'stock_adjustment'))
     );
     const allowNegative = storeAllowsNegative || canOverrideNegative;
+
+    // Build authoritative catalog & voucher maps strictly from live Firestore reads (never client snapshot!)
+    const fabricsById = new Map<string, Record<string, any>>();
+    for (const snap of fabSnaps) {
+      if (snap.exists) {
+        const data = snap.data() || {};
+        const fabId = String(data.id || '');
+        if (fabId) fabricsById.set(fabId, data);
+      }
+    }
+    const vouchersById = new Map<string, Record<string, any>>();
+    for (const vs of voucherSnaps) {
+      if (vs.exists) {
+        const vData = vs.data() || {};
+        const vid = String(vData.id || '');
+        if (vid) vouchersById.set(vid, vData);
+      }
+    }
+    const pricingRulesList = pricingRulesSnap?.docs
+      ? pricingRulesSnap.docs.map((d) => d.data() || {})
+      : [];
+    const hasDiscountOverride = Boolean(
+      rolePermitsAction(session.role, 'discount_override') ||
+        (ovrInfo.claims && ovrInfo.claims.action === 'discount_override')
+    );
+
+    const reconciled = reconcileSaleAgainstServerAuthority(sale, {
+      fabricsById,
+      pricingRules: pricingRulesList,
+      storeSettings: settingsSnap.exists ? settingsSnap.data() : null,
+      vouchersById,
+      hasDiscountOverride,
+      actorId: session.staffId,
+      actorName: session.name || session.username,
+      branchId: validatedSale.locationId,
+    });
 
     const liveSnapshot: ErpLedgerContextSnapshot = {
       ...baseSnapshot,
@@ -518,10 +560,7 @@ export async function executeAdminFirestoreSale(params: {
         baseSnapshot.fiscalPeriods,
         periodSnap.exists ? (periodSnap.data() as FiscalPeriod) : null
       ),
-      fabrics: mergeLiveFabrics(
-        baseSnapshot.fabrics,
-        fabSnaps.map((s) => (s.exists ? (s.data() as FabricItem) : null))
-      ),
+      fabrics: Array.from(fabricsById.values()) as FabricItem[],
       stockBalances: mergeLiveBalances(
         baseSnapshot.stockBalances,
         balSnaps.map((s) => (s.exists ? (s.data() as StockBalance) : null))
@@ -529,7 +568,7 @@ export async function executeAdminFirestoreSale(params: {
     };
 
     const stampedInputSale: SaleTransaction = {
-      ...sale,
+      ...reconciled.sale,
       id: validatedSale.saleId,
       invoiceNumber: validatedSale.invoiceNumber,
       locationId: validatedSale.locationId,
@@ -556,11 +595,11 @@ export async function executeAdminFirestoreSale(params: {
 
     const delta = orchestrateSaleErpEffects(liveSnapshot, stampedInputSale, policy);
 
-    const creditAdd = roundMoney(Number(stampedInputSale.payments?.creditHandExchange || 0));
-    const liveCust = custSnap?.exists ? (custSnap.data() as Customer) : customerUpdate;
+    const creditAdd = reconciled.serverCreditTotal;
+    const liveCust = custSnap?.exists ? (custSnap.data() as Customer) : null;
     const liveAcc = creditAccSnap?.exists
       ? (creditAccSnap.data() as CustomerCreditAccount)
-      : creditAccountUpdate;
+      : null;
     const prevCreditBal = roundMoney(
       Number(liveAcc?.outstandingBalance ?? liveCust?.outstandingBalance ?? 0)
     );
@@ -610,15 +649,15 @@ export async function executeAdminFirestoreSale(params: {
 
     if (custRef && liveCust) {
       const ptsDelta =
-        Number(stampedInputSale.loyaltyPointsEarned || 0) -
-        Number(stampedInputSale.loyaltyPointsUsed || 0);
+        Math.max(0, Number(stampedInputSale.loyaltyPointsEarned || 0)) -
+        Math.max(0, Number(stampedInputSale.loyaltyPointsUsed || 0));
       tx.set(
         custRef,
         sanitizeFirestoreAdminData({
           ...liveCust,
           outstandingBalance: roundMoney(Number(liveCust.outstandingBalance || 0) + creditAdd),
           totalPurchases: roundMoney(
-            Number(liveCust.totalPurchases || 0) + Number(stampedInputSale.grandTotal || 0)
+            Number(liveCust.totalPurchases || 0) + reconciled.serverGrandTotal
           ),
           loyaltyPoints: Math.max(0, Number(liveCust.loyaltyPoints || 0) + ptsDelta),
         }),
@@ -638,30 +677,36 @@ export async function executeAdminFirestoreSale(params: {
       );
     }
 
-    if (customerCreditTx?.id && isValidFirestoreDocId(customerCreditTx.id)) {
+    // Server-derived customer credit tx (never accepts client customerCreditTx!)
+    const derivedCreditTx = buildServerSaleCreditTx({
+      sale: delta.updatedSale,
+      creditAmount: creditAdd,
+      balanceAfter: nextCreditBal,
+      actorName: session.name || session.username,
+    });
+    if (derivedCreditTx) {
       tx.set(
-        db.collection('customerCreditTxs').doc(customerCreditTx.id),
-        sanitizeFirestoreAdminData({
-          ...customerCreditTx,
-          ...(creditAdd > 0 ? { balanceAfter: nextCreditBal } : {}),
-        })
+        db.collection('customerCreditTxs').doc(derivedCreditTx.id),
+        sanitizeFirestoreAdminData(derivedCreditTx)
       );
     }
 
-    if (shiftRef && activeShift) {
-      const liveShift = shiftSnap?.exists ? (shiftSnap.data() as PosShift) : activeShift;
-      const cashNet = roundMoney(
-        Math.max(
-          0,
-          Number(stampedInputSale.payments?.cash || 0) - Number(stampedInputSale.balanceGiven || 0)
-        )
-      );
-      const cardNet = roundMoney(
-        Number(stampedInputSale.payments?.card || 0) +
-          Number(stampedInputSale.payments?.upiOnline || 0)
-      );
-      const chequeNet = roundMoney(Number(stampedInputSale.payments?.cheque || 0));
-      const creditNet = roundMoney(Number(stampedInputSale.payments?.creditHandExchange || 0));
+    // Server-derived atomic shift delta update (never overwrites with client activeShift totals!)
+    const shiftId = shiftSnap?.exists ? String(activeShift?.id || '') : undefined;
+    if (shiftRef && shiftSnap?.exists) {
+      const liveShift = shiftSnap.data() as PosShift;
+      if (liveShift.locationId && liveShift.locationId !== validatedSale.locationId) {
+        throw new Error(
+          `BRANCH_SCOPE_DENIED: Shift "${shiftId}" belongs to branch "${liveShift.locationId}".`
+        );
+      }
+      if (liveShift.status === 'closed') {
+        throw new Error(`SHIFT_CLOSED: Cannot post sale to closed shift "${shiftId}".`);
+      }
+      const cashNet = reconciled.serverNetCashReceived;
+      const cardNet = roundMoney(reconciled.serverCardTotal + reconciled.serverUpiTotal);
+      const chequeNet = reconciled.serverChequeTotal;
+      const creditNet = reconciled.serverCreditTotal;
       tx.set(
         shiftRef,
         sanitizeFirestoreAdminData({
@@ -671,7 +716,7 @@ export async function executeAdminFirestoreSale(params: {
           creditSales: roundMoney(Number(liveShift.creditSales || 0) + creditNet),
           chequeSales: roundMoney(Number(liveShift.chequeSales || 0) + chequeNet),
           totalSalesAmount: roundMoney(
-            Number(liveShift.totalSalesAmount || 0) + Number(stampedInputSale.grandTotal || 0)
+            Number(liveShift.totalSalesAmount || 0) + reconciled.serverGrandTotal
           ),
           expectedCashAtClose: roundMoney(Number(liveShift.expectedCashAtClose || 0) + cashNet),
           totalBillsProcessed: Number(liveShift.totalBillsProcessed || 0) + 1,
@@ -680,12 +725,45 @@ export async function executeAdminFirestoreSale(params: {
       );
     }
 
-    if (cashTx?.id && isValidFirestoreDocId(cashTx.id)) {
-      tx.set(db.collection('cashTransactions').doc(cashTx.id), sanitizeFirestoreAdminData(cashTx));
+    // Server-derived cash transaction (never accepts client cashTx!)
+    const derivedCashTx = buildServerSaleCashTx({
+      sale: delta.updatedSale,
+      netCashAmount: reconciled.serverNetCashReceived,
+      shiftId,
+      actorId: session.staffId,
+      actorName: session.name || session.username,
+    });
+    if (derivedCashTx) {
+      tx.set(
+        db.collection('cashTransactions').doc(derivedCashTx.id),
+        sanitizeFirestoreAdminData(derivedCashTx)
+      );
     }
 
-    if (chequeRecord?.id && isValidFirestoreDocId(chequeRecord.id)) {
-      tx.set(db.collection('cheques').doc(chequeRecord.id), sanitizeFirestoreAdminData(chequeRecord));
+    // Server-validated cheque record locked to reconciled cheque tender amount
+    if (
+      reconciled.serverChequeTotal > 0 &&
+      chequeRecord?.id &&
+      isValidFirestoreDocId(chequeRecord.id) &&
+      chequeRecord?.chequeNumber
+    ) {
+      tx.set(
+        db.collection('cheques').doc(chequeRecord.id),
+        sanitizeFirestoreAdminData({
+          id: String(chequeRecord.id),
+          chequeNumber: String(chequeRecord.chequeNumber).trim(),
+          bankName: String(chequeRecord.bankName || '').slice(0, 120),
+          amount: reconciled.serverChequeTotal,
+          dueDate: chequeRecord.dueDate || delta.updatedSale.date,
+          status: 'pending',
+          type: 'received',
+          partyName: delta.updatedSale.customerName || 'Walk-in',
+          customerId: delta.updatedSale.customerId || null,
+          referenceId: delta.updatedSale.id,
+          locationId: delta.updatedSale.locationId,
+          createdAt: new Date().toISOString(),
+        })
+      );
       if (chqGuardRef) {
         writeIdempotencyAppliedAdminTx(
           db,
@@ -697,49 +775,42 @@ export async function executeAdminFirestoreSale(params: {
       }
     }
 
-    if (Array.isArray(redeemedVouchers)) {
-      for (let i = 0; i < redeemedVouchers.length; i += 1) {
-        const vUpdate = redeemedVouchers[i];
-        const vRef = voucherRefs[i];
-        const vSnap = voucherSnaps[i];
-        if (!vRef) continue;
-        if (vSnap?.exists) {
-          const liveV = vSnap.data() as ReturnVoucher;
-          const usedAmt = roundMoney(
-            stampedInputSale.appliedReturnVouchers?.find((a) => a.voucherId === liveV.id)
-              ?.redeemedAmount || 0
-          );
-          const nextRem = roundMoney(Math.max(0, Number(liveV.remainingBalance || 0) - usedAmt));
-          tx.set(
-            vRef,
-            sanitizeFirestoreAdminData({
-              ...liveV,
-              remainingBalance: nextRem,
-              status: nextRem <= 0.01 ? 'redeemed' : 'partially_redeemed',
-              redemptions: vUpdate.redemptions,
-            }),
-            { merge: true }
-          );
-        } else {
-          tx.set(vRef, sanitizeFirestoreAdminData(vUpdate), { merge: true });
-        }
-      }
+    // Server-verified return voucher redemptions ONLY (never mints new vouchers from client payload!)
+    for (const vr of reconciled.verifiedVoucherRedemptions) {
+      const vRef = db.collection('returnVouchers').doc(vr.voucherId);
+      const liveV = vouchersById.get(vr.voucherId) as ReturnVoucher | undefined;
+      if (!liveV) continue;
+      const existingRedemptions = Array.isArray(liveV.redemptions) ? liveV.redemptions : [];
+      tx.set(
+        vRef,
+        sanitizeFirestoreAdminData({
+          ...liveV,
+          remainingBalance: vr.remainingAfter,
+          status: vr.nextStatus,
+          redemptions: [
+            ...existingRedemptions,
+            {
+              saleId: delta.updatedSale.id,
+              invoiceNumber: delta.updatedSale.invoiceNumber,
+              amount: vr.redeemedAmount,
+              redeemedBy: session.name || session.username,
+              redeemedAt: new Date().toISOString(),
+            },
+          ],
+        }),
+        { merge: true }
+      );
     }
 
-    if (Array.isArray(interBranchSettlements)) {
-      for (const ibs of interBranchSettlements) {
-        if (ibs?.id && isValidFirestoreDocId(ibs.id)) {
-          tx.set(
-            db.collection('interBranchSettlements').doc(ibs.id),
-            sanitizeFirestoreAdminData(ibs)
-          );
-        }
-      }
-    }
-
+    // Allow updating original sale returnStatus strictly within allowlisted enum
+    const ALLOWED_RET_STATUS = new Set(['none', 'partial_return', 'full_return', 'exchanged', 'voided']);
     if (Array.isArray(updatedOrigSales)) {
       for (const origUpd of updatedOrigSales) {
-        if (origUpd?.id && isValidFirestoreDocId(origUpd.id) && origUpd.returnStatus) {
+        if (
+          origUpd?.id &&
+          isValidFirestoreDocId(origUpd.id) &&
+          ALLOWED_RET_STATUS.has(String(origUpd.returnStatus || ''))
+        ) {
           tx.set(
             db.collection('sales').doc(origUpd.id),
             sanitizeFirestoreAdminData({ returnStatus: origUpd.returnStatus }),
@@ -3231,22 +3302,40 @@ export async function executeAdminFirestoreAuditEvent(params: {
     throw new Error('Valid auditEvent with id is required.');
   }
   const idemKey = `aud_${auditEvent.id}`;
-  const serverStamped: AuditEvent = {
-    ...auditEvent,
+  // Server ALWAYS generates timestamp, actor identity, role, and branch scope.
+  // Never trust client-supplied approvedById/approvedByName/timestamp/actorId/actorRole.
+  const built = buildImmutableAuditEvent({
     actorId: session.staffId,
     actorName: session.name || session.username,
     actorRole: session.role,
+    branchId: session.assignedLocationId || 'all',
+    action: String(auditEvent.action || 'CLIENT_AUDIT_EVENT').slice(0, 100),
+    targetEntity: String(auditEvent.targetEntity || 'general').slice(0, 80),
+    targetId: String(auditEvent.targetId || auditEvent.id).slice(0, 128),
+    previousValue: auditEvent.previousValue,
+    newValue: auditEvent.newValue,
+    reason: typeof auditEvent.reason === 'string' ? auditEvent.reason.slice(0, 500) : undefined,
+    referenceTxId:
+      typeof auditEvent.referenceTxId === 'string' ? auditEvent.referenceTxId.slice(0, 128) : undefined,
+  });
+  const serverStamped: AuditEvent = {
+    ...built,
+    id: String(auditEvent.id),
     immutable: true,
     idempotencyKey: idemKey,
   };
 
   return db.runTransaction(async (tx) => {
     const idemRef = db.collection('syncIdempotencyKeys').doc(idemKey);
-    const idemSnap = await tx.get(idemRef);
+    const audRef = db.collection('auditEvents').doc(serverStamped.id);
+    const [idemSnap, existingSnap] = await Promise.all([tx.get(idemRef), tx.get(audRef)]);
+    if (existingSnap.exists) {
+      throw new Error('IMMUTABLE_AUDIT_LOG: Existing audit event cannot be modified or overwritten.');
+    }
     if (idemSnap.exists && idemSnap.data()?.status === 'applied') {
       return { status: 'duplicate_ignored' as const, auditEvent: serverStamped };
     }
-    tx.set(db.collection('auditEvents').doc(serverStamped.id), sanitizeFirestoreAdminData(serverStamped));
+    tx.set(audRef, sanitizeFirestoreAdminData(serverStamped));
     writeIdempotencyAppliedAdminTx(db, tx, idemKey, 'audit_event', serverStamped.id);
     return { status: 'applied' as const, auditEvent: serverStamped };
   });
@@ -3359,6 +3448,37 @@ const ALLOWED_OPERATIONAL_COLLECTIONS = new Set([
 
 const MANAGER_OR_ADMIN_ROLES = new Set(['super_admin', 'branch_admin', 'store_manager']);
 
+const PROTECTED_STAFF_SECURITY_FIELDS = new Set([
+  'role',
+  'assignedLocationId',
+  'customPermissions',
+  'active',
+  'sessionVersion',
+  'password',
+  'pin',
+  'passwordHash',
+  'pinHash',
+  'credentialSalt',
+  'permissions',
+  'isSuperAdmin',
+  'isAdmin',
+]);
+
+const AUTHORITATIVE_FINANCIAL_COLLECTIONS = new Set([
+  'sales',
+  'returns',
+  'returnVouchers',
+  'cashTransactions',
+  'customerCreditTxs',
+  'interBranchSettlements',
+  'supplierTransactions',
+  'goodsReceivedNotes',
+  'inwardPurchaseOrders',
+  'stockTransferNotes',
+  'stockTransfers',
+  'cheques',
+]);
+
 function assertOperationalPermission(
   session: ErpSessionUser,
   item: OperationalMutationItem
@@ -3380,49 +3500,82 @@ function assertOperationalPermission(
     );
   }
 
-  // Per-collection / action authorization guards
+  // SECURITY HARDENING: `staffUsers` identity/RBAC/branch/permission fields can NEVER be mutated
+  // through the generic operational/commit endpoint — only self `lastLogin` is allowed here.
+  // All staff role, branch, permission, active, or sessionVersion changes MUST go through /api/auth/staff-upsert (Super Admin only).
   if (item.collection === 'staffUsers') {
     const keys = Object.keys(item.data || {});
     const isSelfLoginOnly =
       item.op === 'set' &&
       item.docId === session.staffId &&
+      keys.length > 0 &&
       keys.every((k) => k === 'id' || k === 'lastLogin');
-    if (!isSelfLoginOnly && session.role !== 'super_admin' && session.role !== 'branch_admin') {
-      throw new Error('RBAC_FORBIDDEN: Only admins may modify staff records.');
+    if (isSelfLoginOnly) {
+      return;
+    }
+    const touchesProtected = keys.some((k) => PROTECTED_STAFF_SECURITY_FIELDS.has(k));
+    if (touchesProtected) {
+      throw new Error(
+        'RBAC_FORBIDDEN: Security-sensitive staffUsers fields (role, assignedLocationId, customPermissions, active, sessionVersion, credentials) cannot be modified via /api/erp/operational/commit. Use the dedicated Super Admin endpoint /api/auth/staff-upsert.'
+      );
+    }
+    if (session.role !== 'super_admin') {
+      throw new Error(
+        'RBAC_FORBIDDEN: Only Super Admin may create, modify, or delete staffUsers records via /api/auth/staff-upsert.'
+      );
     }
     return;
   }
 
   if (item.collection === 'fiscalPeriods' || item.collection === 'chartOfAccounts') {
-    if (session.role !== 'super_admin' && session.role !== 'accountant' && session.role !== 'branch_admin') {
+    if (session.role !== 'super_admin' && session.role !== 'accountant') {
       throw new Error(`RBAC_FORBIDDEN: Role "${session.role}" cannot mutate "${item.collection}".`);
     }
     return;
   }
 
-  if (item.collection === 'sales') {
-    if (!MANAGER_OR_ADMIN_ROLES.has(session.role)) {
-      throw new Error('RBAC_FORBIDDEN: Only Manager or Admin may modify sales records.');
-    }
-    return;
-  }
-
-  if (item.op === 'delete') {
-    if (
-      item.collection === 'cashTransactions' ||
-      item.collection === 'supplierTransactions' ||
-      item.collection === 'cheques' ||
-      item.collection === 'inwardPurchaseOrders' ||
-      item.collection === 'goodsReceivedNotes'
+  // Prevent non-manager/non-admin from mutating authoritative financial collections directly
+  if (AUTHORITATIVE_FINANCIAL_COLLECTIONS.has(item.collection)) {
+    if (item.op === 'delete') {
+      if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
+        throw new Error(`RBAC_FORBIDDEN: Deleting "${item.collection}" requires Manager/Admin/Accountant role.`);
+      }
+    } else if (
+      item.collection === 'sales' ||
+      item.collection === 'returns' ||
+      item.collection === 'returnVouchers' ||
+      item.collection === 'interBranchSettlements'
     ) {
       if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
-        throw new Error(`RBAC_FORBIDDEN: Deleting "${item.collection}" requires Manager/Admin role.`);
+        throw new Error(`RBAC_FORBIDDEN: Direct mutation of "${item.collection}" requires Manager/Admin/Accountant role.`);
+      }
+    } else if (item.collection === 'cashTransactions') {
+      if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
+        throw new Error('RBAC_FORBIDDEN: Direct cashTransactions mutation is restricted. Use authoritative /api/erp/cash-expense or /api/erp/sales/post.');
       }
     }
   }
 
+  // Prevent direct stockByLocation or costPrice tampering on fabrics via generic commit
+  if (item.collection === 'fabrics' && item.op === 'set') {
+    if (item.data?.stockByLocation !== undefined) {
+      throw new Error(
+        'RBAC_FORBIDDEN: Direct stockByLocation updates on fabrics are forbidden. Use /api/erp/stock/adjust or atomic ERP transactions.'
+      );
+    }
+    if (
+      (item.data?.costPrice !== undefined || item.data?.avgUnitCost !== undefined) &&
+      !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
+      session.role !== 'inventory_manager' &&
+      session.role !== 'accountant'
+    ) {
+      throw new Error(
+        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify fabric cost fields.`
+      );
+    }
+  }
+
   if (item.collection === 'customerCreditAccounts' && item.data?.creditLimit !== undefined) {
-    // Allow initial default credit account creation (balance=0) by cashier or credit limit changes by authorized roles
     const isInitZero = Number(item.data?.outstandingBalance || 0) === 0 && !item.merge;
     if (!isInitZero && !rolePermitsAction(session.role, 'credit_limit_change')) {
       throw new Error('RBAC_FORBIDDEN: Changing customer credit limit requires Manager/Accountant role.');
@@ -3449,7 +3602,32 @@ export async function executeFirestoreOperationalBatch(params: {
   }
 
   await db.runTransaction(async (tx) => {
-    // Pre-read cheque uniqueness guards and return voucher guards
+    // Pre-read existing documents for branch-scope enforcement & cheque uniqueness guards
+    const existingRefs = operations.map((item) => db.collection(item.collection).doc(item.docId));
+    const existingSnaps = await Promise.all(existingRefs.map((r) => tx.get(r)));
+
+    for (let i = 0; i < operations.length; i += 1) {
+      const item = operations[i];
+      const existingSnap = existingSnaps[i];
+      if (existingSnap?.exists) {
+        const existingData = existingSnap.data() || {};
+        const existingBranch = String(
+          existingData.locationId || existingData.fromLocationId || existingData.branchId || ''
+        );
+        if (existingBranch && !userHasBranchAccess(session, existingBranch)) {
+          throw new Error(
+            `BRANCH_SCOPE_DENIED: Existing document "${item.collection}/${item.docId}" belongs to branch "${existingBranch}".`
+          );
+        }
+        // Prevent branch_admin/anyone from silently reassigning an existing record to another branch
+        if (item.data?.locationId && !userHasBranchAccess(session, String(item.data.locationId))) {
+          throw new Error(
+            `BRANCH_SCOPE_DENIED: Cannot reassign "${item.collection}/${item.docId}" to branch "${item.data.locationId}".`
+          );
+        }
+      }
+    }
+
     const chequeGuards: Array<{
       item: OperationalMutationItem;
       guardRef: FirestoreDocRefLike;
@@ -3492,32 +3670,36 @@ export async function executeFirestoreOperationalBatch(params: {
         tx.delete(ref);
       } else {
         const cleanData = sanitizeFirestoreAdminData(item.data || {});
-        // Never allow secret fields in operational commits
         if (item.collection === 'staffUsers') {
-          delete cleanData.password;
-          delete cleanData.pin;
-          delete cleanData.passwordHash;
-          delete cleanData.pinHash;
-          delete cleanData.credentialSalt;
+          // Only self lastLogin is ever writable via operational/commit
+          const serverLoginStamp = {
+            id: session.staffId,
+            lastLogin: new Date().toISOString(),
+          };
+          tx.set(ref, serverLoginStamp, { merge: true });
+          continue;
         }
         tx.set(ref, cleanData, item.merge !== false ? { merge: true } : undefined);
       }
     }
 
-    if (auditNote) {
-      const firstOp = operations[0];
-      const aud = buildImmutableAuditEvent({
-        actorId: session.staffId,
-        actorName: session.name || session.username,
-        actorRole: session.role,
-        branchId: session.assignedLocationId || 'all',
-        action: `OPERATIONAL_${firstOp.collection.toUpperCase()}_${firstOp.op.toUpperCase()}`,
-        targetEntity: firstOp.collection,
-        targetId: firstOp.docId,
-        reason: auditNote,
-      });
-      tx.set(db.collection('auditEvents').doc(aud.id), sanitizeFirestoreAdminData(aud));
-    }
+    // ALWAYS write a server-generated immutable audit record for every operational commit
+    const firstOp = operations[0];
+    const aud = buildImmutableAuditEvent({
+      actorId: session.staffId,
+      actorName: session.name || session.username,
+      actorRole: session.role,
+      branchId: session.assignedLocationId || 'all',
+      action: `OPERATIONAL_${firstOp.collection.toUpperCase()}_${firstOp.op.toUpperCase()}`,
+      targetEntity: firstOp.collection,
+      targetId: firstOp.docId,
+      reason: auditNote || `Operational batch (${operations.length} item(s))`,
+      newValue: {
+        count: operations.length,
+        collections: Array.from(new Set(operations.map((o) => o.collection))),
+      },
+    });
+    tx.set(db.collection('auditEvents').doc(aud.id), sanitizeFirestoreAdminData(aud));
   });
 
   return { appliedCount: operations.length };

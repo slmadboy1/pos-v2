@@ -365,8 +365,8 @@ describe('Firestore Backend ACID Concurrency, Rollback, Missing-Cost, Integrity 
   it('4. Concurrent credit limit check, duplicate cheque prevention, concurrent transfers & strict costing failure', async () => {
     const cluster = new AcidFirestoreCluster();
     await seedFirestoreBase(cluster);
-    const fabWithCost = makeFabric();
-    const fabZeroCost = makeFabric({ id: 'fab_no_cost', code: 'NC-01', costPrice: 0, stockByLocation: { loc_main: 5 } });
+    const fabWithCost = makeFabric({ taxRatePercent: 0 });
+    const fabZeroCost = makeFabric({ id: 'fab_no_cost', code: 'NC-01', costPrice: 0, retailPrice: 1200, taxRatePercent: 0, stockByLocation: { loc_main: 5 } });
     cluster.seedDoc('fabrics', fabWithCost.id, { ...fabWithCost, stockByLocation: { loc_main: 20, loc_branch_2: 0 } });
     cluster.seedDoc('fabrics', fabZeroCost.id, fabZeroCost);
     cluster.seedDoc('stockBalances', 'fab_merino_1__base__wh_loc_main_showroom', {

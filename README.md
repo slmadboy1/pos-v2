@@ -2,355 +2,833 @@
 
 # RAZT — Enterprise Multi-Branch ERP, POS & Accounting Suite
 
-**Server-Authoritative Double-Entry GL · Immutable Stock Ledger & Branch AVCO Costing · RFQ-to-3-Way-Match Purchasing · Single-Authority Firestore Admin & MySQL 8.x InnoDB ACID Parity · Measured & Multi-Variant POS**
+**A Thread-by-Thread Engineering Reference for the Complete Stack**
 
-*Built for fabric & textile showrooms, fashion boutiques, tailoring studios, wholesale distributors, and multi-branch retail operations.*
+*Server-Authoritative Double-Entry GL · Immutable Stock Ledger & Strict Branch AVCO Costing · RFQ-to-3-Way-Match Purchasing · Single-Authority Firestore Admin & MySQL 8.x InnoDB ACID Parity · AES-256-GCM Self-Hosted Credential Vault · Zero-Trust 11-Role RBAC & Hardware Bridge*
 
 <p>
   <img alt="React 19" src="https://img.shields.io/badge/React-19.0-61DAFB?style=for-the-badge&logo=react&logoColor=0B1120" />
   <img alt="TypeScript 5.8" src="https://img.shields.io/badge/TypeScript-5.8-3178C6?style=for-the-badge&logo=typescript&logoColor=white" />
+  <img alt="Express 4" src="https://img.shields.io/badge/Express-4.21-000000?style=for-the-badge&logo=express&logoColor=white" />
   <img alt="Tailwind CSS v4" src="https://img.shields.io/badge/Tailwind_CSS-v4-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white" />
   <img alt="Firestore Admin + Rules" src="https://img.shields.io/badge/Firestore-Admin_SDK_%2B_Rules-FFCA28?style=for-the-badge&logo=firebase&logoColor=0B1120" />
   <img alt="MySQL 8.x InnoDB" src="https://img.shields.io/badge/MySQL_8.x-InnoDB_ACID-10B981?style=for-the-badge&logo=mysql&logoColor=white" />
   <img alt="Vitest 40 Suites" src="https://img.shields.io/badge/Vitest-40_Suites_%C2%B7_271%2B7_Tests-729B1B?style=for-the-badge&logo=vitest&logoColor=white" />
 </p>
 
-[Overview](#-overview) ·
-[Verticals](#-supported-business-verticals) ·
-[Architecture](#%EF%B8%8F-architecture--single-database-authority) ·
-[Modules & Settings](#-18-modules--24-settings-tabs) ·
-[ERP Engines](#%EF%B8%8F-erp-accounting--inventory-engines) ·
-[Security & API](#-security-rbac--api-reference) ·
-[Setup & Self-Hosted MySQL](#-quick-start-setup--self-hosted-mysql) ·
-[Tests & Structure](#-test-coverage--repository-structure)
+[Executive Specs](#-1-executive-overview--verified-system-specifications) ·
+[Life of a Sale](#-2-thread-by-thread-anatomy-life-of-a-pos-sale) ·
+[Architecture & Authority](#-3-system-architecture--single-database-authority) ·
+[Credential Vault](#-4-self-hosted-encrypted-mysql-credential-store) ·
+[Modules & 24 Settings](#-5-all-18-operational-modules--24-settings-tabs) ·
+[42+ Field Governance](#-6-catalog-field-governance-38-base--dynamic-branches) ·
+[12 ERP Engines](#-7-pure-erp-domain-engines-srcerp) ·
+[Schemas & Rules](#-8-database-schemas-mysql-policies--firestore-rules) ·
+[Security & RBAC](#-9-security-cryptography-rbac-ssrf--rate-limiting) ·
+[Full API Map](#-10-complete-server-api-reference) ·
+[Hardware & Client](#-11-client-layer-offline-vault--hardware-bridge) ·
+[Setup & Env](#-12-environment-variables-setup-paths--live-mysql-tests) ·
+[Tests & Tree](#-13-all-40-test-suites--repository-map)
 
 </div>
 
 ---
 
-## 🎯 Overview
+## 🧭 1. Executive Overview & Verified System Specifications
 
-Generic POS apps break down when your business needs to cut **fractional meters** off fabric bolts, post an **always-balanced double-entry General Ledger** underneath every register event, maintain **branch-specific Weighted Average (AVCO)** inventory costs, resolve **Color × Size multi-variant barcodes**, govern **42+ product fields by role**, and guarantee **strict single-backend ACID authority** across either **Cloud Firestore (Admin SDK)** or **MySQL 8.x (InnoDB)**.
+**RAZT** is engineered for businesses where ordinary retail POS apps break down: cutting **fractional meters/yards** from fabric bolts, reconciling an **always-balanced double-entry General Ledger** underneath every register swipe, tracking **per-branch Weighted Average (AVCO)** valuation, resolving **Color × Size multi-variant barcodes** with per-variant multi-price options, governing **38 base + dynamic per-branch (`Stock_<CODE>`) catalog fields** across 3 visibility layers, and enforcing **strict single-backend ACID authority** across either **Google Cloud Firestore (Admin SDK)** or **MySQL 8.x (InnoDB)**.
 
-| Capability Area | Specification |
+### Exact Codebase & Runtime Metrics
+
+| Subsystem | Verified Count / Exact Specification | Primary Files |
+| :--- | :--- | :--- |
+| **Workspace Views** | **18 Lazy-Loaded Modules** · **24 Settings Tabs** (5 groups) · **9 Accounting Sub-Tabs** · **10 BI Analyse Views** · **6 Reports Tabs** | `src/App.tsx`, `src/components/settings/SettingsManager.tsx` |
+| **Catalog Field Engine** | **38 Base Fields** across **6 Groups** + **`N` Dynamic Branch Fields (`Stock_<CODE>`)** (42 columns with 4 default branches) | `src/utils/inventoryFieldConfig.ts`, `src/utils/csvHelpers.ts` |
+| **Double-Entry GL** | **23 System-Locked Accounts** (`1010`–`6010`) · Tolerance `\|DR - CR\| <= 0.01` · Period Close → Retained Earnings (`3100`) | `src/erp/accountingEngine.ts` |
+| **Stock Ledger & Warehouse** | **Immutable `STK-YYYYMMDD-NNNNN`** · 4-decimal qty precision · 2-decimal money precision · **5-Level Warehouse Tree** (7 purpose bins) | `src/erp/stockLedgerEngine.ts`, `src/erp/warehouseEngine.ts` |
+| **Integrity Self-Audit** | **12 Automated Invariants** (`inv_01`–`inv_12`), callable live via `POST /api/erp/integrity-check` | `src/erp/integrityChecker.ts` |
+| **RBAC & Auth** | **11 Staff Roles** · **15 Sensitive Action Types** · `scrypt` per-user salt · 24h HMAC-SHA256 cookies · 2-min single-use overrides | `src/server/erpAuth.ts`, `src/server/firestoreAuth.ts` |
+| **MySQL Policy Engine** | **50 Allowlisted Tables** · **24 Atomic-Only Locked** · **7 Immutable Ledgers** · **40 Broad-Read Disabled** · **5 Public Read** · **41 Operational Wipe** | `src/utils/mysqlSecurityPolicy.ts` |
+| **MySQL InnoDB Schema** | **34 Core InnoDB Tables** in DDL helper + **3 Server Migrations** (`migration_001`–`003`) | `src/server/mysqlMigrations.ts`, `src/test-utils/mysqlRealInnoDbSchema.ts` |
+| **Firestore Security Rules** | **51 `match /` Blocks** · **30 Hard `if false;` Write/Read Locks** · Admin-only ledgers & credentials | `firestore.rules` |
+| **Server Surface** | **12 Backend Modules** · **45 HTTP Routes** (`4` System · `6` Auth · `27` ERP/Query · `8` DB Admin) | `server.ts` (1,683 LOC), `src/server/erpRoutes.ts` (5,282 LOC) |
+| **Client Core** | **12 Pure ERP Engines** · **12 Service Orchestrators** · **5 Persistence Adapters** · `AppContext.tsx` (14,610 LOC) · `firebase.ts` (3,356 LOC) | `src/erp/`, `src/services/`, `src/lib/` |
+| **Currency & Hardware** | **60 Currencies** · **5 Secret Cost Cipher Presets** · WebUSB/WebSerial ESC/POS + ZPL + TSPL + RJ11 drawer (`pin2`/`pin5`) | `src/data/currencies.ts`, `src/utils/hardwareBridge.ts`, `src/utils/printBarcodes.ts` |
+| **Automated Tests** | **40 Vitest Suites** · **271 Core Passing Tests** + **7 Optional Live MySQL 8.x InnoDB Tests** (278 total) | `src/__tests__/` |
+
+### Supported Business Verticals
+
+| Vertical | Exact Tailored Workflows |
 | :--- | :--- |
-| **Workspace & UI** | **18 Operational Modules** · **24 RBAC-Gated Settings Tabs** · Public Storefront (`/`), Staff Login (`/login`), POS & Admin Workspace |
-| **Double-Entry Accounting** | **23 Locked System GL Accounts** · Automated Double-Entry Journals (`\|DR - CR\| <= 0.01`) · Trial Balance, Income Statement, Balance Sheet (`A = L + E`) & Fiscal Period Close |
-| **Stock & Warehousing** | **Append-Only Stock Ledger (`STK-YYYYMMDD-NNNNN`)** · Strict Branch AVCO Costing · **5-Level Warehouse Hierarchy** (`Company → Branch → Warehouse → Location → Zone/Bin`) |
-| **Trust & Credential Isolation** | **11-Role RBAC** · `scrypt` Hash Vault (`staffCredentialsPrivate` / `staff_credentials_private`) · Live `sessionVersion` Revocation · Single-Use Persistent Manager Overrides |
-| **Database Authority & Isolation** | **Mutual-Exclusivity Backend Lock** (`erp-authority.json` + `/api/system/*`) · **50 Allowlisted MySQL Tables** · **24 Atomic-Only Blocked Tables** · **48 Client-Locked Firestore Rules Matchers** |
-| **Automated Verification** | **40 Vitest Suites** · **271 Core Unit/Integration Tests** + **7 Optional Live MySQL 8.x InnoDB Tests** · **12-Invariant Self-Audit Engine** |
+| **🧵 Fabric, Textile & Handloom Showrooms** | Fractional meter/yard cuts, GSM/width/weave/roll/batch/dye-lot metadata, `<1.5m` bolt offcut **Remnants** (`REM-` SKUs), bolt AVCO valuation, mill/weaver accounts, and loom ID tracking. |
+| **👗 Fashion Boutiques & Tailoring Studios** | Single-barcode **Color × Size variants** with per-variant `priceOptions`, customer measurement cards, store-fabric WIP consumption (`DR 1220 / CR 1200`), Master Tailor stages, job-card printing, and WhatsApp ready alerts. |
+| **🏭 Wholesale Distributors & Multi-Branch Chains** | B2B MOQ pricing tiers, **RFQ → Quotation → PO → Partial/Full GRN → 3-Way-Match Bill → Payment Allocation**, inter-branch **Stock Transfer Notes (`STN`)** via `GL 1210`, LR/waybills, and Khata reconciliation. |
+| **🛒 General Retail, Cosmetics & Footwear** | Piece/pack/roll/kg unit toggles, Code-128 thermal labels with permission-gated 10-letter cost ciphers, **`MFD`/`EXP` expiry alerts**, automatic barcode discounts, quantity promos, and rapid register checkouts. |
+| **🪡 Custom Made-to-Order & Alteration Shops** | Stage lifecycle (`Booked → Cutting → Stitching → Trial → Ready → Delivered`), deposit tracking, cloth allocation at live AVCO, and delivery notifications. |
 
 ---
 
-## 🏪 Supported Business Verticals
+## 🧵 2. Thread-by-Thread Anatomy: Life of a POS Sale
 
-| Vertical | Purpose-Built Workflows |
-| :--- | :--- |
-| **🧵 Fabric, Textile & Handloom Showrooms** | Fractional meter/yard billing, GSM/width/weave/dye-lot metadata, `<1.5m` offcut **Remnant** conversion, bolt AVCO valuation, and mill/weaver accounts. |
-| **👗 Fashion Boutiques & Tailoring Studios** | Multi-variety & **Color × Size variants** under one barcode with per-variant `priceOptions`, customer measurement cards, fabric WIP consumption (`GL 1220`), Master Tailor stages, and WhatsApp ready alerts. |
-| **🏭 Wholesale Distributors & Multi-Branch Chains** | MOQ wholesale orders, **RFQ → Quotation → PO → Partial/Full GRN → 3-Way-Match Bill → Payment Allocation**, inter-branch **Stock Transfer Notes (`STN`)** via `GL 1210`, and Khata reconciliation. |
-| **🛒 General Retail, Cosmetics & Footwear** | Piece/pack/weight toggles, Code-128 thermal/ZPL/TSPL labels with permission-gated 10-letter cost ciphers, **`MFD`/`EXP` expiry alerts**, quantity promo pricing, and rapid POS checkouts. |
-| **🪡 Custom Made-to-Order & Alteration Shops** | Workshop stage tracking (`Booked → Cutting → Stitching → Trial → Ready → Delivered`), deposit tracking, job-card printing, and status alerts. |
+Every financial and inventory event in RAZT follows the exact same strict pipeline. Tracing a **single POS checkout** shows every thread woven together—from the barcode scanner to the committed ledger row:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cashier
+    participant POS as PosTerminal & posSalesService
+    participant Exec as erpTransactionExecutor.ts
+    participant IDB as IndexedDB Offline Vault
+    participant MW as Express MW (OWASP + CSRF + RateLimit)
+    participant Auth as erpAuth / firestoreAuth
+    participant Route as /api/erp/sales/post
+    participant Engine as MySQL InnoDB / Admin Firestore
+    participant Ledger as GL + Stock + Audit + Idempotency
+
+    Cashier->>POS: Scan barcode, pick Color/Size variant & priceOption, split tender
+    POS->>POS: Compute line taxes (taxEngine.ts) & invoice# (branchcodeyymmddxxx)
+    POS->>Exec: runAuthoritativeSaleTx(sale, idempotencyKey, overrideToken?)
+    alt Terminal Offline
+        Exec->>IDB: Enqueue OfflineQueueEnvelope (status: 'pending', idemKey)
+        Note over Exec,IDB: Replayed automatically on reconnect without double-posting
+    else Terminal Online
+        Exec->>MW: POST /api/erp/sales/post (HttpOnly cookie + X-Requested-With + idemKey)
+        MW->>MW: Verify CSP/HSTS, CSRF Origin, RateLimit (60/60s Redis or Memory)
+        MW->>Route: Forward request
+        Route->>Route: Enforce single-backend authority (409 on mismatch / 503 if unconfigured)
+        Route->>Auth: Decode HMAC-SHA256 cookie & re-query LIVE staff_users / staffUsers
+        Auth-->>Route: Confirm active=true, live role, branch scope & sessionVersion match
+        Route->>Route: validateSalePayloadPreLedger() (canonicalContracts.ts)
+        Route->>Engine: BEGIN Transaction (MySQL) / db.runTransaction (Firestore Admin)
+        Engine->>Ledger: 1. Lock/insert idempotencyKey in sync_idempotency_keys
+        Note right of Ledger: If key already applied → return stored resultPayload (replay-safe!)
+        Engine->>Ledger: 2. Optional: consume single-use override token in sync_idempotency_keys
+        Engine->>Ledger: 3. Lock stock_balances FOR UPDATE, check availableQty >= reqQty
+        Engine->>Ledger: 4. Reject if avgUnitCost <= 0 (MISSING_COST_DATA strict policy)
+        Engine->>Ledger: 5. Insert immutable stock_movements (STK-YYYYMMDD-NNNNN) & update balance
+        Engine->>Ledger: 6. Update Customer AR / Credit Limit (FOR UPDATE) & Return Voucher balance
+        Engine->>Ledger: 7. Validate Fiscal Period open & post balanced GL JE (|DR - CR| <= 0.01)
+        Engine->>Ledger: 8. Insert sales row, cash_transactions, audit_events & mark idem='applied'
+        Engine-->>Route: COMMIT (or full atomic ROLLBACK on ANY error in steps 1–8)
+        Route-->>Exec: 200 OK { success, sale, journalEntry, stockMovements, costSnapshots }
+        Exec-->>POS: Update React state + print thermal/A4/WhatsApp invoice + kick drawer
+    end
+```
+
+### Why Every Single Thread Matters
+1. **Zero Client Fabrication**: If a sale fails mid-way (e.g., network drop after commit, insufficient stock, stale credit limit, closed period, or missing cost), either **nothing** is committed (`ROLLBACK`), or—if committed before the HTTP response dropped—the client's retry with the same `idempotencyKey` hits step 1 and returns the **exact original authoritative result** (`resultPayload`) instead of double-charging stock or GL.
+2. **Double-Protection Against Stale Authority**: Even a valid 24-hour signed cookie is rejected immediately if the database row was deactivated, downgraded, moved to another branch, or had its `sessionVersion` incremented.
+3. **Zero Silent Zero-Cost COGS**: Normal sales, returns, transfers, adjustments, damage, and tailoring consumption refuse to fall back to `0` or legacy `costPrice` when `avgUnitCost` is missing (`MISSING_COST_DATA`).
 
 ---
 
-## 🏗️ Architecture & Single-Database Authority
-
-RAZT enforces two non-negotiable server boundaries:
-1. **Browser Zero-Trust**: Browser clients cannot directly write financial journals, stock balances, invoices, credit ledgers, or audit logs to either Firestore or MySQL.
-2. **Strict Single-Database Authority**: Only **one** backend (`firestore` or `mysql`) may be authoritative at a time (`backendAuthorityStore.ts`). Dual-writing or uncoordinated switching is rejected (`409 AUTHORITATIVE_BACKEND_MISMATCH` / `AUTHORITATIVE_BACKEND_CONFLICT`).
+## 🏗️ 3. System Architecture & Single-Database Authority
 
 ```mermaid
 flowchart TB
     subgraph Client["Browser Client · React 19 + Vite 6 + Tailwind v4"]
         direction TB
-        Router["Storefront (/) · Staff Login (/login) · Setup Wizard Modal · ERP Workspace"]
-        UI["18 Lazy-Loaded Modules + ModuleErrorBoundary + AppContext"]
-        Exec["Transaction Executor (erpTransactionExecutor.ts)<br/>Fail-Closed Production Guard · Idempotency Keys · Offline Queue Routing"]
-        IDB[("IndexedDB Vault (TextilePOS_Enterprise_DB)<br/>heldBills · images · offline_queue · deletion_tombstones")]
+        Router["src/App.tsx<br/>Public Storefront (/) · Staff Login (/login) · Setup Wizard · ERP Terminal"]
+        Ctx["src/context/AppContext.tsx (14,610 LOC)<br/>Reactive ERP State · Multi-Branch Sync · Tombstones · Offline Queue"]
+        RouterUI["18 Lazy-Loaded Modules + ModuleErrorBoundary + lazyWithRetry"]
+        Exec["src/services/erpTransactionExecutor.ts<br/>Fail-Closed Guard · Idempotency · Offline Routing"]
+        DBRouter["src/lib/databaseRouter.ts<br/>Single-Provider Isolation & Blocked Attempt Counter"]
+        IDB[("IndexedDB: TextilePOS_Enterprise_DB (v1)<br/>keyval · images · offline_queue")]
     end
 
-    subgraph Server["Express API Server · server.ts (Port 3000)"]
+    subgraph Server["Express 4 API Server · server.ts (Port 3000)"]
         direction TB
-        Prov["Provisioning & Authority (/api/system/*)<br/>Capabilities · Firebase JSON Save · Backend Lock · AES-256-GCM MySQL Store"]
-        MW["OWASP Security Headers · CSRF Origin Guard · Redis/Memory Rate Limiter · SSRF/DNS Pinning"]
-        Auth["Server Auth (erpAuth.ts · firestoreAuth.ts)<br/>Scrypt Hashes · Signed HttpOnly Cookies · Live sessionVersion Check"]
-        ErpAPI["Transactional ERP Routes (/api/erp/*)<br/>12 Domain Invariants · Strict Costing · Idempotency Locks"]
-        QueryAndBridge["Scoped Queries (/api/erp/query/*) & Catalog Bridge (/api/db/mysql/*)<br/>Broad Reads Disabled · 24 Atomic-Only Tables Locked"]
+        SecMW["OWASP Headers (CSP/HSTS/XFO) · 25mb JSON Limit<br/>CSRF Origin/X-Requested-With Guard · Redis/Memory RateLimiter"]
+        Prov["systemProvisioningRoutes.ts (/api/system/*)<br/>Capabilities · Firebase Config Writer · Authority Lock"]
+        AuthMod["erpAuth.ts + firestoreAuth.ts<br/>Scrypt Vault · HMAC Cookies · Live sessionVersion · Overrides"]
+        CredStore["mysqlCredentialStore.ts<br/>AES-256-GCM Envelope + Separate HKDF Key"]
+        ErpRoutes["erpRoutes.ts (5,282 LOC) · /api/erp/*<br/>19 Transactional Endpoints + 8 Scoped Query Endpoints"]
+        MySqlBridge["server.ts (/api/db/mysql/*)<br/>mysqlSecurityPolicy.ts · mysqlMigrations.ts · SSRF/DNS Pinning"]
     end
 
-    subgraph Storage["Authoritative Engine (Mutually Exclusive)"]
+    subgraph Storage["Authoritative Backend (STRICTLY ONE Active at a Time)"]
         direction LR
-        FSAdmin["Firebase Admin SDK Engine<br/>(firestoreErpEngine.ts)<br/>runTransaction() Atomic Writes"]
-        FS[("Cloud Firestore<br/>Client-Locked Ledger Rules<br/>Server-Minted /terminalSessions")]
-        MySQL[("MySQL 8.x / Cloud SQL (InnoDB)<br/>SELECT ... FOR UPDATE<br/>BEGIN / COMMIT / ROLLBACK")]
+        FSAdmin["firestoreErpEngine.ts (3,722 LOC)<br/>Firebase Admin SDK · runTransaction()"]
+        FS[("Cloud Firestore<br/>51 rule matchers · 30 hard locks<br/>/terminalSessions/{uid}")]
+        MySQL[("MySQL 8.x / Cloud SQL (InnoDB)<br/>34 core tables · FOR UPDATE locks<br/>schema_migrations · erp_bootstrap_state")]
     end
 
-    Router --> UI --> Exec
-    Exec <-->|"Offline Envelopes · Held Carts"| IDB
-    Router -->|"Setup Wizard / Capabilities"| Prov
-    Exec -->|"Signed Cookie + Idempotency Key (POST /api/erp/*)"| MW
-    MW --> Auth --> ErpAPI
-    MW --> QueryAndBridge
-    ErpAPI -->|"Firestore Active"| FSAdmin --> FS
-    ErpAPI -->|"MySQL Active (Env or Encrypted Store)"| MySQL
-    QueryAndBridge --> MySQL
-    UI -->|"Authenticated Sync & Catalog Reads"| FS
+    Router --> RouterUI --> Ctx --> Exec
+    Ctx <--> DBRouter
+    Exec <--> IDB
+    Router -->|"GET capabilities / POST activate"| Prov
+    Prov <--> CredStore
+    Exec -->|"Signed Cookie + X-Requested-With + IdempotencyKey"| SecMW
+    SecMW --> AuthMod --> ErpRoutes
+    SecMW --> MySqlBridge
+    ErpRoutes -->|"When authority = firestore"| FSAdmin --> FS
+    ErpRoutes -->|"When authority = mysql"| MySQL
+    MySqlBridge --> MySQL
+    CredStore -.->|"Decrypted on demand"| MySQL
+    Ctx -->|"Authenticated Read Sync + Safe Catalog"| FS
 ```
 
-### Core Architectural Guarantees
+### The 5-Tier Authority Resolution Ladder (`src/server/backendAuthorityStore.ts`)
 
-1. **Firestore Client-Write Lock (`firestore.rules`)**: Client SDKs have **zero write permission** (`allow create, update, delete: if false`) on staff credentials, terminal sessions, and all authoritative ERP/ledger collections (`sales`, `returns`, `returnVouchers`, `customerCreditAccounts`, `customerCreditTxs`, `cashTransactions`, `cheques`, `inwardPurchaseOrders`, `goodsReceivedNotes`, `stockTransferNotes`, `stockTransfers`, `interBranchSettlements`, `supplierTransactions`, `supplierInvoices`, `paymentAllocations`, `chartOfAccounts`, `fiscalPeriods`, `journalEntries`, `journalLines`, `stockBalances`, `stockMovements`, `inventoryCostSnapshots`, `auditEvents`, `syncIdempotencyKeys`).
-2. **MySQL Generic Mutation Lock (`ATOMIC_ERP_ONLY_TABLES`)**: Generic `/api/db/mysql/mutate` blocks **24 authoritative ERP tables** and **7 append-only ledger tables**, forcing every financial/stock change through `/api/erp/*` with InnoDB row locks (`FOR UPDATE`).
-3. **Self-Hosted Encrypted MySQL Credential Lifecycle (`mysqlCredentialStore.ts`)**: When `ERP_SELF_HOSTED_DB_CONFIG=true`, the setup wizard validates MySQL connectivity first, then stores connection credentials in a dedicated `0o600` AES-256-GCM envelope (`data/erp-mysql-credentials.enc.json`) encrypted with a **separate** key (`ERP_CREDENTIAL_ENCRYPTION_KEY` or `ERP_CREDENTIAL_KEY_FILE`). Passwords are never saved to `erp-authority.json`, `localStorage`, IndexedDB, Firestore, normal ERP tables, or `/api/system/capabilities`.
-4. **Fail-Closed Authority State (`resolveSystemDatabaseState`)**: If persisted authority claims `mysql` while neither `MYSQL_*` environment variables nor readable encrypted server credentials exist, the server enters setup mode (`setupRequired: true`) instead of accepting orphaned requests.
+`resolveSystemDatabaseState()` guarantees that **exactly zero or one** backend is ever active—never two simultaneously. The resolution order is strictly deterministic:
 
----
+| Priority | Condition Evaluated | Resulting State |
+| :---: | :--- | :--- |
+| **0** | `ERP_AUTHORITATIVE_BACKEND` is set to an invalid value (not `mysql` or `firestore`) | `configError` set; server rejects backend operations (`503 PRODUCTION_CONFIG_ERROR`) |
+| **1** | Valid `ERP_AUTHORITATIVE_BACKEND` env lock (`"mysql"` or `"firestore"`) | **Hard lock**: overrides persisted file & UI; opposite backend requests return `409 AUTHORITATIVE_BACKEND_MISMATCH` |
+| **2** | Persisted `data/erp-authority.json` exists | Uses persisted backend **only if its underlying config still exists**: <br>• `firestore` + `!firebaseConfigured` → resets to `setupRequired: true` <br>• `mysql` + `!mysqlServerConfigured` → resets to `setupRequired: true` *(eliminating orphaned `MYSQL_SERVER_NOT_CONFIGURED` loops!)* |
+| **3** | No persisted file; **only one** backend is configured | Auto-selects the single configured backend (`firestore` or `mysql`), `setupRequired: false` |
+| **4** | No persisted file; **both** Firebase and MySQL are configured | `conflict: true`, `effectiveAuthoritativeBackend: null` — forces explicit selection in the Setup Wizard |
+| **5** | Neither backend is configured | `setupRequired: true` — server boots cleanly into the Database Setup Wizard |
 
-## 🧭 18 Modules & 24 Settings Tabs
+Where:
+```ts
+mysqlServerConfigured =
+  isMysqlServerEnvConfigured(env) ||
+  (isSelfHostedDbConfigEnabled(env) && hasPersistedEncryptedMysqlCredentials({ env, ... }));
+```
 
-All workspace modules and **24 Settings tabs** enforce **11-Role RBAC** and **Feature Module Hiding**:
-
-<details>
-<summary><strong>Explore All 18 Operational Modules Across 4 Functional Groups</strong></summary>
-
-### 1. Counter, Sales & Workshop
-- **📊 Dashboard**: Role-scoped KPIs, **MFD/EXP Expiry Alerts**, **Float Discrepancy** & **Pricing/Security Alerts**, click-to-origin navigation, and storefront visitor funnel summary.
-- **🛒 POS Terminal**: Single-barcode multi-variety & Color/Size variant picker with per-variant `priceOptions`, live available stock (`On Hand - Reserved - In Transit`), promo quantity rules, IndexedDB Held Bills, split tenders (`Cash`, `Card`, `UPI`, `Cheque`, `Credit`, `RV` Vouchers), 3-tab Returns modal, thermal/A4/A5/WhatsApp invoices, and ESC/POS cash drawer diagnostics.
-- **🧾 Day Closing**: Blind cash denomination handover, shift locking, automated float variance alerts, and Super Admin Z-report reopen.
-- **📐 Tailoring**: Measurement cards, fabric SKU linking with live branch AVCO preview, ledger-backed fabric consumption (`GL 1220` WIP), Master Tailor stages, job cards, and WhatsApp ready alerts.
-
-### 2. Inventory, Logistics & Procurement
-- **📦 Inventory**: **6-Group + All-Fields Modals** across **42+ CSV columns**, dynamic **"Columns (X/N)"** drawer, ledger-backed `adjustStockWithLedger`, `Avail / Rsv / Tr` badges, low-stock reorder queues, catalog fraud scans, and **Product Audit Dossier** with full SKU ledger replay.
-- **🏷️ Barcodes**: 7 label presets (`50×25`, `60×40`, `100×60`, `A4 24-up`, custom mm), Code-128 printing, raw **ZPL / TSPL** hardware transmission with device error diagnostics, and permission-gated 10-letter Secret Cost Cipher.
-- **✂️ Remnants**: Converts bolt offcuts into clearance SKUs (`REM-` tags) with explicit `remnant` movements.
-- **🚚 Transfers (STN)**: Full **Stock Transfer Note** workflow (`Packed → Loaded → In Transit → Handing Over → Received`) via `GL 1210`, shortage reconciliation, and Gate Passes.
-- **🤝 Vendors & Mills**: Suppliers, mills & customer-vendors; bills, vouchers, debit notes/RTV, payment reminders, date-range ledgers, and mandatory **Backup-Before-Delete (`CSV` + `JSON`)**.
-- **📥 Purchase Orders**: **RFQ → Supplier Quotation → PO** with unreceived meter tracking, pre-populated **GRN** receiving, **Supplier Bills & 3-Way Match** (`matched` vs `variance_hold` + Manager PIN override), and **Payment Allocations**.
-- **🏭 Wholesale B2B**: Bulk B2B orders with MOQ validation, negotiated pricing, LR/transporter dispatch tracking, tax invoices, and waybills.
-
-### 3. Finance, Accounting & Analytics
-- **💼 Accounting**: **23-account COA**, Journal Entries, Trial Balance, GL Income Statement & Balance Sheet (`A = L + E`), Fiscal Period Close → Retained Earnings (`3100`), AR (`1100`) & AP (`2010`) control reconciliation, Cash Drawer Flow, Bank/OD Accounts, Petty Cash Vouchers, **Cheques Vault** (`We Have` / `We Gave` / **3rd-Party Supplier Endorsement**), and Hand Exchanges.
-- **💳 Credit Ledger**: Customer Khata accounts reconciled directly to `GL 1100`, branch limits, aging, split repayments, and WhatsApp reminders.
-- **📈 Reports**: 6 printable/CSV tabs including **Authoritative Line-Item Tax Schedule** (CGST/SGST slab accuracy), `Party Balances`, `Inventory Valuation`, `Dead Stock`, `Sales by Vendor`, and `Sales by Staff`.
-- **🔬 Analyse (BI)**: **10 BI Views**: `P&L & Margin`, `Peak Hours & Days`, `Web Visitors & Funnel`, `Product Performance`, `Inventory Velocity`, **`Alerts & Risk DB`**, `Customer Cohorts`, `Vendor Mix`, `Staff Leaderboard`, and `Operations Pulse`.
-
-### 4. Storefront, Messaging & System Administration
-- **🌐 Storefront**: Public catalog showcase (`/`, `/store`), live branch availability, Flash Web Offers, **Express Storefront Order** checkout (`createStorefrontOrder`), live branch chat, and dwell-time analytics.
-- **💬 WhatsApp Center**: Outbound invoice, credit overdue, tailoring ready, and supplier reminder logs.
-- **⚙️ Settings (24 Tabs)**: Store & Branches, POS & Sales, Receipts & Hardware (WebUSB/WebSerial + drawer diagnostics), Catalogs & Finance, Access Control (11-Role RBAC + 42-Column Field Visibility + Feature Modules), Dummy Admin Sandbox, Offline Storage, live Firestore/MySQL **Database & Migration** + SQL dump, and Backup & Wipe.
-
-</details>
+### Mutual Exclusivity & Controlled Cutover Rules
+- `POST /api/system/activate-backend` enforces:
+  - Target must be strictly `"mysql"` or `"firestore"`.
+  - If `ERP_AUTHORITATIVE_BACKEND` locks the opposite engine → `409 AUTHORITATIVE_BACKEND_MISMATCH`.
+  - If a persisted backend is already active and differs from target → requires **both** authenticated `role === 'super_admin'` (`403` otherwise) **and** `confirmCutover: true` (`409` otherwise).
+  - Never switches on a failed MySQL connection test—authority is written **only after** `SELECT 1` succeeds and (when self-hosted without env vars) encrypted credentials succeed.
+- Client-side `src/lib/databaseRouter.ts` mirrors this rule with `blockedAttemptsCount` telemetry so inactive providers are halted inside the browser too.
 
 ---
 
-## ⚙️ ERP, Accounting & Inventory Engines
+## 🔐 4. Self-Hosted Encrypted MySQL Credential Store
 
-All core business invariants reside in pure TypeScript engines under `src/erp/` shared across client services and trusted server routes:
+When deploying without pre-set `MYSQL_*` environment variables, administrators can enable full in-app MySQL provisioning via `ERP_SELF_HOSTED_DB_CONFIG=true` backed by `src/server/mysqlCredentialStore.ts`.
 
-- **Double-Entry Accounting (`src/erp/accountingEngine.ts`)**: Seeds **23 locked system accounts** across Assets (`1010`–`1300`), Liabilities (`2010`–`2200`), Equity (`3100`), Revenue (`4010`–`4110`), and Expenses (`5010`–`6010`). Enforces balanced postings (`|DR - CR| <= 0.01`), closed fiscal period locks, and idempotency keys on every entry.
-- **Stock Ledger & Strict AVCO (`src/erp/stockLedgerEngine.ts`)**: Records immutable `StockMovement` (`STK-YYYYMMDD-NNNNN`) rows with running `balanceAfter` and `unitCostAtEvent`. Recalculates branch `avgUnitCost` on inbound receipts/returns and locks `InventoryCostSnapshot` (`costAtSale`) on outbound sales. `fallbackCostPrice` is restricted solely to `migration`, `opening_stock`, and initial stock seeding.
-- **Purchasing, Tax, Warehouses & Offline Sync (`src/erp/*`)**: Covers 3-Way Match (`PO ↔ GRN ↔ Supplier Invoice`), shared deterministic CGST/SGST line-item tax math (`taxEngine.ts`), 5-level bin tracking (`warehouseEngine.ts`), and `idempotencyKey` offline retry queues (`offlineSyncEngine.ts`).
-- **12-Invariant Self-Audit (`src/erp/integrityChecker.ts` via `POST /api/erp/integrity-check`)**: Continuously verifies `GL_DOUBLE_ENTRY_BALANCE`, `BALANCE_SHEET_EQUATION`, `GL_LINES_REFERENTIAL_INTEGRITY`, `SKU_MOVEMENT_RECONCILIATION`, `STOCK_BALANCE_MATH_CONSISTENCY`, `NEGATIVE_STOCK_POLICY`, `INVENTORY_GL_1200_PARITY`, `IN_TRANSIT_TRANSFER_PARITY`, `AR_SUBLEDGER_1100_PARITY`, `AP_SUBLEDGER_2010_PARITY`, `GRNI_AND_THREE_WAY_MATCH`, and `IDEMPOTENCY_AND_DUPLICATE_GUARDS`.
+### Cryptographic Design & Separation of Concerns
+
+| Property | Exact Implementation |
+| :--- | :--- |
+| **Cipher & Mode** | **AES-256-GCM** (authenticated encryption with integrity verification) |
+| **Key Derivation** | **HKDF-SHA256** (`32` bytes derived from master key) |
+| **HKDF Salt** | `razt-erp-mysql-credential-store-salt-v1` |
+| **HKDF Info** | `razt-erp-mysql-aes-256-gcm-v1` |
+| **GCM AAD** | `razt-erp-mysql-credentials-envelope-v1` (binds envelope context against tampering) |
+| **IV** | Cryptographically random **12 bytes** (`crypto.randomBytes(12)`) per write |
+| **Key Sources** | **Strictly separate** from ciphertext store: <br>1. `ERP_CREDENTIAL_ENCRYPTION_KEY` env var / secret manager (`>= 32` non-placeholder chars, `>= 6` distinct chars) <br>2. `ERP_CREDENTIAL_KEY_FILE` path on disk (must NOT equal `storePath`; otherwise `CREDENTIAL_KEY_SEPARATION_VIOLATION`) |
+| **Storage Path** | `ERP_CREDENTIAL_STORE_PATH` or default `data/erp-mysql-credentials.enc.json` |
+| **Write Safety** | Atomic `.tmp` file write → `fs.renameSync()` → `mode: 0o600` (directory `0o700`) |
+| **JSON Envelope Shape** | `{ version: 1, algorithm: "aes-256-gcm", iv, authTag, ciphertext, updatedAt }` |
+| **Transport Security Tag** | Decrypted credentials carry `source: 'self_hosted_encrypted_store'` — **NOT** `'server_env'` — so `MYSQL_ALLOW_PRIVATE_SERVER_HOST` SSRF bypass never applies to them; strict DNS pinning & TLS remain active! |
+
+### Complete Credential Lifecycle (Never Leaked)
+1. **Before Connecting**: `POST /api/system/activate-backend` checks `resolveCredentialStoreKey()` **before** opening a socket; missing/weak/co-located keys fail closed with `503` (`CREDENTIAL_ENCRYPTION_KEY_MISSING`, `CREDENTIAL_ENCRYPTION_KEY_WEAK`, or `CREDENTIAL_KEY_SEPARATION_VIOLATION`).
+2. **Validate First**: Connects via `openPinnedMySqlConnection(cfg, { includeDatabase: false })`, runs `SELECT 1` and probes `USE \`<database>\``. Failures leave **neither** `erp-authority.json` **nor** `erp-mysql-credentials.enc.json` on disk.
+3. **Encrypt & Persist Separately**: Writes encrypted envelope to `erp-mysql-credentials.enc.json` (`0o600`), then writes `{ authoritativeBackend: "mysql", selectedAt, updatedBy, source: "setup_wizard" }` to `erp-authority.json`.
+4. **Browser Memory Wipe**: `DatabaseSetupWizardModal.tsx` immediately clears `password` and `bootstrapSecret` React state after submission. `sanitizeDatabaseConfigForStorage()` strips passwords before any storage write.
+5. **Restart & Subsequent Requests**: On cold restart with zero `MYSQL_*` env vars and browser credentials cleared (`{ config: { activeProvider: 'mysql' } }`), `buildServerOwnedMysqlConfig()` decrypts credentials directly on the server. Wrong/missing keys return `null`, forcing `setupRequired: true` (fail-closed).
+6. **Zero Exposure Guarantee**: Passwords, hosts, usernames, and keys never appear in `GET /api/system/capabilities`, `POST /api/system/activate-backend` responses, `erp-authority.json`, `localStorage`, IndexedDB, Firestore, or normal ERP tables.
 
 ---
 
-## 🛡️ Security, RBAC & API Reference
+## 🧭 5. All 18 Operational Modules & 24 Settings Tabs
 
-### 11-Role RBAC Hierarchy
-- **Executive**: `super_admin` *(multi-branch control, RBAC & 42-column field governance, fiscal period close, operational DB wipes, Z-report reopen)*
-- **Managerial**: `branch_admin`, `store_manager` *(branch operations, persistent single-use override approvals for discounts, voids, and 3-way-match variances)*
-- **Specialists**: `accountant`, `inventory_manager`, `wholesale_manager`
-- **Operations & Oversight**: `cashier`, `cutting_master`, `tailor_master`, `staff`, `auditor`
+Every workspace module is lazy-loaded inside `ModuleErrorBoundary` with chunk-retry recovery (`lazyWithRetry.ts`). Both modules and Settings tabs respect **11-Role RBAC** and **Feature Module Hiding**.
 
-### Security & Transport Controls
-- **Isolated Credential Vault**: `scrypt` password/PIN hashes and random per-user salts live exclusively in `staffCredentialsPrivate` / `staff_credentials_private`.
-- **Live DB `sessionVersion` Revocation**: Every authoritative MySQL and Firestore operation re-checks the live user row and rejects deactivated users, role downgrades, branch changes, or stale `sessionVersion` tokens (`401 SESSION_REVOKED`).
-- **Strict TLS & SSRF/DNS Pinning**: Production MySQL enforces `rejectUnauthorized: true` (`MYSQL_SSL_CA`), resolves & blocks private/loopback/IMDS/multicast IPs against DNS rebinding, and connects directly to the pinned IP with TLS SNI verification. Only explicit server-env `MYSQL_HOST` with `MYSQL_ALLOW_PRIVATE_SERVER_HOST=true` permits private VPC endpoints.
-- **Scoped Queries & Versioned Migrations**: Sensitive broad-table reads return `BROAD_TABLE_READ_DISABLED`; reports/views read through role- & branch-scoped `/api/erp/query/*` endpoints. Arbitrary SQL execution is blocked in favor of server-controlled versioned `schema_migrations`.
-- **Sealed One-Time Bootstrap & Multi-Instance Rate Limiting**: Bootstrap endpoints require both `ERP_BOOTSTRAP_ENABLED=true` + matching `ERP_BOOTSTRAP_SECRET` and an uninitialized DB, then permanently seal `erp_bootstrap_state` / `systemSecurity/bootstrapState`. Optional `REDIS_URL` + `TRUST_PROXY` coordinate rate limiting across replicas.
+### 18 Workspace Modules (4 Functional Groups)
 
-<details>
-<summary><strong>Server API Reference (<code>/api/system/*</code>, <code>/api/auth/*</code>, <code>/api/erp/*</code>, <code>/api/db/*</code>)</strong></summary>
+#### A. Counter, Sales & Workshop (4 Modules)
+| Tab ID | Component(s) | Deep Feature Set |
+| :--- | :--- | :--- |
+| `dashboard` | `RoleDashboard.tsx` | Role-scoped KPIs, **MFD/EXP Expiry Alerts**, **Float Discrepancy Alerts**, **Security/Pricing Alerts**, click-to-origin deep linking into origin modals, and storefront visitor metrics. |
+| `pos` | `PosTerminal.tsx` + 9 modals (`ShiftModal`, `ReturnExchangeModal`, `ReturnProductFromBillModal`, `AdditionalDiscountModal`, `BillTrackingModal`, `EditSaleModal`, `PosWebOffersModal`, `QuickEditPosHeadingModal`, `ReceiptPrintModal`) | Single-barcode multi-variety & Color/Size variant picker with per-variant `priceOptions`; live `Available = On Hand - Reserved` checks; promotional quantity rules; IndexedDB Held Bills; split tenders (`Cash`, `Card`, `UPI`, `Cheque`, `Credit`, `RV` vouchers); 3-tab Returns modal with anti-double-return invoice lock; thermal/A4/A5/WhatsApp bills; raw ESC/POS cash drawer kick & diagnostics. |
+| `day_closing` | `DayClosingManager.tsx` | Blind cash denomination handover, shift locking, automatic `FloatDiscrepancyAlert` generation, and Super Admin closed Z-report reopening. |
+| `tailoring` | `TailoringManager.tsx` | Customer measurement cards, store fabric SKU linking with live branch AVCO preview, ledger-backed cloth consumption (`DR 1220 Tailoring WIP / CR 1200 Inventory`), Master Tailor workflow stages, job-card printing, and WhatsApp ready alerts. |
 
-| Group | Endpoint | Method | Purpose |
+#### B. Inventory, Logistics & Procurement (7 Modules)
+| Tab ID | Component(s) | Deep Feature Set |
+| :--- | :--- | :--- |
+| `inventory` | `InventoryManager.tsx`, `EditFabricModal.tsx`, `BulkCsvManager.tsx`, `BulkImageManagerModal.tsx`, `PrePrintAdjusterModal.tsx`, `ProductDetailAuditModal.tsx`, `ProductImageUploader.tsx` | **6-Group + All-Fields Modals** across **38 base + N dynamic branch headers**, dynamic **"Columns (X/N)"** drawer, ledger-backed `adjustStockWithLedger`, `Avail / Rsv / Tr` badges, low-stock reorder queues, catalog fraud scans, and chronological **Product Audit Dossier** (`explainSkuStockBalance`). |
+| `barcodes` | `BarcodePrinterManager.tsx` | 7 label presets (`50×25`, `60×40`, `100×60`, `A4 24-up`, custom mm), SVG Code-128 generator, raw **ZPL** (`generateZplScript`) & **TSPL** (`generateTsplScript`) hardware printing with error diagnostics, and permission-gated 10-letter Secret Cost Cipher (**5 built-in presets**). |
+| `remnants` | `FabricRemnantsManager.tsx` | Converts bolt offcuts into clearance `REM-` SKUs with explicit `remnant` ledger movements and markdown pricing. |
+| `transfers` | `StockTransferManager.tsx` | Full **Stock Transfer Note (`STN`)** lifecycle (`Packed → Loaded → In Transit → Handing Over → Received`), origin dispatch (`DR 1210 In Transit / CR 1200 Inventory`), destination shortage reconciliation (`DR 5100 Shrinkage`), and Gate Passes. |
+| `vendors` | `VendorManager.tsx` | Suppliers, mills, and dual customer-vendors; purchase bills, vouchers, debit notes/RTV, payment reminders, date-range running ledgers, and mandatory **Backup-Before-Delete (`CSV` + `JSON`)**. |
+| `purchase_orders` | `InwardPOManager.tsx` | Unified **RFQ → Supplier Quotation → PO** with unreceived meter tracking, pre-populated **GRN** receiving (`buildGrnItemsFromPo`), **Supplier Bills & 3-Way Match** (`matched` vs `variance_hold` + Manager PIN override), and **Payment Allocations** across open bills. |
+| `wholesale` | `WholesaleManager.tsx` | Bulk B2B consignments with MOQ enforcement, negotiated pricing, LR/transporter dispatch tracking, tax invoices, and waybills. |
+
+#### C. Finance, Accounting & Analytics (4 Modules)
+| Tab ID | Component(s) | Exact Sub-Tabs / Workspaces |
+| :--- | :--- | :--- |
+| `accounting` | `AccountingDashboard.tsx` | **9 Sub-Tabs**: `customers` (Khata/AR), `sales`, `purchases`, `cheques` (We Have / We Gave / **3rd-Party Supplier Endorsement**), `cashflow` (Cash Drawer & Bank/OD), `expenses` (Petty Cash Vouchers), `handexchange`, `reports`, and **`gl`** (23-Account COA, Journals, Trial Balance, P&L, Balance Sheet, Fiscal Period Close, AR/AP Reconciliation). |
+| `credit_ledger` | `CustomerCreditLedger.tsx` | Customer Khata reconciled directly to `GL 1100`, branch credit limits, overdue aging, multi-mode repayments, and WhatsApp reminders. |
+| `reports` | `SalesReports.tsx` | **6 Printable/CSV Tabs**: `sales_tax` (Authoritative CGST/SGST Line-Item Schedule), `party_balances`, `inventory_stock`, `dead_stock`, `by_vendor`, and `by_staff`. |
+| `analyse` | `AnalyseDashboard.tsx` + `OperationsPulsePanel`, `PeakTimeAnalyticsPanel`, `WebVisitorsAnalyticsPanel` | **10 BI Workspaces**: `pnl` (P&L & Financial Velocity), `peak_time` (Peak Hours & Days), `web_visitors` (Search Demand & Funnel), `products` (SKU Matrix/Categories/Weaves), `inventory_velocity` (Dead Stock & Reorder), `customers` (Cohorts & Credit), `vendors` (Retail & Sell-Through), `staff` (Productivity & Margins), `operations` (All Operations Pulse), and **`alerts`** (Alerts & Risk Audit DB). |
+
+#### D. Storefront, Messaging & System Administration (3 Modules)
+| Tab ID | Component(s) | Deep Feature Set |
+| :--- | :--- | :--- |
+| `storefront` | `CustomerStorefront.tsx` | Public catalog (`/`, `/store`), live branch availability, Flash Web Offers, **Express Storefront Order** (`buildStorefrontOrder`), live branch chat (`24h TTL`), and dwell-time analytics (staff previews excluded). |
+| `whatsapp` | Notifications center | Outbound invoice, credit overdue, tailoring ready, and supplier reminder dispatch logs. |
+| `settings` | `SettingsManager.tsx` (5,333 LOC) | **24 RBAC-Gated Settings Tabs** across 5 groups (listed verbatim below). |
+
+### All 24 Settings Tabs (Across 5 Groups)
+
+| Group | Tab ID | Title | Key Controls |
 | :--- | :--- | :--- | :--- |
-| **System** | `/api/system/capabilities` | `GET` | Non-sensitive backend readiness, authority state, self-hosted & encryption flags |
-| **System** | `/api/system/firebase-web-config` · `/api/system/configure-firebase` | `GET`/`POST` | Serve active Firebase Web SDK JSON or validate & save `firebase-applet-config.json` |
-| **System** | `/api/system/activate-backend` | `POST` | Validate Firebase/MySQL, encrypt self-hosted creds if enabled, and lock single authority |
-| **Auth** | `/api/auth/login` · `/api/auth/terminal-session` | `POST` | Verify `scrypt` credentials, bind Firebase `/terminalSessions/{uid}`, mint `HttpOnly` token |
-| **Auth** | `/api/auth/verify-override` · `/api/auth/staff-upsert` | `POST` | Mint 2-min single-use override token; Super Admin/bootstrap `scrypt` user upsert |
-| **Auth** | `/api/auth/session` · `/api/auth/logout` | `GET`/`POST` | Validate live DB session (`sessionVersion`) or clear session cookie |
-| **ERP Query** | `/api/erp/query/{sales,ledger,cash-treasury,customers,suppliers,audit-events,stock,staff}` | `POST` | Role-checked, branch-scoped, field-projected, date-bounded paginated queries |
-| **ERP Tx** | `/api/erp/sales/{post,void}` · `/api/erp/returns/post` · `/api/erp/credit/payment` | `POST` | Atomic POS checkout, void, return/exchange, and Khata AR repayment |
-| **ERP Stock** | `/api/erp/inventory/adjust` · `/api/erp/transfers/{dispatch,receive}` · `/api/erp/tailoring/consume` | `POST` | Atomic stock adjustments, STN in-transit logistics, and tailoring WIP consumption |
-| **ERP Procure** | `/api/erp/purchasing/{grn,invoice,payment}` | `POST` | Atomic GRN AVCO receipts, 3-Way-Match supplier bills, and payment allocations |
-| **ERP Finance** | `/api/erp/cash/expense` · `/api/erp/cheques/status` · `/api/erp/accounting/{journal,close-period}` | `POST` | Atomic petty cash expenses, cheque clearing/bouncing, GL journals & period close |
-| **ERP Audit** | `/api/erp/audit/event` · `/api/erp/operational/commit` · `/api/erp/integrity-check` | `POST` | Append-only audit events, batched offline sync commits, and 12-invariant check |
-| **DB Admin** | `/api/db/firestore/{push-migration,wipe-operational}` | `POST` | Super Admin Firestore Admin migration push & operational wipe |
-| **DB Admin** | `/api/db/mysql/{test,migrate-now,wipe-operational,mutate,fetch-table,:table}` | `POST`/`GET` | SSRF-pinned MySQL probe, versioned schema migrations, wipe, and allowlisted catalog bridge |
+| **1. Store & Multi-Branch** | `company` | Global Organization | Enterprise name, GSTIN/PAN, address, phone, currency (**60 currencies**), tax mode |
+| | `locations` | Branch Settings | Multi-branch outlets, custom receipt prefixes, state GST codes, branch phones |
+| | `inter_branch_clearing` | Inter-Branch Clearing | Cross-branch return clearing accounts & settlement balances |
+| | `web_customizer` | Web Page Customizer | Storefront hero, banners, web offers, theme colors & sections |
+| **2. POS & Billing Registers** | `pos_rules` | POS Terminal & Heading | Heading marquee, tax-inclusive toggle, price floor, expiry lookahead, cheque alert threshold |
+| | `pos_terminals` | POS Terminals | Register counters, opening floats & shift synchronization |
+| | `feature_modules` | Feature Modules | Toggle 6 optional modules (tailoring, remnants, cheques, hand exchange, petty cash, bill tracking) |
+| | `loyalty` | Customer Loyalty | Points accrual, Silver/Gold/Platinum tiers, redemption rules, walk-in phone policy |
+| | `branch_chat` | Branch Cashier Chat | Storefront live inquiry settings & `24h TTL` auto-delete policy |
+| **3. Receipts, Printing & Hardware** | `invoice` | Invoicing & Receipt Paper | `80mm`/`58mm`/`A4`/`A5` layouts, `branchcodeyymmddxxx` series, RV voucher format, **31 customizable receipt lines** |
+| | `receipt_fonts` | Receipt Fonts & Uploads | Upload custom `.ttf`/`.woff`/`.woff2` brand fonts; control heading weights & sizes |
+| | `printers` | Common Printers | Profiles for Epson TM-T88, Star TSP143, Xprinter POS58, Zebra ZD220, TSC TE244 + RJ11 drawer kick |
+| | `barcodes` | Barcode & Price Cipher | 0–9 digit cipher encoding, repeat rules, Zebra ZPL / TSC TSPL formatting |
+| | `logos` | Brand & Printer Logos | Dashboard logo + monochrome thermal printer logo |
+| **4. Catalogs, Banking & Automation** | `categories` | Master Catalogue Settings | **13 editable master catalogs** (billing counters, weaves, tax slabs, units, finishes, payment modes, etc.) |
+| | `inventory_fields` | Product Form Visibility | Default visibility & locks across all 38 base + dynamic branch headers |
+| | `banks` | Bank Accounts & Ledger | Current/overdraft accounts, UPI QR, cheque clearing & reconciliation |
+| | `bulk_images` | Bulk Image Upload | Auto-match photos by exact Name, SKU, or Barcode with WebP optimization (`imageMatchingEngine.ts`) |
+| | `whatsapp` | WhatsApp Automation | Cloud API configuration, e-bill templates & dispatch alerts |
+| **5. Security, Cloud & System** | `access_control` | Admin Controls & Roles | 11-Role RBAC matrix, staff accounts, password/PIN resets (`sessionVersion` bump) & 42-col field matrix |
+| | `offline_storage` | Offline & IndexedDB | Multi-GB vault inspection, queue retry/conflict resolution & cache health |
+| | `database_migration` | Database Migration | Authority monitor, SQL dump export, Firestore rules copy button, push-migration, Launch Setup Wizard |
+| | `backup` | Backup, Export & Reset | Full JSON snapshot dump/restore & Super Admin operational wipe |
+| | `dummy_admin` | Dummy Admin & Masking | Audit-mode decoy profile & selective visibility (`4–5 of 10` staging queue review) |
+
+---
+
+## 📋 6. Catalog Field Governance (38 Base + Dynamic Branches)
+
+`src/utils/inventoryFieldConfig.ts` aligns manual product creation/editing **1-to-1** with bulk CSV import/export headers (`getProductCsvColumnSpecs`). With 4 default branches (`MAIN`, `WAREHOUSE`, `BOUTIQUE`, `OUTLET`), this totals **42 exact columns**.
+
+### All 6 Form Groups & Every Field Key
+
+| Group | Fields | Keys (`*` = Sensitive, `†` = Required) |
+| :--- | :---: | :--- |
+| **1. Identity & Classification** | **9** | `Name`†, `Barcode`, `Code`, `ProductType`, `Category`, `Weave`, `Color`, `ColorHex`, `Size` |
+| **2. Textile Specs & Dates** | **8** | `WidthInches`, `GSM`, `RollId`, `BatchNumber`, `DyeLotNumber`, `Unit`, `MfdDate`, `ExpiryDate` |
+| **3. Pricing, Tax & Promos** | **8** | `CostPrice`*, `RetailPrice`, `WholesalePrice`*, `MinWholesaleQty`, `TaxRatePercent`, `HSNCode`, `DiscountType`, `DiscountValue` |
+| **4. Branch Stock & Alerts** | **2 + `N`** | `Quantity`, `MinStockAlert`, plus dynamic **`Stock_<BRANCH_CODE>`** inserted immediately after `MinStockAlert` |
+| **5. Sourcing & Mill Billing** | **6** | `SourceType`, `SupplierName`, `PurchaseBillRef`, `PaymentStatus`*, `PaymentMethod`*, `LoomNumber` |
+| **6. Variants, Multi-Price & Notes** | **5** | `SameBarcodeMultiPrice`, `BarcodePriceVariants`, `MultiVariantEnabled`, `ColorSizeVariants`, `Notes` |
+
+### 3-Layer Governance Cascade (`resolveEffectiveInventoryFields()`)
+1. **Layer 1 — Role & Access Matrix (`roleInventoryFieldAccess`)**: Denying a group or field blocks visibility and prevents the operator from toggling it ON (`super_admin` always permitted; `CostPrice` also checks `canSeeCostPrice`).
+2. **Layer 2 — Global Visibility Defaults (`inventoryFieldVisibility.hiddenFields`)**: Organization-wide defaults configured under Settings → Product Form Visibility.
+3. **Layer 3 — Per-Form Operator Toggle (`formOverrides`)**: Permitted non-required headers can be toggled ON/OFF live inside the Manual Add/Edit modal without changing global defaults. `Name` is permanently required and cannot be hidden.
+
+---
+
+## ⚙️ 7. Pure ERP Domain Engines (`src/erp/`)
+
+All 12 modules under `src/erp/` are pure, deterministic TypeScript engines shared between client orchestrators and trusted server routes.
+
+### 7.1 Complete Module Map (`src/erp/`)
+
+| Engine File | Core Exported Functions & Responsibility |
+| :--- | :--- |
+| `accountingEngine.ts` | `buildDefaultChartOfAccounts`, `buildDefaultFiscalPeriod`, `findAccountByControl`, `validateJournalBalance`, `postBalancedJournalEntry`, `buildPosSaleJournalInput`, `buildSaleVoidJournalInput`, `buildReturnJournalInput`, `buildCustomerPaymentJournalInput`, `buildGrnJournalInput`, `buildSupplierInvoiceJournalInput`, `buildSupplierPaymentJournalInput`, `buildCashExpenseJournalInput`, `buildStockTransferDispatchJournalInput`, `buildStockTransferReceiptJournalInput`, `buildTailoringConsumptionJournalInput`, `computeTrialBalance`, `computeIncomeStatementFromGl`, `computeBalanceSheetFromGl`, `buildPeriodClosingJournalInput`, `reconcileArApSubledgersWithGl` |
+| `stockLedgerEngine.ts` | `makeStockBalanceId`, `computeAvailableQty`, `applyStockMovement`, `updateStockReservation`, `getBranchStockSummary`, `explainSkuStockBalance`, `deriveLegacyStockByLocation` |
+| `erpOrchestrator.ts` | Coordinates Stock Ledger + GL + Subledgers + Audit for all **13 domain commands**: `orchestrateSaleErpEffects`, `orchestrateSaleVoidErpEffects`, `orchestrateReturnErpEffects`, `orchestrateGrnErpEffects`, `orchestrateTransferDispatchErpEffects`, `orchestrateTransferReceiptErpEffects`, `orchestrateTailoringConsumptionErpEffects`, `orchestrateManualStockAdjustmentErpEffects`, `orchestrateCashExpenseErpEffects`, `orchestrateCustomerPaymentErpEffects`, `orchestrateChequeStatusErpEffects`, `orchestrateSupplierInvoiceErpEffects`, `orchestrateSupplierPaymentErpEffects` |
+| `canonicalContracts.ts` | `normalizeSaleLineItem`, `validateSalePayloadPreLedger`, `normalizeGrnLineItem`, `normalizeTransferLineItem`, `normalizeTailoringOrderConsumption` |
+| `purchasingEngine.ts` | `normalizeLegacyPurchaseOrders`, `buildGrnItemsFromPo`, `buildPoFromQuotation`, `evaluateThreeWayMatch`, `allocatePaymentAcrossSupplierInvoices` |
+| `taxEngine.ts` | `computeAuthoritativeLineTax`, `buildSaleTaxBreakdownFromLines`, `aggregateAuthoritativeTaxSchedule` |
+| `warehouseEngine.ts` | `getDefaultWarehouseId`, `buildDefaultWarehouseHierarchy`, `resolveWarehouseNodePath` |
+| `pricingAndReplenishmentEngine.ts` | `evaluatePromotionalPricing`, `generateReplenishmentSuggestions`, `buildStorefrontOrder` |
+| `offlineSyncEngine.ts` | `generateIdempotencyKey`, `createOfflineQueueEnvelope`, `processTransactionalOfflineQueue` |
+| `auditEngine.ts` | `buildImmutableAuditEvent`, `redactStaffCredentials`, `hashSecretClientSafe`, `verifySecretAgainstHash` |
+| `migrationBackfillEngine.ts` | `buildNonDestructiveErpBackfill`, `generateCompleteErpSqlDump`, `verifyErpMigrationIntegrity` |
+| `integrityChecker.ts` | `runErpIntegrityCheck` (12 automated invariants) |
+
+### 7.2 Complete 23-Account Locked Chart of Accounts (`accountingEngine.ts`)
+
+Every system account carries `id: "coa_<code>"`, `isSystemLocked: true`, and `active: true`:
+
+| Code | Account Name | Classification | Control Type | Normal Bal | Control Acct |
+| :---: | :--- | :--- | :--- | :---: | :---: |
+| `1010` | Cash on Hand (POS Register) | `asset` | `cash` | `debit` | Yes |
+| `1020` | Bank Accounts | `asset` | `bank` | `debit` | Yes |
+| `1030` | Cheques in Hand / Clearing | `asset` | `cheque_clearing` | `debit` | No |
+| `1100` | Accounts Receivable (AR Control) | `asset` | `ar` | `debit` | Yes |
+| `1200` | Inventory Asset | `asset` | `inventory` | `debit` | Yes |
+| `1210` | Inventory In Transit | `asset` | `inventory_in_transit` | `debit` | No |
+| `1220` | Tailoring Work-in-Progress | `asset` | `tailoring_wip` | `debit` | No |
+| `1300` | Input Tax / GST Recoverable | `asset` | `input_tax` | `debit` | No |
+| `2010` | Accounts Payable (AP Control) | `liability` | `ap` | `credit` | Yes |
+| `2020` | Goods Received Not Invoiced (GRNI) | `liability` | `grni` | `credit` | Yes |
+| `2100` | Customer Return Voucher Liability | `liability` | `voucher_liability` | `credit` | No |
+| `2200` | Sales Tax / GST Output Payable | `liability` | `output_tax` | `credit` | Yes |
+| `3100` | Retained Earnings | `equity` | `retained_earnings` | `credit` | Yes |
+| `3999` | Opening Balance Equity | `equity` | `opening_balance_equity` | `credit` | No |
+| `4010` | Retail Fabric & Garment Sales | `revenue` | `sales_revenue` | `credit` | No |
+| `4020` | Wholesale B2B Sales | `revenue` | `wholesale_revenue` | `credit` | No |
+| `4030` | Tailoring & Stitching Revenue | `revenue` | `tailoring_revenue` | `credit` | No |
+| `4100` | Sales Discounts (Contra Revenue) | `revenue` | `sales_discount` | `debit` | No |
+| `4110` | Sales Returns & Allowances (Contra Revenue) | `revenue` | `sales_return` | `debit` | No |
+| `5010` | Cost of Goods Sold (COGS) | `cogs` | `cogs` | `debit` | No |
+| `5020` | Tailoring Material & Job Cost | `cogs` | `tailoring_cost` | `debit` | No |
+| `5100` | Inventory Shrinkage & Damage Loss | `expense` | `shrinkage_damage` | `debit` | No |
+| `6010` | Operating & Petty Cash Expenses | `expense` | `operating_expense` | `debit` | No |
+
+### 7.3 Exact Double-Entry Journal Posting Matrix
+
+Every posting validates **>= 2 non-zero lines**, **non-negative debit/credit**, **no dual-sided line**, **balanced sum (`|DR - CR| <= 0.01`)**, **open Fiscal Period**, and **unique `idempotencyKey`**. Entry numbers follow `JE-YYYYMMDD-NNNNN`.
+
+| Operation (`sourceModule`) | Idempotency Key | Debit (DR) | Credit (CR) |
+| :--- | :--- | :--- | :--- |
+| **POS Sale** (`pos_sale`) | `sale.idempotencyKey` or `je_sale_{id}` | `1010 Cash` (net of change), `1020 Bank` (card+UPI), `1030 Cheque`, `1100 AR`, `2100 Voucher`, `4100 Discounts` + **`5010 COGS`** | `4010 Sales Revenue` (gross ex-tax), `2200 Output Tax` (per slab rate) + **`1200 Inventory`** |
+| **Sale Void** (`sale_void`) | `je_void_{id}` | Exact reversal: `4010`, `2200`, `1200` | Exact reversal: `1010`, `1020`, `1030`, `1100`, `2100`, `4100`, `5010` |
+| **Return / Exchange** (`sale_return`) | `je_return_{id}` | `4110 Sales Returns`, `2200 Output Tax` (prop.) + **`1200 Inventory`** (restocked cost) | Refund mode (`1010`/`1020`/`1100`/`2100 Voucher`) + **`5010 COGS`** |
+| **AR Payment** (`customer_payment`) | `je_ar_pay_{txId}` | `1010 Cash` / `1020 Bank` / `1030 Cheque` | `1100 AR Control` (tagged `partyType: 'customer'`) |
+| **GRN Receipt** (`grn`) | `je_grn_{grnId}` | `1200 Inventory Asset` | `2020 GRNI` (tagged `partyType: 'supplier'`) |
+| **Supplier Invoice** (`supplier_invoice`) | `je_sup_inv_{invId}` | `2020 GRNI` (if linked to GRN, else `1200`), `1300 Input Tax` | `2010 AP Control` (grand total, tagged `partyType: 'supplier'`) |
+| **Supplier Payment** (`supplier_payment`) | `je_ap_pay_{txId}` | `2010 AP Control` (tagged `partyType: 'supplier'`) | `1010 Cash` / `1020 Bank` / `1030 Cheque` |
+| **Cash Expense** (`cash_expense`) | `je_cash_exp_{txId}` | `6010 Operating Expenses` | `1010 Cash` or `1020 Bank` |
+| **STN Dispatch** (`stock_transfer_out`) | `je_stn_out_{stnId}` | `1210 Inventory In Transit` | `1200 Inventory Asset` |
+| **STN Receipt** (`stock_transfer_in`) | `je_stn_in_{stnId}` | `1200 Inventory` (dest.), `5100 Shrinkage` (shortage cost) | `1210 Inventory In Transit` (origin full cost) |
+| **Tailoring Consume** (`tailoring_consumption`) | `je_tlr_cons_{orderId}` | `1220 Tailoring WIP` | `1200 Inventory Asset` |
+| **Period Close** | — | Zeroes revenue accounts | Zeroes COGS/expenses; net profit/loss → **`3100 Retained Earnings`** |
+
+### 7.4 Stock Ledger, AVCO Math & Strict Costing (`stockLedgerEngine.ts`)
+
+- **Composite Balance ID**: `${fabricId}__${variantId || 'base'}__${warehouseLocationId}`
+- **Movement ID / Number**: `STK-YYYYMMDD-NNNNN` (append-only, zero updates/deletes)
+- **Precision**: Quantities rounded to **4 decimals** (`1e4`); monetary values rounded to **2 decimals** (`1e2`).
+- **Available Stock Formula**: `availableQty = max(0, onHandQty - reservedQty)`
+- **Inbound AVCO Recalculation (`delta > 0`)**:
+  ```ts
+  if (prevOnHand <= 0) {
+    newAvgCost = incomingCost;
+  } else if (nextOnHand > 0) {
+    newAvgCost = roundMoney((prevOnHand * prevAvgCost + delta * incomingCost) / nextOnHand);
+  }
+  ```
+- **Outbound Locking (`delta < 0`)**: `unitCostAtEvent = prevAvgCost`, `newAvgCost = prevAvgCost`. Writes an `InventoryCostSnapshot` (`csnap_*`) whenever `avgUnitCost` changes by `> 0.001` or on `opening_stock`.
+- **Strict Costing Policy**: `fallbackCostPrice` is accepted **only** for `movementType === 'opening_stock'` or `referenceDocType` in `['erp_migration', 'opening_backfill', 'initial_stock_seeding']`. Normal costed movements (`sale`, `return`, `transfer_out`, `transfer_in`, `stock_adjustment`, `damage`, `tailoring_consumption`) throw `MISSING_COST_DATA` if `avgUnitCost <= 0` (outbound) or incoming cost & existing avg are both `<= 0` (inbound).
+- **Available Stock Gate**: Outbound movements throw `INSUFFICIENT_AVAILABLE_STOCK` when `|delta| > prevAvailable + 0.0001` unless `allowNegativeStock` is explicitly set.
+
+### 7.5 5-Level Warehouse Hierarchy (`warehouseEngine.ts`)
+
+Generated deterministically per branch by `buildDefaultWarehouseHierarchy()`:
+```
+Company (wh_company_root / COMP)
+ └── Branch (wh_branch_{locId})
+      └── Main Warehouse (wh_main_{locId} / {CODE}-MW)
+           ├── Showroom Floor (wh_{locId}_showroom / {CODE}-SHW)   ← default POS deduction bin
+           ├── Back Store     (wh_{locId}_back_store / {CODE}-BST)
+           │    └── Rack A · Shelf 1 (wh_{locId}_rack_a_s1 / {CODE}-RA-S1)  ← zone/bin level
+           ├── Damaged        (wh_{locId}_damaged / {CODE}-DMG)
+           ├── Returns        (wh_{locId}_returns / {CODE}-RET)
+           ├── Quarantine     (wh_{locId}_quarantine / {CODE}-QRN)
+           ├── Reserved       (wh_{locId}_reserved / {CODE}-RSV)
+           └── In Transit     (wh_{locId}_in_transit / {CODE}-TRN)
+```
+
+### 7.6 Purchasing, 3-Way Match & Tax Engines
+- **3-Way Match (`purchasingEngine.ts`)**: Compares every `SupplierInvoiceLine` against linked `GRN` accepted qty and `PO` `unitCostRate`:
+  - Over-billing qty vs `acceptedMeters` adds `excess * billedUnitCost` to `totalVariance`.
+  - Price mismatch (`> 0.01`) adds `|billedUnitCost - poRate| * billedQty` to `totalVariance`.
+  - Result: `'matched'` if `issues.length === 0 || totalVariance <= toleranceAmount` (default **`1.00`**), else `'variance_hold'` (requires Manager PIN override to post).
+- **Payment Allocations (`allocatePaymentAcrossSupplierInvoices`)**: Sorts open invoices by `preferredInvoiceIds` first, then oldest `dueDate` (FIFO), updating `paidAmount`, `balanceDue`, `status` (`partially_paid` / `paid`), and returning any `unappliedCreditAmount`.
+- **Line-Item Tax (`taxEngine.ts`)**: Supports both **tax-exclusive** (`tax = taxable * rate / 100`) and **tax-inclusive** (`taxable = net / (1 + rate / 100)`, `tax = net - taxable`) math. `aggregateAuthoritativeTaxSchedule()` splits output tax cleanly into `cgstAmount = round(tax / 2)` and `sgstAmount = round(tax - cgst)` and adjusts for standalone returns.
+
+### 7.7 Offline Sync & Idempotency Queue (`offlineSyncEngine.ts`)
+- **Key Format**: `idem_${actionType}_${entityId}_${uuid}`
+- **13 Supported `actionType` Handlers**: `sale`, `return`, `customer_credit_payment`, `stock_adjustment`, `stock_transfer`, `po_receive`, `tailoring_consume`, `cash_transaction`, `customer_add`, `stock_update`, `customer_credit`, `shift_record`, `general`.
+- **Lifecycle**: `pending` → `syncing` → dropped on `applied` or `duplicate_ignored` (tracked in `newIdempotencyRecords`); flagged `conflict` (waits for manual resolution); retries up to `maxRetries = 5` before marking `failed`.
+
+### 7.8 All 12 Automated Integrity Invariants (`integrityChecker.ts`)
+
+Callable live via `POST /api/erp/integrity-check` against either MySQL or Admin Firestore:
+
+| ID | Code | Exact Formula / Rule | Severity Thresholds |
+| :---: | :--- | :--- | :--- |
+| `inv_01` | `GL_DOUBLE_ENTRY_BALANCE` | Every posted JE + global Trial Balance `\|DR - CR\|` | `CRITICAL` if any JE diff `> 0.02`, line-sum diff `> 0.05`, or TB diff `> 0.05` |
+| `inv_02` | `BALANCE_SHEET_EQUATION` | `Assets === Liabilities + Equity (+ Net Profit)` | `CRITICAL` if `!bs.isBalanced` |
+| `inv_03` | `GL_LINES_REFERENTIAL_INTEGRITY` | Every `journal_line.journalEntryId` exists in `journal_entries` | `CRITICAL` if any orphan line exists |
+| `inv_04` | `SKU_MOVEMENT_RECONCILIATION` | Every SKU/branch `stock_balances` matches chronological replay of `stock_movements` | `CRITICAL` if `!trace.isReconciled` |
+| `inv_05` | `STOCK_BALANCE_MATH_CONSISTENCY` | `availableQty === max(0, onHand - reserved)`; `reserved >= 0`, `inTransit >= 0` | `CRITICAL` if diff `> 0.01` or `< -0.001` |
+| `inv_06` | `NEGATIVE_STOCK_POLICY` | Checks `onHandQty < -0.0001` | `CRITICAL` if negative disallowed; `WARNING` if allowed |
+| `inv_07` | `INVENTORY_GL_1200_PARITY` | `Σ(onHandQty * avgUnitCost)` vs `GL 1200` balance | `PASS <= 0.50` · `WARNING <= 5.00` · `CRITICAL > 5.00` |
+| `inv_08` | `IN_TRANSIT_TRANSFER_PARITY` | `Σ(inTransitQty * avgUnitCost)` vs `GL 1210` balance + checks stale unreceived STNs | `CRITICAL` if diff `> 0.50` · `WARNING` if active STNs in transit |
+| `inv_09` | `AR_SUBLEDGER_1100_PARITY` | Customer credit subledger total vs `GL 1100` Control | `CRITICAL` if `!recon.arReconciled` |
+| `inv_10` | `AP_SUBLEDGER_2010_PARITY` | Supplier payable subledger total vs `GL 2010` Control | `CRITICAL` if `!recon.apReconciled` |
+| `inv_11` | `GRNI_AND_THREE_WAY_MATCH` | Zero duplicate active invoices per GRN; un-invoiced GRN sum vs `GL 2020` | `CRITICAL` on dup GRN invoice · `WARNING` if GRNI diff `> 5.00` |
+| `inv_12` | `IDEMPOTENCY_AND_DUPLICATE_GUARDS` | Unique JE `idempotencyKey`, zero stuck `processing` locks, voided sales require `voidReason` (`>= 3` chars) | `CRITICAL` on dup key/unaudited void · `WARNING` on stuck lock |
+
+---
+
+## 🗄️ 8. Database Schemas, MySQL Policies & Firestore Rules
+
+### 8.1 MySQL Security Policy Matrix (`src/utils/mysqlSecurityPolicy.ts`)
+
+Every table access via `/api/db/mysql/*` passes through `authorizeMySqlOperation()` which mirrors `firestore.rules` and layers additional server-side restrictions:
+
+- **50 `ALLOWED_MYSQL_TABLES`** (any table outside this set returns `400 DISALLOWED_TABLE`; identifiers must match `/^[a-zA-Z0-9_]{1,64}$/`).
+- **24 `ATOMIC_ERP_ONLY_TABLES`** (generic `/api/db/mysql/mutate` returns `403 MUTATION_VIA_ATOMIC_ERP_ONLY`):
+  `journal_entries`, `journal_lines`, `stock_balances`, `stock_movements`, `inventory_cost_snapshots`, `audit_events`, `sync_idempotency_keys`, `payment_allocations`, `sales`, `returns`, `return_vouchers`, `customer_credit_accounts`, `customer_credit_txs`, `supplier_invoices`, `supplier_transactions`, `goods_received_notes`, `cash_transactions`, `pos_shifts`, `cheques`, `hand_exchanges`, `stock_transfer_notes`, `stock_transfers`, `inter_branch_settlements`, `staff_credentials_private`.
+  *(Additionally, updating `fabrics.stockByLocation` directly via generic mutate is blocked with `403 MUTATION_VIA_ATOMIC_ERP_ONLY`.)*
+- **7 `IMMUTABLE_LEDGER_TABLES`** (`UPDATE`/`DELETE` blocked with `403 IMMUTABLE_LEDGER`):
+  `stock_movements`, `journal_entries`, `journal_lines`, `audit_events`, `activity_logs`, `sync_idempotency_keys`, `inventory_cost_snapshots`.
+- **5 `PUBLIC_READ_TABLES`** (readable by unauthenticated storefront):
+  `store_settings`, `fabrics`, `locations`, `branch_chats`, `pricing_rules`.
+- **40 `BROAD_READ_DISABLED_TABLES`** (generic fetch returns `403 BROAD_TABLE_READ_DISABLED`; must use scoped `/api/erp/query/*` endpoints).
+- **`staff_credentials_private`**: Always returns `403 CREDENTIAL_ISOLATED` on read endpoints.
+- **Delete Tiers**: **15 `SUPER_ADMIN_DELETE_TABLES`**, **16 `MANAGER_DELETE_TABLES`**, plus `fabrics` allows `manager` or `inventory_manager`, and `branch_chats` allows any `staff`.
+- **41 `OPERATIONAL_WIPE_MYSQL_TABLES`**: Cleared on Super Admin operational wipe while preserving `store_settings`, `locations`, `staff_users`, `staff_credentials_private`, `chart_of_accounts`, `fiscal_periods`, `warehouse_locations`, and `pricing_rules`.
+- **Dangerous SQL Blocklist (`isDangerousMigrationSql`)**: Rejects `INTO OUTFILE`, `INTO DUMPFILE`, `LOAD DATA LOCAL INFILE`, `LOAD_FILE`, `SHUTDOWN`, `GRANT ALL`, `REVOKE ALL`.
+
+### 8.2 Server-Controlled Versioned MySQL Migrations (`src/server/mysqlMigrations.ts`)
+
+Raw browser-supplied migration SQL is **blocked** in favor of idempotent server migrations tracked in `schema_migrations`:
+
+| Version | Tables / Schema Changes Applied |
+| :--- | :--- |
+| **`migration_001`** | 10 core tables (`store_settings`, `locations`, `warehouse_locations`, `chart_of_accounts`, `fiscal_periods`, `fabrics`, `staff_users`, `staff_credentials_private`, `customers`, `suppliers`) + `schema_migrations`, `erp_bootstrap_state`, `terminal_sessions` |
+| **`migration_002`** | 24 transactional/ledger tables (`stock_balances`, `stock_movements`, `inventory_cost_snapshots`, `journal_entries`, `journal_lines`, `sales`, `returns`, `return_vouchers`, `customer_credit_accounts`, `customer_credit_txs`, `goods_received_notes`, `inward_purchase_orders`, `supplier_invoices`, `supplier_transactions`, `payment_allocations`, `stock_transfer_notes`, `stock_transfers`, `inter_branch_settlements`, `tailoring_orders`, `cash_transactions`, `bank_accounts`, `cheques`, `hand_exchanges`, `audit_events`, `sync_idempotency_keys`) + `activity_logs`, `pos_shifts`, `system_alerts` |
+| **`migration_003`** | Security hardening: `ALTER TABLE staff_users ADD COLUMN sessionVersion INT NOT NULL DEFAULT 1` and `ALTER TABLE sync_idempotency_keys ADD COLUMN resultPayload LONGTEXT` |
+
+*(Note: `REAL_MYSQL_INNODB_TABLES` in `src/test-utils/mysqlRealInnoDbSchema.ts` defines the **34** strict InnoDB table DDLs used both by server migrations and live MySQL integration testing.)*
+
+### 8.3 Zero-Trust Firestore Rules (`firestore.rules`)
+
+`firestore.rules` contains **51 `match /` blocks** and **30 explicit `if false;` locks**:
+- **Zero Client Access (`allow read, write: if false;`)**: `staffCredentialsPrivate` (plus default catch-all `/{document=**}`).
+- **Server-Minted Sessions**: `terminalSessions/{authUid}` — readable only by owner UID or manager; `allow create, update, delete: if false`.
+- **Admin-Only Authoritative ERP Collections** (staff read where appropriate; **zero client create/update/delete**): `staffUsers`, `sales`, `returns`, `returnVouchers`, `customerCreditAccounts`, `customerCreditTxs`, `cashTransactions`, `cheques`, `handExchanges`, `inwardPurchaseOrders`, `goodsReceivedNotes`, `stockTransferNotes`, `stockTransfers`, `interBranchSettlements`, `supplierTransactions`, `supplierInvoices`, `paymentAllocations`, `chartOfAccounts`, `fiscalPeriods`, `journalEntries`, `journalLines`, `stockBalances`, `stockMovements`, `inventoryCostSnapshots`, `auditEvents`, `syncIdempotencyKeys`, `storefrontOrders` (read/write restricted appropriately).
+- **Validated Catalog & Operational Collections**: `storeSettings` (public read, `isSuperAdmin()` write), `fabrics` (public read, `isStaff()` validated write, `isManager() || inventory_manager` delete), `branchChats`, `storefrontSessions`, `systemAlerts` (strict schema checks & immutable fields), `returnVouchers` (immutable `voucherNumber`, `originLocationId`, `totalCreditAmount`).
+
+---
+
+## 🛡️ 9. Security, Cryptography, RBAC, SSRF & Rate Limiting
+
+### 9.1 Exact 11-Role × 15-Action Matrix (`ROLE_PERMISSION_MATRIX` in `src/server/erpAuth.ts`)
+
+| Role | `discount` | `price` | `refund` | `void` | `stock_adj` | `cash_op` | `sup_pay` | `credit_lim` | `user_mgmt` | `period_close` | `grn` | `stn_out` | `stn_in` | `tailor` | `journal` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `super_admin` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `branch_admin` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `store_manager` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | — |
+| `accountant` | — | — | — | — | — | ✅ | ✅ | ✅ | — | ✅ | — | — | — | — | ✅ |
+| `inventory_manager` | — | — | — | — | ✅ | — | — | — | — | — | ✅ | ✅ | ✅ | — | — |
+| `wholesale_manager` | ✅ | — | — | — | — | — | — | ✅ | — | — | — | — | — | — | — |
+| `cashier` | — | — | — | — | — | ✅ | — | — | — | — | — | — | — | — | — |
+| `cutting_master` | — | — | — | — | ✅ | — | — | — | — | — | — | — | — | ✅ | — |
+| `tailor_master` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✅ | — |
+| `auditor` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `staff` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+
+### 9.2 Cryptographic & Session Hardening
+- **Password & PIN Hashing (`hashSecretScrypt`)**: `crypto.scryptSync(secret, salt, 32)` with random 16-byte hex salt stored as `scrypt$<salt>$<hexDigest>` inside `staff_credentials_private` / `staffCredentialsPrivate`. Legacy `sha256$<salt>$<hex>` supported for verification only using `crypto.timingSafeEqual`. Plaintext comparison is strictly disabled.
+- **Session Cookies**: Cookie `razt_erp_session` signed with **HMAC-SHA256** (`SESSION_SECRET`, **mandatory `>= 32` non-placeholder chars in production**; ephemeral in-memory dev secret only when `NODE_ENV !== 'production'`). Flags: `Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=86400`.
+- **Live DB `sessionVersion` Revocation**: Updating password, PIN, role, branch, or active flag automatically increments `sessionVersion`. Every authoritative request re-reads the database user row and rejects mismatches with `401 SESSION_REVOKED`.
+- **Single-Use Fail-Closed Manager Overrides**: `POST /api/auth/verify-override` issues a **2-minute** (`120s`) HMAC token bound to `{ overrideId, approverId, approverRole, action, branchId }`. Consumption inserts `ovr_${overrideId}` into `sync_idempotency_keys` / `syncIdempotencyKeys` inside the active DB transaction—volatile in-memory fallback is forbidden in production (`OVERRIDE_PERSISTENCE_REQUIRED`).
+- **One-Time Permanently Sealed Bootstrap**: Requires `ERP_BOOTSTRAP_ENABLED=true`, timing-safe match of `ERP_BOOTSTRAP_SECRET` (`>= 16` non-placeholder chars), AND uninitialized empty database (`staff_users`, `store_settings`, `sales`, `fabrics`, `audit_events`). Once used, writes `erp_bootstrap_state` (`id='singleton', completed=1`) / `systemSecurity/bootstrapState` so clearing `staff_users` can never reopen bootstrap.
+
+### 9.3 HTTP Security, SSRF/DNS Pinning & Rate Limiting
+- **Express Security Headers (`server.ts`)**: `x-powered-by` disabled; strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `X-Permitted-Cross-Domain-Policies: none`, `X-Download-Options: noopen`.
+- **JSON Limit & CSRF Guard**: `express.json({ limit: '25mb' })`; mutating `/api/*` requests carrying session cookies (without `Bearer` header) require CSRF header/origin validation (`X-Requested-With` / same-origin).
+- **SSRF Firewall & DNS-Rebinding IP Pinning (`mysqlSecurityTransport.ts`)**:
+  - Blocks hostnames: `localhost`, `ip6-localhost`, `ip6-loopback`, `*.localhost`, `*.local`, `*.internal`, `metadata.google.internal`, `*instance-data*`, and free-tier hosts blocking port `3306` (`infinityfree.com`, `epizy.com`, `byetcluster`, `rf.gd`, `000webhost`).
+  - Blocks ports `< 1024`, `> 65535`, and forbidden ports: `20, 21, 22, 23, 25, 53, 80, 443, 110, 143, 445, 2375, 5000, 8080, 8443, 9200`.
+  - Blocks resolved IPv4: `0/8`, `127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16` (cloud IMDS), `100.64/10` (CGNAT), `224/4` (multicast), `240/4`, and documentation blocks (`192.0.0/24`, `192.0.2/24`, `198.18/15`, `198.51.100/24`, `203.0.113/24`).
+  - Blocks resolved IPv6: `::`, `::1`, IPv4-mapped `::ffff:*` (re-checked as IPv4), `fc00::/7` (ULA/AWS metadata), `fe80::/10`, `ff00::/8`, `2001:db8::/32`.
+  - Connects directly to **`dest.pinnedIp`** while setting TLS `servername` and `checkServerIdentity` to **`dest.originalHost`** (`minVersion: 'TLSv1.2'`, `rejectUnauthorized: true` in production, `MYSQL_SSL_CA` support).
+  - Private VPC endpoints (`MYSQL_ALLOW_PRIVATE_SERVER_HOST=true`) apply **strictly** to `source === 'server_env'`—never to browser or self-hosted encrypted configs.
+- **Distributed Rate Limiter (`src/server/rateLimiter.ts`)**: Default **`60 req / 60s`**. Supports either `MemoryRateLimitStore` or a **zero-dependency custom TCP/TLS RESP `RedisRateLimitStore`** using atomic Lua (`INCR` + `PEXPIRE` + `PTTL`). Set `RATE_LIMIT_REQUIRE_REDIS=true` to fail closed (`503`) if Redis is unavailable across replicas. `X-Forwarded-For` is **ignored** unless `TRUST_PROXY` (`true`, hop count `1–10`, or explicit proxy IP allowlist) is configured.
+
+### 9.4 Threat Model & Residual Risk
+- **Host / Secret Compromise**: Access to the server process, `SESSION_SECRET`, `ERP_CREDENTIAL_ENCRYPTION_KEY`, `ERP_BOOTSTRAP_SECRET`, `MYSQL_*`, or GCP IAM (`roles/datastore.user`) bypasses app controls. Store secrets in a secret manager and disable `ERP_BOOTSTRAP_ENABLED` immediately after initial setup.
+- **Unlocked POS Terminal / XSS**: Cookies are `HttpOnly`, yet an attacker controlling an active browser session can act with that user's live DB role until logout, expiry, or `sessionVersion` revocation.
+- **Horizontal Scaling**: Memory rate limiting is per-process unless `REDIS_URL` is set.
+- **Firestore Client Read Listeners**: Client read sync depends on deployed `firestore.rules` matching server updates in lockstep.
+
+---
+
+## 📡 10. Complete Server API Reference
+
+All **45 HTTP routes** across `server.ts`, `src/server/systemProvisioningRoutes.ts`, and `src/server/erpRoutes.ts`:
+
+<details open>
+<summary><strong>System Provisioning & Authority Routes (<code>/api/system/*</code> — 4 routes)</strong></summary>
+
+| Method | Path | Auth Gate | Behavior |
+| :---: | :--- | :--- | :--- |
+| `GET` | `/api/system/capabilities` | Public (non-sensitive) | Returns `environment`, `selfHostedDbConfigEnabled`, `selfHostedEncryptionConfigured`, `authoritativeBackendLock`, `persistedAuthoritativeBackend`, `effectiveAuthoritativeBackend`, `mysqlServerConfigured`, `firebaseConfigured`, `bootstrapEnabled`, `setupRequired`, `conflict`. Never leaks secrets/hosts/usernames. |
+| `GET` | `/api/system/firebase-web-config` | Public | Serves validated public Firebase Web SDK config if configured (`{ configured, config }`). |
+| `POST` | `/api/system/configure-firebase` | Setup / `super_admin` / Bootstrap | Validates JSON fields, atomically replaces `firebase-applet-config.json`, resets Admin SDK cache. Blocked (`409`) if locked to MySQL. |
+| `POST` | `/api/system/activate-backend` | Setup / `super_admin` / Bootstrap | Validates Firebase or MySQL (`SELECT 1`); encrypts self-hosted creds via AES-256-GCM if needed; persists `erp-authority.json`. Switching backends requires `super_admin` + `confirmCutover: true`. |
+
+</details>
+
+<details>
+<summary><strong>Authentication & Staff Vault Routes (<code>/api/auth/*</code> — 6 routes)</strong></summary>
+
+| Method | Path | Auth Gate | Behavior |
+| :---: | :--- | :--- | :--- |
+| `POST` | `/api/auth/login` | Public (Rate-Limited) | Verifies `scrypt` password/PIN against authoritative backend, syncs Firebase `/terminalSessions/{uid}` if `firebaseIdToken` passed, mints `HttpOnly` cookie + token. |
+| `POST` | `/api/auth/terminal-session` | Credentials / Session / Bootstrap | Mints/binds server-authoritative Firestore `terminalSessions/{authUid}` doc & signed session token. |
+| `POST` | `/api/auth/verify-override` | Approver Credentials | Checks approver `ROLE_PERMISSION_MATRIX` + branch scope, mints 2-min single-use HMAC override token. |
+| `POST` | `/api/auth/staff-upsert` | `super_admin` / Sealed Bootstrap | Atomically writes sanitized `staff_users` + `scrypt` hashes in `staff_credentials_private`; auto-bumps `sessionVersion` on security changes; seals bootstrap if applicable. |
+| `GET` | `/api/auth/session` | Signed Cookie / Bearer | Re-validates live DB session (`active` & `sessionVersion`). |
+| `POST` | `/api/auth/logout` | Public | Clears `razt_erp_session` cookie. |
+
+</details>
+
+<details>
+<summary><strong>Atomic ERP Transactional & Integrity Routes (<code>/api/erp/*</code> — 19 routes)</strong></summary>
+
+| Method | Path | Purpose |
+| :---: | :--- | :--- |
+| `POST` | `/api/erp/sales/post` | Atomic sale: idempotency, override check, stock `FOR UPDATE`, AVCO cost snapshot, GL, AR/cash/voucher, audit |
+| `POST` | `/api/erp/sales/void` | Atomic sale void with manager override, stock restore, full GL reversal & `voidReason` audit |
+| `POST` | `/api/erp/returns/post` | Atomic return/exchange, restock AVCO, `RV` voucher issuance, tax & COGS GL reversal |
+| `POST` | `/api/erp/credit/payment` | Atomic customer Khata repayment (`DR Cash/Bank/Cheque`, `CR 1100 AR`) |
+| `POST` | `/api/erp/inventory/adjust` *(alias `/api/erp/stock/adjust`)* | Atomic stock adjustment/damage ledger movement & `GL 1200`/`5100` entry |
+| `POST` | `/api/erp/transfers/dispatch` | Atomic STN dispatch (`DR 1210 In Transit / CR 1200 Inventory`) |
+| `POST` | `/api/erp/transfers/receive` | Atomic STN receipt (`DR 1200 Dest + 5100 Shrinkage / CR 1210 In Transit`) |
+| `POST` | `/api/erp/purchasing/grn` | Atomic GRN: PO balance update, branch AVCO recalculation, `DR 1200 / CR 2020 GRNI` |
+| `POST` | `/api/erp/purchasing/invoice` | Atomic Supplier Bill + 3-Way Match (`matched` / `variance_hold` + override), `DR 2020 + 1300 / CR 2010 AP` |
+| `POST` | `/api/erp/purchasing/payment` | Atomic FIFO vendor payment allocation + `DR 2010 AP / CR Cash/Bank/Cheque` |
+| `POST` | `/api/erp/tailoring/consume` | Atomic store fabric consumption at branch AVCO (`DR 1220 WIP / CR 1200 Inventory`) |
+| `POST` | `/api/erp/cash/expense` | Atomic petty cash/bank expense (`DR 6010 / CR 1010 or 1020`) |
+| `POST` | `/api/erp/cheques/status` | Atomic cheque clearing, bounce reversal, or 3rd-party supplier endorsement |
+| `POST` | `/api/erp/accounting/journal` | Manual balanced double-entry GL journal posting (`|DR - CR| <= 0.01`) |
+| `POST` | `/api/erp/accounting/close-period` | Close fiscal period & transfer net profit/loss into `3100 Retained Earnings` |
+| `POST` | `/api/erp/audit/event` | Append immutable audit event record |
+| `POST` | `/api/erp/operational/commit` | Batched idempotent offline queue commit |
+| `POST` | `/api/erp/integrity-check` | Live execution of all 12 ERP invariants (`inv_01`–`inv_12`) |
+
+</details>
+
+<details>
+<summary><strong>Scoped ERP Read Endpoints (<code>/api/erp/query/*</code> — 8 routes)</strong></summary>
+
+Replaces blocked broad table dumps (`403 BROAD_TABLE_READ_DISABLED`) with role-checked, branch-scoped, field-projected, date-bounded, paginated queries returning `{ success, rows, ... }`:
+
+| Endpoint | Allowed Roles / Field Projection |
+| :--- | :--- |
+| `POST /api/erp/query/sales` | `super_admin`, `branch_admin`, `store_manager`, `cashier`, `accountant`, `auditor`, `wholesale_manager` — strips `costPriceTotal` & `grossProfit` for `cashier` / `staff` |
+| `POST /api/erp/query/ledger` | `super_admin`, `branch_admin`, `store_manager`, `accountant`, `auditor` — returns paged `journalEntries` + matched `journalLines` |
+| `POST /api/erp/query/cash-treasury` | `super_admin`, `branch_admin`, `store_manager`, `accountant`, `auditor`, `cashier` |
+| `POST /api/erp/query/customers` | Role-checked & branch-scoped customer & credit accounts |
+| `POST /api/erp/query/suppliers` | Role-checked & branch-scoped suppliers, bills & allocations |
+| `POST /api/erp/query/audit-events` | Role-checked & date-bounded immutable audit log |
+| `POST /api/erp/query/stock` | Branch-scoped `stock_balances` & `stock_movements` |
+| `POST /api/erp/query/staff` | Sanitized staff directory (zero hashes/salts/passwords/PINs) |
+
+</details>
+
+<details>
+<summary><strong>Database Administration & Catalog Bridge (<code>/api/db/*</code> — 8 routes)</strong></summary>
+
+| Method | Path | Behavior |
+| :---: | :--- | :--- |
+| `POST` | `/api/db/firestore/push-migration` | `super_admin` / bootstrap bulk migration write via Firebase Admin SDK |
+| `POST` | `/api/db/firestore/wipe-operational` | `super_admin` operational wipe + seals bootstrap state |
+| `POST` | `/api/db/mysql/test` | SSRF-pinned MySQL server version & DB existence probe |
+| `POST` | `/api/db/mysql/migrate-now` | Applies versioned `SERVER_MYSQL_MIGRATIONS` (`migration_001`–`003`, raw SQL rejected) |
+| `POST` | `/api/db/mysql/mutate` | Allowlisted non-ledger catalog bridge (blocks 24 atomic-only & 7 immutable tables) |
+| `POST` | `/api/db/mysql/fetch-table` | Allowlisted table read (blocks `staff_credentials_private` & 40 broad-read-disabled tables) |
+| `POST` | `/api/db/mysql/wipe-operational` | `super_admin` wipe of 41 operational tables + preserves admin & config + seals bootstrap |
+| `GET` | `/api/db/mysql/:table` | Public/scoped table read helper (enforces `authorizeMySqlOperation`) |
 
 </details>
 
 ---
 
-## 🚀 Quick Start, Setup & Self-Hosted MySQL
+## 💻 11. Client Layer, Offline Vault & Hardware Bridge
+
+- **State & Persistence Architecture**:
+  - `src/context/AppContext.tsx` (14,610 LOC): Reactive ERP state, branch switching, offline queue sync, tombstone filtering, real-time Firestore listeners, and audit logging.
+  - `src/services/` (**12 orchestrators**): `accountingSubledgerService`, `authSessionService`, `erpTransactionExecutor`, `inventoryDomainService`, `inventoryTransferService`, `posSalesService`, `purchasingDomainService`, `purchasingLifecycleService`, `salesDomainService`, `syncDomainService`, `tailoringService`, `treasuryDomainService`.
+  - `src/lib/` (**5 adapters**): `databaseRouter.ts`, `erpPersistence.ts`, `firebase.ts` (3,356 LOC), `firestoreErpTransactions.ts`, `mysqlAdapter.ts`.
+- **IndexedDB Multi-GB Vault (`src/utils/indexedDBStorage.ts`)**: Database `TextilePOS_Enterprise_DB` (v`1`) with 3 object stores: `keyval` (held carts, cached collections), `images` (catalog media blobs), and `offline_queue` (persistent `OfflineQueueItem` envelopes).
+- **Deletion Tombstones (`src/utils/deletionTombstones.ts`)**: Persisted in `localStorage` key `textile_deletion_tombstones`. Tracks deleted entity IDs, `pendingCloudDeletes`, and `confirmedCloudIds` so remote sync hydration never resurrects deleted SKUs, suppliers, or records.
+- **Numbering Formats (`src/utils/invoiceNumberUtils.ts`)**:
+  - Invoices: `<BRANCH_CODE><YY><MM><DD><NNN>` (3-digit zero-padded daily serial).
+  - Return Vouchers: `<BRANCH_CODE>RV<YY><MM><DD><NNN>` (3-digit daily serial).
+- **Hardware Bridge (`src/utils/hardwareBridge.ts`)**:
+  - **WebUSB & WebSerial** device pairing (`pairUsbPrinter`, `pairSerialPrinter` default `9600` baud).
+  - Raw ESC/POS receipt builder (`buildRawEscPosReceipt`), paper cut bytes (`getPaperCutBytes`), and RJ11 cash drawer kick (`pin2` / `pin5` via `getCashDrawerKickBytes` + `triggerCashDrawerKick`).
+  - Raw thermal label scripts: **Zebra ZPL** (`generateZplScript`) and **TSC TSPL** (`generateTsplScript`) via `sendRawLabelPrinterCommand`.
+- **Secret Cost Cipher Presets (`src/utils/printBarcodes.ts`)**: **5 built-in 10-letter digit ciphers** (`BLACKSMITH`, `GODHELPUSX`, `MONEYTALKS`, `PRAYTOJESU`, `CASHPROFIT`) with repeat-digit handling and `explainCipherEncoding()` diagnostics.
+- **60 Built-in Currencies (`src/data/currencies.ts`)** & **100+ KB Print Document Generators** (`src/utils/printDocumentGenerators.ts`, `src/utils/printReceipt.ts`).
+
+---
+
+## 🚀 12. Environment Variables, Setup Paths & Live MySQL Tests
 
 ### Prerequisites
 - **Node.js `20+` LTS** and **npm `9+`**
-- Either:
-  - A **Firebase project** with **Cloud Firestore (`(default)`)** + **Anonymous Authentication** (recommended initial deployment—zero MySQL secrets required at boot), **or**
-  - A **MySQL 8.x / Cloud SQL (InnoDB)** instance
+- Either a **Firebase project** (`(default)` Firestore + Anonymous Auth) **or** a **MySQL 8.x / Cloud SQL (InnoDB)** instance
 
-### 1. Install & Configure Environment
-```bash
-npm install
-cp .env.example .env
-```
+### Complete `.env.example` Reference
 
-Key environment variables (see `.env.example` for complete documentation):
-
-| Variable | Purpose | Production Requirement |
+| Variable | Default | Purpose & Production Requirement |
 | :--- | :--- | :--- |
-| `PORT` / `APP_URL` | Express + Vite server port & canonical URL | `3000` / deployed HTTPS URL |
-| `SESSION_SECRET` | HMAC-SHA256 session & override signing key | **Required** (`>= 32` high-entropy chars) |
-| `ERP_BOOTSTRAP_ENABLED` / `ERP_BOOTSTRAP_SECRET` | One-time initial `usr_superadmin` setup gate | Keep `false` after initial bootstrap seals |
-| `ERP_AUTHORITATIVE_BACKEND` | Optional hard backend lock (`firestore` or `mysql`) | Rejects opposite backend (`409`) |
-| `MYSQL_HOST` / `PORT` / `USER` / `PASSWORD` / `DATABASE` | Server-owned MySQL 8.x connection | Required together when using server-env MySQL |
-| `MYSQL_SSL` / `MYSQL_SSL_CA` / `MYSQL_ALLOW_PRIVATE_SERVER_HOST` | Strict MySQL TLS (`rejectUnauthorized: true`) & VPC allowance | Keep `MYSQL_ALLOW_PRIVATE_SERVER_HOST=false` unless private VPC |
-| `ERP_SELF_HOSTED_DB_CONFIG` | Allow `super_admin`/bootstrap UI MySQL provisioning | Defaults to `false` |
-| `ERP_CREDENTIAL_ENCRYPTION_KEY` *(or `ERP_CREDENTIAL_KEY_FILE`)* | Separate AES-256-GCM master key for self-hosted MySQL creds | **Required (`>= 32` chars)** when `ERP_SELF_HOSTED_DB_CONFIG=true` without `MYSQL_*` env vars |
-| `REDIS_URL` / `RATE_LIMIT_REQUIRE_REDIS` / `TRUST_PROXY` | Multi-replica shared rate limiting & proxy headers | Recommended for horizontal scaling |
+| `PORT` | `3000` | Express + Vite server port |
+| `APP_URL` | — | Canonical deployed HTTPS URL (links, OAuth callbacks, API base) |
+| `GEMINI_API_KEY` | — | Optional server-side Gemini API key (never exposed to browser) |
+| `SESSION_SECRET` | *(dev ephemeral)* | **REQUIRED in production**: `>= 32` high-entropy non-placeholder chars (HMAC-SHA256) |
+| `ERP_BOOTSTRAP_ENABLED` | `false` | One-time initial `usr_superadmin` setup gate (turn `false` immediately after sealing) |
+| `ERP_BOOTSTRAP_SECRET` | — | Required (`>= 16` non-placeholder chars) when `ERP_BOOTSTRAP_ENABLED=true` |
+| `ERP_AUTHORITATIVE_BACKEND` | *(unset)* | Optional hard lock (`mysql` or `firestore`). Rejects opposite backend (`409`). |
+| `ERP_SELF_HOSTED_DB_CONFIG` | `false` | Enable `super_admin`/bootstrap MySQL provisioning through Setup Wizard UI |
+| `ERP_CREDENTIAL_ENCRYPTION_KEY` | — | **REQUIRED** (`>= 32` chars) when `ERP_SELF_HOSTED_DB_CONFIG=true` without `MYSQL_*` env vars |
+| `ERP_CREDENTIAL_KEY_FILE` | — | Alternative separate key file path (must differ from `ERP_CREDENTIAL_STORE_PATH`) |
+| `ERP_CREDENTIAL_STORE_PATH` | `data/erp-mysql-credentials.enc.json` | Optional override for encrypted credential envelope file |
+| `MYSQL_HOST` / `PORT` / `USER` / `PASSWORD` / `DATABASE` | `3306` / `textile_pos_erp` | Server-owned MySQL 8.x connection (all required together in production) |
+| `MYSQL_SSL` | `true` | Enables TLS `minVersion: TLSv1.2`, `rejectUnauthorized: true` in production |
+| `MYSQL_SSL_CA` / `MYSQL_SSL_CA_PATH` | — | Inline PEM string or path to trusted CA certificate |
+| `MYSQL_ALLOW_PRIVATE_SERVER_HOST` | `false` | Allows private VPC IP **strictly** for `server_env` `MYSQL_HOST` (never client/encrypted store) |
+| `REDIS_URL` | — | Optional `redis://` or `rediss://` URL for shared multi-instance rate limiting |
+| `RATE_LIMIT_REQUIRE_REDIS` | `false` | Fail closed (`503`) if `REDIS_URL` is absent/down in production |
+| `TRUST_PROXY` | `false` | `true`, hop count (`1–10`), or comma-separated trusted proxy IP allowlist for `X-Forwarded-For` |
 
-### 2. First-Time Setup Paths
-- **Path A — Cloud Firestore (In-App Setup Wizard or Manual Config)**:
-  Follow [`FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt`](./FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt) to upload/paste your Firebase Web Config JSON in the Setup Wizard (or populate `firebase-applet-config.json`), publish `firestore.rules`, and bootstrap `usr_superadmin`.
-- **Path B — Server-Env MySQL 8.x**:
-  Set `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, activate MySQL in the Setup Wizard, and run versioned migrations (`/api/db/mysql/migrate-now`).
-- **Path C — Self-Hosted In-App MySQL Provisioning**:
-  Set `ERP_SELF_HOSTED_DB_CONFIG=true` and provide a separate encryption key via `ERP_CREDENTIAL_ENCRYPTION_KEY` (or `ERP_CREDENTIAL_KEY_FILE`). Entering valid credentials in the Setup Wizard verifies MySQL connectivity, encrypts credentials into `data/erp-mysql-credentials.enc.json` (`0o600`), clears browser password inputs, and persists `authoritativeBackend: "mysql"` in `data/erp-authority.json`. Subsequent restarts resolve credentials from the encrypted store automatically.
+### 3 Supported First-Time Setup Paths
 
-### 3. Run Development, Tests, Lint & Build
+- **Path A — Cloud Firestore (Recommended initial deploy, zero MySQL secrets needed)**
+  Follow [`FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt`](./FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt): enable Firestore & Anonymous Auth, publish `firestore.rules`, upload/paste Firebase Web JSON in the Setup Wizard (saves `firebase-applet-config.json`), then bootstrap & seal `usr_superadmin` via `POST /api/auth/staff-upsert`.
+- **Path B — Server-Env MySQL 8.x / Cloud SQL**
+  Configure `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, and `SESSION_SECRET`. Activate MySQL in the Setup Wizard, run versioned migrations via `POST /api/db/mysql/migrate-now`, and bootstrap `usr_superadmin`.
+- **Path C — Self-Hosted In-App MySQL Provisioning**
+  Set `ERP_SELF_HOSTED_DB_CONFIG=true` and provide a separate master key (`ERP_CREDENTIAL_ENCRYPTION_KEY` or `ERP_CREDENTIAL_KEY_FILE`). Submit credentials in the Setup Wizard → server validates `SELECT 1` → encrypts credentials to `data/erp-mysql-credentials.enc.json` (`0o600`) → clears browser inputs → locks `authoritativeBackend: "mysql"` in `data/erp-authority.json`. Subsequent restarts resolve credentials automatically without `MYSQL_*` env vars.
+
+### Commands
 ```bash
-npm run dev                  # Express + Vite full-stack server on http://localhost:3000
-npm test                     # 40 Vitest suites (271 tests pass; 7 live-MySQL skipped if unconfigured)
-npm run lint                 # TypeScript strict check (tsc --noEmit)
-npx eslint firestore.rules   # Static security lint on Firestore rules
-npm run build                # Optimized Vite production build -> dist/
-npm start                    # Production Express server (tsx server.ts)
+npm install                  # Install dependencies
+cp .env.example .env         # Configure runtime secrets
+npm run dev                  # Start Express + Vite full-stack server on http://localhost:3000
+npm test                     # Run all 40 Vitest suites (271 core pass; 7 live-MySQL skipped if unset)
+npm run lint                 # TypeScript strict type-check (tsc --noEmit)
+npx eslint firestore.rules   # Static security lint on Firestore rules (@firebase/eslint-plugin-security-rules)
+npm run build                # Build optimized client bundle to dist/
+npm start                    # Start production Express server (tsx server.ts)
 ```
 
-### 4. Optional Live MySQL 8.x / InnoDB Integration Tests
-`src/__tests__/mysqlRealInnoDb.integration.test.ts` validates the 34-table InnoDB DDL schema by default and skips the 7 live DB tests unless a disposable test schema is set:
-
+### Optional Live MySQL 8.x / InnoDB Integration Tests
 ```bash
+# Use a DEDICATED disposable schema — suite drops & recreates 34 InnoDB tables!
 export MYSQL_TEST_URL="mysql://root:password@127.0.0.1:3306/razt_erp_test"
 npx vitest run src/__tests__/mysqlRealInnoDb.integration.test.ts
 ```
-
-> ⚠️ **Always target an isolated test database (`razt_erp_test`)**: `resetAndSeedRealMysqlTestDb()` drops and recreates its 34 InnoDB tables before running concurrency & rollback scenarios.
+*(Or pass discrete `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT`, `MYSQL_TEST_USER`, `MYSQL_TEST_PASSWORD`, `MYSQL_TEST_DATABASE` variables.)*
 
 ---
 
-## 🧪 Test Coverage & Repository Structure
+## 🧪 13. All 40 Test Suites & Repository Map
 
-The repository ships **40 Vitest suites** (**271 passing core tests** + **7 optional live MySQL 8.x InnoDB tests**).
+Current suite status: **40 / 40 test files passing** · **271 passing core tests** + **7 optional live MySQL 8.x InnoDB tests** (`278` total).
 
 <details>
-<summary><strong>All 40 Test Suites in <code>src/__tests__/</code> (Categorized)</strong></summary>
+<summary><strong>Complete Inventory of All 40 Vitest Suites in <code>src/__tests__/</code></strong></summary>
 
-#### Security, Authority Isolation & Provisioning Lifecycle (11 Suites)
-| Test Suite | Coverage |
+#### Security, Authority Isolation & Provisioning (11 Suites)
+| Suite | Exact Scenarios Verified |
 | :--- | :--- |
-| `selfHostedMysqlCredentialLifecycle.test.ts` | Separate encryption key enforcement, failed-connect non-persistence, full multi-instance server restart without `MYSQL_*` env vars, password non-exposure checks, and fail-closed wrong-key state |
-| `runtimeConfigAndIsolation.test.ts` | Production fail-closed guards, Firebase/MySQL backend exclusivity, capability retry/resilience, `/api/system/*` provisioning & cutover rules |
-| `securityHardeningV9.test.ts` | Live MySQL `staff_users` revocation, `sessionVersion` invalidation, broad table read blocking, `/api/erp/query/*` scoping, SSRF/DNS IP pinning, strict TLS, sealed bootstrap, versioned migrations & Redis/XFF limits |
+| `selfHostedMysqlCredentialLifecycle.test.ts` | Inconsistent authority state reset (`erp-authority.json=mysql` + no creds → `setupRequired: true`), key separation (`CREDENTIAL_KEY_SEPARATION_VIOLATION` / `CREDENTIAL_ENCRYPTION_KEY_MISSING`), failed connect non-persistence, multi-instance server restart without `MYSQL_*` env or client creds, decrypted `self_hosted_encrypted_store` query execution, password non-exposure checks across capabilities/authority/encrypted file/responses, and fail-closed wrong-key handling |
+| `runtimeConfigAndIsolation.test.ts` | Production fail-closed defaults, placeholder secret rejection, `ERP_AUTHORITATIVE_BACKEND` mutual exclusivity, cold-start `/api/system/capabilities` retries, Firebase JSON validation & cutover rules |
+| `securityHardeningV9.test.ts` | Live MySQL `staff_users` revocation, role downgrade & branch change enforcement, `sessionVersion` invalidation (MySQL & Firestore), broad-table read blocking, scoped `/api/erp/query/*` projection/pagination, server-owned MySQL config, strict TLS, SSRF/DNS rebinding IP pinning, sealed one-time bootstrap, versioned migrations & Redis/XFF rate limiting |
 | `erpTrustBoundary.test.ts` | Client mutation locks, `staffCredentialsPrivate` isolation, server-only GL/stock enforcement |
-| `erpHardening.test.ts` | `scrypt` hashing, HMAC cookie validation, override expiry/scope binding, production checks |
-| `v6FinalHardening.test.ts` | Persistent DB override tokens, strict costing bans, production guardrails |
-| `firestoreAuth.test.ts` | Firestore Admin credential verification & server-minted `terminalSessions` |
+| `erpHardening.test.ts` | `scrypt` hashing, HMAC cookie signing, override expiry/scope binding, production checks |
+| `v6FinalHardening.test.ts` | Persistent DB override tokens (no volatile cache bypass), strict costing bans, production guardrails |
+| `firestoreAuth.test.ts` | Firestore Admin credential verification, secret stripping & server-minted `terminalSessions` |
 | `firestoreRulesHardening.test.ts` | Static rule assertions across locked ERP collections & append-only ledgers |
-| `mysqlSecurityPolicy.test.ts` | 50-table allowlist, 24 `ATOMIC_ERP_ONLY_TABLES`, 7 immutable ledgers, SQL injection & SSRF filters |
-| `securityCashflowMultiPriceFields.test.ts` | Credential scrubbing, `return_vouchers` / `system_alerts` MySQL parity, 42-col visibility, variant `priceOptions` |
-| `wipeOperationalData.test.ts` | Super Admin MySQL verification, operational wipe table allowlists, config preservation |
+| `mysqlSecurityPolicy.test.ts` | 50-table allowlist, 24 `ATOMIC_ERP_ONLY_TABLES`, 7 immutable ledgers, SQL injection & SSRF blocks |
+| `securityCashflowMultiPriceFields.test.ts` | Credential scrubbing, `return_vouchers`/`system_alerts` parity, 42-col visibility, variant `priceOptions` |
+| `wipeOperationalData.test.ts` | Super Admin MySQL verification, 41-table wipe allowlist, config/admin preservation |
 
 #### Concurrency, Failure Injection & Dual-Engine Parity (7 Suites)
-| Test Suite | Coverage |
+| Suite | Exact Scenarios Verified |
 | :--- | :--- |
-| `saleFailureInjectionMatrix.test.ts` | **12-stage failure injection matrix**: pre-commit rollback atomicity + Stage 12 post-commit idempotent replay |
-| `mysqlRealInnoDb.integration.test.ts` | 34-table InnoDB DDL + 7 optional live concurrency, credit limit, cheque duplicate, rollback & timeout retry tests |
-| `erpRealDbConcurrency.test.ts` | `AcidSqlCluster` locking: last-unit sale race, concurrent AR cap, transfer race, duplicate cheque |
-| `erpConcurrencyAndFailure.test.ts` | Concurrent checkout guards, mid-flight rollback & timeout recovery |
-| `erpFull11OpParity.test.ts` | MySQL ↔ Firestore Admin transaction parity across all 11 core ERP commands |
-| `erpParityAndReconciliation.test.ts` | Cross-engine GL, stock ledger, AR/AP subledger, and 12-invariant parity |
-| `firestoreErpServer.test.ts` | `firestoreErpEngine.ts` Admin SDK `runTransaction()` & `AcidFirestoreCluster` tests |
+| `saleFailureInjectionMatrix.test.ts` | **12-stage failure injection matrix**: 13 pre-commit failure points (zero partial stock/GL/cash/AR/audit/idem) + Stage 12 post-commit/pre-response failure (idempotent retry returns exact receipt) |
+| `mysqlRealInnoDb.integration.test.ts` | 34-table InnoDB DDL schema verification + 7 live concurrency/credit-limit/duplicate-cheque/rollback/timeout tests |
+| `erpRealDbConcurrency.test.ts` | Multi-terminal `AcidSqlCluster` locking: last-unit sale race, concurrent AR cap, STN race, duplicate cheque |
+| `erpConcurrencyAndFailure.test.ts` | Concurrent checkout race guards, mid-flight rollback & timeout idempotent recovery |
+| `erpFull11OpParity.test.ts` | Full MySQL ↔ Firestore Admin transaction parity across all 11 core ERP commands |
+| `erpParityAndReconciliation.test.ts` | Cross-engine GL, stock ledger, AR/AP subledger & 12-invariant parity |
+| `firestoreErpServer.test.ts` | `firestoreErpEngine.ts` Admin SDK atomic `runTransaction()` & `AcidFirestoreCluster` tests |
 
 #### Core ERP Domains & Business Integrity (6 Suites)
-| Test Suite | Coverage |
+| Suite | Exact Scenarios Verified |
 | :--- | :--- |
-| `finalBusinessIntegrity.test.ts` | **55+ mixed transactions** verified against all 12 invariants + exact GL reconciliation |
-| `erpArchitecture.test.ts` | Double-entry GL, period close, AVCO costing, 3-Way Match, tax, 5-level warehouses, offline sync, redacted SQL export |
+| `finalBusinessIntegrity.test.ts` | **55+ mixed transactions** across all 11 modules verified against all 12 invariants + full GL/subledger/cash/tax/COGS parity |
+| `erpArchitecture.test.ts` | Balanced GL, closed periods, TB/P&L/BS, period close, AVCO, 3-Way Match, tax, 5-level warehouses, offline sync & SQL dump |
 | `profitCalculation.test.ts` | Gross/Net Sales, deduplicated discounts, COGS reversals, void exclusion & expenses |
-| `rbacAndInvoicing.test.ts` | 11-role RBAC matrices & `branchcodeyymmddxxx` invoice sequence rules |
+| `rbacAndInvoicing.test.ts` | 11-role RBAC permission matrices & `branchcodeyymmddxxx` invoice series |
 | `chequeAccounting.test.ts` | Customer/vendor cheques, bounce reversals, bank clearance GL sync & 3rd-party endorsements |
-| `accountingLoyaltyAndVendor.test.ts` | Loyalty accrual, zero-default drawer math, owner equity & backup-before-delete vendors |
+| `accountingLoyaltyAndVendor.test.ts` | Cash-only loyalty accrual, zero-default cash drawer math, owner equity & backup-before-delete vendors |
 
 #### POS, Inventory, Catalog, Storefront & Resilience (16 Suites)
-| Test Suite | Coverage |
+| Suite | Exact Scenarios Verified |
 | :--- | :--- |
-| `posCashBranchReturnsLedger.test.ts` | Shift math, POS rate locks, branch parsing & vendor ledgers |
+| `posCashBranchReturnsLedger.test.ts` | Open shift math, POS rate locks, branch parsing & vendor ledgers |
 | `manualReturnAuditRbacSync.test.ts` | No-bill return limits, fraud scans, below-cost alerts, auto-sync & 24-tab Settings RBAC |
 | `returnsLockPaperWebOffers.test.ts` | Anti-double-return lock, 5-section Document Paper layout & branch Web Offers |
 | `variantsVouchersAlerts.test.ts` | Multi-variant rollups, CSV column presets & `<BRANCH>RV<YY><MM><DD><XXX>` vouchers |
-| `productInventoryUtils.test.ts` | Branch stock normalization, negative-stock guards & CSV recovery merges |
-| `productExpiryAlerts.test.ts` | `MFD`/`EXP` date validation, thresholds & expiry alert generation |
-| `csvBulkImport.test.ts` | 42+ column CSV imports, `MFD`/`EXP` parsing & self-healing SKUs |
-| `ledgerStagingLoyaltyReceipt.test.ts` | Running ledger balances, Dummy Admin staging, loyalty receipts & return math |
-| `systemAlertsDb.test.ts` | `/systemAlerts` schema sanitization & alert resolution persistence |
-| `deletionTombstones.test.ts` | Permanent tombstones, cloud-delete retries & IDB hydration filtering |
+| `productInventoryUtils.test.ts` | Branch stock normalization, negative-stock guards, unit math & CSV recovery merges |
+| `productExpiryAlerts.test.ts` | `MFD`/`EXP` validation, threshold classification & dashboard expiry alerts |
+| `csvBulkImport.test.ts` | 42+ column CSV imports, `MFD`/`EXP` parsing, multi-variant rows & self-healing SKUs |
+| `ledgerStagingLoyaltyReceipt.test.ts` | Running ledger balances, Dummy Admin staging, loyalty receipts & post-discount returns |
+| `systemAlertsDb.test.ts` | `/systemAlerts` schema sanitization & Dashboard → Analyse resolution persistence |
+| `deletionTombstones.test.ts` | Permanent tombstones, cloud-delete retries, remote deletion sync & IDB filtering |
 | `websiteAnalytics.test.ts` | Storefront dwell time, device breakdown, funnels & staff preview exclusion |
-| `reportingAnalytics.test.ts` | Party balances, dead stock & vendor/staff sales analytics |
-| `auditRegressionFixes.test.ts` | Floating-point stability, void isolation & cross-branch guards |
-| `productAuditNavigation.test.ts` | Click-to-origin alert links & SKU audit dossier metrics |
-| `systemBrand.test.ts` | Dynamic organization + **RAZT** branding resolution |
-| `lazyWithRetry.test.ts` | Dynamic import chunk-retry resilience |
+| `reportingAnalytics.test.ts` | Party balances, dead stock, vendor/staff sales & visitor analytics |
+| `auditRegressionFixes.test.ts` | Floating-point stability, void isolation & cross-branch boundary guards |
+| `productAuditNavigation.test.ts` | Click-to-origin alert deep links & SKU lifecycle dossier metrics |
+| `systemBrand.test.ts` | Dynamic organization + **RAZT** title & brand header resolution |
+| `lazyWithRetry.test.ts` | Dynamic import chunk-retry resilience across code-split modules |
 
 </details>
 
-### Repository Structure
+### Full Repository Structure
 
 ```text
-├── server.ts                                 # Express entry point (OWASP headers, CSRF, auth, ERP & DB routes)
-├── firestore.rules                           # Zero-trust Firestore rules (client-locked ledgers & credentials)
+├── server.ts                                 # Express entry (1,683 LOC: OWASP, CSRF, auth, ERP & DB bridge)
+├── firestore.rules                           # Zero-trust Firestore rules (51 match blocks, 30 if-false locks)
 ├── firebase-blueprint.json                   # Firestore entity & ERP schema blueprint
-├── firebase-applet-config.json               # Active Firebase Web SDK configuration
-├── firebase-applet-config.example.json       # Template Firebase Web SDK configuration
-├── .env.example                              # Environment & self-hosted encryption configuration template
+├── firebase-applet-config.json               # Active Firebase Web SDK JSON
+├── firebase-applet-config.example.json       # Template Firebase Web SDK JSON
+├── .env.example                              # Complete environment & encryption key template
 ├── eslint.config.mjs                         # ESLint + @firebase/eslint-plugin-security-rules
-├── FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt # Step-by-step first-time Firestore & Super Admin setup guide
-├── FUTURE_PLANS.txt                          # Phase 2–4 engineering roadmap
+├── FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt # Zero-trust Firestore + usr_superadmin bootstrap guide
+├── FUTURE_PLANS.txt                          # Phase 2–4 roadmap
 └── src/
-    ├── App.tsx                               # Storefront / Login / Setup Wizard / ERP router
-    ├── types.ts & src/types/erp.ts           # POS & ERP domain contracts
-    ├── erp/                                  # 12 pure ERP engines (accounting, stockLedger, purchasing, tax, warehouse, integrityChecker, etc.)
-    ├── server/                               # 12 trusted backend modules (erpAuth, erpRoutes, firebaseAdmin, firestoreAuth, firestoreErpEngine, backendAuthorityStore, mysqlCredentialStore, mysqlMigrations, mysqlSecurityTransport, rateLimiter, runtimeConfig, systemProvisioningRoutes)
-    ├── services/                             # 12 client domain orchestrators & fail-closed erpTransactionExecutor.ts
-    ├── lib/                                  # databaseRouter, erpPersistence, firebase, firestoreErpTransactions, mysqlAdapter
-    ├── context/AppContext.tsx                # Global ERP state, offline queue & multi-branch sync
-    ├── data/                                 # Currencies, initial schemas, 18-module & 24-settings RBAC defaults
-    ├── test-utils/                           # AcidSqlCluster, AcidFirestoreCluster & 34-table MySQL InnoDB helper
-    ├── __tests__/                            # 40 Vitest test suites (271 core + 7 optional live MySQL tests)
-    ├── utils/                                # Hardware bridge (WebUSB/WebSerial/ZPL/TSPL), mysqlSecurityPolicy, 42-col fields, cheques, tombstones, IDB
-    └── components/                           # 18 module UI directories + LoginScreen + 24-tab Settings + DatabaseSetupWizardModal
+    ├── App.tsx                               # Storefront / Login / Setup Wizard / 18-module router
+    ├── types.ts & src/types/erp.ts           # Core POS & ERP TypeScript contracts
+    ├── erp/                                  # 12 pure engines (accounting, stockLedger, erpOrchestrator, canonicalContracts, purchasing, tax, warehouse, pricingAndReplenishment, offlineSync, audit, migrationBackfill, integrityChecker)
+    ├── server/                               # 12 trusted backend modules (backendAuthorityStore, erpAuth, erpRoutes, firebaseAdmin, firestoreAuth, firestoreErpEngine, mysqlCredentialStore, mysqlMigrations, mysqlSecurityTransport, rateLimiter, runtimeConfig, systemProvisioningRoutes)
+    ├── services/                             # 12 domain orchestrators (accountingSubledger, authSession, erpTransactionExecutor, inventoryDomain, inventoryTransfer, posSales, purchasingDomain, purchasingLifecycle, salesDomain, syncDomain, tailoring, treasuryDomain)
+    ├── lib/                                  # 5 adapters (databaseRouter, erpPersistence, firebase, firestoreErpTransactions, mysqlAdapter)
+    ├── context/AppContext.tsx                # Global ERP state provider (14,610 LOC)
+    ├── data/                                 # currencies.ts (60), initialData.ts, moduleFeatures.ts
+    ├── test-utils/                           # AcidSqlCluster, AcidFirestoreCluster, 34-table mysqlRealInnoDbSchema
+    ├── __tests__/                            # 40 Vitest test suites (271 core + 7 optional live MySQL)
+    ├── utils/                                # 38 utilities: hardwareBridge, mysqlSecurityPolicy, inventoryFieldConfig, deletionTombstones, indexedDBStorage, printBarcodes, printDocumentGenerators, printReceipt, invoiceNumberUtils, csvHelpers, chequeAccountingUtils, dashboardAlertsUtils, etc.
+    └── components/
+        ├── auth/                             # LoginScreen
+        ├── dashboard/                        # RoleDashboard & alerts
+        ├── pos/                              # PosTerminal + 9 modals
+        ├── inventory/                        # InventoryManager, BarcodePrinterManager, BulkCsvManager, EditFabricModal, ProductDetailAuditModal, etc.
+        ├── accounting/                       # AccountingDashboard (9 sub-tabs incl. GL)
+        ├── vendors/ & inward/                # VendorManager & InwardPOManager
+        ├── credit/ & closing/                # CustomerCreditLedger & DayClosingManager
+        ├── reports/ & analyse/               # SalesReports (6 tabs) & AnalyseDashboard (10 views)
+        ├── transfers/, remnants/, tailoring/ # STN logistics, clearance offcuts & tailoring WIP
+        ├── wholesale/, storefront/, chat/    # B2B orders, public storefront & live branch chat
+        ├── notifications/, activity/, common/# WhatsApp logs, activity trail, ErrorBoundary
+        └── settings/                         # SettingsManager (24 tabs) + DatabaseSetupWizardModal + 18 specialized tab modules
 ```
 
 ---
 
-## 🗺️ Roadmap
+## 🗺️ 14. Roadmap
 
 Tracked in [`FUTURE_PLANS.txt`](./FUTURE_PLANS.txt):
-- **Dye-Lot / Shade Batch Tracking**: Cross-lot cut warnings at POS and Mill Defect Debit Notes linked to POs.
-- **Mobile Blind Cycle Count**: Barcode-driven aisle stocktakes with variance approval before `stock_adjustment` posting.
-- **Multi-Counter Parked Cart Sync**: Cross-terminal held-cart sharing within a branch.
-- **WhatsApp Business Cloud API & GSTR-1 / Tally Exports**: Server-side PDF invoice delivery, overdue alerts, and statutory tax export bundles.
+- **Dye-Lot / Shade Batch Tracking**: Cross-lot cut warnings at POS and Mill Defect Debit Notes linked directly to POs.
+- **Mobile Blind Cycle Count**: Barcode-driven aisle stocktakes with manager variance approval before `stock_adjustment` posting.
+- **Multi-Counter Parked Cart Sync**: Real-time cross-terminal sharing of held carts within a branch.
+- **WhatsApp Business Cloud API & GSTR-1 / Tally Exports**: Server-side PDF invoice delivery, automated overdue alerts, and statutory tax export bundles.

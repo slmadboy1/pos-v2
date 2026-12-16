@@ -278,7 +278,7 @@ describe('V6 Final ERP Hardening Suite', () => {
       payments: { cash: 4200, card: 0, cheque: 0, creditHandExchange: 0, upiOnline: 0 },
     };
 
-    cluster.addFault({ id: 'fault_sale_replace', table: 'sales', op: 'REPLACE', errorCode: 'ER_SIMULATED_CRASH', errorMessage: 'Simulated pre-commit crash', once: true });
+    cluster.addFault({ id: 'fault_sale_insert', table: 'sales', op: 'INSERT', errorCode: 'ER_SIMULATED_CRASH', errorMessage: 'Simulated pre-commit crash', once: true });
 
     const failedRes = await harness.postJson('/api/erp/sales/post', {
       idempotencyKey: 'idem_fi_1',
