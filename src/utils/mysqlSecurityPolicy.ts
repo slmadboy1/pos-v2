@@ -99,6 +99,13 @@ export const ATOMIC_ERP_ONLY_TABLES = new Set<string>([
   'supplier_invoices',
   'supplier_transactions',
   'goods_received_notes',
+  'purchase_orders',
+  'inward_purchase_orders',
+  'wholesale_orders',
+  'day_closing_reports',
+  'fabric_remnants',
+  'pricing_rules',
+  'warehouse_locations',
   'cash_transactions',
   'pos_shifts',
   'cheques',
@@ -336,6 +343,7 @@ export interface MySqlAuthContext {
   authenticated: boolean;
   role: string;
   staffId?: string;
+  assignedLocationId?: string;
   isBootstrapMode?: boolean;
 }
 
@@ -428,6 +436,38 @@ export function authorizeMySqlOperation(params: {
       code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
       reason: `Direct mutations to "${normalizedTable}" are disabled. Use the authoritative /api/erp/* or /api/auth/* transactional endpoints.`,
     };
+  }
+
+  // Branch isolation check on generic mutations for branch-scoped staff
+  if (auth.authenticated && !isBootstrap) {
+    const isGlobalUser =
+      isSuperAdminRole(role) ||
+      ((role === 'accountant' || role === 'auditor') &&
+        (!auth.assignedLocationId || auth.assignedLocationId === 'all'));
+    if (!isGlobalUser && auth.assignedLocationId && auth.assignedLocationId !== 'all') {
+      const targetBranch = String(
+        data.locationId || data.branchId || data.fromLocationId || data.originLocationId || ''
+      ).trim();
+      const existingBranch = String(
+        existingData?.locationId || existingData?.branchId || existingData?.fromLocationId || existingData?.originLocationId || ''
+      ).trim();
+      if (targetBranch && targetBranch !== auth.assignedLocationId) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'BRANCH_SCOPE_DENIED',
+          reason: `Operator assigned to branch "${auth.assignedLocationId}" cannot write to branch "${targetBranch}" on "${normalizedTable}".`,
+        };
+      }
+      if (existingBranch && existingBranch !== auth.assignedLocationId) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'BRANCH_SCOPE_DENIED',
+          reason: `Operator assigned to branch "${auth.assignedLocationId}" cannot modify record belonging to branch "${existingBranch}" on "${normalizedTable}".`,
+        };
+      }
+    }
   }
 
   // Strictly block UPDATE or DELETE on immutable accounting/stock/audit ledgers
@@ -762,6 +802,14 @@ export function authorizeMySqlOperation(params: {
       if (!staffAllowed) {
         return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: `Staff session required for ${normalizedTable}.` };
       }
+      if (normalizedTable === 'suppliers' && !managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Manager, Inventory Manager, or Accountant authority required to create or modify suppliers.',
+        };
+      }
       const protectedCustomerFields = ['outstandingBalance', 'creditLimit', 'totalPurchases', 'totalPaid', 'loyaltyPoints', 'storeCreditBalance'];
       const protectedSupplierFields = ['outstandingPayable', 'paidAmount', 'totalPurchases'];
       const protectedFields = normalizedTable === 'customers' ? protectedCustomerFields : protectedSupplierFields;
@@ -777,6 +825,14 @@ export function authorizeMySqlOperation(params: {
           statusCode: 403,
           code: 'RBAC_FORBIDDEN',
           reason: `Manager or Accountant authority required to modify financial fields on "${normalizedTable}".`,
+        };
+      }
+      if (operation === 'UPDATE' && existingData && data.locationId !== undefined && String(data.locationId) !== String(existingData.locationId) && !superAdminAllowed) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'BRANCH_SCOPE_DENIED',
+          reason: `Cannot reassign branch ownership on "${normalizedTable}".`,
         };
       }
       if (typeof data.name !== 'string' || data.name.trim().length === 0 || data.name.length > 150) {
@@ -893,12 +949,38 @@ export function authorizeMySqlOperation(params: {
 
     case 'tailoring_orders': {
       if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for tailoring orders.' };
+      if (operation === 'INSERT' && !managerAllowed) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Manager privileges required to create tailoring orders directly.',
+        };
+      }
+      if (operation === 'UPDATE' && !managerAllowed) {
+        const protectedTailoringFields = [
+          'totalAmount', 'advancePaid', 'balanceDue', 'stitchingCharge', 'materialCharge',
+          'actualMaterialCost', 'paymentStatus', 'locationId', 'linkedFabricId',
+          'fabricMetersConsumed', 'metersConsumed', 'materialConsumedMovementId', 'materialConsumedAt',
+        ];
+        const touchesProtected = protectedTailoringFields.some((f) => {
+          if (data[f] === undefined) return false;
+          if (!existingData) return true;
+          return String(data[f]) !== String(existingData[f]);
+        });
+        if (touchesProtected) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'RBAC_FORBIDDEN',
+            reason: 'Non-manager staff may only update workflow/profile fields on tailoring_orders.',
+          };
+        }
+      }
       if (
         (data.id !== undefined && !isValidDocId(data.id)) ||
-        typeof data.customerName !== 'string' ||
-        data.customerName.trim().length === 0 ||
-        data.customerName.length > 150 ||
-        !isValidPrice(Number(data.stitchingCharge))
+        (data.customerName !== undefined && (typeof data.customerName !== 'string' || data.customerName.trim().length === 0 || data.customerName.length > 150)) ||
+        (data.stitchingCharge !== undefined && !isValidPrice(Number(data.stitchingCharge)))
       ) {
         return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Tailoring order requires valid ID, customerName (1-150 chars), and stitchingCharge.' };
       }

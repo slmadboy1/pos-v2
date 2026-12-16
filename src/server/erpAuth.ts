@@ -198,6 +198,7 @@ export function toMySqlAuthContext(session: ErpSessionUser | null): MySqlAuthCon
     authenticated: true,
     staffId: session.staffId,
     role: session.role,
+    assignedLocationId: session.assignedLocationId,
   };
 }
 

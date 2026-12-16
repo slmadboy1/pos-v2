@@ -38,6 +38,13 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
       'supplier_invoices',
       'supplier_transactions',
       'goods_received_notes',
+      'purchase_orders',
+      'inward_purchase_orders',
+      'wholesale_orders',
+      'day_closing_reports',
+      'fabric_remnants',
+      'pricing_rules',
+      'warehouse_locations',
       'cash_transactions',
       'pos_shifts',
       'cheques',
@@ -48,7 +55,7 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
       'staff_credentials_private',
     ];
 
-    it('locks all 24 authoritative ERP ledger, financial, balance, and credential tables', () => {
+    it('locks all 31 authoritative ERP ledger, financial, balance, and credential tables', () => {
       expect(ATOMIC_ERP_ONLY_TABLES.size).toBe(expectedLockedTables.length);
       for (const table of expectedLockedTables) {
         expect(isAtomicErpOnlyTable(table)).toBe(true);

@@ -789,9 +789,14 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
 
   let totalRows = 0;
   const emitInserts = (table: string, cols: string[], rows: any[][]) => {
+    const updateCols = cols.filter((c) => c !== 'id');
+    const onDup =
+      updateCols.length > 0
+        ? ` ON DUPLICATE KEY UPDATE ${updateCols.map((c) => `\`${c}\` = VALUES(\`${c}\`)`).join(', ')}`
+        : '';
     for (const r of rows) {
       totalRows += 1;
-      sql += `REPLACE INTO \`${table}\` (\`${cols.join('`, `')}\`) VALUES (${r.map(sqlVal).join(', ')});\n`;
+      sql += `INSERT INTO \`${table}\` (\`${cols.join('`, `')}\`) VALUES (${r.map(sqlVal).join(', ')})${onDup};\n`;
     }
     if (rows.length > 0) sql += '\n';
   };

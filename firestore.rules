@@ -13,6 +13,10 @@ service cloud.firestore {
       return locId is string && locId.size() > 0 && locId.size() <= 50;
     }
 
+    function isValidDocId(docId) {
+      return docId is string && docId.size() > 0 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isAuthenticated() {
       return request.auth != null;
     }
@@ -44,12 +48,21 @@ service cloud.firestore {
         : '';
     }
 
-    // Branch isolation helper: super_admin and global ('all') assignments access all branches;
-    // branch-scoped staff can only access documents matching their assigned branch.
+    // Branch isolation helper: super_admin always accesses all branches.
+    // accountant/auditor only access all branches when assignedLocationId is 'all'.
+    // Branch-scoped staff can only access documents matching their exact assigned branch.
     function hasBranchAccess(docBranchId) {
       return isSuperAdmin()
-        || getTerminalBranch() == 'all'
-        || (docBranchId is string && docBranchId == getTerminalBranch());
+        || (getTerminalRole() in ['accountant', 'auditor'] && getTerminalBranch() == 'all')
+        || (getTerminalBranch() == 'all' && isManager())
+        || (docBranchId is string && docBranchId.size() > 0 && docBranchId == getTerminalBranch());
+    }
+
+    function hasBranchAccessIfPresent(data) {
+      return !('locationId' in data)
+        || data.locationId == null
+        || data.locationId == ''
+        || hasBranchAccess(data.locationId);
     }
 
     // Role Hierarchy Definitions:
@@ -76,8 +89,6 @@ service cloud.firestore {
     // =========================================================================
     // 0. TERMINAL SESSIONS (Server-Minted Cryptographic Session Registry)
     // =========================================================================
-    // Only the backend Admin SDK (/api/auth/login, /api/auth/terminal-session) may mint or revoke
-    // terminal session documents after verifying staff credentials.
     match /terminalSessions/{authUid} {
       allow read: if isAuthenticated() && (request.auth.uid == authUid || isManager());
       allow create, update, delete: if false;
@@ -86,14 +97,11 @@ service cloud.firestore {
     // =========================================================================
     // 1. STAFF ACCOUNTS & ISOLATED CREDENTIAL HASHES (Server-Only Writes)
     // =========================================================================
-    // Public staff directory NEVER contains passwords, PINs, hashes, or salts.
-    // Anonymous Firebase Auth clients CANNOT enumerate staff accounts.
     match /staffUsers/{userId} {
       allow read: if isStaff() && (isSuperAdmin() || userId == getTerminalStaffId() || (isManager() && hasBranchAccess(resource.data.assignedLocationId)));
       allow create, update, delete: if false;
     }
 
-    // Isolated credential store: zero client read or write access (Admin SDK only).
     match /staffCredentialsPrivate/{staffId} {
       allow read, write: if false;
     }
@@ -101,52 +109,37 @@ service cloud.firestore {
     // =========================================================================
     // 2. STORE GLOBAL SETTINGS & MASTER CONFIGURATIONS
     // =========================================================================
-    // - Public read for customer-facing storefront info (name, branding, logos, contact)
-    // - Super Admin write ONLY (prevents rogue cashiers from altering tax, currency, or locks)
+    // - public_config: public read for storefront branding/name/logo/contact
+    // - global_config and other internal settings: staff-only read
+    // - Super Admin write ONLY
     match /storeSettings/{settingId} {
-      allow read: if true;
+      allow read: if settingId == 'public_config' || isStaff();
       allow create, update: if isSuperAdmin();
       allow delete: if false;
     }
 
     // =========================================================================
-    // 3. FABRICS CATALOG (Internal ERP) & PUBLIC CATALOG PROJECTION
+    // 3. FABRICS CATALOG (Server-Only Authoritative Writes) & PUBLIC PROJECTION
     // =========================================================================
-    // - Internal ERP fabrics contain costPrice, wholesalePrice, supplierId, margins, branch stock.
-    // - Strictly restricted to verified staff (anonymous guests MUST use publicCatalog or /api/public/catalog).
+    // Direct client mutations to prices, costs, margins, tax, suppliers, variants,
+    // barcode pricing, inventory, and branch ownership are strictly blocked.
+    // All fabric mutations MUST go through the server ERP API (Admin SDK).
     match /fabrics/{fabricId} {
       allow read: if isStaff();
-      allow create, update: if (isManager() || getTerminalRole() == 'inventory_manager')
-                            && request.resource.data.name is string
-                            && request.resource.data.name.size() > 0
-                            && request.resource.data.name.size() <= 200
-                            && isValidPrice(request.resource.data.retailPrice)
-                            && (resource == null || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['stockByLocation']));
-      allow delete: if isManager() || getTerminalRole() == 'inventory_manager';
+      allow create, update, delete: if false;
     }
 
-    // Sanitized public storefront catalog projection (no cost, wholesale, supplier, margin, or branch stock)
+    // Server-projected public storefront catalog (no cost, wholesale, supplier, margin, or branch stock)
     match /publicCatalog/{itemId} {
       allow read: if true;
-      allow create, update: if (isManager() || getTerminalRole() == 'inventory_manager')
-                            && !('costPrice' in request.resource.data)
-                            && !('wholesalePrice' in request.resource.data)
-                            && !('supplierId' in request.resource.data)
-                            && !('supplier' in request.resource.data)
-                            && !('stockByLocation' in request.resource.data)
-                            && !('avgUnitCost' in request.resource.data)
-                            && !('margin' in request.resource.data)
-                            && request.resource.data.name is string
-                            && request.resource.data.name.size() > 0
-                            && isValidPrice(request.resource.data.retailPrice);
-      allow delete: if isManager() || getTerminalRole() == 'inventory_manager';
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
     // 4. SALES INVOICES (Server-Only Authoritative ERP Writes)
     // =========================================================================
     match /sales/{saleId} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
@@ -164,85 +157,94 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 6. POS TERMINAL SHIFTS & CASH DRAWERS
+    // 6. POS TERMINAL SHIFTS & CASH DRAWERS (Server-Only Authoritative Writes)
     // =========================================================================
+    // Opening float, expected/closing cash, discrepancy, cashier identity,
+    // branch ownership, status, and timestamps are strictly server-authoritative.
     match /posShifts/{shiftId} {
       allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
-      allow create: if isStaff()
-                    && isValidBranch(request.resource.data.locationId)
-                    && hasBranchAccess(request.resource.data.locationId)
-                    && request.resource.data.shiftNumber is string
-                    && isValidPrice(request.resource.data.openingFloat)
-                    && request.resource.data.cashierId == getTerminalStaffId();
-      allow update: if isStaff()
-                    && hasBranchAccess(resource.data.locationId)
-                    && request.resource.data.locationId == resource.data.locationId
-                    && request.resource.data.openingFloat == resource.data.openingFloat
-                    && resource.data.status != 'closed'
-                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                      'status', 'closedAt', 'closingCashCounted', 'closingVariance', 'notes', 'endTime'
-                    ]);
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
     // 7. CASH REGISTER MOVEMENTS & OVERHEADS (Server-Only Writes)
     // =========================================================================
     match /cashTransactions/{txId} {
+      allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // 8. CUSTOMERS DIRECTORY (Profile-Only Updates; Zero Financial/Branch Edits)
+    // =========================================================================
+    // Financial fields (outstandingBalance, creditLimit, totalPurchases, totalPaid,
+    // loyaltyPoints, storeCreditBalance, branch ownership, AR refs) are strictly server-owned.
+    match /customers/{customerId} {
+      allow read: if isStaff();
+      allow create: if false;
+      allow update: if isStaff()
+                    && isValidDocId(customerId)
+                    && hasBranchAccessIfPresent(resource.data)
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'name', 'phone', 'email', 'address', 'city', 'notes', 'tags', 'customerType', 'updatedAt'
+                    ])
+                    && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 150))
+                    && (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40))
+                    && (!('email' in request.resource.data) || (request.resource.data.email is string && request.resource.data.email.size() <= 150))
+                    && (!('address' in request.resource.data) || (request.resource.data.address is string && request.resource.data.address.size() <= 400))
+                    && (!('notes' in request.resource.data) || (request.resource.data.notes is string && request.resource.data.notes.size() <= 1000));
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 9. SUPPLIERS DIRECTORY (Profile-Only Updates; Zero Financial/Branch Edits)
+    // =========================================================================
+    // Financial fields (outstandingPayable, paidAmount, totalPurchases, payment refs,
+    // branch ownership) are strictly server-owned. Only manager/inventory_manager/accountant
+    // may update safe contact/profile fields.
+    match /suppliers/{supplierId} {
+      allow read: if isStaff();
+      allow create: if false;
+      allow update: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
+                    && isValidDocId(supplierId)
+                    && hasBranchAccessIfPresent(resource.data)
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'name', 'contactPerson', 'phone', 'email', 'address', 'notes', 'paymentTermsDays', 'leadTimeDays', 'updatedAt'
+                    ])
+                    && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 150))
+                    && (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40))
+                    && (!('email' in request.resource.data) || (request.resource.data.email is string && request.resource.data.email.size() <= 150))
+                    && (!('address' in request.resource.data) || (request.resource.data.address is string && request.resource.data.address.size() <= 400))
+                    && (!('notes' in request.resource.data) || (request.resource.data.notes is string && request.resource.data.notes.size() <= 1000));
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 10. BANK ACCOUNTS (Server-Only Authoritative Writes)
+    // =========================================================================
+    match /bankAccounts/{bankId} {
       allow read: if isStaff();
       allow create, update, delete: if false;
     }
 
     // =========================================================================
-    // 8. CUSTOMERS DIRECTORY
-    // =========================================================================
-    match /customers/{customerId} {
-      allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && request.resource.data.name is string
-                            && request.resource.data.name.size() > 0
-                            && request.resource.data.name.size() <= 150;
-      allow delete: if isManager();
-    }
-
-    // =========================================================================
-    // 9. SUPPLIERS DIRECTORY
-    // =========================================================================
-    match /suppliers/{supplierId} {
-      allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && request.resource.data.name is string
-                            && request.resource.data.name.size() > 0
-                            && request.resource.data.name.size() <= 150;
-      allow delete: if isManager();
-    }
-
-    // =========================================================================
-    // 10. BANK ACCOUNTS
-    // =========================================================================
-    match /bankAccounts/{bankId} {
-      allow read: if isStaff();
-      allow create, update: if isManager()
-                            && request.resource.data.accountNumber is string
-                            && request.resource.data.accountNumber.size() <= 50;
-      allow delete: if isSuperAdmin();
-    }
-
-    // =========================================================================
-    // 11. FLOAT DISCREPANCY ALERTS
+    // 11. FLOAT DISCREPANCY ALERTS (Branch-Isolated)
     // =========================================================================
     match /floatDiscrepancyAlerts/{alertId} {
-      allow read, create: if isStaff();
-      allow update: if isManager();
+      allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
+      allow create: if isStaff()
+                    && isValidDocId(alertId)
+                    && isValidBranch(request.resource.data.locationId)
+                    && hasBranchAccess(request.resource.data.locationId);
+      allow update: if isManager()
+                    && hasBranchAccess(resource.data.locationId)
+                    && request.resource.data.locationId == resource.data.locationId;
       allow delete: if isSuperAdmin();
     }
 
     // =========================================================================
     // 12. STOREFRONT BRANCH CHATS (Least-Privilege Customer Inquiries)
     // =========================================================================
-    // Customer -> own conversation only (customerAuthUid == request.auth.uid)
-    // Staff / Branch Admin -> assigned branch scope only
-    // Super Admin -> global access
     match /branchChats/{inquiryId} {
       allow read: if isSuperAdmin()
                   || (isStaff() && hasBranchAccess(resource.data.branchId))
@@ -267,13 +269,13 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 13. AUDIT TRAIL (Append-Only Tamper-Proof Forensic Logs)
+    // 13. AUDIT TRAIL (Append-Only Tamper-Proof Forensic Logs, Branch-Scoped)
     // =========================================================================
-    // Clients cannot forge another actor's identity, role, or approver, and can never modify/delete history.
     match /activityLogs/{id} {
-      allow read: if isStaff() && (isSuperAdmin() || getTerminalRole() in ['auditor', 'accountant'] || hasBranchAccess(resource.data.locationId));
+      allow read: if isStaff() && (isSuperAdmin() || (getTerminalRole() in ['auditor', 'accountant'] && getTerminalBranch() == 'all') || hasBranchAccess(resource.data.locationId));
       allow create: if isStaff()
                     && request.resource.data.actorId == getTerminalStaffId()
+                    && hasBranchAccessIfPresent(request.resource.data)
                     && !('approvedById' in request.resource.data)
                     && !('overrideTokenId' in request.resource.data)
                     && (
@@ -285,85 +287,59 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 14. DAY CLOSING FINANCIAL REPORTS (Z-Reports)
+    // 14. DAY CLOSING FINANCIAL REPORTS (Server-Calculated Immutable Z-Reports)
     // =========================================================================
     match /dayClosingReports/{id} {
-      allow read: if isStaff() && (isSuperAdmin() || getTerminalRole() in ['auditor', 'accountant'] || hasBranchAccess(resource.data.locationId));
-      allow create: if (isManager() || getTerminalRole() == 'accountant')
-                    && isValidBranch(request.resource.data.locationId)
-                    && hasBranchAccess(request.resource.data.locationId);
-      allow update: if (isManager() || getTerminalRole() == 'accountant')
-                    && hasBranchAccess(resource.data.locationId)
-                    && request.resource.data.locationId == resource.data.locationId
-                    && resource.data.status != 'locked';
-      allow delete: if isSuperAdmin();
+      allow read: if isStaff() && (isSuperAdmin() || (getTerminalRole() in ['auditor', 'accountant'] && getTerminalBranch() == 'all') || hasBranchAccess(resource.data.locationId));
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
-    // 15. OPERATIONAL ERP MODULES & TRANSACTION LEDGERS
+    // 15. OPERATIONAL ERP MODULES & TRANSACTION LEDGERS (Server-Only Writes)
     // =========================================================================
     match /cheques/{id} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
     match /handExchanges/{id} {
       allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
-      allow create: if isStaff()
-                    && isValidPrice(request.resource.data.amount)
-                    && isValidBranch(request.resource.data.locationId)
-                    && hasBranchAccess(request.resource.data.locationId);
-      allow update: if isManager()
-                    && hasBranchAccess(resource.data.locationId)
-                    && isValidPrice(request.resource.data.amount)
-                    && request.resource.data.locationId == resource.data.locationId;
-      allow delete: if isManager() && hasBranchAccess(resource.data.locationId);
+      allow create, update, delete: if false;
     }
 
     match /wholesaleOrders/{id} {
-      allow read: if isStaff() && (getTerminalRole() == 'wholesale_manager' || hasBranchAccess(resource.data.locationId));
-      allow create, update: if (isManager() || getTerminalRole() == 'wholesale_manager')
-                            && request.resource.data.orderNumber is string
-                            && (
-                              ('totalAmount' in request.resource.data && isValidPrice(request.resource.data.totalAmount)) ||
-                              ('grandTotal' in request.resource.data && isValidPrice(request.resource.data.grandTotal))
-                            );
-      allow delete: if isManager();
+      allow read: if isStaff() && ((getTerminalRole() == 'wholesale_manager' && getTerminalBranch() == 'all') || hasBranchAccess(resource.data.locationId));
+      allow create, update, delete: if false;
     }
 
     match /purchaseOrders/{id} {
-      allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && request.resource.data.poNumber is string
-                            && (
-                              ('totalAmount' in request.resource.data && isValidPrice(request.resource.data.totalAmount)) ||
-                              ('total' in request.resource.data && isValidPrice(request.resource.data.total))
-                            );
-      allow delete: if isManager();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow create, update, delete: if false;
     }
 
-    function isValidDocId(docId) {
-      return docId is string && docId.size() > 0 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
+    // Tailoring Orders: separate editable workflow/profile fields from authoritative
+    // financial, branch, and inventory/material-consumption fields.
     match /tailoringOrders/{id} {
-      allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && request.resource.data.customerName is string
-                            && request.resource.data.customerName.size() > 0
-                            && request.resource.data.customerName.size() <= 150
-                            && isValidPrice(request.resource.data.stitchingCharge);
-      allow delete: if isManager();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow create: if false;
+      allow update: if isStaff()
+                    && isValidDocId(id)
+                    && hasBranchAccess(resource.data.locationId)
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'status', 'deliveryDate', 'measurements', 'notes', 'garmentNotes', 'tailorName', 'updatedAt'
+                    ])
+                    && (!('notes' in request.resource.data) || (request.resource.data.notes is string && request.resource.data.notes.size() <= 1000))
+                    && (!('garmentNotes' in request.resource.data) || (request.resource.data.garmentNotes is string && request.resource.data.garmentNotes.size() <= 1000));
+      allow delete: if false;
     }
 
     match /inwardPurchaseOrders/{id} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
     match /goodsReceivedNotes/{id} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
@@ -378,18 +354,14 @@ service cloud.firestore {
     }
 
     match /returns/{id} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
+    // Fabric Remnants: must be created server-side with verified source movement.
     match /fabricRemnants/{id} {
-      allow read: if isStaff();
-      allow create, update: if isStaff()
-                            && isValidDocId(id)
-                            && request.resource.data.lengthMeters is number
-                            && request.resource.data.lengthMeters >= 0
-                            && isValidPrice(request.resource.data.totalDiscountedPrice);
-      allow delete: if isManager();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow create, update, delete: if false;
     }
 
     match /interBranchSettlements/{id} {
@@ -405,9 +377,6 @@ service cloud.firestore {
     // =========================================================================
     // 16. WEBSITE STOREFRONT VISITOR & ACTIVITY TELEMETRY
     // =========================================================================
-    // - Public visitors can create/update their own bounded telemetry session doc
-    //   (strictly validated so it works even if Anonymous Auth is disabled)
-    // - Only verified staff can read visitor analytics for the ERP dashboard
     match /storefrontSessions/{sessionId} {
       allow read: if isStaff();
       allow create: if isValidDocId(sessionId)
@@ -448,7 +417,7 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 18. UNIFIED SYSTEM ALERTS & RISK AUDIT DATABASE
+    // 18. UNIFIED SYSTEM ALERTS & RISK AUDIT DATABASE (Branch-Isolated)
     // =========================================================================
     function isValidSystemAlert(data, alertId) {
       return data.id == alertId
@@ -469,13 +438,16 @@ service cloud.firestore {
     }
 
     match /systemAlerts/{alertId} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
       allow create: if isStaff()
                     && isValidDocId(alertId)
-                    && isValidSystemAlert(request.resource.data, alertId);
+                    && isValidSystemAlert(request.resource.data, alertId)
+                    && hasBranchAccess(request.resource.data.locationId);
       allow update: if isStaff()
                     && isValidDocId(alertId)
                     && isValidSystemAlert(request.resource.data, alertId)
+                    && hasBranchAccess(resource.data.locationId)
+                    && request.resource.data.locationId == resource.data.locationId
                     && request.resource.data.id == resource.data.id
                     && request.resource.data.sourceType == resource.data.sourceType
                     && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -485,7 +457,6 @@ service cloud.firestore {
                       'title',
                       'summary',
                       'details',
-                      'locationId',
                       'locationName',
                       'operatorId',
                       'operatorName',
@@ -538,8 +509,7 @@ service cloud.firestore {
 
     match /warehouseLocations/{whId} {
       allow read: if isStaff();
-      allow create, update: if isManager() || getTerminalRole() == 'inventory_manager';
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false;
     }
 
     match /stockBalances/{balanceId} {
@@ -558,19 +528,31 @@ service cloud.firestore {
     }
 
     match /rfqs/{rfqId} {
-      allow read: if isStaff();
-      allow create, update: if isStaff() && isValidDocId(rfqId);
-      allow delete: if isManager();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow create: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
+                    && isValidDocId(rfqId)
+                    && hasBranchAccessIfPresent(request.resource.data);
+      allow update: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
+                    && isValidDocId(rfqId)
+                    && hasBranchAccessIfPresent(resource.data)
+                    && (!('locationId' in request.resource.data) || request.resource.data.locationId == resource.data.locationId);
+      allow delete: if isManager() && hasBranchAccessIfPresent(resource.data);
     }
 
     match /supplierQuotations/{quoteId} {
-      allow read: if isStaff();
-      allow create, update: if isStaff() && isValidDocId(quoteId);
-      allow delete: if isManager();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow create: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
+                    && isValidDocId(quoteId)
+                    && hasBranchAccessIfPresent(request.resource.data);
+      allow update: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
+                    && isValidDocId(quoteId)
+                    && hasBranchAccessIfPresent(resource.data)
+                    && (!('locationId' in request.resource.data) || request.resource.data.locationId == resource.data.locationId);
+      allow delete: if isManager() && hasBranchAccessIfPresent(resource.data);
     }
 
     match /supplierInvoices/{invId} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
@@ -590,14 +572,14 @@ service cloud.firestore {
     }
 
     // Internal pricing rules expose wholesale tiers, discount %, and branch strategies.
-    // Strictly restricted to verified staff (never public/anonymous).
+    // All mutations MUST go through server ERP workflow.
     match /pricingRules/{ruleId} {
       allow read: if isStaff();
-      allow create, update, delete: if isManager();
+      allow create, update, delete: if false;
     }
 
     match /storefrontOrders/{orderId} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
       allow create: if isAuthenticated()
                     && isValidDocId(orderId)
                     && request.resource.data.customerName is string
@@ -606,7 +588,12 @@ service cloud.firestore {
                     && isValidPrice(request.resource.data.grandTotal)
                     && (!('status' in request.resource.data) || request.resource.data.status == 'pending')
                     && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus == 'unpaid');
-      allow update: if isStaff() && isValidDocId(orderId);
+      allow update: if isStaff()
+                    && isValidDocId(orderId)
+                    && hasBranchAccessIfPresent(resource.data)
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'status', 'notes', 'updatedAt'
+                    ]);
       allow delete: if isSuperAdmin();
     }
 

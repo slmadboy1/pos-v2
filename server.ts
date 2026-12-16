@@ -228,6 +228,7 @@ async function resolveMySqlAuthContext(
           authenticated: true,
           staffId: liveCheck.user.id,
           role: liveCheck.user.role,
+          assignedLocationId: liveCheck.user.assignedLocationId,
           sessionVersion: liveCheck.user.sessionVersion,
           isBootstrapMode: false,
         };

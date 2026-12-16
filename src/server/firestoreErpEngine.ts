@@ -4196,13 +4196,22 @@ function assertOperationalPermission(
   if (!isValidFirestoreDocId(item.docId)) {
     throw new Error(`Invalid docId "${item.docId}" for collection "${item.collection}".`);
   }
-  const branchId = String(
-    item.data?.locationId || item.data?.fromLocationId || item.data?.branchId || ''
-  );
-  if (branchId && !userHasBranchAccess(session, branchId)) {
-    throw new Error(
-      `BRANCH_SCOPE_DENIED: User cannot mutate "${item.collection}/${item.docId}" for branch "${branchId}".`
-    );
+  const branchFields = [
+    item.data?.locationId,
+    item.data?.fromLocationId,
+    item.data?.toLocationId,
+    item.data?.branchId,
+    item.data?.originLocationId,
+    item.data?.returningLocationId,
+  ]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+  for (const bId of branchFields) {
+    if (!userHasBranchAccess(session, bId)) {
+      throw new Error(
+        `BRANCH_SCOPE_DENIED: User cannot mutate "${item.collection}/${item.docId}" for branch "${bId}".`
+      );
+    }
   }
 
   // SECURITY HARDENING: `staffUsers` identity/RBAC/branch/permission fields can NEVER be mutated
@@ -4295,16 +4304,60 @@ function assertOperationalPermission(
     }
   }
 
-  if (item.collection === 'suppliers' && item.op === 'set') {
-    const touchesProtected = Object.keys(item.data || {}).some((k) => PROTECTED_SUPPLIER_FIN_FIELDS.has(k));
+  // Round 5 P1: Restrict posShifts financial/status/identity tampering via generic commit
+  if (item.collection === 'posShifts') {
+    const protectedShiftFields = [
+      'openingFloat',
+      'expectedCash',
+      'closingCash',
+      'closingCashCounted',
+      'closingVariance',
+      'cashExpenses',
+      'totalSales',
+      'totalCashSales',
+      'cashierId',
+      'locationId',
+      'closedAt',
+      'endTime',
+      'status',
+    ];
+    const touchesProtectedShift = Object.keys(item.data || {}).some((k) =>
+      protectedShiftFields.includes(k)
+    );
     if (
-      touchesProtected &&
+      (item.op === 'delete' || touchesProtectedShift) &&
       !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
       session.role !== 'accountant'
     ) {
       throw new Error(
-        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify protected supplier financial fields.`
+        `RBAC_FORBIDDEN: Role "${session.role}" cannot mutate protected posShifts financial or status fields via operational/commit.`
       );
+    }
+  }
+
+  if (item.collection === 'suppliers') {
+    if (
+      !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
+      session.role !== 'inventory_manager' &&
+      session.role !== 'accountant'
+    ) {
+      throw new Error(
+        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify suppliers.`
+      );
+    }
+    if (item.op === 'set') {
+      const touchesProtected = Object.keys(item.data || {}).some((k) =>
+        PROTECTED_SUPPLIER_FIN_FIELDS.has(k)
+      );
+      if (
+        touchesProtected &&
+        !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
+        session.role !== 'accountant'
+      ) {
+        throw new Error(
+          `RBAC_FORBIDDEN: Role "${session.role}" cannot modify protected supplier financial fields.`
+        );
+      }
     }
   }
 
@@ -4356,6 +4409,17 @@ export async function executeFirestoreOperationalBatch(params: {
         if (item.data?.locationId && !userHasBranchAccess(session, String(item.data.locationId))) {
           throw new Error(
             `BRANCH_SCOPE_DENIED: Cannot reassign "${item.collection}/${item.docId}" to branch "${item.data.locationId}".`
+          );
+        }
+        // Prevent non-manager from modifying another cashier's shift
+        if (
+          item.collection === 'posShifts' &&
+          !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
+          existingData.cashierId &&
+          String(existingData.cashierId) !== session.staffId
+        ) {
+          throw new Error(
+            `RBAC_FORBIDDEN: Cannot modify another cashier's shift "${item.docId}".`
           );
         }
       }

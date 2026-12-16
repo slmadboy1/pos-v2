@@ -73,11 +73,19 @@ describe('Firestore Security Rules Trust-Boundary Verification', () => {
   it('locks all 24 authoritative ERP collections to read-only for staff (create/update/delete strictly false)', () => {
     for (const col of AUTHORITATIVE_LOCKED_COLLECTIONS) {
       const block = extractMatchBlock(rulesText, col);
-      expect(block, `Expected read rule on ${col}`).toContain('allow read: if isStaff();');
+      expect(block, `Expected staff-scoped read rule on ${col}`).toMatch(
+        /allow read: if isStaff\(\)(\s*&&\s*hasBranchAccess(?:IfPresent)?\([^)]+\))?;/
+      );
       expect(block, `Expected server-only write lock on ${col}`).toContain(
         'allow create, update, delete: if false;'
       );
     }
+    expect(extractMatchBlock(rulesText, 'sales')).toContain(
+      'allow read: if isStaff() && hasBranchAccess(resource.data.locationId);'
+    );
+    expect(extractMatchBlock(rulesText, 'cashTransactions')).toContain(
+      'allow read: if isStaff() && hasBranchAccess(resource.data.locationId);'
+    );
   });
 
   it('enforces authenticated RBAC role checks strictly from server-minted terminalSessions', () => {
