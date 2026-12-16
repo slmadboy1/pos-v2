@@ -257,12 +257,6 @@ export const OPERATIONAL_WIPE_MYSQL_TABLES: readonly string[] = [
 
 const SQL_IDENTIFIER_REGEX = /^[a-zA-Z0-9_]{1,64}$/;
 
-export function isGlobalBranchAccess(role: string, assignedLocationId: unknown): boolean {
-  if (isSuperAdminRole(role)) return true;
-  const assigned = typeof assignedLocationId === 'string' ? assignedLocationId.trim() : '';
-  return (role === 'accountant' || role === 'auditor') && assigned === 'all';
-}
-
 export function isValidSqlIdentifier(name: string): boolean {
   return typeof name === 'string' && SQL_IDENTIFIER_REGEX.test(name);
 }
@@ -432,17 +426,6 @@ export function authorizeMySqlOperation(params: {
         reason: `Broad client table reads of "${normalizedTable}" are disabled. Use role-restricted, branch-scoped /api/erp/query/* endpoints instead.`,
       };
     }
-    const assigned =
-      typeof auth.assignedLocationId === 'string' ? auth.assignedLocationId.trim() : '';
-    const isGlobalReader = isGlobalBranchAccess(role, assigned);
-    if (!isGlobalReader && !assigned) {
-      return {
-        allowed: false,
-        statusCode: 403,
-        code: 'BRANCH_SCOPE_DENIED',
-        reason: `Operator (${role}) has no assigned branch scope; missing branch assignment never grants read access to "${normalizedTable}".`,
-      };
-    }
     return { allowed: true, statusCode: 200, code: 'OK' };
   }
 
@@ -460,7 +443,7 @@ export function authorizeMySqlOperation(params: {
   if (auth.authenticated && !isBootstrap) {
     const assigned =
       typeof auth.assignedLocationId === 'string' ? auth.assignedLocationId.trim() : '';
-    const isGlobalUser = isGlobalBranchAccess(role, assigned);
+    const isGlobalUser = isSuperAdminRole(role) || assigned === 'all';
     if (!isGlobalUser) {
       if (!assigned) {
         return {

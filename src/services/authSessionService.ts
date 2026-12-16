@@ -304,7 +304,7 @@ export async function authenticateStaffMember(params: {
       id: serverUser.id,
       username: serverUser.username,
       role: serverUser.role,
-      assignedLocationId: serverUser.assignedLocationId || (serverUser.role === 'super_admin' ? 'all' : ''),
+      assignedLocationId: serverUser.assignedLocationId || 'all',
       active: serverUser.active !== false,
     };
 
