@@ -3697,13 +3697,32 @@ export async function executeAdminFirestoreManualJournal(params: {
   if (!userHasBranchAccess(session, entryInput.locationId)) {
     throw new Error(`BRANCH_SCOPE_DENIED: Cannot post journal for ${entryInput.locationId}.`);
   }
-  // Round 4 P2: Validate branch access on every manual journal line
-  for (const line of entryInput.lines) {
-    const lineLoc = String((line as any)?.locationId || entryInput.locationId);
+  // Round 4 P2 + SEC V10: Validate branch access AND strict header-branch match on every manual journal line
+  const headerBranch = String(entryInput.locationId).trim();
+  for (let lineIdx = 0; lineIdx < entryInput.lines.length; lineIdx += 1) {
+    const line = entryInput.lines[lineIdx] as any;
+    if (line && Object.prototype.hasOwnProperty.call(line, 'locationId') && line.locationId !== undefined) {
+      if (typeof line.locationId !== 'string' || !line.locationId.trim()) {
+        throw new RedTeamSecurityError(
+          'JOURNAL_BRANCH_DENIED',
+          `Manual journal line #${lineIdx + 1} has missing, null, or blank locationId.`,
+          400
+        );
+      }
+    }
+    const lineLoc =
+      line?.locationId !== undefined ? String(line.locationId).trim() : headerBranch;
     if (!userHasBranchAccess(session, lineLoc)) {
       throw new RedTeamSecurityError(
         'JOURNAL_BRANCH_DENIED',
-        `Operator lacks access to branch "${lineLoc}" on manual journal line.`,
+        `Operator lacks access to branch "${lineLoc}" on manual journal line #${lineIdx + 1}.`,
+        403
+      );
+    }
+    if (lineLoc !== headerBranch) {
+      throw new RedTeamSecurityError(
+        'MIXED_BRANCH_JOURNAL_DENIED',
+        `Manual journal line #${lineIdx + 1} branch "${lineLoc}" does not match entry header branch "${headerBranch}".`,
         403
       );
     }

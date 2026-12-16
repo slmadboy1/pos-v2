@@ -648,6 +648,16 @@ function compileWherePredicate(
     return (row) => compiled.some((fn) => fn(row));
   }
 
+  const fullBetweenMatch = whereClause
+    .trim()
+    .match(/^\?\s+BETWEEN\s+`?([a-zA-Z0-9_]+)`?\s+AND\s+`?([a-zA-Z0-9_]+)`?$/i);
+  if (fullBetweenMatch) {
+    const target = String(params[pIdx++] || '');
+    const startCol = fullBetweenMatch[1];
+    const endCol = fullBetweenMatch[2];
+    return (row) => target >= String(row[startCol] || '') && target <= String(row[endCol] || '');
+  }
+
   const andParts = whereClause.split(/\s+AND\s+/i).map((p) => p.trim());
   const compiled = andParts.map((part) => buildSingleTermPredicate(part));
   return (row) => compiled.every((fn) => fn(row));

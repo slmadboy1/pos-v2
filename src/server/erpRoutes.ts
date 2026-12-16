@@ -309,19 +309,20 @@ async function insertJournalAndLinesSql(
   const coa = buildDefaultChartOfAccounts();
   const postingDate = (input.postingDate || new Date().toISOString()).slice(0, 10);
 
-  // Enforce closed fiscal period gate inside transaction
+  // Enforce closed fiscal period gate inside transaction with FOR UPDATE lock
+  // so a concurrent period-close cannot commit between read and journal insert.
   try {
     const [fpRows]: any = await conn.query(
-      'SELECT id, status, name, code FROM `fiscal_periods` WHERE ? BETWEEN startDate AND endDate LIMIT 1',
+      'SELECT id, status, name, code FROM `fiscal_periods` WHERE ? BETWEEN startDate AND endDate LIMIT 1 FOR UPDATE',
       [postingDate]
     );
     const fp = fpRows?.[0];
     if (fp && fp.status === 'closed') {
-      throw new Error(`Fiscal period "${fp.name || fp.code}" is closed.`);
+      throw new Error(`FISCAL_PERIOD_CLOSED: Fiscal period "${fp.name || fp.code}" is closed.`);
     }
   } catch (err: any) {
     if (err?.code !== 'ER_NO_SUCH_TABLE') {
-      if (String(err?.message || '').includes('closed')) throw err;
+      throw err;
     }
   }
 
@@ -5133,12 +5134,31 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || entry.idempotencyKey || `man_je_${Date.now()}`,
       'manual_journal',
       async (conn, session) => {
-        for (const line of entry.lines || []) {
-          const lineBranch = String(line?.locationId || entry.locationId || '').trim();
-          if (lineBranch && !userHasBranchAccess(session, lineBranch)) {
+        const headerBranch = String(entry.locationId || '').trim();
+        for (let lineIdx = 0; lineIdx < (entry.lines || []).length; lineIdx += 1) {
+          const line = entry.lines[lineIdx];
+          if (line && Object.prototype.hasOwnProperty.call(line, 'locationId') && line.locationId !== undefined) {
+            if (typeof line.locationId !== 'string' || !line.locationId.trim()) {
+              throw new RedTeamSecurityError(
+                'JOURNAL_BRANCH_DENIED',
+                `Journal line #${lineIdx + 1} has missing, null, or blank locationId.`,
+                400
+              );
+            }
+          }
+          const lineBranch =
+            line?.locationId !== undefined ? String(line.locationId).trim() : headerBranch;
+          if (!userHasBranchAccess(session, lineBranch)) {
             throw new RedTeamSecurityError(
               'JOURNAL_BRANCH_DENIED',
-              `Journal line targets unauthorized branch "${lineBranch}".`,
+              `Journal line #${lineIdx + 1} targets unauthorized branch "${lineBranch}".`,
+              403
+            );
+          }
+          if (lineBranch !== headerBranch) {
+            throw new RedTeamSecurityError(
+              'MIXED_BRANCH_JOURNAL_DENIED',
+              `Journal line #${lineIdx + 1} branch "${lineBranch}" does not match entry header branch "${headerBranch}".`,
               403
             );
           }
@@ -5194,6 +5214,16 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || `close_${fiscalPeriod.id}`,
       'period_close',
       async (conn, session) => {
+        // Lock fiscal period BEFORE reading journal entries/lines so concurrent postings
+        // either finish before this close (and are included in closing profit) or block and see status='closed'.
+        const [fpRows]: any = await conn.query(
+          'SELECT `id`, `status` FROM `fiscal_periods` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+          [fiscalPeriod.id]
+        );
+        if (fpRows?.[0]?.status === 'closed') {
+          throw new Error(`FISCAL_PERIOD_ALREADY_CLOSED: Fiscal period "${fiscalPeriod.id}" is already closed.`);
+        }
+
         const [entryRows]: any = await conn.query('SELECT * FROM `journal_entries`');
         const [lineRows]: any = await conn.query('SELECT * FROM `journal_lines`');
         const closingResult = buildPeriodClosingJournalInput({
@@ -5217,13 +5247,6 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         const nowIso = new Date().toISOString();
         const closedBy = session.name || session.username;
-        const [fpRows]: any = await conn.query(
-          'SELECT `id`, `status` FROM `fiscal_periods` WHERE `id` = ? LIMIT 1 FOR UPDATE',
-          [fiscalPeriod.id]
-        );
-        if (fpRows?.[0]?.status === 'closed') {
-          throw new Error(`FISCAL_PERIOD_ALREADY_CLOSED: Fiscal period "${fiscalPeriod.id}" is already closed.`);
-        }
         if (fpRows?.[0]) {
           await conn.query(
             'UPDATE `fiscal_periods` SET `status` = ?, `closedAt` = ?, `closedBy` = ?, `closingJournalEntryId` = ? WHERE `id` = ?',
