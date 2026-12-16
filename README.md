@@ -13,7 +13,7 @@
   <img alt="Tailwind CSS v4" src="https://img.shields.io/badge/Tailwind_CSS-v4-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white" />
   <img alt="Firestore Admin + Rules" src="https://img.shields.io/badge/Firestore-Admin_SDK_%2B_Rules-FFCA28?style=for-the-badge&logo=firebase&logoColor=0B1120" />
   <img alt="MySQL 8.x InnoDB" src="https://img.shields.io/badge/MySQL_8.x-InnoDB_ACID-10B981?style=for-the-badge&logo=mysql&logoColor=white" />
-  <img alt="Vitest 40 Suites" src="https://img.shields.io/badge/Vitest-40_Suites_%C2%B7_271%2B7_Tests-729B1B?style=for-the-badge&logo=vitest&logoColor=white" />
+  <img alt="Vitest 42 Suites" src="https://img.shields.io/badge/Vitest-42_Suites_%C2%B7_302%2B7_Tests-729B1B?style=for-the-badge&logo=vitest&logoColor=white" />
 </p>
 
 [Executive Specs](#-1-executive-overview--verified-system-specifications) ·
@@ -28,7 +28,7 @@
 [Full API Map](#-10-complete-server-api-reference) ·
 [Hardware & Client](#-11-client-layer-offline-vault--hardware-bridge) ·
 [Setup & Env](#-12-environment-variables-setup-paths--live-mysql-tests) ·
-[Tests & Tree](#-13-all-40-test-suites--repository-map)
+[Tests & Tree](#-13-all-42-test-suites--repository-map)
 
 </div>
 
@@ -51,10 +51,10 @@
 | **MySQL Policy Engine** | **50 Allowlisted Tables** · **24 Atomic-Only Locked** · **7 Immutable Ledgers** · **40 Broad-Read Disabled** · **5 Public Read** · **41 Operational Wipe** | `src/utils/mysqlSecurityPolicy.ts` |
 | **MySQL InnoDB Schema** | **34 Core InnoDB Tables** in DDL helper + **3 Server Migrations** (`migration_001`–`003`) | `src/server/mysqlMigrations.ts`, `src/test-utils/mysqlRealInnoDbSchema.ts` |
 | **Firestore Security Rules** | **51 `match /` Blocks** · **30 Hard `if false;` Write/Read Locks** · Admin-only ledgers & credentials | `firestore.rules` |
-| **Server Surface** | **12 Backend Modules** · **45 HTTP Routes** (`4` System · `6` Auth · `27` ERP/Query · `8` DB Admin) | `server.ts` (1,683 LOC), `src/server/erpRoutes.ts` (5,282 LOC) |
+| **Server Surface** | **15 Backend Modules** · **45 HTTP Routes** (`4` System · `6` Auth · `27` ERP/Query · `8` DB Admin) | `server.ts` (1,733 LOC), `src/server/erpRoutes.ts` (5,748 LOC) |
 | **Client Core** | **12 Pure ERP Engines** · **12 Service Orchestrators** · **5 Persistence Adapters** · `AppContext.tsx` (14,610 LOC) · `firebase.ts` (3,356 LOC) | `src/erp/`, `src/services/`, `src/lib/` |
 | **Currency & Hardware** | **60 Currencies** · **5 Secret Cost Cipher Presets** · WebUSB/WebSerial ESC/POS + ZPL + TSPL + RJ11 drawer (`pin2`/`pin5`) | `src/data/currencies.ts`, `src/utils/hardwareBridge.ts`, `src/utils/printBarcodes.ts` |
-| **Automated Tests** | **40 Vitest Suites** · **271 Core Passing Tests** + **7 Optional Live MySQL 8.x InnoDB Tests** (278 total) | `src/__tests__/` |
+| **Automated Tests** | **42 Vitest Suites** · **302 Core Passing Tests** + **7 Optional Live MySQL 8.x InnoDB Tests** (309 total) | `src/__tests__/` |
 
 ### Supported Business Verticals
 
@@ -142,13 +142,13 @@ flowchart TB
         Prov["systemProvisioningRoutes.ts (/api/system/*)<br/>Capabilities · Firebase Config Writer · Authority Lock"]
         AuthMod["erpAuth.ts + firestoreAuth.ts<br/>Scrypt Vault · HMAC Cookies · Live sessionVersion · Overrides"]
         CredStore["mysqlCredentialStore.ts<br/>AES-256-GCM Envelope + Separate HKDF Key"]
-        ErpRoutes["erpRoutes.ts (5,282 LOC) · /api/erp/*<br/>19 Transactional Endpoints + 8 Scoped Query Endpoints"]
-        MySqlBridge["server.ts (/api/db/mysql/*)<br/>mysqlSecurityPolicy.ts · mysqlMigrations.ts · SSRF/DNS Pinning"]
+        ErpRoutes["erpRoutes.ts (5,748 LOC) · /api/erp/*<br/>Shared returnAndPaymentSecurity & saleSecurityEngine"]
+        MySqlBridge["server.ts (/api/db/mysql/*)<br/>mysqlSecurityPolicy.ts · mysqlMigrations.ts · mysqlDomainWrites.ts"]
     end
 
     subgraph Storage["Authoritative Backend (STRICTLY ONE Active at a Time)"]
         direction LR
-        FSAdmin["firestoreErpEngine.ts (3,722 LOC)<br/>Firebase Admin SDK · runTransaction()"]
+        FSAdmin["firestoreErpEngine.ts (4,343 LOC)<br/>Firebase Admin SDK · runTransaction()"]
         FS[("Cloud Firestore<br/>51 rule matchers · 30 hard locks<br/>/terminalSessions/{uid}")]
         MySQL[("MySQL 8.x / Cloud SQL (InnoDB)<br/>34 core tables · FOR UPDATE locks<br/>schema_migrations · erp_bootstrap_state")]
     end
@@ -524,8 +524,16 @@ Raw browser-supplied migration SQL is **blocked** in favor of idempotent server 
 - **Password & PIN Hashing (`hashSecretScrypt`)**: `crypto.scryptSync(secret, salt, 32)` with random 16-byte hex salt stored as `scrypt$<salt>$<hexDigest>` inside `staff_credentials_private` / `staffCredentialsPrivate`. Legacy `sha256$<salt>$<hex>` supported for verification only using `crypto.timingSafeEqual`. Plaintext comparison is strictly disabled.
 - **Session Cookies**: Cookie `razt_erp_session` signed with **HMAC-SHA256** (`SESSION_SECRET`, **mandatory `>= 32` non-placeholder chars in production**; ephemeral in-memory dev secret only when `NODE_ENV !== 'production'`). Flags: `Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=86400`.
 - **Live DB `sessionVersion` Revocation**: Updating password, PIN, role, branch, or active flag automatically increments `sessionVersion`. Every authoritative request re-reads the database user row and rejects mismatches with `401 SESSION_REVOKED`.
-- **Single-Use Fail-Closed Manager Overrides**: `POST /api/auth/verify-override` issues a **2-minute** (`120s`) HMAC token bound to `{ overrideId, approverId, approverRole, action, branchId }`. Consumption inserts `ovr_${overrideId}` into `sync_idempotency_keys` / `syncIdempotencyKeys` inside the active DB transaction—volatile in-memory fallback is forbidden in production (`OVERRIDE_PERSISTENCE_REQUIRED`).
+- **Single-Use Fail-Closed Manager Overrides**: `POST /api/auth/verify-override` issues a **2-minute** (`120s`) HMAC token strictly scoped to the approver's branch (no wildcard `'all'` for single-branch approvers) and bound to `{ overrideId, approverId, approverRole, action, branchId, requestedByStaffId, targetId, maxAmount }`. Consumption inserts `ovr_${overrideId}` into `sync_idempotency_keys` / `syncIdempotencyKeys` inside the active DB transaction—volatile in-memory fallback is forbidden in production (`OVERRIDE_PERSISTENCE_REQUIRED`).
 - **One-Time Permanently Sealed Bootstrap**: Requires `ERP_BOOTSTRAP_ENABLED=true`, timing-safe match of `ERP_BOOTSTRAP_SECRET` (`>= 16` non-placeholder chars), AND uninitialized empty database (`staff_users`, `store_settings`, `sales`, `fabrics`, `audit_events`). Once used, writes `erp_bootstrap_state` (`id='singleton', completed=1`) / `systemSecurity/bootstrapState` so clearing `staff_users` can never reopen bootstrap.
+- **Shared Server-Authoritative Security Parity (`src/server/returnAndPaymentSecurity.ts` & `src/server/saleSecurityEngine.ts`)**: Both MySQL (`src/server/erpRoutes.ts`) and Firestore (`src/server/firestoreErpEngine.ts`) invoke the exact same validation helpers so neither engine exposes a weaker alternate path:
+  - **Sales**: Authoritative pricing, discounts, taxes, costs, and payment totals derived server-side.
+  - **Returns (`validateAndBuildAuthoritativeReturn`)**: Locks original sale and prior returns `FOR UPDATE`, validates returned SKUs/quantities against historical state, handles `deferred_voucher` settlement parity, rejects inflated/foreign/voided/duplicate returns (`REFUND_EXCEEDS_ORIGINAL_SALE`, `RETURN_ITEM_NOT_IN_SALE`, `CUSTOMER_MISMATCH`, `SALE_NOT_RETURNABLE`, `SALE_ALREADY_FULLY_RETURNED`), and ignores forged client `restockCogs`, `issuedVoucher`, and `cashTx` payloads.
+  - **Supplier Payments (`validateSupplierAllocationsAgainstLiveInvoices`, `validatePositiveMoneyAmount`)**: Enforces `AMOUNT_EXCEEDS_LIMIT`, locks the supplier row `FOR UPDATE`, and enforces invoice ownership **and** branch scope (`403 BRANCH_SCOPE_DENIED`) for both explicit allocations and FIFO auto-allocation.
+  - **Customer Credit Payments**: Rejects silent overpayment (`400 OVERPAYMENT_NOT_ALLOWED`) when live balance exists and returns server-derived `creditTx` instead of echoing client input.
+  - **Cash Expenses (`validateAndSanitizeCashTx`)**: Derives operator identity from the session and resolves `shiftId` from either `activeShift.id` or `cashTx.shiftId`, failing closed on invalid/closed shifts (`400 INVALID_SHIFT`, `409 SHIFT_CLOSED`) and nonexistent bank accounts (`404 BANK_ACCOUNT_NOT_FOUND`).
+  - **Cheques**: Accepts `{ chequeId, newStatus }` without requiring client `cheque.locationId`, authorizes branch scope solely from the locked DB row, enforces strict state transitions (`409 INVALID_CHEQUE_TRANSITION`, `409 ALREADY_FINALIZED`), and rejects missing banks (`404 BANK_ACCOUNT_NOT_FOUND`).
+  - **Canonical Idempotency & Strict Inserts**: Reusing an `idempotencyKey` with a modified payload fails with `409 IDEMPOTENCY_PAYLOAD_MISMATCH`. Zero executable `REPLACE INTO` statements remain in `src/server/`; `safeUpsertRow()` has been removed in favor of explicit `SELECT ... FOR UPDATE` + `INSERT`/`UPDATE` guards (`409 DUPLICATE_GRN`, `409 DUPLICATE_SUPPLIER_INVOICE`, `409 FISCAL_PERIOD_ALREADY_CLOSED`).
 
 ### 9.3 HTTP Security, SSRF/DNS Pinning & Rate Limiting
 - **Express Security Headers (`server.ts`)**: `x-powered-by` disabled; strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `X-Permitted-Cross-Domain-Policies: none`, `X-Download-Options: noopen`.
@@ -584,19 +592,19 @@ All **45 HTTP routes** across `server.ts`, `src/server/systemProvisioningRoutes.
 | :---: | :--- | :--- |
 | `POST` | `/api/erp/sales/post` | Atomic sale: idempotency, override check, stock `FOR UPDATE`, AVCO cost snapshot, GL, AR/cash/voucher, audit |
 | `POST` | `/api/erp/sales/void` | Atomic sale void with manager override, stock restore, full GL reversal & `voidReason` audit |
-| `POST` | `/api/erp/returns/post` | Atomic return/exchange, restock AVCO, `RV` voucher issuance, tax & COGS GL reversal |
-| `POST` | `/api/erp/credit/payment` | Atomic customer Khata repayment (`DR Cash/Bank/Cheque`, `CR 1100 AR`) |
+| `POST` | `/api/erp/returns/post` | Atomic return/exchange via `validateAndBuildAuthoritativeReturn()` (`FOR UPDATE`), `RV` voucher issuance, tax & COGS GL reversal |
+| `POST` | `/api/erp/credit/payment` | Atomic customer Khata repayment (`DR Cash/Bank/Cheque`, `CR 1100 AR`), blocks overpayment (`400 OVERPAYMENT_NOT_ALLOWED`), returns server-derived `creditTx` |
 | `POST` | `/api/erp/inventory/adjust` *(alias `/api/erp/stock/adjust`)* | Atomic stock adjustment/damage ledger movement & `GL 1200`/`5100` entry |
 | `POST` | `/api/erp/transfers/dispatch` | Atomic STN dispatch (`DR 1210 In Transit / CR 1200 Inventory`) |
 | `POST` | `/api/erp/transfers/receive` | Atomic STN receipt (`DR 1200 Dest + 5100 Shrinkage / CR 1210 In Transit`) |
-| `POST` | `/api/erp/purchasing/grn` | Atomic GRN: PO balance update, branch AVCO recalculation, `DR 1200 / CR 2020 GRNI` |
-| `POST` | `/api/erp/purchasing/invoice` | Atomic Supplier Bill + 3-Way Match (`matched` / `variance_hold` + override), `DR 2020 + 1300 / CR 2010 AP` |
-| `POST` | `/api/erp/purchasing/payment` | Atomic FIFO vendor payment allocation + `DR 2010 AP / CR Cash/Bank/Cheque` |
+| `POST` | `/api/erp/purchasing/grn` | Atomic GRN (`FOR UPDATE` duplicate guard `409`), PO balance update, branch AVCO recalculation, `DR 1200 / CR 2020 GRNI` |
+| `POST` | `/api/erp/purchasing/invoice` | Atomic Supplier Bill (`FOR UPDATE` duplicate guard `409`) + 3-Way Match (`matched` / `variance_hold` + override), `DR 2020 + 1300 / CR 2010 AP` |
+| `POST` | `/api/erp/purchasing/payment` | Atomic amount-capped & branch-scoped FIFO/explicit vendor payment allocation (`DR 2010 AP / CR Cash/Bank/Cheque`) |
 | `POST` | `/api/erp/tailoring/consume` | Atomic store fabric consumption at branch AVCO (`DR 1220 WIP / CR 1200 Inventory`) |
-| `POST` | `/api/erp/cash/expense` | Atomic petty cash/bank expense (`DR 6010 / CR 1010 or 1020`) |
-| `POST` | `/api/erp/cheques/status` | Atomic cheque clearing, bounce reversal, or 3rd-party supplier endorsement |
+| `POST` | `/api/erp/cash/expense` | Atomic petty cash/bank expense via `validateAndSanitizeCashTx()`; fails closed on missing/closed shift or missing bank |
+| `POST` | `/api/erp/cheques/status` | Accepts `{ chequeId, newStatus }`; DB-locked branch check, strict state transitions (`409`), and bank existence check (`404`) |
 | `POST` | `/api/erp/accounting/journal` | Manual balanced double-entry GL journal posting (`|DR - CR| <= 0.01`) |
-| `POST` | `/api/erp/accounting/close-period` | Close fiscal period & transfer net profit/loss into `3100 Retained Earnings` |
+| `POST` | `/api/erp/accounting/close-period` | Close fiscal period & transfer net profit/loss into `3100 Retained Earnings` (`409 FISCAL_PERIOD_ALREADY_CLOSED` on replay) |
 | `POST` | `/api/erp/audit/event` | Append immutable audit event record |
 | `POST` | `/api/erp/operational/commit` | Batched idempotent offline queue commit |
 | `POST` | `/api/erp/integrity-check` | Live execution of all 12 ERP invariants (`inv_01`–`inv_12`) |
@@ -702,7 +710,7 @@ Replaces blocked broad table dumps (`403 BROAD_TABLE_READ_DISABLED`) with role-c
 npm install                  # Install dependencies
 cp .env.example .env         # Configure runtime secrets
 npm run dev                  # Start Express + Vite full-stack server on http://localhost:3000
-npm test                     # Run all 40 Vitest suites (271 core pass; 7 live-MySQL skipped if unset)
+npm test                     # Run all 42 Vitest suites (302 core pass; 7 live-MySQL skipped if unset)
 npm run lint                 # TypeScript strict type-check (tsc --noEmit)
 npx eslint firestore.rules   # Static security lint on Firestore rules (@firebase/eslint-plugin-security-rules)
 npm run build                # Build optimized client bundle to dist/
@@ -719,16 +727,18 @@ npx vitest run src/__tests__/mysqlRealInnoDb.integration.test.ts
 
 ---
 
-## 🧪 13. All 40 Test Suites & Repository Map
+## 🧪 13. All 42 Test Suites & Repository Map
 
-Current suite status: **40 / 40 test files passing** · **271 passing core tests** + **7 optional live MySQL 8.x InnoDB tests** (`278` total).
+Current suite status: **42 / 42 test files passing** · **302 passing core tests** + **7 optional live MySQL 8.x InnoDB tests** (`309` total).
 
 <details>
-<summary><strong>Complete Inventory of All 40 Vitest Suites in <code>src/__tests__/</code></strong></summary>
+<summary><strong>Complete Inventory of All 42 Vitest Suites in <code>src/__tests__/</code></strong></summary>
 
-#### Security, Authority Isolation & Provisioning (11 Suites)
+#### Security, Authority Isolation & Provisioning (13 Suites)
 | Suite | Exact Scenarios Verified |
 | :--- | :--- |
+| `redTeamAcceptance.test.ts` | Dual-backend (MySQL & Firestore) red-team acceptance suite: inflated/foreign/voided/concurrent returns, forged voucher/COGS/cashTx rejection, customer overpayment blocking & server-derived `creditTx`, supplier payment limits & cross-branch explicit/FIFO allocation denials, fail-closed missing bank/shift IDs, `chequeId`-only strict transitions & terminal lock (`ALREADY_FINALIZED`), duplicate GRN/invoice/period-close `409` guards, single-branch/operator/target/maxAmount override binding & expiry, `IDEMPOTENCY_PAYLOAD_MISMATCH`, and 8-role/branch-scope matrix |
+| `blackHatSecurityHardening.test.ts` | Sale price manipulation rejection, `operational/commit` staff privilege escalation blocks, and untrusted-browser request hardening |
 | `selfHostedMysqlCredentialLifecycle.test.ts` | Inconsistent authority state reset (`erp-authority.json=mysql` + no creds → `setupRequired: true`), key separation (`CREDENTIAL_KEY_SEPARATION_VIOLATION` / `CREDENTIAL_ENCRYPTION_KEY_MISSING`), failed connect non-persistence, multi-instance server restart without `MYSQL_*` env or client creds, decrypted `self_hosted_encrypted_store` query execution, password non-exposure checks across capabilities/authority/encrypted file/responses, and fail-closed wrong-key handling |
 | `runtimeConfigAndIsolation.test.ts` | Production fail-closed defaults, placeholder secret rejection, `ERP_AUTHORITATIVE_BACKEND` mutual exclusivity, cold-start `/api/system/capabilities` retries, Firebase JSON validation & cutover rules |
 | `securityHardeningV9.test.ts` | Live MySQL `staff_users` revocation, role downgrade & branch change enforcement, `sessionVersion` invalidation (MySQL & Firestore), broad-table read blocking, scoped `/api/erp/query/*` projection/pagination, server-owned MySQL config, strict TLS, SSRF/DNS rebinding IP pinning, sealed one-time bootstrap, versioned migrations & Redis/XFF rate limiting |
@@ -787,7 +797,7 @@ Current suite status: **40 / 40 test files passing** · **271 passing core tests
 ### Full Repository Structure
 
 ```text
-├── server.ts                                 # Express entry (1,683 LOC: OWASP, CSRF, auth, ERP & DB bridge)
+├── server.ts                                 # Express entry (1,733 LOC: OWASP, CSRF, auth, ERP & DB bridge)
 ├── firestore.rules                           # Zero-trust Firestore rules (51 match blocks, 30 if-false locks)
 ├── firebase-blueprint.json                   # Firestore entity & ERP schema blueprint
 ├── firebase-applet-config.json               # Active Firebase Web SDK JSON
@@ -800,13 +810,13 @@ Current suite status: **40 / 40 test files passing** · **271 passing core tests
     ├── App.tsx                               # Storefront / Login / Setup Wizard / 18-module router
     ├── types.ts & src/types/erp.ts           # Core POS & ERP TypeScript contracts
     ├── erp/                                  # 12 pure engines (accounting, stockLedger, erpOrchestrator, canonicalContracts, purchasing, tax, warehouse, pricingAndReplenishment, offlineSync, audit, migrationBackfill, integrityChecker)
-    ├── server/                               # 12 trusted backend modules (backendAuthorityStore, erpAuth, erpRoutes, firebaseAdmin, firestoreAuth, firestoreErpEngine, mysqlCredentialStore, mysqlMigrations, mysqlSecurityTransport, rateLimiter, runtimeConfig, systemProvisioningRoutes)
+    ├── server/                               # 15 trusted backend modules (backendAuthorityStore, erpAuth, erpRoutes, firebaseAdmin, firestoreAuth, firestoreErpEngine, mysqlCredentialStore, mysqlDomainWrites, mysqlMigrations, mysqlSecurityTransport, rateLimiter, returnAndPaymentSecurity, runtimeConfig, saleSecurityEngine, systemProvisioningRoutes)
     ├── services/                             # 12 domain orchestrators (accountingSubledger, authSession, erpTransactionExecutor, inventoryDomain, inventoryTransfer, posSales, purchasingDomain, purchasingLifecycle, salesDomain, syncDomain, tailoring, treasuryDomain)
     ├── lib/                                  # 5 adapters (databaseRouter, erpPersistence, firebase, firestoreErpTransactions, mysqlAdapter)
     ├── context/AppContext.tsx                # Global ERP state provider (14,610 LOC)
     ├── data/                                 # currencies.ts (60), initialData.ts, moduleFeatures.ts
     ├── test-utils/                           # AcidSqlCluster, AcidFirestoreCluster, 34-table mysqlRealInnoDbSchema
-    ├── __tests__/                            # 40 Vitest test suites (271 core + 7 optional live MySQL)
+    ├── __tests__/                            # 42 Vitest test suites (302 core + 7 optional live MySQL)
     ├── utils/                                # 38 utilities: hardwareBridge, mysqlSecurityPolicy, inventoryFieldConfig, deletionTombstones, indexedDBStorage, printBarcodes, printDocumentGenerators, printReceipt, invoiceNumberUtils, csvHelpers, chequeAccountingUtils, dashboardAlertsUtils, etc.
     └── components/
         ├── auth/                             # LoginScreen
