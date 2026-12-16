@@ -178,36 +178,6 @@ function mergeBalanceIntoDelta(delta: ErpMutationDelta, bal: StockBalance) {
   }
 }
 
-async function safeUpsertRow(
-  conn: mysql.Connection,
-  table: string,
-  record: Record<string, any> | undefined | null
-): Promise<void> {
-  if (!record || typeof record !== 'object') return;
-  const keys = Object.keys(record).filter(
-    (k) => record[k] !== undefined && /^[a-zA-Z0-9_]+$/.test(k)
-  );
-  if (keys.length === 0) return;
-  const values = keys.map((k) => {
-    const v = record[k];
-    if (v === null) return null;
-    if (typeof v === 'object') return JSON.stringify(v);
-    return v;
-  });
-  const placeholders = keys.map(() => '?').join(', ');
-  try {
-    await conn.query(
-      `REPLACE INTO \`${table}\` (\`${keys.join('`, `')}\`) VALUES (${placeholders})`,
-      values
-    );
-  } catch (err: any) {
-    if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') {
-      return;
-    }
-    throw err;
-  }
-}
-
 async function safeSelectTable(conn: mysql.Connection, table: string): Promise<any[]> {
   try {
     const [rows]: any = await conn.query(`SELECT * FROM \`${table}\``);
@@ -1455,7 +1425,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         message.startsWith('INVOICE_OWNERSHIP_DENIED')
           ? 403
           : message.startsWith('CHEQUE_NOT_FOUND') ||
-            message.startsWith('ORIGINAL_SALE_NOT_FOUND')
+            message.startsWith('ORIGINAL_SALE_NOT_FOUND') ||
+            message.startsWith('BANK_ACCOUNT_NOT_FOUND')
           ? 404
           : message.startsWith('INSUFFICIENT_') ||
             message.startsWith('UNBALANCED_') ||
@@ -1470,6 +1441,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('SALE_NOT_RETURNABLE') ||
             message.startsWith('SALE_ALREADY_FULLY_RETURNED') ||
             message.startsWith('RETURN_QTY_EXCEEDED') ||
+            message.startsWith('INVALID_CHEQUE_TRANSITION') ||
+            message.startsWith('SHIFT_CLOSED') ||
             message.startsWith('FISCAL_PERIOD_')
           ? 409
           : 400;
@@ -1736,7 +1709,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('IMMUTABLE_')
           ? 403
           : message.startsWith('CHEQUE_NOT_FOUND') ||
-            message.startsWith('ORIGINAL_SALE_NOT_FOUND')
+            message.startsWith('ORIGINAL_SALE_NOT_FOUND') ||
+            message.startsWith('BANK_ACCOUNT_NOT_FOUND')
           ? 404
           : message.startsWith('INSUFFICIENT_') ||
             message.startsWith('UNBALANCED_') ||
@@ -1752,6 +1726,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('SALE_NOT_RETURNABLE') ||
             message.startsWith('SALE_ALREADY_FULLY_RETURNED') ||
             message.startsWith('RETURN_QTY_EXCEEDED') ||
+            message.startsWith('INVALID_CHEQUE_TRANSITION') ||
+            message.startsWith('FISCAL_PERIOD_') ||
             message.startsWith('IDEMPOTENCY_PAYLOAD_MISMATCH') ||
             err?.code === 'ER_DUP_ENTRY'
           ? 409
@@ -2459,15 +2435,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   app.post('/api/erp/returns/post', apiRateLimiter, async (req, res) => {
     const returnRecord = req.body?.returnRecord || req.body?.ret;
     const {
-      restockCogs,
       idempotencyKey,
       allowNegativeOverride,
-      origReturnStatus,
-      issuedVoucher,
-      cashTx,
-      customerCreditTx,
       shiftUpdate,
-      interBranchSettlement,
     } = req.body || {};
 
     if (!returnRecord?.id || !returnRecord?.locationId) {
@@ -2862,19 +2832,29 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         delta.newJournalLines.push(...je.lines);
 
         let nextAccBal: number | undefined;
+        let lockedAccBal: number | undefined;
         try {
           const [accRows]: any = await conn.query(
             'SELECT outstandingBalance FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE',
             [customerId]
           );
           if (accRows?.[0]) {
-            nextAccBal = Math.max(0, roundMoney(Number(accRows[0].outstandingBalance || 0) - payAmt));
+            lockedAccBal = roundMoney(Number(accRows[0].outstandingBalance || 0));
+            if (payAmt > lockedAccBal + 0.01) {
+              throw new RedTeamSecurityError(
+                'OVERPAYMENT_NOT_ALLOWED',
+                `Payment (${payAmt.toFixed(2)}) exceeds customer outstanding AR balance (${lockedAccBal.toFixed(2)}).`,
+                400
+              );
+            }
+            nextAccBal = Math.max(0, roundMoney(lockedAccBal - payAmt));
             await conn.query(
               'UPDATE `customer_credit_accounts` SET `totalPaymentsReceived` = COALESCE(`totalPaymentsReceived`, 0) + ?, `outstandingBalance` = ?, `lastPaymentDate` = ?, `lastPaymentAmount` = ? WHERE `customerId` = ?',
               [payAmt, nextAccBal, now, payAmt, customerId]
             );
           }
         } catch (err: any) {
+          if (err instanceof RedTeamSecurityError) throw err;
           if (err?.code === 'ER_BAD_FIELD_ERROR') {
             await conn.query(
               'UPDATE `customer_credit_accounts` SET `outstandingBalance` = GREATEST(0, `outstandingBalance` - ?), `lastPaymentDate` = ? WHERE `customerId` = ?',
@@ -2891,10 +2871,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             [customerId]
           );
           if (custRows?.[0]) {
-            const nextCustBal = Math.max(
-              0,
-              roundMoney(Number(custRows[0].outstandingBalance || 0) - payAmt)
-            );
+            const lockedCustBal = roundMoney(Number(custRows[0].outstandingBalance || 0));
+            if (lockedAccBal === undefined && payAmt > lockedCustBal + 0.01) {
+              throw new RedTeamSecurityError(
+                'OVERPAYMENT_NOT_ALLOWED',
+                `Payment (${payAmt.toFixed(2)}) exceeds customer outstanding balance (${lockedCustBal.toFixed(2)}).`,
+                400
+              );
+            }
+            const nextCustBal = Math.max(0, roundMoney(lockedCustBal - payAmt));
             if (nextAccBal === undefined) nextAccBal = nextCustBal;
             await conn.query(
               'UPDATE `customers` SET `outstandingBalance` = ? WHERE `id` = ?',
@@ -2902,6 +2887,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             );
           }
         } catch (err: any) {
+          if (err instanceof RedTeamSecurityError) throw err;
           if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
         }
 
@@ -2979,19 +2965,23 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         );
         delta.newAuditEvents.push(audit);
 
+        const serverCreditTx = {
+          id: derivedCreditTxId,
+          customerId,
+          locationId,
+          type: 'payment_received',
+          amount: payAmt,
+          balanceAfter: nextAccBal ?? 0,
+          referenceNumber: referenceNumber || paymentId,
+          description: notes || `Customer AR Payment ${referenceNumber || paymentId}`,
+          paymentMode: paymentMode || 'cash',
+          createdBy: session.name || session.username,
+          date: now,
+        };
         return {
           docId: paymentId,
           extra: {
-            creditTx: creditTx || {
-              id: paymentId,
-              customerId,
-              amount: payAmt,
-              type: 'payment',
-              date: now,
-              paymentMode,
-              receiptNumber: referenceNumber,
-              notes,
-            },
+            creditTx: serverCreditTx,
             journalEntryId: je.journalEntryId,
             amount: payAmt,
             delta,
@@ -3626,6 +3616,17 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       'po_receive',
       async (conn, session) => {
         const delta = createEmptyDelta();
+        try {
+          const [existingGrn]: any = await conn.query(
+            'SELECT `id` FROM `goods_received_notes` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+            [grn.id]
+          );
+          if (existingGrn?.[0]) {
+            throw new Error(`DUPLICATE_GRN: GRN "${grn.id}" already exists.`);
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
         let lockedPo: any = null;
         if (grn.purchaseOrderId) {
           try {
@@ -3706,7 +3707,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
 
         await conn.query(
-          'REPLACE INTO `goods_received_notes` (`id`, `grnNumber`, `purchaseOrderId`, `poNumber`, `supplierId`, `supplierName`, `locationId`, `date`, `totalAcceptedAmount`, `status`, `items`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO `goods_received_notes` (`id`, `grnNumber`, `purchaseOrderId`, `poNumber`, `supplierId`, `supplierName`, `locationId`, `date`, `totalAcceptedAmount`, `status`, `items`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [
             grn.id,
             grn.grnNumber || grn.id,
@@ -3835,6 +3836,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       async (conn, session, overrideClaims) => {
         const delta = createEmptyDelta();
 
+        try {
+          const [existingInv]: any = await conn.query(
+            'SELECT `id` FROM `supplier_invoices` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+            [invId]
+          );
+          if (existingInv?.[0]) {
+            throw new Error(`DUPLICATE_SUPPLIER_INVOICE: Supplier invoice "${invId}" already exists.`);
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+
         // Duplicate GRN invoice guard
         if (rawInv.grnId) {
           const [dupInv]: any = await conn.query(
@@ -3922,7 +3935,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
 
         await conn.query(
-          'REPLACE INTO `supplier_invoices` (`id`, `invoiceNumber`, `supplierBillNumber`, `supplierId`, `supplierName`, `purchaseOrderId`, `grnId`, `locationId`, `invoiceDate`, `dueDate`, `subtotal`, `taxTotal`, `grandTotal`, `paidAmount`, `balanceDue`, `threeWayMatchStatus`, `matchVarianceAmount`, `status`, `journalEntryId`, `lines`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO `supplier_invoices` (`id`, `invoiceNumber`, `supplierBillNumber`, `supplierId`, `supplierName`, `purchaseOrderId`, `grnId`, `locationId`, `invoiceDate`, `dueDate`, `subtotal`, `taxTotal`, `grandTotal`, `paidAmount`, `balanceDue`, `threeWayMatchStatus`, `matchVarianceAmount`, `status`, `journalEntryId`, `lines`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [
             finalInvoice.id,
             finalInvoice.invoiceNumber,
@@ -4051,15 +4064,28 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       'supplier_payment',
       async (conn, session) => {
         const delta = createEmptyDelta();
-        const payAmt = roundMoney(Number(amount));
+        const payAmt = validatePositiveMoneyAmount(amount, 'supplier payment amount');
         const payDate = (date || new Date().toISOString()).slice(0, 10);
+
+        let authoritativeSupplierName = String(supplierName || 'Supplier');
+        try {
+          const [supRows]: any = await conn.query(
+            'SELECT id, name, paidAmount, outstandingPayable FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE',
+            [supplierId]
+          );
+          if (supRows?.[0]?.name) {
+            authoritativeSupplierName = String(supRows[0].name);
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+        }
 
         const je = await insertJournalAndLinesSql(
           conn,
           buildSupplierPaymentJournalInput({
             txId: resolvedPayId,
             supplierId,
-            supplierName: supplierName || 'Supplier',
+            supplierName: authoritativeSupplierName,
             locationId,
             date: payDate,
             amount: payAmt,
@@ -4080,6 +4106,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           ...r,
           lines: typeof r.lines === 'string' ? JSON.parse(r.lines) : r.lines || [],
         }));
+        const branchScopedInvoices = liveInvoices.filter(
+          (inv: any) => !inv.locationId || userHasBranchAccess(session, String(inv.locationId))
+        );
 
         const allocRes =
           Array.isArray(allocations) && allocations.length > 0
@@ -4091,12 +4120,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                 paymentAmount: payAmt,
                 payDate,
                 actorName: session.name || session.username,
+                isBranchAllowed: (b) => userHasBranchAccess(session, b),
               })
             : allocatePaymentAcrossSupplierInvoices({
                 paymentTransactionId: resolvedPayId,
                 supplierId,
                 paymentAmount: payAmt,
-                invoices: liveInvoices,
+                invoices: branchScopedInvoices,
                 allocatedDate: payDate,
                 createdBy: session.name || session.username,
               });
@@ -4297,7 +4327,36 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           materialUnitCostAtConsumption: mov.unitCostAtEvent,
           materialConsumedMovementId: mov.movement?.id,
         };
-        await safeUpsertRow(conn, 'tailoring_orders', updatedOrder);
+        try {
+          const [existingTlr]: any = await conn.query(
+            'SELECT `id` FROM `tailoring_orders` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+            [updatedOrder.id]
+          );
+          if (existingTlr?.[0]) {
+            await conn.query(
+              'UPDATE `tailoring_orders` SET `actualMaterialCost` = ?, `materialUnitCostAtConsumption` = ?, `materialConsumedMovementId` = ? WHERE `id` = ?',
+              [
+                mov.totalCostImpact,
+                mov.unitCostAtEvent,
+                mov.movement?.id || null,
+                updatedOrder.id,
+              ]
+            );
+          } else {
+            await conn.query(
+              'INSERT INTO `tailoring_orders` (`id`, `locationId`, `actualMaterialCost`, `materialUnitCostAtConsumption`, `materialConsumedMovementId`) VALUES (?, ?, ?, ?, ?)',
+              [
+                updatedOrder.id,
+                branchId,
+                mov.totalCostImpact,
+                mov.unitCostAtEvent,
+                mov.movement?.id || null,
+              ]
+            );
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+        }
 
         const audit = await insertAuditEventSql(
           conn,
@@ -4392,10 +4451,31 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           journalEntryId = je.journalEntryId;
         }
 
+        const resolvedShiftId = activeShift?.id
+          ? String(activeShift.id).trim()
+          : (safeCashTx as any).shiftId
+            ? String((safeCashTx as any).shiftId).trim()
+            : '';
+
+        if (resolvedShiftId) {
+          await updateShiftNonSaleCashSql(conn, {
+            shiftId: resolvedShiftId,
+            locationId: safeCashTx.locationId,
+            cashExpensesDelta:
+              (safeCashTx as any).fromType !== 'bank' && safeCashTx.type === 'cash_out'
+                ? safeCashTx.amount
+                : 0,
+            nonSaleCashInDelta:
+              (safeCashTx as any).fromType !== 'bank' && safeCashTx.type === 'cash_in'
+                ? safeCashTx.amount
+                : 0,
+          });
+        }
+
         await recordCashMovementSql(conn, {
           id: safeCashTx.id,
           locationId: safeCashTx.locationId,
-          shiftId: activeShift?.id ? String(activeShift.id) : null,
+          shiftId: resolvedShiftId || null,
           type: safeCashTx.type,
           category: safeCashTx.category || 'expense',
           amount: safeCashTx.amount,
@@ -4406,14 +4486,6 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           operatorId: session.staffId,
           date: safeCashTx.date,
         });
-        if (activeShift?.id && (safeCashTx as any).fromType !== 'bank') {
-          await updateShiftNonSaleCashSql(conn, {
-            shiftId: String(activeShift.id),
-            locationId: safeCashTx.locationId,
-            cashExpensesDelta: safeCashTx.type === 'cash_out' ? safeCashTx.amount : 0,
-            nonSaleCashInDelta: safeCashTx.type === 'cash_in' ? safeCashTx.amount : 0,
-          });
-        }
         if (bankAccountId) {
           const bDelta = safeCashTx.type === 'cash_out' ? -safeCashTx.amount : safeCashTx.amount;
           await updateBankBalanceScopedSql(conn, {
@@ -4450,11 +4522,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
   // POST /api/erp/cheques/status
   app.post('/api/erp/cheques/status', apiRateLimiter, async (req, res) => {
-    const { cheque, newStatus, updatedCheque, bankAccountId, idempotencyKey } = req.body || {};
-    if (!cheque?.id || !newStatus || !cheque?.locationId) {
+    const { cheque, chequeId: rawChequeId, newStatus, bankAccountId, idempotencyKey } = req.body || {};
+    const resolvedChequeId = String(rawChequeId || cheque?.id || '').trim();
+    if (!resolvedChequeId || !newStatus) {
       return res
         .status(400)
-        .json({ success: false, error: 'cheque, locationId, and newStatus are required.' });
+        .json({ success: false, error: 'chequeId and newStatus are required.' });
     }
     const provider = resolveAuthoritativeProvider(req, res);
     if (!provider) return;
@@ -4463,13 +4536,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         req,
         res,
         'cash_operation',
-        cheque.locationId,
+        '',
         ({ db: fsDb, session, overrideToken }) =>
           executeAdminFirestoreChequeStatus({
             db: fsDb,
             session,
             signingSecret,
-            body: req.body || {},
+            body: { ...req.body, chequeId: resolvedChequeId },
             overrideToken,
           })
       );
@@ -4479,8 +4552,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       req,
       res,
       'cash_operation',
-      cheque.locationId,
-      idempotencyKey || `chq_${cheque.id}_${newStatus}`,
+      '',
+      idempotencyKey || `chq_${resolvedChequeId}_${newStatus}`,
       'cheque_clearing',
       async (conn, session) => {
         if (newStatus !== 'cleared' && newStatus !== 'bounced' && newStatus !== 'deposited') {
@@ -4489,13 +4562,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         const [chqRows]: any = await conn.query(
           'SELECT * FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE',
-          [cheque.id]
+          [resolvedChequeId]
         );
         const liveChq = chqRows?.[0];
         if (!liveChq) {
           throw new RedTeamSecurityError(
             'CHEQUE_NOT_FOUND',
-            `Cheque "${cheque.id}" does not exist in the authoritative database.`,
+            `Cheque "${resolvedChequeId}" does not exist in the authoritative database.`,
             404
           );
         }
@@ -4506,9 +4579,22 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             403
           );
         }
-        if (liveChq.status === 'cleared' || liveChq.status === 'bounced') {
+        const currentStatus = String(liveChq.status || 'pending');
+        if (currentStatus === 'cleared' || currentStatus === 'bounced' || currentStatus === 'cancelled') {
           throw new Error(
-            `ALREADY_FINALIZED: Cheque #${liveChq.chequeNumber} is already finalized as "${liveChq.status}".`
+            `ALREADY_FINALIZED: Cheque #${liveChq.chequeNumber} is already finalized as "${currentStatus}".`
+          );
+        }
+        const allowedNext: Record<string, Set<string>> = {
+          pending: new Set(['deposited', 'cleared', 'bounced']),
+          deposited: new Set(['cleared', 'bounced']),
+        };
+        const permittedSet = allowedNext[currentStatus];
+        if (permittedSet && !permittedSet.has(String(newStatus))) {
+          throw new RedTeamSecurityError(
+            'INVALID_CHEQUE_TRANSITION',
+            `Cannot transition cheque #${liveChq.chequeNumber} from "${currentStatus}" to "${newStatus}".`,
+            409
           );
         }
 
@@ -4516,7 +4602,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         let journalEntryId: string | undefined;
         const amt = validatePositiveMoneyAmount(liveChq.amount, 'cheque.amount');
         const isIssued = liveChq.type === 'issued';
-        const chqLocationId = String(liveChq.locationId || cheque.locationId);
+        const chqLocationId = String(liveChq.locationId || '');
         const chqPartyId = liveChq.partyId ? String(liveChq.partyId) : '';
         const chqNumber = String(liveChq.chequeNumber || liveChq.id);
 
@@ -4782,20 +4868,34 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         const nowIso = new Date().toISOString();
         const closedBy = session.name || session.username;
-        await conn.query(
-          'REPLACE INTO `fiscal_periods` (`id`, `code`, `name`, `startDate`, `endDate`, `status`, `closedAt`, `closedBy`, `closingJournalEntryId`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [
-            fiscalPeriod.id,
-            fiscalPeriod.code,
-            fiscalPeriod.name,
-            fiscalPeriod.startDate,
-            fiscalPeriod.endDate,
-            'closed',
-            nowIso,
-            closedBy,
-            closingJournalEntryId,
-          ]
+        const [fpRows]: any = await conn.query(
+          'SELECT `id`, `status` FROM `fiscal_periods` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+          [fiscalPeriod.id]
         );
+        if (fpRows?.[0]?.status === 'closed') {
+          throw new Error(`FISCAL_PERIOD_ALREADY_CLOSED: Fiscal period "${fiscalPeriod.id}" is already closed.`);
+        }
+        if (fpRows?.[0]) {
+          await conn.query(
+            'UPDATE `fiscal_periods` SET `status` = ?, `closedAt` = ?, `closedBy` = ?, `closingJournalEntryId` = ? WHERE `id` = ?',
+            ['closed', nowIso, closedBy, closingJournalEntryId, fiscalPeriod.id]
+          );
+        } else {
+          await conn.query(
+            'INSERT INTO `fiscal_periods` (`id`, `code`, `name`, `startDate`, `endDate`, `status`, `closedAt`, `closedBy`, `closingJournalEntryId`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              fiscalPeriod.id,
+              fiscalPeriod.code,
+              fiscalPeriod.name,
+              fiscalPeriod.startDate,
+              fiscalPeriod.endDate,
+              'closed',
+              nowIso,
+              closedBy,
+              closingJournalEntryId,
+            ]
+          );
+        }
 
         const closedPeriod = {
           ...fiscalPeriod,

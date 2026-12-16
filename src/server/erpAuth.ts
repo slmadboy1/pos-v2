@@ -870,10 +870,43 @@ export async function upsertMySqlStaffWithCredentials(params: {
       : Number(staffUser.sessionVersion ?? 1) || 1;
 
     if (hasSessionVersionCol) {
+      if (existingRow) {
+        await conn.query(
+          'UPDATE `staff_users` SET name = ?, username = ?, role = ?, assignedLocationId = ?, phone = ?, email = ?, active = ?, sessionVersion = ?, customPermissions = ? WHERE id = ?',
+          [
+            staffUser.name,
+            staffUser.username,
+            staffUser.role,
+            nextLoc,
+            staffUser.phone || '',
+            staffUser.email || '',
+            nextActive ? 1 : 0,
+            nextSessionVersion,
+            JSON.stringify(staffUser.customPermissions || {}),
+            staffUser.id,
+          ]
+        );
+      } else {
+        await conn.query(
+          'INSERT INTO `staff_users` (id, name, username, role, assignedLocationId, phone, email, active, sessionVersion, customPermissions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            staffUser.id,
+            staffUser.name,
+            staffUser.username,
+            staffUser.role,
+            nextLoc,
+            staffUser.phone || '',
+            staffUser.email || '',
+            nextActive ? 1 : 0,
+            nextSessionVersion,
+            JSON.stringify(staffUser.customPermissions || {}),
+          ]
+        );
+      }
+    } else if (existingRow) {
       await conn.query(
-        'REPLACE INTO `staff_users` (id, name, username, role, assignedLocationId, phone, email, active, sessionVersion, customPermissions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'UPDATE `staff_users` SET name = ?, username = ?, role = ?, assignedLocationId = ?, phone = ?, email = ?, active = ?, customPermissions = ? WHERE id = ?',
         [
-          staffUser.id,
           staffUser.name,
           staffUser.username,
           staffUser.role,
@@ -881,13 +914,13 @@ export async function upsertMySqlStaffWithCredentials(params: {
           staffUser.phone || '',
           staffUser.email || '',
           nextActive ? 1 : 0,
-          nextSessionVersion,
           JSON.stringify(staffUser.customPermissions || {}),
+          staffUser.id,
         ]
       );
     } else {
       await conn.query(
-        'REPLACE INTO `staff_users` (id, name, username, role, assignedLocationId, phone, email, active, customPermissions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO `staff_users` (id, name, username, role, assignedLocationId, phone, email, active, customPermissions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [
           staffUser.id,
           staffUser.name,
@@ -911,17 +944,21 @@ export async function upsertMySqlStaffWithCredentials(params: {
       const salt = existingPriv?.credentialSalt || crypto.randomBytes(16).toString('hex');
       const nextPwdHash = password ? hashSecretScrypt(password, salt).hash : existingPriv?.passwordHash || '';
       const nextPinHash = pin ? hashSecretScrypt(pin, salt).hash : existingPriv?.pinHash || '';
-      await conn.query(
-        'REPLACE INTO `staff_credentials_private` (staffId, username, passwordHash, pinHash, credentialSalt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)',
-        [staffUser.id, staffUser.username, nextPwdHash, nextPinHash, salt, new Date().toISOString()]
-      );
+      if (existingPriv) {
+        await conn.query(
+          'UPDATE `staff_credentials_private` SET username = ?, passwordHash = ?, pinHash = ?, credentialSalt = ?, updatedAt = ? WHERE staffId = ?',
+          [staffUser.username, nextPwdHash, nextPinHash, salt, new Date().toISOString(), staffUser.id]
+        );
+      } else {
+        await conn.query(
+          'INSERT INTO `staff_credentials_private` (staffId, username, passwordHash, pinHash, credentialSalt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)',
+          [staffUser.id, staffUser.username, nextPwdHash, nextPinHash, salt, new Date().toISOString()]
+        );
+      }
     }
 
     if (sealBootstrap) {
-      await conn.query(
-        'REPLACE INTO `erp_bootstrap_state` (id, completed, completedAt, bootstrapAdminId) VALUES (?, ?, ?, ?)',
-        ['singleton', 1, new Date().toISOString(), staffUser.id]
-      );
+      await sealMySqlBootstrapState(conn, staffUser.id);
     }
 
     await conn.commit();

@@ -243,6 +243,17 @@ function seedSqlFixture() {
       status: 'posted',
       lines: '[]',
     },
+    {
+      id: 'sinv_alpha_b2',
+      invoiceNumber: 'SI-A2-B2',
+      supplierId: 'sup_alpha',
+      locationId: 'loc_branch_2',
+      grandTotal: 12000,
+      paidAmount: 0,
+      balanceDue: 12000,
+      status: 'posted',
+      lines: '[]',
+    },
   ]);
   cluster.seedTable('bank_accounts', [
     { id: 'bank_a', bankName: 'HBL Main', accountNumber: '1111', locationId: 'loc_main', currentBalance: 100000 },
@@ -361,6 +372,17 @@ async function seedFirestoreFixture() {
     grandTotal: 15000,
     paidAmount: 0,
     balanceDue: 15000,
+    status: 'posted',
+    lines: [],
+  });
+  cluster.seedDoc('supplierInvoices', 'sinv_alpha_b2', {
+    id: 'sinv_alpha_b2',
+    invoiceNumber: 'SI-A2-B2',
+    supplierId: 'sup_alpha',
+    locationId: 'loc_branch_2',
+    grandTotal: 12000,
+    paidAmount: 0,
+    balanceDue: 12000,
     status: 'posted',
     lines: [],
   });
@@ -949,5 +971,283 @@ describe('Red-Team Round 2 Acceptance Suite (MySQL + Firestore Parity)', () => {
       returnRecord: { id: 'anon_r', locationId: 'loc_main', returnedItems: [] },
     });
     expect(anonRes.status).toBe(401);
+  });
+
+  // =========================================================================
+  // 7. Round 3 — Customer Overpayment & Server-Derived Response (MySQL + Firestore)
+  // =========================================================================
+  it('blocks customer credit overpayment and ignores forged client creditTx fields on MySQL & Firestore', async () => {
+    const sql = seedSqlFixture();
+    const hSql = await createHarness({ provider: 'mysql', mysql: sql });
+    closers.push(hSql.close);
+    const fs = await seedFirestoreFixture();
+    const hFs = await createHarness({ provider: 'firestore', firestore: fs });
+    closers.push(hFs.close);
+
+    for (const [label, h] of [['mysql', hSql], ['firestore', hFs]] as const) {
+      const login = await h.postJson('/api/auth/login', { username: 'mgr_a', password: 'mgr_pass_123' });
+      const auth = { Authorization: `Bearer ${login.data.token}` };
+
+      // Customer Alice owes Rs. 10,000 -> paying Rs. 15,000 MUST be rejected
+      const overpay = await h.postJson('/api/erp/credit/payment', {
+        paymentId: `cp_over_${label}`,
+        customerId: 'cust_alice',
+        locationId: 'loc_main',
+        amount: 15000,
+        paymentMode: 'cash',
+      }, auth);
+      expect(overpay.status).toBe(400);
+      expect(overpay.data.code).toBe('OVERPAYMENT_NOT_ALLOWED');
+
+      // Valid payment with forged client creditTx (amount: 999999, createdBy: 'spoofed')
+      const validPay = await h.postJson('/api/erp/credit/payment', {
+        paymentId: `cp_ok_${label}`,
+        customerId: 'cust_alice',
+        locationId: 'loc_main',
+        amount: 4000,
+        paymentMode: 'cash',
+        creditTx: { id: `forged_ctx_${label}`, amount: 999999, createdBy: 'spoofed_admin', locationId: 'loc_branch_2' },
+      }, auth);
+      expect(validPay.status).toBe(200);
+      expect(validPay.data.creditTx?.amount).toBe(4000);
+      expect(validPay.data.creditTx?.createdBy).not.toBe('spoofed_admin');
+      expect(validPay.data.creditTx?.locationId).toBe('loc_main');
+    }
+
+    const sqlCust = sql.getRows('customer_credit_accounts').find((c) => c.customerId === 'cust_alice');
+    expect(sqlCust?.outstandingBalance).toBe(6000);
+    const fsCust = fs.getDoc('customerCreditAccounts', 'cust_alice');
+    expect(fsCust?.outstandingBalance).toBe(6000);
+  });
+
+  // =========================================================================
+  // 8. Round 3 — Supplier Payment Limit & Cross-Branch Invoice Allocation (MySQL + Firestore)
+  // =========================================================================
+  it('enforces supplier payment safety limit and blocks cross-branch invoice allocation (explicit & FIFO) on MySQL & Firestore', async () => {
+    const sql = seedSqlFixture();
+    const hSql = await createHarness({ provider: 'mysql', mysql: sql });
+    closers.push(hSql.close);
+    const fs = await seedFirestoreFixture();
+    const hFs = await createHarness({ provider: 'firestore', firestore: fs });
+    closers.push(hFs.close);
+
+    for (const [label, h] of [['mysql', hSql], ['firestore', hFs]] as const) {
+      const login = await h.postJson('/api/auth/login', { username: 'mgr_a', password: 'mgr_pass_123' });
+      const auth = { Authorization: `Bearer ${login.data.token}` };
+
+      // Excessive supplier payment amount
+      const hugePay = await h.postJson('/api/erp/purchasing/payment', {
+        paymentId: `sp_huge_${label}`,
+        supplierId: 'sup_alpha',
+        locationId: 'loc_main',
+        amount: 999_999_999,
+      }, auth);
+      expect(hugePay.status).toBe(400);
+      expect(hugePay.data.code).toBe('AMOUNT_EXCEEDS_LIMIT');
+
+      // Same supplier (sup_alpha) but invoice belongs to loc_branch_2 -> 403 BRANCH_SCOPE_DENIED
+      const crossBranchAlloc = await h.postJson('/api/erp/purchasing/payment', {
+        paymentId: `sp_xb_${label}`,
+        supplierId: 'sup_alpha',
+        locationId: 'loc_main',
+        amount: 5000,
+        allocations: [{ supplierInvoiceId: 'sinv_alpha_b2', allocatedAmount: 5000 }],
+      }, auth);
+      expect(crossBranchAlloc.status).toBe(403);
+      expect(crossBranchAlloc.data.code).toBe('BRANCH_SCOPE_DENIED');
+
+      // FIFO auto-allocation for Rs. 20,000 must only allocate to loc_main invoice (sinv_alpha_1), never sinv_alpha_b2
+      const fifoPay = await h.postJson('/api/erp/purchasing/payment', {
+        paymentId: `sp_fifo_${label}`,
+        supplierId: 'sup_alpha',
+        locationId: 'loc_main',
+        amount: 20000,
+      }, auth);
+      expect(fifoPay.status).toBe(200);
+    }
+
+    const sqlInvB2 = sql.getRows('supplier_invoices').find((i) => i.id === 'sinv_alpha_b2');
+    expect(sqlInvB2?.balanceDue).toBe(12000);
+    expect(sqlInvB2?.paidAmount).toBe(0);
+    const fsInvB2 = fs.getDoc('supplierInvoices', 'sinv_alpha_b2');
+    expect(fsInvB2?.balanceDue).toBe(12000);
+    expect(fsInvB2?.paidAmount).toBe(0);
+  });
+
+  // =========================================================================
+  // 9. Round 3 — Fail-Closed Missing Bank/Shift & ChequeId-Only + Duplicate Transition (MySQL + Firestore)
+  // =========================================================================
+  it('fails closed on missing bank/shift IDs, supports chequeId-only status updates, and blocks duplicate cheque transitions on MySQL & Firestore', async () => {
+    const sql = seedSqlFixture();
+    const hSql = await createHarness({ provider: 'mysql', mysql: sql });
+    closers.push(hSql.close);
+    const fs = await seedFirestoreFixture();
+    const hFs = await createHarness({ provider: 'firestore', firestore: fs });
+    closers.push(hFs.close);
+
+    for (const [label, h] of [['mysql', hSql], ['firestore', hFs]] as const) {
+      const login = await h.postJson('/api/auth/login', { username: 'mgr_a', password: 'mgr_pass_123' });
+      const auth = { Authorization: `Bearer ${login.data.token}` };
+
+      // Cash expense referencing nonexistent bankAccountId -> 404 BANK_ACCOUNT_NOT_FOUND
+      const ghostBank = await h.postJson('/api/erp/cash/expense', {
+        cashTx: { id: `gb_${label}`, locationId: 'loc_main', type: 'cash_out', amount: 500, fromType: 'bank' },
+        bankAccountId: 'bank_does_not_exist',
+      }, auth);
+      expect(ghostBank.status).toBe(404);
+      expect(ghostBank.data.code).toBe('BANK_ACCOUNT_NOT_FOUND');
+
+      // Cash expense referencing nonexistent shiftId -> 400 INVALID_SHIFT
+      const ghostShift = await h.postJson('/api/erp/cash/expense', {
+        cashTx: { id: `gs_${label}`, locationId: 'loc_main', type: 'cash_out', amount: 500, shiftId: 'shift_does_not_exist' },
+      }, auth);
+      expect(ghostShift.status).toBe(400);
+      expect(ghostShift.data.code).toBe('INVALID_SHIFT');
+
+      // Cheque status with ONLY { chequeId, newStatus } (no client cheque.locationId!)
+      const crossChq = await h.postJson('/api/erp/cheques/status', {
+        chequeId: 'chq_b1',
+        newStatus: 'deposited',
+      }, auth);
+      expect(crossChq.status).toBe(403);
+      expect(crossChq.data.code).toBe('BRANCH_SCOPE_DENIED');
+
+      const depOk = await h.postJson('/api/erp/cheques/status', {
+        chequeId: 'chq_a1',
+        newStatus: 'deposited',
+      }, auth);
+      expect(depOk.status).toBe(200);
+      expect(depOk.data.updatedCheque?.status).toBe('deposited');
+
+      // Duplicate transition deposited -> deposited with a DIFFERENT idempotency key MUST fail with 409 INVALID_CHEQUE_TRANSITION
+      const dupDep = await h.postJson('/api/erp/cheques/status', {
+        idempotencyKey: `dup_dep_bypass_${label}`,
+        chequeId: 'chq_a1',
+        newStatus: 'deposited',
+      }, auth);
+      expect(dupDep.status).toBe(409);
+      expect(dupDep.data.code).toBe('INVALID_CHEQUE_TRANSITION');
+
+      // Clearing with nonexistent bankAccountId -> 404 BANK_ACCOUNT_NOT_FOUND
+      const clearGhostBank = await h.postJson('/api/erp/cheques/status', {
+        chequeId: 'chq_a1',
+        newStatus: 'cleared',
+        bankAccountId: 'bank_does_not_exist',
+      }, auth);
+      expect(clearGhostBank.status).toBe(404);
+      expect(clearGhostBank.data.code).toBe('BANK_ACCOUNT_NOT_FOUND');
+
+      // Valid deposited -> cleared succeeds once; second clear fails with 409
+      const clrOk = await h.postJson('/api/erp/cheques/status', {
+        chequeId: 'chq_a1',
+        newStatus: 'cleared',
+        bankAccountId: 'bank_a',
+      }, auth);
+      expect(clrOk.status).toBe(200);
+      expect(clrOk.data.updatedCheque?.amount).toBe(5000);
+
+      const dupClr = await h.postJson('/api/erp/cheques/status', {
+        chequeId: 'chq_a1',
+        newStatus: 'bounced',
+      }, auth);
+      expect(dupClr.status).toBe(409);
+      expect(dupClr.data.code).toBe('ALREADY_FINALIZED');
+    }
+  });
+
+  // =========================================================================
+  // 10. Round 3 — Strict INSERT (No Silent Overwrite) & Double Period Close (MySQL)
+  // =========================================================================
+  it('rejects duplicate supplier_invoices / goods_received_notes inserts and double fiscal period close on MySQL', async () => {
+    const sql = seedSqlFixture();
+    const h = await createHarness({ provider: 'mysql', mysql: sql });
+    closers.push(h.close);
+
+    const adminLogin = await h.postJson('/api/auth/login', { username: 'admin', password: 'admin_pass_123' });
+    const adminAuth = { Authorization: `Bearer ${adminLogin.data.token}` };
+
+    // Duplicate supplier invoice ID must not silently overwrite sinv_alpha_1
+    const dupInv = await h.postJson('/api/erp/purchasing/invoice', {
+      invoice: {
+        id: 'sinv_alpha_1',
+        invoiceNumber: 'SI-A1-TAMPER',
+        supplierId: 'sup_alpha',
+        locationId: 'loc_main',
+        grandTotal: 1,
+        balanceDue: 1,
+        lines: [],
+      },
+    }, adminAuth);
+    expect(dupInv.status).toBe(409);
+    const preservedInv = sql.getRows('supplier_invoices').find((i) => i.id === 'sinv_alpha_1');
+    expect(preservedInv?.grandTotal).toBe(20000);
+
+    // Seed a GRN then attempt duplicate GRN insert
+    sql.seedTable('goods_received_notes', [
+      { id: 'grn_orig_1', grnNumber: 'GRN-1', supplierId: 'sup_alpha', locationId: 'loc_main', totalReceivedValue: 10000 },
+    ]);
+    const dupGrn = await h.postJson('/api/erp/purchasing/grn', {
+      grn: {
+        id: 'grn_orig_1',
+        grnNumber: 'GRN-1-TAMPER',
+        supplierId: 'sup_alpha',
+        locationId: 'loc_main',
+        totalReceivedValue: 1,
+        items: [],
+      },
+    }, adminAuth);
+    expect(dupGrn.status).toBe(409);
+
+    // Close fiscal period once -> 200; close same period again (even with fresh idempotencyKey) -> 409 FISCAL_PERIOD_ALREADY_CLOSED
+    const fp = buildDefaultFiscalPeriod('2026-11-15');
+    const close1 = await h.postJson('/api/erp/accounting/close-period', {
+      idempotencyKey: 'fp_close_1',
+      fiscalPeriod: fp,
+      locationId: 'loc_main',
+    }, adminAuth);
+    expect(close1.status).toBe(200);
+
+    const close2 = await h.postJson('/api/erp/accounting/close-period', {
+      idempotencyKey: 'fp_close_2',
+      fiscalPeriod: fp,
+      locationId: 'loc_main',
+    }, adminAuth);
+    expect(close2.status).toBe(409);
+    expect(close2.data.code).toBe('FISCAL_PERIOD_ALREADY_CLOSED');
+  });
+
+  // =========================================================================
+  // 11. Round 3 — Expired Manager Override Token Rejected
+  // =========================================================================
+  it('rejects expired manager override tokens', () => {
+    const expiredToken = issueOverrideToken(
+      {
+        id: 'usr_mgr',
+        name: 'Branch A Manager',
+        role: 'store_manager',
+        assignedLocationId: 'loc_main',
+      },
+      'refund_return',
+      'loc_main',
+      SIGNING_SECRET,
+      {
+        requestedByStaffId: 'usr_cashier',
+        targetId: 'sale_orig_1',
+        maxAmount: 5000,
+      }
+    );
+    // Decode and re-verify past the 2-minute TTL by checking with Date.now spoof
+    const origNow = Date.now;
+    try {
+      Date.now = () => origNow() + 3 * 60 * 1000; // +3 minutes (> 2 min TTL)
+      const check = verifyOverrideTokenClaims(expiredToken, 'refund_return', 'loc_main', SIGNING_SECRET, {
+        requestingStaffId: 'usr_cashier',
+        targetId: 'sale_orig_1',
+        amount: 2000,
+      });
+      expect(check.valid).toBe(false);
+    } finally {
+      Date.now = origNow;
+    }
   });
 });

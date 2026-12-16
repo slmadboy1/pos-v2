@@ -552,7 +552,9 @@ export async function updateShiftNonSaleCashSql(
       [params.shiftId]
     );
     const live = rows?.[0];
-    if (!live) return false;
+    if (!live) {
+      throw new Error(`INVALID_SHIFT: POS shift "${params.shiftId}" does not exist.`);
+    }
     if (live.locationId && live.locationId !== params.locationId) {
       throw new Error(
         `BRANCH_SCOPE_DENIED: Shift "${params.shiftId}" belongs to branch "${live.locationId}", not "${params.locationId}".`
@@ -588,7 +590,11 @@ export async function updateBankBalanceScopedSql(
       [params.bankAccountId]
     );
     const live = rows?.[0];
-    if (!live) return;
+    if (!live) {
+      throw new Error(
+        `BANK_ACCOUNT_NOT_FOUND: Bank account "${params.bankAccountId}" does not exist.`
+      );
+    }
     if (live.locationId && live.locationId !== 'all' && live.locationId !== params.branchId) {
       throw new Error(
         `BRANCH_SCOPE_DENIED: Bank account "${params.bankAccountId}" belongs to branch "${live.locationId}", not "${params.branchId}".`

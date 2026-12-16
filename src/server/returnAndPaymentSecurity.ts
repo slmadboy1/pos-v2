@@ -373,7 +373,10 @@ export function validateAndBuildAuthoritativeReturn(params: {
   } as ReturnExchangeRecord;
 
   const isVoucherSettlement =
-    settlementMethod === 'voucher' || settlementMethod === 'return_voucher' || returnType === 'voucher';
+    settlementMethod === 'voucher' ||
+    settlementMethod === 'return_voucher' ||
+    returnType === 'voucher' ||
+    returnType === 'deferred_voucher';
   const isCreditSettlement =
     settlementMethod === 'store_credit' || returnType === 'credit_adjustment';
   const isCashRefund =
@@ -469,11 +472,21 @@ export function validateSupplierAllocationsAgainstLiveInvoices(params: {
   paymentAmount: number;
   payDate: string;
   actorName: string;
+  isBranchAllowed?: (branchId: string) => boolean;
 }): {
   allocations: Array<any>;
   updatedInvoices: Array<any>;
 } {
-  const { rawAllocations, liveInvoices, supplierId, paymentId, paymentAmount, payDate, actorName } = params;
+  const {
+    rawAllocations,
+    liveInvoices,
+    supplierId,
+    paymentId,
+    paymentAmount,
+    payDate,
+    actorName,
+    isBranchAllowed,
+  } = params;
   const invById = new Map<string, Record<string, any>>();
   for (const inv of liveInvoices) {
     if (inv && inv.id) invById.set(String(inv.id), inv);
@@ -491,6 +504,13 @@ export function validateSupplierAllocationsAgainstLiveInvoices(params: {
       throw new RedTeamSecurityError(
         'INVOICE_OWNERSHIP_DENIED',
         `Supplier invoice "${invId}" does not belong to supplier "${supplierId}" or is already closed.`,
+        403
+      );
+    }
+    if (isBranchAllowed && liveInv.locationId && !isBranchAllowed(String(liveInv.locationId))) {
+      throw new RedTeamSecurityError(
+        'BRANCH_SCOPE_DENIED',
+        `Supplier invoice "${invId}" belongs to branch "${liveInv.locationId}" outside authorized scope.`,
         403
       );
     }

@@ -1643,6 +1643,25 @@ export async function executeAdminFirestoreCustomerPayment(params: {
     const accBase = accSnap.exists
       ? (accSnap.data() as CustomerCreditAccount)
       : creditAccountFallback || null;
+    if (accSnap.exists) {
+      const liveAccBal = roundMoney(Number((accSnap.data() as CustomerCreditAccount).outstandingBalance || 0));
+      if (payAmt > liveAccBal + 0.01) {
+        throw new RedTeamSecurityError(
+          'OVERPAYMENT_NOT_ALLOWED',
+          `Payment (${payAmt.toFixed(2)}) exceeds customer outstanding AR balance (${liveAccBal.toFixed(2)}).`,
+          400
+        );
+      }
+    } else if (custSnap.exists) {
+      const liveCustBal = roundMoney(Number((custSnap.data() as Customer).outstandingBalance || 0));
+      if (payAmt > liveCustBal + 0.01) {
+        throw new RedTeamSecurityError(
+          'OVERPAYMENT_NOT_ALLOWED',
+          `Payment (${payAmt.toFixed(2)}) exceeds customer outstanding balance (${liveCustBal.toFixed(2)}).`,
+          400
+        );
+      }
+    }
     const nextAccBal = accBase
       ? roundMoney(Math.max(0, Number(accBase.outstandingBalance || 0) - payAmt))
       : 0;
@@ -2716,6 +2735,9 @@ export async function executeAdminFirestoreSupplierPayment(params: {
     };
 
     const rawAllocations = Array.isArray(body.allocations) ? body.allocations : null;
+    const branchScopedInvoices = liveInvoices.filter(
+      (inv) => !inv.locationId || userHasBranchAccess(session, String(inv.locationId))
+    );
     const explicitAlloc =
       rawAllocations && rawAllocations.length > 0
         ? validateSupplierAllocationsAgainstLiveInvoices({
@@ -2726,6 +2748,7 @@ export async function executeAdminFirestoreSupplierPayment(params: {
             paymentAmount: payAmt,
             payDate,
             actorName: session.name || session.username,
+            isBranchAllowed: (b) => userHasBranchAccess(session, b),
           })
         : null;
 
@@ -2737,7 +2760,7 @@ export async function executeAdminFirestoreSupplierPayment(params: {
       amount: payAmt,
       paymentMethod: paymentMethod || 'bank_transfer',
       referenceNumber,
-      existingInvoices: explicitAlloc ? [] : liveInvoices,
+      existingInvoices: explicitAlloc ? [] : branchScopedInvoices,
     });
 
     const finalUpdatedInvoices = explicitAlloc ? explicitAlloc.updatedInvoices : delta.updatedInvoices;
@@ -3046,7 +3069,12 @@ export async function executeAdminFirestoreCashExpense(params: {
   const res = await db.runTransaction(async (tx) => {
     const idemRef = db.collection('syncIdempotencyKeys').doc(idemKey);
     const periodRef = db.collection('fiscalPeriods').doc(periodId);
-    const shiftRef = activeShift?.id ? db.collection('posShifts').doc(String(activeShift.id)) : null;
+    const resolvedShiftId = activeShift?.id
+      ? String(activeShift.id).trim()
+      : (safeCashTx as any).shiftId
+        ? String((safeCashTx as any).shiftId).trim()
+        : '';
+    const shiftRef = resolvedShiftId ? db.collection('posShifts').doc(resolvedShiftId) : null;
     const bankRef = bankAccountId ? db.collection('bankAccounts').doc(String(bankAccountId)) : null;
 
     const [idemSnap, periodSnap, shiftSnap, bankSnap, ovrInfo] = await Promise.all([
@@ -3086,22 +3114,29 @@ export async function executeAdminFirestoreCashExpense(params: {
 
     if (shiftRef) {
       if (!shiftSnap?.exists) {
-        throw new RedTeamSecurityError('INVALID_SHIFT', `POS shift "${activeShift.id}" does not exist.`, 400);
+        throw new RedTeamSecurityError('INVALID_SHIFT', `POS shift "${resolvedShiftId}" does not exist.`, 400);
       }
       const liveShift = shiftSnap.data() as PosShift;
       if (liveShift.locationId && liveShift.locationId !== safeCashTx.locationId) {
         throw new RedTeamSecurityError(
           'BRANCH_SCOPE_DENIED',
-          `POS shift "${activeShift.id}" does not belong to branch "${safeCashTx.locationId}".`,
+          `POS shift "${resolvedShiftId}" does not belong to branch "${safeCashTx.locationId}".`,
           403
         );
       }
       if (liveShift.status === 'closed') {
-        throw new RedTeamSecurityError('SHIFT_CLOSED', `POS shift "${activeShift.id}" is already closed.`, 409);
+        throw new RedTeamSecurityError('SHIFT_CLOSED', `POS shift "${resolvedShiftId}" is already closed.`, 409);
       }
     }
 
-    if (bankRef && bankSnap?.exists) {
+    if (bankRef) {
+      if (!bankSnap?.exists) {
+        throw new RedTeamSecurityError(
+          'BANK_ACCOUNT_NOT_FOUND',
+          `Bank account "${bankAccountId}" does not exist.`,
+          404
+        );
+      }
       const liveBankLoc = String((bankSnap.data() as any)?.locationId || '').trim();
       if (liveBankLoc && liveBankLoc !== safeCashTx.locationId && !userHasBranchAccess(session, liveBankLoc)) {
         throw new RedTeamSecurityError(
@@ -3266,9 +3301,22 @@ export async function executeAdminFirestoreChequeStatus(params: {
         403
       );
     }
-    if (liveChq.status === 'cleared' || liveChq.status === 'bounced' || liveChq.status === 'cancelled') {
+    const currentChqStatus = String(liveChq.status || 'pending');
+    if (currentChqStatus === 'cleared' || currentChqStatus === 'bounced' || currentChqStatus === 'cancelled') {
       throw new Error(
-        `ALREADY_FINALIZED: Cheque #${liveChq.chequeNumber} is already finalized as "${liveChq.status}".`
+        `ALREADY_FINALIZED: Cheque #${liveChq.chequeNumber} is already finalized as "${currentChqStatus}".`
+      );
+    }
+    const allowedNextChq: Record<string, Set<string>> = {
+      pending: new Set(['deposited', 'cleared', 'bounced', 'cancelled']),
+      deposited: new Set(['cleared', 'bounced']),
+    };
+    const permittedChqSet = allowedNextChq[currentChqStatus];
+    if (permittedChqSet && !permittedChqSet.has(String(newStatus))) {
+      throw new RedTeamSecurityError(
+        'INVALID_CHEQUE_TRANSITION',
+        `Cannot transition cheque #${liveChq.chequeNumber} from "${currentChqStatus}" to "${newStatus}".`,
+        409
       );
     }
 
@@ -3281,7 +3329,14 @@ export async function executeAdminFirestoreChequeStatus(params: {
       amount: Number(liveChq.amount || 0),
     });
 
-    if (bankRef && bankSnap?.exists) {
+    if (bankRef) {
+      if (!bankSnap?.exists) {
+        throw new RedTeamSecurityError(
+          'BANK_ACCOUNT_NOT_FOUND',
+          `Bank account "${bankAccountId}" does not exist.`,
+          404
+        );
+      }
       const liveBankLoc = String((bankSnap.data() as any)?.locationId || '').trim();
       if (liveBankLoc && liveBankLoc !== liveChq.locationId && !userHasBranchAccess(session, liveBankLoc)) {
         throw new RedTeamSecurityError(
