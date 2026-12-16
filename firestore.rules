@@ -54,7 +54,6 @@ service cloud.firestore {
     function hasBranchAccess(docBranchId) {
       return isSuperAdmin()
         || (getTerminalRole() in ['accountant', 'auditor'] && getTerminalBranch() == 'all')
-        || (getTerminalBranch() == 'all' && isManager())
         || (docBranchId is string && docBranchId.size() > 0 && docBranchId == getTerminalBranch());
     }
 

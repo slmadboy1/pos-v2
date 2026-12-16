@@ -48,7 +48,7 @@
 | **Stock Ledger & Warehouse** | **Immutable `STK-YYYYMMDD-NNNNN`** · 4-decimal qty precision · 2-decimal money precision · **5-Level Warehouse Tree** (7 purpose bins) | `src/erp/stockLedgerEngine.ts`, `src/erp/warehouseEngine.ts` |
 | **Integrity Self-Audit** | **12 Automated Invariants** (`inv_01`–`inv_12`), callable live via `POST /api/erp/integrity-check` | `src/erp/integrityChecker.ts` |
 | **RBAC & Auth** | **11 Staff Roles** · **15 Sensitive Action Types** · `scrypt` per-user salt · 24h HMAC-SHA256 cookies · 2-min single-use overrides | `src/server/erpAuth.ts`, `src/server/firestoreAuth.ts` |
-| **MySQL Policy Engine** | **50 Allowlisted Tables** · **24 Atomic-Only Locked** · **7 Immutable Ledgers** · **40 Broad-Read Disabled** · **5 Public Read** · **41 Operational Wipe** | `src/utils/mysqlSecurityPolicy.ts` |
+| **MySQL Policy Engine** | **50 Allowlisted Tables** · **32 Atomic-Only Locked** · **7 Immutable Ledgers** · **42 Broad-Read Disabled** · **2 Public Read** · **41 Operational Wipe** | `src/utils/mysqlSecurityPolicy.ts` |
 | **MySQL InnoDB Schema** | **34 Core InnoDB Tables** in DDL helper + **3 Server Migrations** (`migration_001`–`003`) | `src/server/mysqlMigrations.ts`, `src/test-utils/mysqlRealInnoDbSchema.ts` |
 | **Firestore Security Rules** | **51 `match /` Blocks** · **30 Hard `if false;` Write/Read Locks** · Admin-only ledgers & credentials | `firestore.rules` |
 | **Server Surface** | **15 Backend Modules** · **45 HTTP Routes** (`4` System · `6` Auth · `27` ERP/Query · `8` DB Admin) | `server.ts` (1,733 LOC), `src/server/erpRoutes.ts` (5,748 LOC) |
@@ -467,14 +467,14 @@ Callable live via `POST /api/erp/integrity-check` against either MySQL or Admin 
 Every table access via `/api/db/mysql/*` passes through `authorizeMySqlOperation()` which mirrors `firestore.rules` and layers additional server-side restrictions:
 
 - **50 `ALLOWED_MYSQL_TABLES`** (any table outside this set returns `400 DISALLOWED_TABLE`; identifiers must match `/^[a-zA-Z0-9_]{1,64}$/`).
-- **24 `ATOMIC_ERP_ONLY_TABLES`** (generic `/api/db/mysql/mutate` returns `403 MUTATION_VIA_ATOMIC_ERP_ONLY`):
-  `journal_entries`, `journal_lines`, `stock_balances`, `stock_movements`, `inventory_cost_snapshots`, `audit_events`, `sync_idempotency_keys`, `payment_allocations`, `sales`, `returns`, `return_vouchers`, `customer_credit_accounts`, `customer_credit_txs`, `supplier_invoices`, `supplier_transactions`, `goods_received_notes`, `cash_transactions`, `pos_shifts`, `cheques`, `hand_exchanges`, `stock_transfer_notes`, `stock_transfers`, `inter_branch_settlements`, `staff_credentials_private`.
-  *(Additionally, updating `fabrics.stockByLocation` directly via generic mutate is blocked with `403 MUTATION_VIA_ATOMIC_ERP_ONLY`.)*
+- **32 `ATOMIC_ERP_ONLY_TABLES`** (generic `/api/db/mysql/mutate` returns `403 MUTATION_VIA_ATOMIC_ERP_ONLY`):
+  `journal_entries`, `journal_lines`, `stock_balances`, `stock_movements`, `inventory_cost_snapshots`, `audit_events`, `sync_idempotency_keys`, `payment_allocations`, `sales`, `returns`, `return_vouchers`, `customer_credit_accounts`, `customer_credit_txs`, `supplier_invoices`, `supplier_transactions`, `goods_received_notes`, `purchase_orders`, `inward_purchase_orders`, `wholesale_orders`, `day_closing_reports`, `fabric_remnants`, `pricing_rules`, `warehouse_locations`, `bank_accounts`, `cash_transactions`, `pos_shifts`, `cheques`, `hand_exchanges`, `stock_transfer_notes`, `stock_transfers`, `inter_branch_settlements`, `staff_credentials_private`.
+  *(Additionally, updating `fabrics.stockByLocation` or authoritative financial/pricing/material fields directly via generic mutate is blocked with `403 MUTATION_VIA_ATOMIC_ERP_ONLY`.)*
 - **7 `IMMUTABLE_LEDGER_TABLES`** (`UPDATE`/`DELETE` blocked with `403 IMMUTABLE_LEDGER`):
   `stock_movements`, `journal_entries`, `journal_lines`, `audit_events`, `activity_logs`, `sync_idempotency_keys`, `inventory_cost_snapshots`.
-- **5 `PUBLIC_READ_TABLES`** (readable by unauthenticated storefront):
-  `store_settings`, `fabrics`, `locations`, `branch_chats`, `pricing_rules`.
-- **40 `BROAD_READ_DISABLED_TABLES`** (generic fetch returns `403 BROAD_TABLE_READ_DISABLED`; must use scoped `/api/erp/query/*` endpoints).
+- **2 `PUBLIC_READ_TABLES`** (readable by unauthenticated storefront):
+  `store_settings`, `locations`.
+- **42 `BROAD_READ_DISABLED_TABLES`** (generic fetch returns `403 BROAD_TABLE_READ_DISABLED`; must use scoped `/api/erp/query/*` endpoints).
 - **`staff_credentials_private`**: Always returns `403 CREDENTIAL_ISOLATED` on read endpoints.
 - **Delete Tiers**: **15 `SUPER_ADMIN_DELETE_TABLES`**, **16 `MANAGER_DELETE_TABLES`**, plus `fabrics` allows `manager` or `inventory_manager`, and `branch_chats` allows any `staff`.
 - **41 `OPERATIONAL_WIPE_MYSQL_TABLES`**: Cleared on Super Admin operational wipe while preserving `store_settings`, `locations`, `staff_users`, `staff_credentials_private`, `chart_of_accounts`, `fiscal_periods`, `warehouse_locations`, and `pricing_rules`.
@@ -638,8 +638,8 @@ Replaces blocked broad table dumps (`403 BROAD_TABLE_READ_DISABLED`) with role-c
 | `POST` | `/api/db/firestore/wipe-operational` | `super_admin` operational wipe + seals bootstrap state |
 | `POST` | `/api/db/mysql/test` | SSRF-pinned MySQL server version & DB existence probe |
 | `POST` | `/api/db/mysql/migrate-now` | Applies versioned `SERVER_MYSQL_MIGRATIONS` (`migration_001`–`003`, raw SQL rejected) |
-| `POST` | `/api/db/mysql/mutate` | Allowlisted non-ledger catalog bridge (blocks 24 atomic-only & 7 immutable tables) |
-| `POST` | `/api/db/mysql/fetch-table` | Allowlisted table read (blocks `staff_credentials_private` & 40 broad-read-disabled tables) |
+| `POST` | `/api/db/mysql/mutate` | Allowlisted non-ledger catalog bridge (blocks 32 atomic-only & 7 immutable tables) |
+| `POST` | `/api/db/mysql/fetch-table` | Allowlisted table read (blocks `staff_credentials_private` & 42 broad-read-disabled tables) |
 | `POST` | `/api/db/mysql/wipe-operational` | `super_admin` wipe of 41 operational tables + preserves admin & config + seals bootstrap |
 | `GET` | `/api/db/mysql/:table` | Public/scoped table read helper (enforces `authorizeMySqlOperation`) |
 
@@ -747,7 +747,7 @@ Current suite status: **42 / 42 test files passing** · **302 passing core tests
 | `v6FinalHardening.test.ts` | Persistent DB override tokens (no volatile cache bypass), strict costing bans, production guardrails |
 | `firestoreAuth.test.ts` | Firestore Admin credential verification, secret stripping & server-minted `terminalSessions` |
 | `firestoreRulesHardening.test.ts` | Static rule assertions across locked ERP collections & append-only ledgers |
-| `mysqlSecurityPolicy.test.ts` | 50-table allowlist, 24 `ATOMIC_ERP_ONLY_TABLES`, 7 immutable ledgers, SQL injection & SSRF blocks |
+| `mysqlSecurityPolicy.test.ts` | 50-table allowlist, 32 `ATOMIC_ERP_ONLY_TABLES`, 7 immutable ledgers, SQL injection & SSRF blocks |
 | `securityCashflowMultiPriceFields.test.ts` | Credential scrubbing, `return_vouchers`/`system_alerts` parity, 42-col visibility, variant `priceOptions` |
 | `wipeOperationalData.test.ts` | Super Admin MySQL verification, 41-table wipe allowlist, config/admin preservation |
 

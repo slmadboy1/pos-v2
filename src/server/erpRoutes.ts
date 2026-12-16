@@ -5474,7 +5474,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   function parseScopedQueryParams(req: express.Request, liveUser: { role: string; assignedLocationId: string }) {
     const body = req.body || {};
     const assigned = typeof liveUser.assignedLocationId === 'string' ? liveUser.assignedLocationId.trim() : '';
-    const isGlobalReader = liveUser.role === 'super_admin' || assigned === 'all';
+    const isGlobalReader =
+      liveUser.role === 'super_admin' ||
+      ((liveUser.role === 'accountant' || liveUser.role === 'auditor') && assigned === 'all');
 
     const requestedBranch = typeof body.branchId === 'string' ? body.branchId.trim() : '';
     let effectiveBranch: string | null = null;

@@ -655,12 +655,13 @@ describe('Round 8: Accountant / Auditor / Branch Staff Missing-Branch Fail-Close
     expect(fsCred.ok).toBe(true);
     expect(fsCred.user?.assignedLocationId).toBe('');
 
-    // 7c. Static invariants for server.ts RFQ supplier-reference check & firestore.rules
+    // 7c. Static invariants for server.ts RFQ supplier-reference check, fetch-table filter & firestore.rules
     const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
     expect(serverSrc).toContain(
-      "const isGlobalCaller = resolvedAuth.role === 'super_admin' || callerBranch === 'all';"
+      "((resolvedAuth.role === 'accountant' || resolvedAuth.role === 'auditor') &&"
     );
     expect(serverSrc).toContain("!callerBranch || (supRow.locationId && String(supRow.locationId) !== callerBranch)");
+    expect(serverSrc).toContain("const branchScopedFetchTables = new Set(['fabrics', 'fabric_remnants', 'warehouse_locations']);");
 
     const rulesSrc = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
     expect(rulesSrc).toContain(
@@ -669,5 +670,126 @@ describe('Round 8: Accountant / Auditor / Branch Staff Missing-Branch Fail-Close
     expect(rulesSrc).toContain(
       "(getTerminalRole() in ['accountant', 'auditor'] && getTerminalBranch() == 'all')"
     );
+    expect(rulesSrc).not.toContain("(getTerminalBranch() == 'all' && isManager())");
+  });
+
+  it('8. accountant/auditor with null assignedLocationId + cross-branch READ (fetch-table policy) => 403', () => {
+    for (const role of ['accountant', 'auditor'] as const) {
+      const readFab = authorizeMySqlOperation({
+        table: 'fabrics',
+        operation: 'READ',
+        auth: {
+          authenticated: true,
+          role,
+          staffId: `usr_${role}_null`,
+          assignedLocationId: null as any,
+        },
+      });
+      expect(readFab.allowed).toBe(false);
+      expect(readFab.statusCode).toBe(403);
+      expect(readFab.code).toBe('BRANCH_SCOPE_DENIED');
+
+      // With explicit assignedLocationId: 'all', READ of fabrics is permitted
+      const readGlobal = authorizeMySqlOperation({
+        table: 'fabrics',
+        operation: 'READ',
+        auth: {
+          authenticated: true,
+          role,
+          staffId: `usr_${role}_all`,
+          assignedLocationId: 'all',
+        },
+      });
+      expect(readGlobal.allowed).toBe(true);
+    }
+  });
+
+  it('9. auditor + undefined assignedLocationId + cross-branch mutation => 403', () => {
+    const mut = authorizeMySqlOperation({
+      table: 'customers',
+      operation: 'UPDATE',
+      data: { id: 'c_b', name: 'Edited', locationId: BRANCH_B },
+      existingData: { id: 'c_b', name: 'Orig', locationId: BRANCH_B },
+      auth: {
+        authenticated: true,
+        role: 'auditor',
+        staffId: 'usr_aud_undef',
+        assignedLocationId: undefined,
+      },
+    });
+    expect(mut.allowed).toBe(false);
+    expect(mut.statusCode).toBe(403);
+    expect(mut.code).toBe('BRANCH_SCOPE_DENIED');
+  });
+
+  it('10. changing assignedLocationId from null to "all" requires authorized super_admin staff-management workflow (never generic mutate or non-admin)', () => {
+    for (const role of ['accountant', 'auditor', 'branch_admin', 'store_manager', 'cashier'] as const) {
+      const res = authorizeMySqlOperation({
+        table: 'staff_users',
+        operation: 'UPDATE',
+        data: { id: 'usr_target', username: 'target', role: 'accountant', assignedLocationId: 'all' },
+        existingData: { id: 'usr_target', username: 'target', role: 'accountant', assignedLocationId: null },
+        auth: {
+          authenticated: true,
+          role,
+          staffId: `usr_${role}`,
+          assignedLocationId: role === 'accountant' || role === 'auditor' ? 'all' : BRANCH_A,
+        },
+      });
+      expect(res.allowed, `${role} cannot elevate assignedLocationId to 'all'`).toBe(false);
+      expect(res.statusCode).toBe(403);
+      expect(res.code).toBe('RBAC_FORBIDDEN');
+    }
+
+    // Firestore rules block all direct client writes to staffUsers
+    const rulesSrc = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    expect(rulesSrc).toMatch(/match \/staffUsers\/\{userId\}\s*\{[\s\S]*?allow create, update, delete: if false;/);
+
+    // Non-super_admin roles with assignedLocationId='all' must NOT gain global cross-branch access
+    expect(
+      userHasBranchAccess(
+        {
+          staffId: 'usr_mgr_all',
+          username: 'mgr_all',
+          name: 'Manager All',
+          role: 'store_manager',
+          assignedLocationId: 'all',
+          iat: 0,
+          exp: 9999999999,
+        },
+        BRANCH_B
+      )
+    ).toBe(false);
+
+    const mgrAllMut = authorizeMySqlOperation({
+      table: 'customers',
+      operation: 'UPDATE',
+      data: { id: 'c_b', name: 'Bad', locationId: BRANCH_B },
+      existingData: { id: 'c_b', name: 'Orig', locationId: BRANCH_B },
+      auth: {
+        authenticated: true,
+        role: 'store_manager',
+        staffId: 'usr_mgr_all',
+        assignedLocationId: 'all',
+      },
+    });
+    expect(mgrAllMut.allowed).toBe(false);
+    expect(mgrAllMut.statusCode).toBe(403);
+    expect(mgrAllMut.code).toBe('BRANCH_SCOPE_DENIED');
+
+    // Authorized super_admin staff management IS allowed
+    const adminElevate = authorizeMySqlOperation({
+      table: 'staff_users',
+      operation: 'UPDATE',
+      data: { id: 'usr_target', username: 'target', role: 'accountant', assignedLocationId: 'all' },
+      existingData: { id: 'usr_target', username: 'target', role: 'accountant', assignedLocationId: null },
+      auth: {
+        authenticated: true,
+        role: 'super_admin',
+        staffId: 'usr_super',
+        assignedLocationId: 'all',
+      },
+    });
+    expect(adminElevate.allowed).toBe(true);
   });
 });

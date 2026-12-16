@@ -1466,7 +1466,10 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
         typeof resolvedAuth.assignedLocationId === 'string'
           ? resolvedAuth.assignedLocationId.trim()
           : '';
-      const isGlobalCaller = resolvedAuth.role === 'super_admin' || callerBranch === 'all';
+      const isGlobalCaller =
+        resolvedAuth.role === 'super_admin' ||
+        ((resolvedAuth.role === 'accountant' || resolvedAuth.role === 'auditor') &&
+          callerBranch === 'all');
       if (
         !isGlobalCaller &&
         (!callerBranch || (supRow.locationId && String(supRow.locationId) !== callerBranch))
@@ -1636,7 +1639,25 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
     await conn.end();
     conn = null;
 
-    const parsed = rows.map((row: any) => {
+    const callerBranch =
+      typeof resolvedAuth.assignedLocationId === 'string'
+        ? resolvedAuth.assignedLocationId.trim()
+        : '';
+    const isGlobalReader =
+      resolvedAuth.role === 'super_admin' ||
+      ((resolvedAuth.role === 'accountant' || resolvedAuth.role === 'auditor') &&
+        callerBranch === 'all');
+    const branchScopedFetchTables = new Set(['fabrics', 'fabric_remnants', 'warehouse_locations']);
+
+    const parsed = rows
+      .filter((row: any) => {
+        if (isGlobalReader || !branchScopedFetchTables.has(safeTable)) return true;
+        if (!callerBranch) return false;
+        const rowBranch = String(row?.locationId || row?.branchId || '').trim();
+        if (!rowBranch || rowBranch === 'all') return true;
+        return rowBranch === callerBranch;
+      })
+      .map((row: any) => {
       const copy = { ...row };
       for (const k of Object.keys(copy)) {
         if (typeof copy[k] === 'string' && (copy[k].startsWith('{') || copy[k].startsWith('['))) {

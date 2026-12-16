@@ -289,16 +289,16 @@ export function normalizeAssignedBranch(
 }
 
 export function userHasBranchAccess(session: ErpSessionUser, branchId: string): boolean {
-  if (session.role === 'super_admin') {
+  const assigned = typeof session.assignedLocationId === 'string' ? session.assignedLocationId.trim() : '';
+  const isGlobalUser =
+    session.role === 'super_admin' ||
+    ((session.role === 'accountant' || session.role === 'auditor') && assigned === 'all');
+  if (isGlobalUser) {
     return true;
   }
-  const assigned = typeof session.assignedLocationId === 'string' ? session.assignedLocationId.trim() : '';
   if (!assigned) {
     // Fail-closed: missing/null/undefined/empty assignedLocationId NEVER grants access
     return false;
-  }
-  if (assigned === 'all') {
-    return true;
   }
   if (!branchId || branchId === 'all') {
     return false;
@@ -343,7 +343,8 @@ export function issueOverrideToken(
   const now = Date.now();
   const approverBranch = normalizeAssignedBranch(approver.role, approver.assignedLocationId);
   const isGlobalApprover =
-    approver.role === 'super_admin' || approverBranch === 'all';
+    approver.role === 'super_admin' ||
+    ((approver.role === 'accountant' || approver.role === 'auditor') && approverBranch === 'all');
   const scopedBranch =
     branchId && branchId !== 'all'
       ? branchId
