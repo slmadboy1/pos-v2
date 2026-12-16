@@ -509,9 +509,10 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   idempotencyKey VARCHAR(128) UNIQUE NOT NULL,
   createdBy VARCHAR(128) NOT NULL,
   createdAt VARCHAR(64) NOT NULL,
-  totalDebit DECIMAL(14,2) NOT NULL,
-  totalCredit DECIMAL(14,2) NOT NULL,
-  linesCount INT NOT NULL,
+  totalDebit DECIMAL(14,2) NOT NULL CHECK (totalDebit >= 0),
+  totalCredit DECIMAL(14,2) NOT NULL CHECK (totalCredit >= 0),
+  linesCount INT NOT NULL CHECK (linesCount >= 0),
+  CHECK (ABS(totalDebit - totalCredit) <= 0.01),
   INDEX idx_je_date (postingDate),
   INDEX idx_je_period (fiscalPeriodId),
   CONSTRAINT fk_je_period FOREIGN KEY (fiscalPeriodId) REFERENCES fiscal_periods(id)
@@ -524,8 +525,8 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   accountId VARCHAR(64) NOT NULL,
   accountCode VARCHAR(32) NOT NULL,
   accountName VARCHAR(255) NOT NULL,
-  debit DECIMAL(14,2) NOT NULL DEFAULT 0.00,
-  credit DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  debit DECIMAL(14,2) NOT NULL DEFAULT 0.00 CHECK (debit >= 0),
+  credit DECIMAL(14,2) NOT NULL DEFAULT 0.00 CHECK (credit >= 0),
   locationId VARCHAR(64) NOT NULL,
   partyType VARCHAR(24),
   partyId VARCHAR(128),
@@ -650,14 +651,14 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   customerName VARCHAR(255),
   customerPhone VARCHAR(64),
   date VARCHAR(64) NOT NULL,
-  subtotal DECIMAL(14,2) NOT NULL,
-  discountTotal DECIMAL(14,2) NOT NULL DEFAULT 0,
-  taxTotal DECIMAL(14,2) NOT NULL DEFAULT 0,
-  grandTotal DECIMAL(14,2) NOT NULL,
+  subtotal DECIMAL(14,2) NOT NULL CHECK (subtotal >= 0),
+  discountTotal DECIMAL(14,2) NOT NULL DEFAULT 0 CHECK (discountTotal >= 0),
+  taxTotal DECIMAL(14,2) NOT NULL DEFAULT 0 CHECK (taxTotal >= 0),
+  grandTotal DECIMAL(14,2) NOT NULL CHECK (grandTotal >= 0),
   costOfGoodsSold DECIMAL(14,2) NOT NULL DEFAULT 0,
   paymentStatus VARCHAR(32) NOT NULL,
   journalEntryId VARCHAR(64),
-  idempotencyKey VARCHAR(128),
+  idempotencyKey VARCHAR(128) UNIQUE,
   cashierName VARCHAR(128),
   items JSON,
   taxBreakdown JSON,
@@ -672,7 +673,7 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   locationId VARCHAR(64),
   date VARCHAR(64) NOT NULL,
   type VARCHAR(32) NOT NULL,
-  totalRefundValue DECIMAL(14,2) NOT NULL,
+  totalRefundValue DECIMAL(14,2) NOT NULL CHECK (totalRefundValue >= 0),
   differenceAmount DECIMAL(14,2) DEFAULT 0,
   settlementMethod VARCHAR(32),
   returnedItems JSON
@@ -684,10 +685,11 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   originalInvoiceNumber VARCHAR(64),
   originLocationId VARCHAR(64) NOT NULL,
   originLocationName VARCHAR(128),
-  totalCreditAmount DECIMAL(14,2) NOT NULL,
-  remainingBalance DECIMAL(14,2) NOT NULL,
+  totalCreditAmount DECIMAL(14,2) NOT NULL CHECK (totalCreditAmount > 0),
+  remainingBalance DECIMAL(14,2) NOT NULL CHECK (remainingBalance >= 0),
   status VARCHAR(32) NOT NULL,
-  issuedAt VARCHAR(64) NOT NULL
+  issuedAt VARCHAR(64) NOT NULL,
+  CHECK (remainingBalance <= totalCreditAmount)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`,
 
     `CREATE TABLE IF NOT EXISTS inward_purchase_orders (
@@ -746,9 +748,11 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   paymentTransactionId VARCHAR(64) NOT NULL,
   supplierInvoiceId VARCHAR(64) NOT NULL,
   supplierId VARCHAR(64) NOT NULL,
-  allocatedAmount DECIMAL(14,2) NOT NULL,
+  allocatedAmount DECIMAL(14,2) NOT NULL CHECK (allocatedAmount > 0),
   allocatedDate VARCHAR(32) NOT NULL,
-  createdBy VARCHAR(128) NOT NULL
+  createdBy VARCHAR(128) NOT NULL,
+  CONSTRAINT fk_palloc_invoice FOREIGN KEY (supplierInvoiceId) REFERENCES supplier_invoices(id),
+  CONSTRAINT fk_palloc_supplier FOREIGN KEY (supplierId) REFERENCES suppliers(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`,
 
     `CREATE TABLE IF NOT EXISTS audit_events (

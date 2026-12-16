@@ -101,12 +101,30 @@ import {
 } from './saleSecurityEngine';
 import {
   createCustomerCreditTxSql,
+  insertChequeStrictSql,
+  insertPaymentAllocationStrictSql,
+  insertReturnStrictSql,
+  insertReturnVoucherStrictSql,
   insertSaleStrictSql,
+  insertSupplierTransactionStrictSql,
   recordCashMovementSql,
+  recordInterBranchSettlementSql,
   redeemReturnVoucherSql,
+  updateBankBalanceScopedSql,
   updateOriginalSaleReturnStatusSql,
+  updateShiftNonSaleCashSql,
   updateShiftSalesSql,
+  upsertStockBalanceNonDestructiveSql,
 } from './mysqlDomainWrites';
+import {
+  buildServerVerifiedChequeRecord,
+  computeCanonicalPayloadHash,
+  RedTeamSecurityError,
+  validateAndBuildAuthoritativeReturn,
+  validateAndSanitizeCashTx,
+  validatePositiveMoneyAmount,
+  validateSupplierAllocationsAgainstLiveInvoices,
+} from './returnAndPaymentSecurity';
 
 export interface ErpRouteDependencies {
   app: express.Express;
@@ -282,23 +300,7 @@ async function upsertUniqueChequeSql(
   chequeRecord: Record<string, any> | undefined | null
 ): Promise<void> {
   if (!chequeRecord || !chequeRecord.id) return;
-  if (chequeRecord.chequeNumber) {
-    try {
-      const [dupRows]: any = await conn.query(
-        'SELECT id, chequeNumber FROM `cheques` WHERE chequeNumber = ? AND id <> ? LIMIT 1 FOR UPDATE',
-        [chequeRecord.chequeNumber, chequeRecord.id]
-      );
-      if (dupRows?.[0]) {
-        throw new Error(
-          `DUPLICATE_CHEQUE: Cheque #${chequeRecord.chequeNumber} is already recorded (ID: ${dupRows[0].id}).`
-        );
-      }
-    } catch (err: any) {
-      if (String(err?.message || '').startsWith('DUPLICATE_CHEQUE:')) throw err;
-      if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
-    }
-  }
-  await safeUpsertRow(conn, 'cheques', chequeRecord);
+  await insertChequeStrictSql(conn, chequeRecord);
 }
 
 async function insertJournalAndLinesSql(
@@ -678,23 +680,7 @@ async function applyStockMovementSql(
     updatedAt: now,
   };
 
-  await conn.query(
-    'REPLACE INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    [
-      balance.id,
-      balance.fabricId,
-      balance.variantId,
-      balance.branchId,
-      balance.warehouseLocationId,
-      balance.onHandQty,
-      balance.reservedQty,
-      balance.inTransitQty,
-      balance.availableQty,
-      balance.avgUnitCost,
-      balance.totalValuation,
-      balance.updatedAt,
-    ]
-  );
+  await upsertStockBalanceNonDestructiveSql(conn, balance, Boolean(existingRow));
 
   let movement: StockMovement | null = null;
   let costSnapshot: InventoryCostSnapshot | undefined;
@@ -1193,8 +1179,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           const overrideToken = issueOverrideToken(
             resAuth.user,
             action,
-            branchId || 'all',
-            signingSecret
+            branchId || '',
+            signingSecret,
+            {
+              ...(req.body?.requestedByStaffId ? { requestedByStaffId: String(req.body.requestedByStaffId) } : {}),
+              ...(req.body?.targetId ? { targetId: String(req.body.targetId) } : {}),
+              ...(req.body?.maxAmount !== undefined ? { maxAmount: Number(req.body.maxAmount) } : {}),
+            }
           );
           return res.json({
             success: true,
@@ -1258,8 +1249,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const overrideToken = issueOverrideToken(
         resAuth.user,
         action,
-        branchId || 'all',
-        signingSecret
+        branchId || '',
+        signingSecret,
+        {
+          ...(req.body?.requestedByStaffId ? { requestedByStaffId: String(req.body.requestedByStaffId) } : {}),
+          ...(req.body?.targetId ? { targetId: String(req.body.targetId) } : {}),
+          ...(req.body?.maxAmount !== undefined ? { maxAmount: Number(req.body.maxAmount) } : {}),
+        }
       );
       return res.json({
         success: true,
@@ -1443,12 +1439,24 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           error: message,
         });
       }
+      if (err instanceof RedTeamSecurityError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+        });
+      }
       const status =
         message.startsWith('OVERRIDE_REQUIRED') ||
         message.startsWith('INVALID_OVERRIDE') ||
         message.startsWith('BRANCH_SCOPE_DENIED') ||
-        message.startsWith('RBAC_FORBIDDEN')
+        message.startsWith('RBAC_FORBIDDEN') ||
+        message.startsWith('CUSTOMER_MISMATCH') ||
+        message.startsWith('INVOICE_OWNERSHIP_DENIED')
           ? 403
+          : message.startsWith('CHEQUE_NOT_FOUND') ||
+            message.startsWith('ORIGINAL_SALE_NOT_FOUND')
+          ? 404
           : message.startsWith('INSUFFICIENT_') ||
             message.startsWith('UNBALANCED_') ||
             message.startsWith('ALREADY_') ||
@@ -1458,7 +1466,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('MISSING_STOCK_BALANCE') ||
             message.startsWith('MISSING_COST_DATA') ||
             message.startsWith('VARIANCE_HOLD') ||
-            message.startsWith('IDEMPOTENCY_IN_FLIGHT') ||
+            message.startsWith('IDEMPOTENCY_') ||
+            message.startsWith('SALE_NOT_RETURNABLE') ||
+            message.startsWith('SALE_ALREADY_FULLY_RETURNED') ||
+            message.startsWith('RETURN_QTY_EXCEEDED') ||
             message.startsWith('FISCAL_PERIOD_')
           ? 409
           : 400;
@@ -1539,12 +1550,33 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       // Consume single-use override token inside the ACID SQL transaction whenever provided
       let overrideClaims: ErpOverrideClaims | undefined;
       if (overrideToken && overrideAction) {
+        const reqTargetId =
+          req.body?.sale?.id ||
+          req.body?.returnRecord?.originalSaleId ||
+          req.body?.returnRecord?.id ||
+          req.body?.cashTx?.id ||
+          req.body?.cheque?.id ||
+          req.body?.targetId ||
+          req.body?.paymentId ||
+          req.body?.txId;
+        const reqAmt =
+          req.body?.amount ??
+          req.body?.sale?.grandTotal ??
+          req.body?.returnRecord?.totalRefundValue ??
+          req.body?.cashTx?.amount;
         const ovrCheck = await consumeOverrideTokenPersistent(
           conn,
           overrideToken,
           overrideAction,
           branchId || session.assignedLocationId,
-          signingSecret
+          signingSecret,
+          {
+            requestingStaffId: session.staffId,
+            ...(reqTargetId ? { targetId: String(reqTargetId) } : {}),
+            ...(reqAmt !== undefined && Number.isFinite(Number(reqAmt))
+              ? { amount: Number(reqAmt) }
+              : {}),
+          }
         );
         if (!ovrCheck.valid || !ovrCheck.claims) {
           await conn.rollback();
@@ -1558,6 +1590,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
         overrideClaims = ovrCheck.claims;
       }
+
+      const requestHash = idempotencyKey
+        ? computeCanonicalPayloadHash({
+            op: operationType,
+            branchId,
+            body: req.body || {},
+          })
+        : '';
 
       // Atomic upfront idempotency lock inside BEGIN ... COMMIT (prevents simultaneous-terminal race)
       if (idempotencyKey) {
@@ -1591,9 +1631,6 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               existing &&
               (existing.status === 'applied' || existing.status === 'duplicate_ignored')
             ) {
-              await conn.commit();
-              await conn.end();
-              conn = null;
               let cachedExtra: Record<string, any> = {};
               if (existing.resultPayload) {
                 try {
@@ -1603,8 +1640,23 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                       : existing.resultPayload;
                 } catch {}
               }
+              if (cachedExtra.__requestHash && cachedExtra.__requestHash !== requestHash) {
+                await conn.rollback();
+                await conn.end();
+                conn = null;
+                return res.status(409).json({
+                  success: false,
+                  code: 'IDEMPOTENCY_PAYLOAD_MISMATCH',
+                  error:
+                    'IDEMPOTENCY_PAYLOAD_MISMATCH: This idempotencyKey was already used for a different transaction payload.',
+                });
+              }
+              await conn.commit();
+              await conn.end();
+              conn = null;
+              const { __requestHash: _rh, ...publicCached } = cachedExtra;
               return res.json({
-                ...cachedExtra,
+                ...publicCached,
                 success: true,
                 status: 'duplicate_ignored',
                 resultDocId: existing.resultDocId,
@@ -1636,10 +1688,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
       if (idempotencyKey) {
         const nowIso = new Date().toISOString();
+        const storedPayload = JSON.stringify({
+          ...responseBody,
+          __requestHash: requestHash,
+        });
         try {
           await conn.query(
             'UPDATE `sync_idempotency_keys` SET `status` = ?, `resultDocId` = ?, `resultPayload` = ?, `processedAt` = ? WHERE `idempotencyKey` = ?',
-            ['applied', result.docId, JSON.stringify(responseBody), nowIso, idempotencyKey]
+            ['applied', result.docId, storedPayload, nowIso, idempotencyKey]
           );
         } catch (err: any) {
           if (err?.code === 'ER_BAD_FIELD_ERROR') {
@@ -1669,14 +1725,19 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
       const message = err?.message || 'Transactional ERP operation failed';
       const status =
-        err instanceof SaleValidationSecurityError
+        err instanceof SaleValidationSecurityError || err instanceof RedTeamSecurityError
           ? err.statusCode
           : message.startsWith('PRICE_TAMPERING_DETECTED') ||
             message.startsWith('DISCOUNT_OVERRIDE_REQUIRED') ||
             message.startsWith('RBAC_FORBIDDEN') ||
             message.startsWith('BRANCH_SCOPE_DENIED') ||
+            message.startsWith('CUSTOMER_MISMATCH') ||
+            message.startsWith('INVOICE_OWNERSHIP_DENIED') ||
             message.startsWith('IMMUTABLE_')
           ? 403
+          : message.startsWith('CHEQUE_NOT_FOUND') ||
+            message.startsWith('ORIGINAL_SALE_NOT_FOUND')
+          ? 404
           : message.startsWith('INSUFFICIENT_') ||
             message.startsWith('UNBALANCED_') ||
             message.startsWith('ALREADY_') ||
@@ -1688,13 +1749,23 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('VARIANCE_HOLD') ||
             message.startsWith('VOUCHER_INSUFFICIENT_BALANCE') ||
             message.startsWith('SHIFT_CLOSED') ||
+            message.startsWith('SALE_NOT_RETURNABLE') ||
+            message.startsWith('SALE_ALREADY_FULLY_RETURNED') ||
+            message.startsWith('RETURN_QTY_EXCEEDED') ||
+            message.startsWith('IDEMPOTENCY_PAYLOAD_MISMATCH') ||
             err?.code === 'ER_DUP_ENTRY'
           ? 409
           : 400;
+      const codeMatch = message.match(/^([A-Z0-9_]+):/);
       return res.status(status).json({
         success: false,
         error: message,
-        code: err instanceof SaleValidationSecurityError ? err.code : err?.code,
+        code:
+          err instanceof SaleValidationSecurityError || err instanceof RedTeamSecurityError
+            ? err.code
+            : codeMatch
+            ? codeMatch[1]
+            : err?.code,
       });
     }
   }
@@ -2430,86 +2501,113 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       'return',
       async (conn, session, overrideClaims) => {
         const delta = createEmptyDelta();
-        let computedRestockCogs = Number(restockCogs || 0);
-        const shouldComputeStock =
-          computedRestockCogs === 0 && Array.isArray(returnRecord.returnedItems);
 
-        if (shouldComputeStock) {
-          let origSaleItems: any[] = [];
-          if (returnRecord.originalSaleId || returnRecord.originalInvoiceNumber) {
-            try {
-              const [origRows]: any = returnRecord.originalSaleId
-                ? await conn.query('SELECT items FROM `sales` WHERE id = ? LIMIT 1', [
-                    returnRecord.originalSaleId,
-                  ])
-                : await conn.query('SELECT items FROM `sales` WHERE invoiceNumber = ? LIMIT 1', [
-                    returnRecord.originalInvoiceNumber,
-                  ]);
-              const rawItems = origRows?.[0]?.items;
-              origSaleItems =
-                typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems || [];
-            } catch (err: any) {
-              if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+        // 1. Lock original sale row & load prior returns inside the ACID transaction
+        let origSale: any = null;
+        if (returnRecord.originalSaleId || returnRecord.originalInvoiceNumber) {
+          try {
+            const [origRows]: any = returnRecord.originalSaleId
+              ? await conn.query('SELECT * FROM `sales` WHERE id = ? LIMIT 1 FOR UPDATE', [
+                  returnRecord.originalSaleId,
+                ])
+              : await conn.query(
+                  'SELECT * FROM `sales` WHERE invoiceNumber = ? LIMIT 1 FOR UPDATE',
+                  [returnRecord.originalInvoiceNumber]
+                );
+            if (origRows?.[0]) {
+              const row = origRows[0];
+              origSale = {
+                ...row,
+                items: typeof row.items === 'string' ? JSON.parse(row.items) : row.items || [],
+              };
             }
-          }
-
-          for (let idx = 0; idx < returnRecord.returnedItems.length; idx += 1) {
-            const ri = returnRecord.returnedItems[idx];
-            if (ri.restockCondition === 'damaged' || ri.restockCondition === 'Damaged') continue;
-            const qty = Math.abs(Number(ri.quantity || 0));
-            if (qty <= 0) continue;
-
-            const variantId = ri.variantId || 'base';
-            const origLine = origSaleItems.find(
-              (ol: any) =>
-                (ol?.fabric?.id || ol?.fabricId) === ri.fabricId &&
-                (ol?.selectedVariantId || ol?.variantId || 'base') === variantId
-            );
-            const explicitCost =
-              origLine?.costAtSale !== undefined && Number.isFinite(Number(origLine.costAtSale))
-                ? Number(origLine.costAtSale)
-                : ri.costAtSale !== undefined && Number.isFinite(Number(ri.costAtSale))
-                ? Number(ri.costAtSale)
-                : ri.unitCost !== undefined && Number.isFinite(Number(ri.unitCost))
-                ? Number(ri.unitCost)
-                : await resolveBranchExistingAvgCostSql(
-                    conn,
-                    ri.fabricId,
-                    variantId,
-                    returnRecord.locationId
-                  );
-            if (explicitCost === undefined) {
-              throw new Error(
-                `MISSING_COST_DATA: Cannot process return for SKU ${ri.fabricId} without original costAtSale or branch StockBalance.avgUnitCost.`
-              );
-            }
-
-            const mov = await applyStockMovementSql(conn, {
-              fabricId: ri.fabricId,
-              variantId,
-              branchId: returnRecord.locationId,
-              warehouseLocationId: getDefaultWarehouseId(returnRecord.locationId, 'returns'),
-              deltaQty: qty,
-              unitCostIncoming: explicitCost,
-              movementType: 'return',
-              referenceDocType: 'return',
-              referenceDocId: returnRecord.id,
-              referenceNumber: returnRecord.returnNumber,
-              actorId: session.staffId,
-              actorName: session.name || session.username,
-              idempotencyKey: idempotencyKey || returnRecord.id,
-              lineIndex: idx,
-              allowUninitializedBalance: true,
-            });
-            mergeBalanceIntoDelta(delta, mov.balance);
-            if (mov.movement) delta.newMovements.push(mov.movement);
-            if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
-            computedRestockCogs = roundMoney(computedRestockCogs + mov.totalCostImpact);
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
           }
         }
 
+        let priorReturns: any[] = [];
+        if (origSale?.invoiceNumber || returnRecord.originalInvoiceNumber) {
+          const invNo = origSale?.invoiceNumber || returnRecord.originalInvoiceNumber;
+          try {
+            const [prRows]: any = await conn.query(
+              'SELECT id, originalInvoiceNumber, totalRefundValue, returnedItems FROM `returns` WHERE originalInvoiceNumber = ? FOR UPDATE',
+              [invNo]
+            );
+            priorReturns = (prRows || []).map((r: any) => ({
+              ...r,
+              returnedItems:
+                typeof r.returnedItems === 'string'
+                  ? JSON.parse(r.returnedItems)
+                  : r.returnedItems || [],
+            }));
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+        }
+
+        // 2. Validate return strictly against authoritative historical state (never trust client restockCogs/costAtSale/side effects)
+        const validated = validateAndBuildAuthoritativeReturn({
+          rawReturn: returnRecord,
+          origSale,
+          priorReturns,
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          shiftId: shiftUpdate?.id ? String(shiftUpdate.id) : undefined,
+        });
+        const safeReturn = validated.sanitizedReturn;
+
+        let computedRestockCogs = 0;
+        for (let idx = 0; idx < safeReturn.returnedItems.length; idx += 1) {
+          const ri = safeReturn.returnedItems[idx];
+          const restockCond = String((ri as any).restockCondition || '').toLowerCase();
+          if (restockCond === 'damaged') continue;
+          const qty = Math.abs(Number(ri.quantity || 0));
+          if (qty <= 0) continue;
+
+          const variantId = ri.variantId || 'base';
+          const lineKey = `${ri.fabricId}__${variantId}`;
+          const verifiedOrigCost = validated.verifiedItemCostsByKey.get(lineKey);
+          const explicitCost =
+            verifiedOrigCost !== undefined && verifiedOrigCost > 0
+              ? verifiedOrigCost
+              : await resolveBranchExistingAvgCostSql(
+                  conn,
+                  ri.fabricId,
+                  variantId,
+                  safeReturn.locationId
+                );
+          if (explicitCost === undefined) {
+            throw new Error(
+              `MISSING_COST_DATA: Cannot process return for SKU ${ri.fabricId} without original costAtSale or branch StockBalance.avgUnitCost.`
+            );
+          }
+
+          const mov = await applyStockMovementSql(conn, {
+            fabricId: ri.fabricId,
+            variantId,
+            branchId: safeReturn.locationId,
+            warehouseLocationId: getDefaultWarehouseId(safeReturn.locationId, 'returns'),
+            deltaQty: qty,
+            unitCostIncoming: explicitCost,
+            movementType: 'return',
+            referenceDocType: 'return',
+            referenceDocId: safeReturn.id,
+            referenceNumber: safeReturn.returnNumber,
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            idempotencyKey: idempotencyKey || safeReturn.id,
+            lineIndex: idx,
+            allowUninitializedBalance: true,
+          });
+          mergeBalanceIntoDelta(delta, mov.balance);
+          if (mov.movement) delta.newMovements.push(mov.movement);
+          if (mov.costSnapshot) delta.newCostSnapshots.push(mov.costSnapshot);
+          computedRestockCogs = roundMoney(computedRestockCogs + mov.totalCostImpact);
+        }
+
         // Deduct exchange items if this return is a product exchange
-        if (Array.isArray(returnRecord.exchangeItems) && returnRecord.exchangeItems.length > 0) {
+        if (Array.isArray(safeReturn.exchangeItems) && safeReturn.exchangeItems.length > 0) {
           const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
           const allowNegative =
             storeAllowsNegative ||
@@ -2517,22 +2615,22 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               allowNegativeOverride &&
                 (rolePermitsAction(session.role, 'stock_adjustment') || overrideClaims)
             );
-          for (let eIdx = 0; eIdx < returnRecord.exchangeItems.length; eIdx += 1) {
-            const norm = normalizeSaleLineItem(returnRecord.exchangeItems[eIdx]);
+          for (let eIdx = 0; eIdx < safeReturn.exchangeItems.length; eIdx += 1) {
+            const norm = normalizeSaleLineItem(safeReturn.exchangeItems[eIdx]);
             if (!norm.fabricId || norm.quantity <= 0) continue;
             const mov = await applyStockMovementSql(conn, {
               fabricId: norm.fabricId,
               variantId: norm.variantId,
-              branchId: returnRecord.locationId,
-              warehouseLocationId: getDefaultWarehouseId(returnRecord.locationId, 'showroom'),
+              branchId: safeReturn.locationId,
+              warehouseLocationId: getDefaultWarehouseId(safeReturn.locationId, 'showroom'),
               deltaQty: -norm.quantity,
               movementType: 'sale',
               referenceDocType: 'return_exchange',
-              referenceDocId: returnRecord.id,
-              referenceNumber: returnRecord.returnNumber,
+              referenceDocId: safeReturn.id,
+              referenceNumber: safeReturn.returnNumber,
               actorId: session.staffId,
               actorName: session.name || session.username,
-              idempotencyKey: `${idempotencyKey || returnRecord.id}_ex`,
+              idempotencyKey: `${idempotencyKey || safeReturn.id}_ex`,
               lineIndex: eIdx,
               allowNegative,
             });
@@ -2542,89 +2640,114 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
 
         const journalInput = buildReturnJournalInput({
-          ret: returnRecord,
+          ret: safeReturn,
           restockedCostTotal: computedRestockCogs,
-          taxReversedTotal: Number(
-            returnRecord.taxReversedTotal ?? returnRecord.taxTotal ?? 0
-          ),
+          taxReversedTotal: validated.serverTaxReversedTotal,
           createdBy: session.name || session.username,
         });
         const je = await insertJournalAndLinesSql(conn, journalInput);
         delta.newJournalEntries.push(je.entry);
         delta.newJournalLines.push(...je.lines);
 
-        await conn.query(
-          'REPLACE INTO `returns` (`id`, `returnNumber`, `originalInvoiceNumber`, `locationId`, `date`, `type`, `totalRefundValue`, `differenceAmount`, `settlementMethod`, `returnedItems`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [
-            returnRecord.id,
-            returnRecord.returnNumber || returnRecord.id,
-            returnRecord.originalInvoiceNumber || null,
-            returnRecord.locationId,
-            returnRecord.date || new Date().toISOString(),
-            returnRecord.type || 'refund',
-            Number(returnRecord.totalRefundValue || 0),
-            Number(returnRecord.differenceAmount || 0),
-            returnRecord.settlementMethod || 'cash',
-            JSON.stringify(returnRecord.returnedItems || []),
-          ]
-        );
+        await insertReturnStrictSql(conn, {
+          id: safeReturn.id,
+          returnNumber: safeReturn.returnNumber || safeReturn.id,
+          originalInvoiceNumber: origSale?.invoiceNumber || safeReturn.originalInvoiceNumber || null,
+          locationId: safeReturn.locationId,
+          date: safeReturn.date || new Date().toISOString(),
+          type: safeReturn.type || 'refund',
+          totalRefundValue: validated.serverTotalRefundValue,
+          differenceAmount: Number(safeReturn.differenceAmount || 0),
+          settlementMethod: safeReturn.settlementMethod || 'cash',
+          returnedItems: safeReturn.returnedItems || [],
+        });
 
-        if (returnRecord.originalSaleId) {
-          try {
-            await conn.query(
-              'UPDATE `sales` SET `returnStatus` = ? WHERE `id` = ?',
-              [
-                origReturnStatus ||
-                  (returnRecord.type === 'exchange' ? 'exchanged' : 'partial_return'),
-                returnRecord.originalSaleId,
-              ]
-            );
-          } catch (err: any) {
-            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
-          }
-        }
-
-        if (issuedVoucher) {
-          await safeUpsertRow(conn, 'return_vouchers', issuedVoucher);
-        }
-
-        if (
-          (returnRecord.type === 'credit_adjustment' ||
-            returnRecord.settlementMethod === 'store_credit') &&
-          returnRecord.customerId
-        ) {
-          const creditAmt = roundMoney(
-            Number(returnRecord.creditAdjustedAmount || returnRecord.totalRefundValue || 0)
+        if (origSale?.id) {
+          await updateOriginalSaleReturnStatusSql(
+            conn,
+            origSale.id,
+            validated.nextOrigReturnStatus,
+            origSale.locationId
           );
+        }
+
+        if (validated.derivedVoucher) {
+          await insertReturnVoucherStrictSql(conn, validated.derivedVoucher as any);
+        }
+
+        if (validated.derivedCreditTx && safeReturn.customerId) {
+          const creditAmt = validated.serverTotalRefundValue;
+          let nextBal = 0;
           try {
-            await conn.query(
-              'UPDATE `customer_credit_accounts` SET `outstandingBalance` = GREATEST(0, `outstandingBalance` - ?) WHERE `customerId` = ?',
-              [creditAmt, returnRecord.customerId]
+            const [accRows]: any = await conn.query(
+              'SELECT outstandingBalance FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE',
+              [safeReturn.customerId]
             );
+            if (accRows?.[0]) {
+              nextBal = Math.max(0, roundMoney(Number(accRows[0].outstandingBalance || 0) - creditAmt));
+              await conn.query(
+                'UPDATE `customer_credit_accounts` SET `outstandingBalance` = ? WHERE `customerId` = ?',
+                [nextBal, safeReturn.customerId]
+              );
+            }
           } catch (err: any) {
             if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
           }
           try {
             await conn.query(
               'UPDATE `customers` SET `outstandingBalance` = GREATEST(0, COALESCE(`outstandingBalance`, 0) - ?) WHERE `id` = ?',
-              [creditAmt, returnRecord.customerId]
+              [creditAmt, safeReturn.customerId]
             );
           } catch (err: any) {
             if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
           }
+          await createCustomerCreditTxSql(conn, {
+            id: validated.derivedCreditTx.id,
+            customerId: safeReturn.customerId,
+            locationId: safeReturn.locationId,
+            type: 'credit_note_return',
+            amount: creditAmt,
+            balanceAfter: nextBal,
+            referenceNumber: safeReturn.returnNumber || safeReturn.id,
+            description: (validated.derivedCreditTx as any).description,
+            createdBy: session.name || session.username,
+            date: safeReturn.date,
+          });
         }
 
-        if (customerCreditTx) {
-          await safeUpsertRow(conn, 'customer_credit_txs', customerCreditTx);
+        if (validated.derivedCashTx) {
+          await recordCashMovementSql(conn, {
+            id: validated.derivedCashTx.id,
+            locationId: safeReturn.locationId,
+            shiftId: shiftUpdate?.id ? String(shiftUpdate.id) : null,
+            type: 'cash_out',
+            category: 'refund',
+            amount: validated.derivedCashTx.amount,
+            description: validated.derivedCashTx.description,
+            referenceId: safeReturn.id,
+            paymentMode: 'cash',
+            performedBy: session.name || session.username,
+            operatorId: session.staffId,
+            date: safeReturn.date,
+          });
+          if (shiftUpdate?.id) {
+            await updateShiftNonSaleCashSql(conn, {
+              shiftId: String(shiftUpdate.id),
+              locationId: safeReturn.locationId,
+              cashRefundsDelta: validated.derivedCashTx.amount,
+            });
+          }
         }
-        if (cashTx) {
-          await safeUpsertRow(conn, 'cash_transactions', cashTx);
-        }
-        if (shiftUpdate) {
-          await safeUpsertRow(conn, 'pos_shifts', shiftUpdate);
-        }
-        if (interBranchSettlement) {
-          await safeUpsertRow(conn, 'inter_branch_settlements', interBranchSettlement);
+
+        if (validated.derivedInterBranchSettlement) {
+          await recordInterBranchSettlementSql(conn, {
+            id: validated.derivedInterBranchSettlement.id,
+            originLocationId: (validated.derivedInterBranchSettlement as any).originLocationId,
+            returningLocationId: safeReturn.locationId,
+            amount: validated.derivedInterBranchSettlement.amount,
+            referenceId: safeReturn.id,
+            createdBy: session.name || session.username,
+          });
         }
 
         const audit = await insertAuditEventSql(
@@ -2633,25 +2756,28 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             actorId: session.staffId,
             actorName: session.name || session.username,
             actorRole: session.role,
-            branchId: returnRecord.locationId,
+            branchId: safeReturn.locationId,
             action: 'RETURN_POSTED',
             targetEntity: 'returns',
-            targetId: returnRecord.id,
+            targetId: safeReturn.id,
             newValue: {
-              totalRefundValue: returnRecord.totalRefundValue,
+              totalRefundValue: validated.serverTotalRefundValue,
+              originalSaleId: origSale?.id || null,
+              isCrossBranch: validated.isCrossBranch,
               journalEntryId: je.journalEntryId,
             },
-            referenceTxId: returnRecord.returnNumber,
+            referenceTxId: safeReturn.returnNumber,
           })
         );
         delta.newAuditEvents.push(audit);
 
         return {
-          docId: returnRecord.id,
+          docId: safeReturn.id,
           extra: {
-            returnRecord,
+            returnRecord: safeReturn,
             journalEntryId: je.journalEntryId,
             restockedCostTotal: computedRestockCogs,
+            issuedVoucher: validated.derivedVoucher,
             delta,
           },
         };
@@ -2715,7 +2841,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       'customer_credit_payment',
       async (conn, session) => {
         const delta = createEmptyDelta();
-        const payAmt = roundMoney(Number(amount));
+        const payAmt = validatePositiveMoneyAmount(amount, 'payment amount');
         const now = new Date().toISOString();
 
         const je = await insertJournalAndLinesSql(
@@ -2779,30 +2905,61 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
         }
 
-        if (creditTx) {
-          await safeUpsertRow(conn, 'customer_credit_txs', {
-            ...creditTx,
-            ...(nextAccBal !== undefined ? { balanceAfter: nextAccBal } : {}),
+        const derivedCreditTxId = String(creditTx?.id || paymentId);
+        await createCustomerCreditTxSql(conn, {
+          id: derivedCreditTxId,
+          customerId,
+          locationId,
+          type: 'payment_received',
+          amount: payAmt,
+          balanceAfter: nextAccBal ?? 0,
+          referenceNumber: referenceNumber || paymentId,
+          description: notes || `Customer AR Payment ${referenceNumber || paymentId}`,
+          createdBy: session.name || session.username,
+          date: now,
+        });
+        if (bankAccountId) {
+          await updateBankBalanceScopedSql(conn, {
+            bankAccountId: String(bankAccountId),
+            branchId: locationId,
+            deltaAmount: payAmt,
           });
         }
-        if (bankAccountId) {
-          try {
-            await conn.query(
-              'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) + ? WHERE `id` = ?',
-              [payAmt, bankAccountId]
-            );
-          } catch (err: any) {
-            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+        if ((paymentMode || 'cash') === 'cash') {
+          await recordCashMovementSql(conn, {
+            id: cashTx?.id ? String(cashTx.id) : `ctx_crpay_${paymentId}`,
+            locationId,
+            shiftId: activeShift?.id ? String(activeShift.id) : null,
+            type: 'cash_in',
+            category: 'credit_payment',
+            amount: payAmt,
+            description: `AR Payment ${referenceNumber || paymentId}`,
+            referenceId: paymentId,
+            paymentMode: 'cash',
+            performedBy: session.name || session.username,
+            operatorId: session.staffId,
+            date: now,
+          });
+          if (activeShift?.id) {
+            await updateShiftNonSaleCashSql(conn, {
+              shiftId: String(activeShift.id),
+              locationId,
+              nonSaleCashInDelta: payAmt,
+            });
           }
         }
-        if (cashTx) {
-          await safeUpsertRow(conn, 'cash_transactions', cashTx);
-        }
-        if (activeShift) {
-          await safeUpsertRow(conn, 'pos_shifts', activeShift);
-        }
         if (chequeRecord) {
-          await upsertUniqueChequeSql(conn, chequeRecord);
+          await upsertUniqueChequeSql(
+            conn,
+            buildServerVerifiedChequeRecord({
+              rawCheque: chequeRecord,
+              authoritativeAmount: payAmt,
+              locationId,
+              partyId: String(customerId),
+              partyName: String(customerName || 'Customer'),
+              expectedType: 'received',
+            })
+          );
         }
 
         const audit = await insertAuditEventSql(
@@ -3926,30 +4083,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         const allocRes =
           Array.isArray(allocations) && allocations.length > 0
-            ? {
-                allocations: allocations.map((a: any) => ({
-                  ...a,
-                  id:
-                    a.id ||
-                    `palloc_${resolvedPayId}_${a.supplierInvoiceId}`,
-                  paymentTransactionId: resolvedPayId,
-                  supplierId,
-                  allocatedDate: payDate,
-                  createdBy: session.name || session.username,
-                })),
-                updatedInvoices: liveInvoices.map((inv: any) => {
-                  const match = allocations.find((a: any) => a.supplierInvoiceId === inv.id);
-                  if (!match) return inv;
-                  const nextPaid = roundMoney(Number(inv.paidAmount || 0) + Number(match.allocatedAmount || 0));
-                  const nextDue = Math.max(0, roundMoney(Number(inv.grandTotal || 0) - nextPaid));
-                  return {
-                    ...inv,
-                    paidAmount: nextPaid,
-                    balanceDue: nextDue,
-                    status: nextDue <= 0.01 ? 'paid' : 'partially_paid',
-                  };
-                }),
-              }
+            ? validateSupplierAllocationsAgainstLiveInvoices({
+                rawAllocations: allocations,
+                liveInvoices,
+                supplierId: String(supplierId),
+                paymentId: String(resolvedPayId),
+                paymentAmount: payAmt,
+                payDate,
+                actorName: session.name || session.username,
+              })
             : allocatePaymentAcrossSupplierInvoices({
                 paymentTransactionId: resolvedPayId,
                 supplierId,
@@ -3961,24 +4103,21 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         for (const alloc of allocRes.allocations) {
           if (Number(alloc.allocatedAmount || 0) <= 0) continue;
-          await conn.query(
-            'REPLACE INTO `payment_allocations` (`id`, `paymentTransactionId`, `supplierInvoiceId`, `supplierId`, `allocatedAmount`, `allocatedDate`, `createdBy`) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [
-              alloc.id,
-              resolvedPayId,
-              alloc.supplierInvoiceId,
-              supplierId,
-              alloc.allocatedAmount,
-              payDate,
-              alloc.createdBy,
-            ]
-          );
+          await insertPaymentAllocationStrictSql(conn, {
+            id: alloc.id,
+            paymentTransactionId: resolvedPayId,
+            supplierInvoiceId: alloc.supplierInvoiceId,
+            supplierId,
+            allocatedAmount: alloc.allocatedAmount,
+            allocatedDate: payDate,
+            createdBy: alloc.createdBy,
+          });
         }
 
         for (const inv of allocRes.updatedInvoices) {
           await conn.query(
-            'UPDATE `supplier_invoices` SET `paidAmount` = ?, `balanceDue` = ?, `status` = ? WHERE `id` = ?',
-            [inv.paidAmount, inv.balanceDue, inv.status, inv.id]
+            'UPDATE `supplier_invoices` SET `paidAmount` = ?, `balanceDue` = ?, `status` = ? WHERE `id` = ? AND `supplierId` = ?',
+            [inv.paidAmount, inv.balanceDue, inv.status, inv.id, supplierId]
           );
         }
 
@@ -3987,24 +4126,51 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           [payAmt, payAmt, supplierId]
         );
 
-        if (txRecord) {
-          await safeUpsertRow(conn, 'supplier_transactions', txRecord);
-        }
+        await insertSupplierTransactionStrictSql(conn, {
+          id: String(txRecord?.id || resolvedPayId),
+          supplierId: String(supplierId),
+          locationId: String(locationId),
+          type: 'payment',
+          amount: payAmt,
+          paymentMethod: paymentMethod || 'bank_transfer',
+          referenceNumber,
+          date: payDate,
+          createdBy: session.name || session.username,
+        });
         if (bankAccountId) {
-          try {
-            await conn.query(
-              'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) - ? WHERE `id` = ?',
-              [payAmt, bankAccountId]
-            );
-          } catch (err: any) {
-            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
-          }
+          await updateBankBalanceScopedSql(conn, {
+            bankAccountId: String(bankAccountId),
+            branchId: String(locationId),
+            deltaAmount: -payAmt,
+          });
         }
-        if (cashTx) {
-          await safeUpsertRow(conn, 'cash_transactions', cashTx);
+        if ((paymentMethod || 'bank_transfer') === 'cash') {
+          await recordCashMovementSql(conn, {
+            id: cashTx?.id ? String(cashTx.id) : `ctx_spay_${resolvedPayId}`,
+            locationId: String(locationId),
+            type: 'cash_out',
+            category: 'supplier_payment',
+            amount: payAmt,
+            description: `Supplier Payment ${referenceNumber || resolvedPayId}`,
+            referenceId: String(resolvedPayId),
+            paymentMode: 'cash',
+            performedBy: session.name || session.username,
+            operatorId: session.staffId,
+            date: payDate,
+          });
         }
         if (chequeRecord) {
-          await upsertUniqueChequeSql(conn, chequeRecord);
+          await upsertUniqueChequeSql(
+            conn,
+            buildServerVerifiedChequeRecord({
+              rawCheque: chequeRecord,
+              authoritativeAmount: payAmt,
+              locationId: String(locationId),
+              partyId: String(supplierId),
+              partyName: String(supplierName || 'Supplier'),
+              expectedType: 'issued',
+            })
+          );
         }
 
         const audit = await insertAuditEventSql(
@@ -4204,38 +4370,57 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || `cash_exp_${cashTx.id}`,
       'cash_transaction',
       async (conn, session) => {
+        const safeCashTx = validateAndSanitizeCashTx(
+          cashTx,
+          session.staffId,
+          session.name || session.username
+        );
         const delta = createEmptyDelta();
         let journalEntryId: string | undefined;
 
         if (
-          cashTx.type === 'cash_out' &&
-          cashTx.category !== 'sale' &&
-          cashTx.category !== 'supplier_payment'
+          safeCashTx.type === 'cash_out' &&
+          safeCashTx.category !== 'sale' &&
+          safeCashTx.category !== 'supplier_payment'
         ) {
           const je = await insertJournalAndLinesSql(
             conn,
-            buildCashExpenseJournalInput(cashTx, session.name || session.username)
+            buildCashExpenseJournalInput(safeCashTx, session.name || session.username)
           );
           delta.newJournalEntries.push(je.entry);
           delta.newJournalLines.push(...je.lines);
           journalEntryId = je.journalEntryId;
         }
 
-        await safeUpsertRow(conn, 'cash_transactions', cashTx);
-        if (activeShift && cashTx.fromType !== 'bank') {
-          await safeUpsertRow(conn, 'pos_shifts', activeShift);
+        await recordCashMovementSql(conn, {
+          id: safeCashTx.id,
+          locationId: safeCashTx.locationId,
+          shiftId: activeShift?.id ? String(activeShift.id) : null,
+          type: safeCashTx.type,
+          category: safeCashTx.category || 'expense',
+          amount: safeCashTx.amount,
+          description: safeCashTx.description,
+          referenceId: (safeCashTx as any).referenceId || null,
+          paymentMode: (safeCashTx as any).paymentMode || 'cash',
+          performedBy: session.name || session.username,
+          operatorId: session.staffId,
+          date: safeCashTx.date,
+        });
+        if (activeShift?.id && (safeCashTx as any).fromType !== 'bank') {
+          await updateShiftNonSaleCashSql(conn, {
+            shiftId: String(activeShift.id),
+            locationId: safeCashTx.locationId,
+            cashExpensesDelta: safeCashTx.type === 'cash_out' ? safeCashTx.amount : 0,
+            nonSaleCashInDelta: safeCashTx.type === 'cash_in' ? safeCashTx.amount : 0,
+          });
         }
         if (bankAccountId) {
-          const bDelta =
-            cashTx.type === 'cash_out' ? -Number(cashTx.amount) : Number(cashTx.amount);
-          try {
-            await conn.query(
-              'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) + ? WHERE `id` = ?',
-              [bDelta, bankAccountId]
-            );
-          } catch (err: any) {
-            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
-          }
+          const bDelta = safeCashTx.type === 'cash_out' ? -safeCashTx.amount : safeCashTx.amount;
+          await updateBankBalanceScopedSql(conn, {
+            bankAccountId: String(bankAccountId),
+            branchId: safeCashTx.locationId,
+            deltaAmount: bDelta,
+          });
         }
 
         const audit = await insertAuditEventSql(
@@ -4244,20 +4429,21 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             actorId: session.staffId,
             actorName: session.name || session.username,
             actorRole: session.role,
-            branchId: cashTx.locationId,
+            branchId: safeCashTx.locationId,
             action: 'CASH_EXPENSE_POSTED',
             targetEntity: 'cash_transactions',
-            targetId: cashTx.id,
+            targetId: safeCashTx.id,
             newValue: {
-              amount: cashTx.amount,
-              category: cashTx.category,
+              amount: safeCashTx.amount,
+              type: safeCashTx.type,
+              category: safeCashTx.category,
               journalEntryId,
             },
           })
         );
         delta.newAuditEvents.push(audit);
 
-        return { docId: cashTx.id, extra: { cashTx, journalEntryId, delta } };
+        return { docId: safeCashTx.id, extra: { cashTx: safeCashTx, journalEntryId, delta } };
       }
     );
   });
@@ -4297,35 +4483,52 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || `chq_${cheque.id}_${newStatus}`,
       'cheque_clearing',
       async (conn, session) => {
-        try {
-          const [chqRows]: any = await conn.query(
-            'SELECT status FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE',
-            [cheque.id]
+        if (newStatus !== 'cleared' && newStatus !== 'bounced' && newStatus !== 'deposited') {
+          throw new RedTeamSecurityError('INVALID_CHEQUE_STATUS', `Unsupported cheque status "${newStatus}".`, 400);
+        }
+
+        const [chqRows]: any = await conn.query(
+          'SELECT * FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE',
+          [cheque.id]
+        );
+        const liveChq = chqRows?.[0];
+        if (!liveChq) {
+          throw new RedTeamSecurityError(
+            'CHEQUE_NOT_FOUND',
+            `Cheque "${cheque.id}" does not exist in the authoritative database.`,
+            404
           );
-          const liveChq = chqRows?.[0];
-          if (liveChq && (liveChq.status === 'cleared' || liveChq.status === 'bounced')) {
-            throw new Error(
-              `ALREADY_FINALIZED: Cheque #${cheque.chequeNumber} is already finalized as "${liveChq.status}".`
-            );
-          }
-        } catch (err: any) {
-          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+        if (liveChq.locationId && !userHasBranchAccess(session, String(liveChq.locationId))) {
+          throw new RedTeamSecurityError(
+            'BRANCH_SCOPE_DENIED',
+            `Cheque "${liveChq.id}" belongs to branch "${liveChq.locationId}".`,
+            403
+          );
+        }
+        if (liveChq.status === 'cleared' || liveChq.status === 'bounced') {
+          throw new Error(
+            `ALREADY_FINALIZED: Cheque #${liveChq.chequeNumber} is already finalized as "${liveChq.status}".`
+          );
         }
 
         const delta = createEmptyDelta();
         let journalEntryId: string | undefined;
-        const amt = roundMoney(Number(cheque.amount || 0));
-        const isIssued = cheque.type === 'issued';
+        const amt = validatePositiveMoneyAmount(liveChq.amount, 'cheque.amount');
+        const isIssued = liveChq.type === 'issued';
+        const chqLocationId = String(liveChq.locationId || cheque.locationId);
+        const chqPartyId = liveChq.partyId ? String(liveChq.partyId) : '';
+        const chqNumber = String(liveChq.chequeNumber || liveChq.id);
 
         if ((newStatus === 'cleared' || newStatus === 'bounced') && amt > 0) {
           const je = await insertJournalAndLinesSql(conn, {
             postingDate: new Date().toISOString().slice(0, 10),
-            locationId: cheque.locationId,
+            locationId: chqLocationId,
             sourceModule: newStatus === 'cleared' ? 'cheque_clear' : 'cheque_bounce',
-            sourceDocumentId: cheque.id,
-            sourceReference: cheque.chequeNumber,
-            description: `Cheque ${cheque.chequeNumber} ${newStatus}`,
-            idempotencyKey: `je_chq_${cheque.id}_${newStatus}`,
+            sourceDocumentId: liveChq.id,
+            sourceReference: chqNumber,
+            description: `Cheque ${chqNumber} ${newStatus}`,
+            idempotencyKey: `je_chq_${liveChq.id}_${newStatus}`,
             createdBy: session.name || session.username,
             lines:
               newStatus === 'cleared'
@@ -4334,28 +4537,28 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                       {
                         controlType: 'cheque_clearing',
                         debit: amt,
-                        locationId: cheque.locationId,
-                        memo: `Issued cheque cleared ${cheque.chequeNumber}`,
+                        locationId: chqLocationId,
+                        memo: `Issued cheque cleared ${chqNumber}`,
                       },
                       {
                         controlType: 'bank',
                         credit: amt,
-                        locationId: cheque.locationId,
-                        memo: `Issued cheque cleared ${cheque.chequeNumber}`,
+                        locationId: chqLocationId,
+                        memo: `Issued cheque cleared ${chqNumber}`,
                       },
                     ]
                   : [
                       {
                         controlType: 'bank',
                         debit: amt,
-                        locationId: cheque.locationId,
-                        memo: `Cheque cleared ${cheque.chequeNumber}`,
+                        locationId: chqLocationId,
+                        memo: `Cheque cleared ${chqNumber}`,
                       },
                       {
                         controlType: 'cheque_clearing',
                         credit: amt,
-                        locationId: cheque.locationId,
-                        memo: `Cheque cleared ${cheque.chequeNumber}`,
+                        locationId: chqLocationId,
+                        memo: `Cheque cleared ${chqNumber}`,
                       },
                     ]
                 : isIssued
@@ -4363,32 +4566,32 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                     {
                       controlType: 'cheque_clearing',
                       debit: amt,
-                      locationId: cheque.locationId,
-                      memo: `Issued cheque bounced ${cheque.chequeNumber}`,
+                      locationId: chqLocationId,
+                      memo: `Issued cheque bounced ${chqNumber}`,
                     },
                     {
                       controlType: 'ap',
                       credit: amt,
-                      locationId: cheque.locationId,
+                      locationId: chqLocationId,
                       partyType: 'supplier',
-                      partyId: cheque.partyId,
-                      memo: `AP reinstated ${cheque.chequeNumber}`,
+                      partyId: chqPartyId,
+                      memo: `AP reinstated ${chqNumber}`,
                     },
                   ]
                 : [
                     {
                       controlType: 'ar',
                       debit: amt,
-                      locationId: cheque.locationId,
+                      locationId: chqLocationId,
                       partyType: 'customer',
-                      partyId: cheque.partyId,
-                      memo: `Cheque bounced ${cheque.chequeNumber}`,
+                      partyId: chqPartyId,
+                      memo: `Cheque bounced ${chqNumber}`,
                     },
                     {
                       controlType: 'cheque_clearing',
                       credit: amt,
-                      locationId: cheque.locationId,
-                      memo: `Cheque bounced ${cheque.chequeNumber}`,
+                      locationId: chqLocationId,
+                      memo: `Cheque bounced ${chqNumber}`,
                     },
                   ],
           });
@@ -4397,34 +4600,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           journalEntryId = je.journalEntryId;
         }
 
-        const nextCheque = updatedCheque || { ...cheque, status: newStatus };
-        try {
-          await conn.query('UPDATE `cheques` SET `status` = ? WHERE `id` = ?', [
-            newStatus,
-            cheque.id,
-          ]);
-        } catch (err: any) {
-          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
-        }
+        const nextCheque = { ...liveChq, status: newStatus };
+        await conn.query('UPDATE `cheques` SET `status` = ? WHERE `id` = ?', [
+          newStatus,
+          liveChq.id,
+        ]);
 
         if (newStatus === 'cleared' && bankAccountId && amt > 0) {
-          const bDelta = isIssued ? -amt : amt;
-          try {
-            await conn.query(
-              'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) + ? WHERE `id` = ?',
-              [bDelta, bankAccountId]
-            );
-          } catch (err: any) {
-            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
-          }
+          await updateBankBalanceScopedSql(conn, {
+            bankAccountId: String(bankAccountId),
+            branchId: chqLocationId,
+            deltaAmount: isIssued ? -amt : amt,
+          });
         }
 
-        if (newStatus === 'bounced' && amt > 0 && cheque.partyId) {
+        if (newStatus === 'bounced' && amt > 0 && chqPartyId) {
           if (isIssued) {
             try {
               await conn.query(
                 'UPDATE `suppliers` SET `outstandingPayable` = COALESCE(`outstandingPayable`, 0) + ? WHERE `id` = ?',
-                [amt, cheque.partyId]
+                [amt, chqPartyId]
               );
             } catch (err: any) {
               if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
@@ -4433,7 +4628,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             try {
               await conn.query(
                 'UPDATE `customers` SET `outstandingBalance` = COALESCE(`outstandingBalance`, 0) + ? WHERE `id` = ?',
-                [amt, cheque.partyId]
+                [amt, chqPartyId]
               );
             } catch (err: any) {
               if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
@@ -4441,7 +4636,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             try {
               await conn.query(
                 'UPDATE `customer_credit_accounts` SET `outstandingBalance` = COALESCE(`outstandingBalance`, 0) + ? WHERE `customerId` = ?',
-                [amt, cheque.partyId]
+                [amt, chqPartyId]
               );
             } catch (err: any) {
               if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
@@ -4455,18 +4650,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             actorId: session.staffId,
             actorName: session.name || session.username,
             actorRole: session.role,
-            branchId: cheque.locationId,
+            branchId: chqLocationId,
             action: `CHEQUE_${String(newStatus).toUpperCase()}`,
             targetEntity: 'cheques',
-            targetId: cheque.id,
-            newValue: { chequeNumber: cheque.chequeNumber, amount: amt, journalEntryId },
-            referenceTxId: cheque.chequeNumber,
+            targetId: liveChq.id,
+            newValue: { chequeNumber: chqNumber, amount: amt, journalEntryId },
+            referenceTxId: chqNumber,
           })
         );
         delta.newAuditEvents.push(audit);
 
         return {
-          docId: cheque.id,
+          docId: liveChq.id,
           extra: {
             updatedCheque: nextCheque,
             journalEntryId,

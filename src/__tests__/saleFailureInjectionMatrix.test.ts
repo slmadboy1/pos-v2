@@ -319,12 +319,12 @@ describe('Complete 12-Stage Sale Failure-Injection Matrix (Pre-Commit Rollback &
       },
     },
     {
-      name: 'Stage 03a: failure at STOCK BALANCE write (stock_balances REPLACE)',
+      name: 'Stage 03a: failure at STOCK BALANCE write (stock_balances UPDATE)',
       setupFault: (cluster) => {
         cluster.addFault({
           id: 'inj_stock_bal',
           table: 'stock_balances',
-          op: 'REPLACE',
+          op: 'UPDATE',
           errorCode: 'ER_DISK_FULL',
           once: true,
         });

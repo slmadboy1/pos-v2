@@ -38,6 +38,15 @@ import {
   buildServerSaleCreditTx,
   reconcileSaleAgainstServerAuthority,
 } from './saleSecurityEngine';
+import {
+  buildServerVerifiedChequeRecord,
+  computeCanonicalPayloadHash,
+  RedTeamSecurityError,
+  validateAndBuildAuthoritativeReturn,
+  validateAndSanitizeCashTx,
+  validatePositiveMoneyAmount,
+  validateSupplierAllocationsAgainstLiveInvoices,
+} from './returnAndPaymentSecurity';
 import { getDefaultWarehouseId } from '../erp/warehouseEngine';
 import {
   AuditEvent,
@@ -281,6 +290,8 @@ export interface OverrideTxContext {
   expectedAction?: SensitiveActionType;
   branchId: string;
   signingSecret: string;
+  targetId?: string;
+  amount?: number;
 }
 
 /**
@@ -318,7 +329,12 @@ async function verifyAndConsumeOverrideAdminTx(
     rawToken,
     action,
     ctx.branchId || session.assignedLocationId || 'all',
-    ctx.signingSecret
+    ctx.signingSecret,
+    {
+      requestingStaffId: session.staffId,
+      targetId: ctx.targetId,
+      amount: ctx.amount,
+    }
   );
   if (!check.valid || !check.claims) {
     throw new Error(`INVALID_OVERRIDE: ${check.reason || 'Invalid or expired manager override token.'}`);
@@ -1080,13 +1096,7 @@ export async function executeAdminFirestoreReturn(params: {
   const {
     idempotencyKey,
     allowNegativeOverride,
-    origReturnStatus,
-    issuedVoucher,
-    cashTx,
-    customerCreditTx,
-    creditAccountFallback,
     shiftUpdate,
-    interBranchSettlement,
     snapshot,
   } = body;
 
@@ -1098,10 +1108,36 @@ export async function executeAdminFirestoreReturn(params: {
   }
 
   const idemKey = String(idempotencyKey || `ret_${ret.id}`);
+  const requestHash = computeCanonicalPayloadHash({
+    op: 'return',
+    id: ret.id,
+    originalSaleId: ret.originalSaleId || null,
+    locationId: ret.locationId,
+    totalRefundValue: Number(ret.totalRefundValue || 0),
+    returnedItems: (ret.returnedItems || []).map((r) => ({
+      fabricId: r.fabricId,
+      variantId: r.variantId || 'base',
+      quantity: Number(r.quantity || 0),
+    })),
+  });
   const coa = await resolveCoaForServerTx(db, snapshot?.coa);
   const baseSnapshot = buildServerSnapshot(session, coa, snapshot);
   const periodId = getPeriodId(ret.date);
   let consumedOverrideId: string | undefined;
+
+  // Read prior returns for this original sale outside transaction (also tracked atomically on origSale doc)
+  let priorReturnDocs: Array<Record<string, any>> = [];
+  if (ret.originalSaleId) {
+    try {
+      const priorSnap = await db
+        .collection('returns')
+        .where('originalSaleId', '==', String(ret.originalSaleId))
+        .get();
+      priorReturnDocs = priorSnap.docs.map((d) => d.data() as Record<string, any>);
+    } catch {
+      priorReturnDocs = [];
+    }
+  }
 
   const res = await db.runTransaction(async (tx) => {
     const idemRef = db.collection('syncIdempotencyKeys').doc(idemKey);
@@ -1111,10 +1147,9 @@ export async function executeAdminFirestoreReturn(params: {
       ? db.collection('sales').doc(String(ret.originalSaleId))
       : null;
     const custRef = ret.customerId ? db.collection('customers').doc(String(ret.customerId)) : null;
-    const creditAccRef =
-      ret.customerId && customerCreditTx
-        ? db.collection('customerCreditAccounts').doc(String(ret.customerId))
-        : null;
+    const creditAccRef = ret.customerId
+      ? db.collection('customerCreditAccounts').doc(String(ret.customerId))
+      : null;
     const shiftRef = shiftUpdate?.id ? db.collection('posShifts').doc(String(shiftUpdate.id)) : null;
 
     const allFabIds = Array.from(
@@ -1172,11 +1207,21 @@ export async function executeAdminFirestoreReturn(params: {
         expectedAction: 'refund_return',
         branchId: ret.locationId,
         signingSecret,
+        targetId: ret.originalSaleId ? String(ret.originalSaleId) : ret.id,
+        amount: Number(ret.totalRefundValue || 0),
       }),
     ]);
 
     if (idemSnap.exists) {
       const existingData = idemSnap.data() || {};
+      const existingHash = existingData.resultPayload?.__requestHash;
+      if (existingHash && existingHash !== requestHash) {
+        throw new RedTeamSecurityError(
+          'IDEMPOTENCY_PAYLOAD_MISMATCH',
+          'Idempotency key was already used with a different return payload.',
+          409
+        );
+      }
       if (existingData.status === 'applied' || existingData.status === 'duplicate_ignored') {
         const cachedPayload = existingData.resultPayload || {};
         return {
@@ -1189,6 +1234,65 @@ export async function executeAdminFirestoreReturn(params: {
         };
       }
       throw new Error('IDEMPOTENCY_IN_FLIGHT: Concurrent duplicate return request.');
+    }
+
+    const liveOrigSale = origSaleSnap?.exists
+      ? (origSaleSnap.data() as SaleTransaction & {
+          __cumulativeRefunded?: number;
+          __cumulativeReturnedQty?: Record<string, number>;
+        })
+      : undefined;
+
+    // Synthesize authoritative cumulative prior state if concurrent returns raced inside runTransaction
+    const effectivePriorReturns = [...priorReturnDocs];
+    if (liveOrigSale?.__cumulativeReturnedQty || Number(liveOrigSale?.__cumulativeRefunded || 0) > 0) {
+      const alreadyTrackedIds = new Set(effectivePriorReturns.map((p) => p?.id));
+      const synthItems = Object.entries(liveOrigSale?.__cumulativeReturnedQty || {}).map(([k, q]) => {
+        const [fId, vId] = k.split('__');
+        return { fabricId: fId, variantId: vId || 'base', quantity: Number(q || 0) };
+      });
+      if (!alreadyTrackedIds.has('__tx_cumulative__')) {
+        // Use the MAX of doc-level cumulative tracker vs scanned priorReturnDocs to prevent race double-refunds
+        const scanTotal = effectivePriorReturns
+          .filter((p) => p && p.id !== ret.id)
+          .reduce((acc, p) => acc + Math.max(0, Number(p.totalRefundValue || 0)), 0);
+        const docTotal = Math.max(0, Number(liveOrigSale?.__cumulativeRefunded || 0));
+        if (docTotal > scanTotal + 0.001) {
+          effectivePriorReturns.length = 0;
+          effectivePriorReturns.push({
+            id: '__tx_cumulative__',
+            totalRefundValue: docTotal,
+            returnedItems: synthItems,
+          });
+        }
+      }
+    }
+
+    const validated = validateAndBuildAuthoritativeReturn({
+      rawReturn: ret as unknown as Record<string, any>,
+      origSale: liveOrigSale || null,
+      priorReturns: effectivePriorReturns,
+      actorId: session.staffId,
+      actorName: session.name || session.username,
+      shiftId: shiftUpdate?.id ? String(shiftUpdate.id) : undefined,
+    });
+    const safeReturn = validated.sanitizedReturn;
+
+    if (shiftRef) {
+      if (!shiftSnap?.exists) {
+        throw new RedTeamSecurityError('INVALID_SHIFT', `POS shift "${shiftUpdate.id}" does not exist.`, 400);
+      }
+      const liveShiftData = shiftSnap.data() as PosShift;
+      if (liveShiftData.locationId && liveShiftData.locationId !== safeReturn.locationId) {
+        throw new RedTeamSecurityError(
+          'BRANCH_SCOPE_DENIED',
+          `Shift "${shiftUpdate.id}" does not belong to branch "${safeReturn.locationId}".`,
+          403
+        );
+      }
+      if (liveShiftData.status === 'closed') {
+        throw new RedTeamSecurityError('SHIFT_CLOSED', `POS shift "${shiftUpdate.id}" is already closed.`, 409);
+      }
     }
 
     const storeAllowsNegative = parseStoreAllowsNegativeStock(
@@ -1215,11 +1319,8 @@ export async function executeAdminFirestoreReturn(params: {
         balSnaps.map((s) => (s.exists ? (s.data() as StockBalance) : null))
       ),
     };
-    const liveOrigSale = origSaleSnap?.exists
-      ? (origSaleSnap.data() as SaleTransaction)
-      : undefined;
 
-    const delta = orchestrateReturnErpEffects(liveSnapshot, ret, liveOrigSale, {
+    const delta = orchestrateReturnErpEffects(liveSnapshot, safeReturn, liveOrigSale, {
       allowNegativeStock: allowNegative,
       strictMissingBalance: true,
       allowMigrationSeed: false,
@@ -1240,7 +1341,7 @@ export async function executeAdminFirestoreReturn(params: {
       consumedOverrideId = ovrInfo.claims.overrideId;
     }
 
-    tx.set(db.collection('returns').doc(ret.id), sanitizeFirestoreAdminData(ret));
+    tx.set(db.collection('returns').doc(safeReturn.id), sanitizeFirestoreAdminData(safeReturn));
 
     for (const fabId of allFabIds) {
       const baseFab = liveSnapshot.fabrics.find((f) => f.id === fabId);
@@ -1253,95 +1354,122 @@ export async function executeAdminFirestoreReturn(params: {
       }
     }
 
-    if (origSaleRef && origSaleSnap?.exists) {
+    if (origSaleRef && origSaleSnap?.exists && liveOrigSale) {
+      const nextCumQty: Record<string, number> = { ...(liveOrigSale.__cumulativeReturnedQty || {}) };
+      for (const pr of effectivePriorReturns) {
+        if (!pr || pr.id === safeReturn.id || pr.id === '__tx_cumulative__') continue;
+        for (const pi of pr.returnedItems || []) {
+          const k = `${pi.fabricId || pi.fabric?.id || ''}__${pi.variantId || pi.selectedVariantId || 'base'}`;
+          nextCumQty[k] = roundQty(Math.max(Number(nextCumQty[k] || 0), Number(pi.quantity || 0)));
+        }
+      }
+      for (const ri of safeReturn.returnedItems || []) {
+        const k = `${ri.fabricId}__${ri.variantId || 'base'}`;
+        nextCumQty[k] = roundQty(Number(nextCumQty[k] || 0) + Number(ri.quantity || 0));
+      }
+      const nextCumRefunded = roundMoney(
+        Math.max(
+          Number(liveOrigSale.__cumulativeRefunded || 0),
+          effectivePriorReturns
+            .filter((p) => p && p.id !== safeReturn.id)
+            .reduce((acc, p) => acc + Math.max(0, Number(p.totalRefundValue || 0)), 0)
+        ) + validated.serverTotalRefundValue
+      );
+
       tx.set(
         origSaleRef,
         sanitizeFirestoreAdminData({
-          returnStatus:
-            origReturnStatus || (ret.type === 'exchange' ? 'exchanged' : 'partial_return'),
+          returnStatus: validated.nextOrigReturnStatus,
+          __cumulativeRefunded: nextCumRefunded,
+          __cumulativeReturnedQty: nextCumQty,
         }),
         { merge: true }
       );
     }
 
-    if (issuedVoucher?.id && isValidFirestoreDocId(issuedVoucher.id)) {
+    if (validated.derivedVoucher) {
       tx.set(
-        db.collection('returnVouchers').doc(issuedVoucher.id),
-        sanitizeFirestoreAdminData(issuedVoucher)
+        db.collection('returnVouchers').doc(validated.derivedVoucher.id),
+        sanitizeFirestoreAdminData(validated.derivedVoucher)
       );
     }
 
-    if (customerCreditTx?.id && isValidFirestoreDocId(customerCreditTx.id) && ret.customerId) {
-      const creditAmt = roundMoney(Number(ret.creditAdjustedAmount || ret.totalRefundValue || 0));
-      tx.set(
-        db.collection('customerCreditTxs').doc(customerCreditTx.id),
-        sanitizeFirestoreAdminData(customerCreditTx)
-      );
-      if (creditAccRef) {
-        const liveAcc = creditAccSnap?.exists
-          ? (creditAccSnap.data() as CustomerCreditAccount)
-          : creditAccountFallback || null;
-        if (liveAcc) {
-          tx.set(
-            creditAccRef,
-            sanitizeFirestoreAdminData({
-              ...liveAcc,
-              outstandingBalance: roundMoney(
-                Math.max(0, Number(liveAcc.outstandingBalance || 0) - creditAmt)
-              ),
-            }),
-            { merge: true }
-          );
-        }
+    if (validated.derivedCreditTx && safeReturn.customerId) {
+      const creditAmt = validated.serverTotalRefundValue;
+      let nextBal = 0;
+      if (creditAccRef && creditAccSnap?.exists) {
+        const liveAcc = creditAccSnap.data() as CustomerCreditAccount;
+        nextBal = roundMoney(Math.max(0, Number(liveAcc.outstandingBalance || 0) - creditAmt));
+        tx.set(
+          creditAccRef,
+          sanitizeFirestoreAdminData({
+            ...liveAcc,
+            outstandingBalance: nextBal,
+          }),
+          { merge: true }
+        );
       }
       if (custRef && custSnap?.exists) {
         const liveCust = custSnap.data() as Customer;
+        const nextCustBal = roundMoney(
+          Math.max(0, Number(liveCust.outstandingBalance || 0) - creditAmt)
+        );
+        if (!creditAccSnap?.exists) nextBal = nextCustBal;
         tx.set(
           custRef,
           sanitizeFirestoreAdminData({
-            outstandingBalance: roundMoney(
-              Math.max(0, Number(liveCust.outstandingBalance || 0) - creditAmt)
-            ),
+            outstandingBalance: nextCustBal,
+          }),
+          { merge: true }
+        );
+      }
+      tx.set(
+        db.collection('customerCreditTxs').doc(validated.derivedCreditTx.id),
+        sanitizeFirestoreAdminData({
+          ...validated.derivedCreditTx,
+          balanceAfter: nextBal,
+        })
+      );
+    }
+
+    if (validated.derivedCashTx) {
+      tx.set(
+        db.collection('cashTransactions').doc(validated.derivedCashTx.id),
+        sanitizeFirestoreAdminData(validated.derivedCashTx)
+      );
+      if (shiftRef && shiftSnap?.exists) {
+        const liveShift = shiftSnap.data() as PosShift;
+        const cashOutAmt = validated.derivedCashTx.amount;
+        tx.set(
+          shiftRef,
+          sanitizeFirestoreAdminData({
+            ...liveShift,
+            cashRefunds: roundMoney(Number(liveShift.cashRefunds || 0) + cashOutAmt),
+            expectedCashAtClose: roundMoney(Number(liveShift.expectedCashAtClose || 0) - cashOutAmt),
           }),
           { merge: true }
         );
       }
     }
 
-    if (cashTx?.id && isValidFirestoreDocId(cashTx.id)) {
-      tx.set(db.collection('cashTransactions').doc(cashTx.id), sanitizeFirestoreAdminData(cashTx));
-    }
-
-    if (shiftRef && shiftUpdate) {
-      const liveShift = shiftSnap?.exists ? (shiftSnap.data() as PosShift) : shiftUpdate;
-      const cashOutAmt = roundMoney(Number(cashTx?.amount || 0));
+    if (validated.derivedInterBranchSettlement) {
       tx.set(
-        shiftRef,
-        sanitizeFirestoreAdminData({
-          ...liveShift,
-          cashRefunds: roundMoney(Number(liveShift.cashRefunds || 0) + cashOutAmt),
-          expectedCashAtClose: roundMoney(Number(liveShift.expectedCashAtClose || 0) - cashOutAmt),
-        }),
-        { merge: true }
-      );
-    }
-
-    if (interBranchSettlement?.id && isValidFirestoreDocId(interBranchSettlement.id)) {
-      tx.set(
-        db.collection('interBranchSettlements').doc(interBranchSettlement.id),
-        sanitizeFirestoreAdminData(interBranchSettlement)
+        db.collection('interBranchSettlements').doc(validated.derivedInterBranchSettlement.id),
+        sanitizeFirestoreAdminData(validated.derivedInterBranchSettlement)
       );
     }
 
     writeErpDeltaToAdminTx(db, tx, delta, idemKey, ovrInfo.claims);
     const extra = {
-      returnRecord: ret,
+      returnRecord: safeReturn,
+      issuedVoucher: validated.derivedVoucher,
       journalEntryId: delta.newJournalEntries[0]?.id,
       delta,
+      __requestHash: requestHash,
     };
-    writeIdempotencyAppliedAdminTx(db, tx, idemKey, 'return', ret.id, extra);
+    writeIdempotencyAppliedAdminTx(db, tx, idemKey, 'return', safeReturn.id, extra);
 
-    return { status: 'applied' as const, resultDocId: ret.id, extra };
+    return { status: 'applied' as const, resultDocId: safeReturn.id, extra };
   });
 
   if (consumedOverrideId) {
@@ -1379,16 +1507,23 @@ export async function executeAdminFirestoreCustomerPayment(params: {
     snapshot,
   } = body;
 
-  if (!customerId || !locationId || !Number.isFinite(Number(amount)) || Number(amount) <= 0) {
+  if (!customerId || !locationId) {
     throw new Error('customerId, locationId, and positive amount are required.');
   }
+  const payAmt = validatePositiveMoneyAmount(amount, 'payment amount');
   if (!userHasBranchAccess(session, locationId)) {
     throw new Error(`BRANCH_SCOPE_DENIED: Cannot collect customer credit for ${locationId}.`);
   }
 
   const paymentId = String(txId || creditTx?.id || `crpay_${Date.now()}`);
   const idemKey = String(idempotencyKey || `ar_pay_${paymentId}`);
-  const payAmt = roundMoney(Number(amount));
+  const requestHash = computeCanonicalPayloadHash({
+    op: 'customer_credit_payment',
+    customerId,
+    locationId,
+    amount: payAmt,
+    paymentMode: paymentMode || 'cash',
+  });
   const coa = await resolveCoaForServerTx(db, snapshot?.coa);
   const baseSnapshot = buildServerSnapshot(session, coa, snapshot);
   const txDate = creditTx?.date || new Date().toISOString();
@@ -1420,11 +1555,21 @@ export async function executeAdminFirestoreCustomerPayment(params: {
           expectedAction: 'cash_operation',
           branchId: locationId,
           signingSecret,
+          targetId: String(customerId),
+          amount: payAmt,
         }),
       ]);
 
     if (idemSnap.exists) {
       const existing = idemSnap.data() || {};
+      const existingHash = existing.resultPayload?.__requestHash;
+      if (existingHash && existingHash !== requestHash) {
+        throw new RedTeamSecurityError(
+          'IDEMPOTENCY_PAYLOAD_MISMATCH',
+          'Idempotency key was already used with a different payment payload.',
+          409
+        );
+      }
       if (existing.status === 'applied' || existing.status === 'duplicate_ignored') {
         const cachedPayload = existing.resultPayload || {};
         return {
@@ -1437,6 +1582,34 @@ export async function executeAdminFirestoreCustomerPayment(params: {
         };
       }
       throw new Error('IDEMPOTENCY_IN_FLIGHT: Concurrent duplicate AR payment request.');
+    }
+
+    if (bankRef && bankSnap?.exists) {
+      const liveBankLoc = String((bankSnap.data() as any)?.locationId || '').trim();
+      if (liveBankLoc && liveBankLoc !== locationId && !userHasBranchAccess(session, liveBankLoc)) {
+        throw new RedTeamSecurityError(
+          'BRANCH_SCOPE_DENIED',
+          `Bank account "${bankAccountId}" does not belong to branch "${locationId}".`,
+          403
+        );
+      }
+    }
+
+    if (shiftRef) {
+      if (!shiftSnap?.exists) {
+        throw new RedTeamSecurityError('INVALID_SHIFT', `POS shift "${activeShift.id}" does not exist.`, 400);
+      }
+      const liveShift = shiftSnap.data() as PosShift;
+      if (liveShift.locationId && liveShift.locationId !== locationId) {
+        throw new RedTeamSecurityError(
+          'BRANCH_SCOPE_DENIED',
+          `POS shift "${activeShift.id}" does not belong to branch "${locationId}".`,
+          403
+        );
+      }
+      if (liveShift.status === 'closed') {
+        throw new RedTeamSecurityError('SHIFT_CLOSED', `POS shift "${activeShift.id}" is already closed.`, 409);
+      }
     }
 
     if (chqGuardSnap?.exists && chqGuardSnap.data()?.resultDocId !== chequeRecord?.id) {
@@ -1472,20 +1645,20 @@ export async function executeAdminFirestoreCustomerPayment(params: {
       : creditAccountFallback || null;
     const nextAccBal = accBase
       ? roundMoney(Math.max(0, Number(accBase.outstandingBalance || 0) - payAmt))
-      : creditTx?.balanceAfter;
+      : 0;
 
     const finalCreditTx: CustomerCreditTransaction = {
-      ...(creditTx || {
-        id: paymentId,
-        customerId,
-        amount: payAmt,
-        type: 'payment',
-        date: txDate,
-        paymentMode: paymentMode || 'cash',
-        receiptNumber: referenceNumber,
-      }),
-      ...(nextAccBal !== undefined ? { balanceAfter: nextAccBal } : {}),
-    };
+      id: String(creditTx?.id || paymentId),
+      customerId: String(customerId),
+      locationId,
+      amount: payAmt,
+      type: 'payment_received',
+      date: txDate,
+      paymentMode: paymentMode || 'cash',
+      referenceNumber: referenceNumber || paymentId,
+      balanceAfter: nextAccBal,
+      createdBy: session.name || session.username,
+    } as unknown as CustomerCreditTransaction;
 
     tx.set(
       db.collection('customerCreditTxs').doc(finalCreditTx.id),
@@ -1532,35 +1705,61 @@ export async function executeAdminFirestoreCustomerPayment(params: {
       );
     }
 
-    if (cashTx?.id && isValidFirestoreDocId(cashTx.id)) {
-      tx.set(db.collection('cashTransactions').doc(cashTx.id), sanitizeFirestoreAdminData(cashTx));
-    }
-
-    if (shiftRef && activeShift) {
-      const liveShift = shiftSnap?.exists ? (shiftSnap.data() as PosShift) : activeShift;
+    if ((paymentMode || 'cash') === 'cash') {
+      const safeCashId =
+        cashTx?.id && isValidFirestoreDocId(cashTx.id) ? String(cashTx.id) : `ctx_crpay_${paymentId}`;
       tx.set(
-        shiftRef,
+        db.collection('cashTransactions').doc(safeCashId),
         sanitizeFirestoreAdminData({
-          ...liveShift,
-          nonSaleCashIn: roundMoney(Number(liveShift.nonSaleCashIn || 0) + payAmt),
-          expectedCashAtClose: roundMoney(Number(liveShift.expectedCashAtClose || 0) + payAmt),
-        }),
-        { merge: true }
+          id: safeCashId,
+          locationId,
+          shiftId: activeShift?.id ? String(activeShift.id) : undefined,
+          type: 'cash_in',
+          category: 'credit_payment',
+          amount: payAmt,
+          description: `AR Payment ${referenceNumber || paymentId}`,
+          referenceId: paymentId,
+          paymentMode: 'cash',
+          handledBy: session.name || session.username,
+          performedBy: session.name || session.username,
+          operatorId: session.staffId,
+          date: txDate,
+        })
       );
+      if (shiftRef && shiftSnap?.exists) {
+        const liveShift = shiftSnap.data() as PosShift;
+        tx.set(
+          shiftRef,
+          sanitizeFirestoreAdminData({
+            ...liveShift,
+            nonSaleCashIn: roundMoney(Number(liveShift.nonSaleCashIn || 0) + payAmt),
+            expectedCashAtClose: roundMoney(Number(liveShift.expectedCashAtClose || 0) + payAmt),
+          }),
+          { merge: true }
+        );
+      }
     }
 
     if (chequeRecord?.id && isValidFirestoreDocId(chequeRecord.id)) {
+      const safeCheque = buildServerVerifiedChequeRecord({
+        rawCheque: chequeRecord,
+        authoritativeAmount: payAmt,
+        locationId,
+        partyId: String(customerId),
+        partyName: String(customerName || 'Customer'),
+        expectedType: 'received',
+      });
       tx.set(
-        db.collection('cheques').doc(chequeRecord.id),
-        sanitizeFirestoreAdminData(chequeRecord)
+        db.collection('cheques').doc(safeCheque.id),
+        sanitizeFirestoreAdminData(safeCheque)
       );
       if (chqGuardRef) {
         writeIdempotencyAppliedAdminTx(
           db,
           tx,
-          `chq_num_${chequeRecord.chequeNumber}`,
+          `chq_num_${safeCheque.chequeNumber}`,
           'cheque_unique',
-          chequeRecord.id
+          safeCheque.id
         );
       }
     }
@@ -1571,6 +1770,7 @@ export async function executeAdminFirestoreCustomerPayment(params: {
       journalEntryId: delta.newJournalEntries[0]?.id,
       amount: payAmt,
       delta,
+      __requestHash: requestHash,
     };
     writeIdempotencyAppliedAdminTx(
       db,
@@ -2406,14 +2606,22 @@ export async function executeAdminFirestoreSupplierPayment(params: {
   } = body;
 
   const resolvedPayId = String(paymentId || txRecord?.id || '');
-  if (!resolvedPayId || !supplierId || !locationId || !Number.isFinite(Number(amount)) || Number(amount) <= 0) {
+  if (!resolvedPayId || !supplierId || !locationId) {
     throw new Error('Valid supplier payment payload required.');
   }
+  const payAmt = validatePositiveMoneyAmount(amount, 'supplier payment amount');
   if (!userHasBranchAccess(session, locationId)) {
     throw new Error(`BRANCH_SCOPE_DENIED: Cannot process supplier payment for ${locationId}.`);
   }
 
   const idemKey = String(idempotencyKey || `spay_${resolvedPayId}`);
+  const requestHash = computeCanonicalPayloadHash({
+    op: 'supplier_payment',
+    supplierId,
+    locationId,
+    amount: payAmt,
+    paymentMethod: paymentMethod || 'bank_transfer',
+  });
   const coa = await resolveCoaForServerTx(db, snapshot?.coa);
   const baseSnapshot = buildServerSnapshot(session, coa, snapshot);
   const payDate = date || new Date().toISOString();
@@ -2454,11 +2662,21 @@ export async function executeAdminFirestoreSupplierPayment(params: {
           expectedAction: 'supplier_payment',
           branchId: locationId,
           signingSecret,
+          targetId: String(supplierId),
+          amount: payAmt,
         }),
       ]);
 
     if (idemSnap.exists) {
       const existing = idemSnap.data() || {};
+      const existingHash = existing.resultPayload?.__requestHash;
+      if (existingHash && existingHash !== requestHash) {
+        throw new RedTeamSecurityError(
+          'IDEMPOTENCY_PAYLOAD_MISMATCH',
+          'Idempotency key was already used with a different supplier payment payload.',
+          409
+        );
+      }
       if (existing.status === 'applied' || existing.status === 'duplicate_ignored') {
         return {
           status: 'duplicate_ignored' as const,
@@ -2467,6 +2685,17 @@ export async function executeAdminFirestoreSupplierPayment(params: {
         };
       }
       throw new Error('IDEMPOTENCY_IN_FLIGHT: Concurrent duplicate supplier payment request.');
+    }
+
+    if (bankRef && bankSnap?.exists) {
+      const liveBankLoc = String((bankSnap.data() as any)?.locationId || '').trim();
+      if (liveBankLoc && liveBankLoc !== locationId && !userHasBranchAccess(session, liveBankLoc)) {
+        throw new RedTeamSecurityError(
+          'BRANCH_SCOPE_DENIED',
+          `Bank account "${bankAccountId}" does not belong to branch "${locationId}".`,
+          403
+        );
+      }
     }
 
     if (chqGuardSnap?.exists && chqGuardSnap.data()?.resultDocId !== chequeRecord?.id) {
@@ -2486,7 +2715,20 @@ export async function executeAdminFirestoreSupplierPayment(params: {
       ),
     };
 
-    const payAmt = roundMoney(Number(amount));
+    const rawAllocations = Array.isArray(body.allocations) ? body.allocations : null;
+    const explicitAlloc =
+      rawAllocations && rawAllocations.length > 0
+        ? validateSupplierAllocationsAgainstLiveInvoices({
+            rawAllocations,
+            liveInvoices,
+            supplierId: String(supplierId),
+            paymentId: resolvedPayId,
+            paymentAmount: payAmt,
+            payDate,
+            actorName: session.name || session.username,
+          })
+        : null;
+
     const delta = orchestrateSupplierPaymentErpEffects(liveSnapshot, {
       txId: resolvedPayId,
       supplier: liveSup,
@@ -2495,20 +2737,33 @@ export async function executeAdminFirestoreSupplierPayment(params: {
       amount: payAmt,
       paymentMethod: paymentMethod || 'bank_transfer',
       referenceNumber,
-      existingInvoices: liveInvoices,
+      existingInvoices: explicitAlloc ? [] : liveInvoices,
     });
+
+    const finalUpdatedInvoices = explicitAlloc ? explicitAlloc.updatedInvoices : delta.updatedInvoices;
+    const finalAllocations = explicitAlloc ? explicitAlloc.allocations : delta.newAllocations;
 
     if (ovrInfo.claims) {
       commitConsumedOverrideInTx(tx, ovrInfo, 'supplier_payment');
       consumedOverrideId = ovrInfo.claims.overrideId;
     }
 
-    if (txRecord?.id) {
-      tx.set(
-        db.collection('supplierTransactions').doc(txRecord.id),
-        sanitizeFirestoreAdminData(txRecord)
-      );
-    }
+    const safeTxRecord: SupplierTransaction = {
+      id: String(txRecord?.id || resolvedPayId),
+      supplierId: String(supplierId),
+      supplierName: liveSup.name || supplierName || 'Supplier',
+      locationId,
+      date: payDate,
+      type: 'payment',
+      amount: payAmt,
+      paymentMethod: paymentMethod || 'bank_transfer',
+      referenceNumber: referenceNumber || resolvedPayId,
+      createdBy: session.name || session.username,
+    } as unknown as SupplierTransaction;
+    tx.set(
+      db.collection('supplierTransactions').doc(safeTxRecord.id),
+      sanitizeFirestoreAdminData(safeTxRecord)
+    );
 
     tx.set(
       supRef,
@@ -2520,8 +2775,8 @@ export async function executeAdminFirestoreSupplierPayment(params: {
       { merge: true }
     );
 
-    for (const inv of delta.updatedInvoices) {
-      if (openInvIds.includes(inv.id)) {
+    for (const inv of finalUpdatedInvoices) {
+      if (openInvIds.includes(inv.id) && inv.supplierId === supplierId) {
         tx.set(
           db.collection('supplierInvoices').doc(inv.id),
           sanitizeFirestoreAdminData(inv),
@@ -2529,7 +2784,7 @@ export async function executeAdminFirestoreSupplierPayment(params: {
         );
       }
     }
-    for (const alloc of delta.newAllocations) {
+    for (const alloc of finalAllocations) {
       tx.set(
         db.collection('paymentAllocations').doc(alloc.id),
         sanitizeFirestoreAdminData({ ...alloc, idempotencyKey: idemKey })
@@ -2546,31 +2801,58 @@ export async function executeAdminFirestoreSupplierPayment(params: {
         { merge: true }
       );
     }
-    if (cashTx?.id && isValidFirestoreDocId(cashTx.id)) {
-      tx.set(db.collection('cashTransactions').doc(cashTx.id), sanitizeFirestoreAdminData(cashTx));
+    if ((paymentMethod || 'bank_transfer') === 'cash') {
+      const safeCashId =
+        cashTx?.id && isValidFirestoreDocId(cashTx.id) ? String(cashTx.id) : `ctx_spay_${resolvedPayId}`;
+      tx.set(
+        db.collection('cashTransactions').doc(safeCashId),
+        sanitizeFirestoreAdminData({
+          id: safeCashId,
+          locationId,
+          type: 'cash_out',
+          category: 'supplier_payment',
+          amount: payAmt,
+          description: `Supplier payment ${liveSup.name || supplierId}`,
+          referenceId: resolvedPayId,
+          paymentMode: 'cash',
+          handledBy: session.name || session.username,
+          performedBy: session.name || session.username,
+          operatorId: session.staffId,
+          date: payDate,
+        })
+      );
     }
     if (chequeRecord?.id && isValidFirestoreDocId(chequeRecord.id)) {
+      const safeCheque = buildServerVerifiedChequeRecord({
+        rawCheque: chequeRecord,
+        authoritativeAmount: payAmt,
+        locationId,
+        partyId: String(supplierId),
+        partyName: liveSup.name || supplierName || 'Supplier',
+        expectedType: 'issued',
+      });
       tx.set(
-        db.collection('cheques').doc(chequeRecord.id),
-        sanitizeFirestoreAdminData(chequeRecord)
+        db.collection('cheques').doc(safeCheque.id),
+        sanitizeFirestoreAdminData(safeCheque)
       );
       if (chqGuardRef) {
         writeIdempotencyAppliedAdminTx(
           db,
           tx,
-          `chq_num_${chequeRecord.chequeNumber}`,
+          `chq_num_${safeCheque.chequeNumber}`,
           'cheque_unique',
-          chequeRecord.id
+          safeCheque.id
         );
       }
     }
 
     writeErpDeltaToAdminTx(db, tx, delta, idemKey, ovrInfo.claims);
     const extra = {
-      updatedInvoices: delta.updatedInvoices,
-      newAllocations: delta.newAllocations,
+      updatedInvoices: finalUpdatedInvoices,
+      newAllocations: finalAllocations,
       journalEntryId: delta.newJournalEntries[0]?.id,
       delta,
+      __requestHash: requestHash,
     };
     writeIdempotencyAppliedAdminTx(db, tx, idemKey, 'supplier_payment', resolvedPayId, extra);
 
@@ -2739,17 +3021,26 @@ export async function executeAdminFirestoreCashExpense(params: {
 }): Promise<AdminErpTxResult> {
   const { db, session, signingSecret, body, overrideToken } = params;
   const { cashTx, activeShift, bankAccountId, idempotencyKey, snapshot } = body;
-  if (!cashTx?.id || !cashTx?.locationId || !Number.isFinite(Number(cashTx.amount))) {
-    throw new Error('Valid cashTx payload with id, locationId, and amount required.');
-  }
-  if (!userHasBranchAccess(session, cashTx.locationId)) {
-    throw new Error(`BRANCH_SCOPE_DENIED: Cannot record cash tx for branch ${cashTx.locationId}.`);
+  const safeCashTx = validateAndSanitizeCashTx(
+    cashTx,
+    session.staffId,
+    session.name || session.username
+  );
+  if (!userHasBranchAccess(session, safeCashTx.locationId)) {
+    throw new Error(`BRANCH_SCOPE_DENIED: Cannot record cash tx for branch ${safeCashTx.locationId}.`);
   }
 
-  const idemKey = String(idempotencyKey || `cash_exp_${cashTx.id}`);
+  const idemKey = String(idempotencyKey || `cash_exp_${safeCashTx.id}`);
+  const requestHash = computeCanonicalPayloadHash({
+    op: 'cash_transaction',
+    id: safeCashTx.id,
+    locationId: safeCashTx.locationId,
+    type: safeCashTx.type,
+    amount: safeCashTx.amount,
+  });
   const coa = await resolveCoaForServerTx(db, snapshot?.coa);
   const baseSnapshot = buildServerSnapshot(session, coa, snapshot);
-  const periodId = getPeriodId(cashTx.date);
+  const periodId = getPeriodId(safeCashTx.date);
   let consumedOverrideId: string | undefined;
 
   const res = await db.runTransaction(async (tx) => {
@@ -2766,21 +3057,59 @@ export async function executeAdminFirestoreCashExpense(params: {
       verifyAndConsumeOverrideAdminTx(db, tx, session, {
         overrideToken,
         expectedAction: 'cash_operation',
-        branchId: cashTx.locationId,
+        branchId: safeCashTx.locationId,
         signingSecret,
+        targetId: safeCashTx.id,
+        amount: safeCashTx.amount,
       }),
     ]);
 
     if (idemSnap.exists) {
       const existing = idemSnap.data() || {};
+      const existingHash = existing.resultPayload?.__requestHash;
+      if (existingHash && existingHash !== requestHash) {
+        throw new RedTeamSecurityError(
+          'IDEMPOTENCY_PAYLOAD_MISMATCH',
+          'Idempotency key was already used with a different cash transaction payload.',
+          409
+        );
+      }
       if (existing.status === 'applied' || existing.status === 'duplicate_ignored') {
         return {
           status: 'duplicate_ignored' as const,
-          resultDocId: String(existing.resultDocId || cashTx.id),
+          resultDocId: String(existing.resultDocId || safeCashTx.id),
           extra: existing.resultPayload || {},
         };
       }
       throw new Error('IDEMPOTENCY_IN_FLIGHT: Concurrent duplicate cash expense request.');
+    }
+
+    if (shiftRef) {
+      if (!shiftSnap?.exists) {
+        throw new RedTeamSecurityError('INVALID_SHIFT', `POS shift "${activeShift.id}" does not exist.`, 400);
+      }
+      const liveShift = shiftSnap.data() as PosShift;
+      if (liveShift.locationId && liveShift.locationId !== safeCashTx.locationId) {
+        throw new RedTeamSecurityError(
+          'BRANCH_SCOPE_DENIED',
+          `POS shift "${activeShift.id}" does not belong to branch "${safeCashTx.locationId}".`,
+          403
+        );
+      }
+      if (liveShift.status === 'closed') {
+        throw new RedTeamSecurityError('SHIFT_CLOSED', `POS shift "${activeShift.id}" is already closed.`, 409);
+      }
+    }
+
+    if (bankRef && bankSnap?.exists) {
+      const liveBankLoc = String((bankSnap.data() as any)?.locationId || '').trim();
+      if (liveBankLoc && liveBankLoc !== safeCashTx.locationId && !userHasBranchAccess(session, liveBankLoc)) {
+        throw new RedTeamSecurityError(
+          'BRANCH_SCOPE_DENIED',
+          `Bank account "${bankAccountId}" does not belong to branch "${safeCashTx.locationId}".`,
+          403
+        );
+      }
     }
 
     const liveSnapshot: ErpLedgerContextSnapshot = {
@@ -2791,29 +3120,32 @@ export async function executeAdminFirestoreCashExpense(params: {
       ),
     };
 
-    const delta = orchestrateCashExpenseErpEffects(liveSnapshot, cashTx);
+    const delta = orchestrateCashExpenseErpEffects(liveSnapshot, safeCashTx);
 
     if (ovrInfo.claims) {
       commitConsumedOverrideInTx(tx, ovrInfo, 'cash_operation');
       consumedOverrideId = ovrInfo.claims.overrideId;
     }
 
-    tx.set(db.collection('cashTransactions').doc(cashTx.id), sanitizeFirestoreAdminData(cashTx));
+    tx.set(
+      db.collection('cashTransactions').doc(safeCashTx.id),
+      sanitizeFirestoreAdminData(safeCashTx)
+    );
 
-    if (shiftRef && activeShift && cashTx.fromType !== 'bank') {
-      const liveShift = shiftSnap?.exists ? (shiftSnap.data() as PosShift) : activeShift;
-      const amt = Number(cashTx.amount || 0);
-      const deltaAmt = cashTx.type === 'cash_out' ? -amt : amt;
+    if (shiftRef && shiftSnap?.exists && (safeCashTx as any).fromType !== 'bank') {
+      const liveShift = shiftSnap.data() as PosShift;
+      const amt = safeCashTx.amount;
+      const deltaAmt = safeCashTx.type === 'cash_out' ? -amt : amt;
       tx.set(
         shiftRef,
         sanitizeFirestoreAdminData({
           ...liveShift,
           cashExpenses:
-            cashTx.type === 'cash_out'
+            safeCashTx.type === 'cash_out'
               ? roundMoney(Number(liveShift.cashExpenses || 0) + amt)
               : liveShift.cashExpenses,
           nonSaleCashIn:
-            cashTx.type === 'cash_in'
+            safeCashTx.type === 'cash_in'
               ? roundMoney(Number(liveShift.nonSaleCashIn || 0) + amt)
               : liveShift.nonSaleCashIn,
           expectedCashAtClose: roundMoney(Number(liveShift.expectedCashAtClose || 0) + deltaAmt),
@@ -2824,8 +3156,8 @@ export async function executeAdminFirestoreCashExpense(params: {
 
     if (bankRef && bankSnap?.exists) {
       const liveBank = bankSnap.data() as BankAccount;
-      const amt = Number(cashTx.amount || 0);
-      const bDelta = cashTx.type === 'cash_out' ? -amt : amt;
+      const amt = safeCashTx.amount;
+      const bDelta = safeCashTx.type === 'cash_out' ? -amt : amt;
       tx.set(
         bankRef,
         sanitizeFirestoreAdminData({
@@ -2838,13 +3170,14 @@ export async function executeAdminFirestoreCashExpense(params: {
 
     writeErpDeltaToAdminTx(db, tx, delta, idemKey, ovrInfo.claims);
     const extra = {
-      cashTx,
+      cashTx: safeCashTx,
       journalEntryId: delta.newJournalEntries[0]?.id,
       delta,
+      __requestHash: requestHash,
     };
-    writeIdempotencyAppliedAdminTx(db, tx, idemKey, 'cash_transaction', cashTx.id, extra);
+    writeIdempotencyAppliedAdminTx(db, tx, idemKey, 'cash_transaction', safeCashTx.id, extra);
 
-    return { status: 'applied' as const, resultDocId: cashTx.id, extra };
+    return { status: 'applied' as const, resultDocId: safeCashTx.id, extra };
   });
 
   if (consumedOverrideId) {
@@ -2864,15 +3197,22 @@ export async function executeAdminFirestoreChequeStatus(params: {
   overrideToken?: string;
 }): Promise<AdminErpTxResult> {
   const { db, session, signingSecret, body, overrideToken } = params;
-  const { cheque, newStatus, updatedCheque, bankAccountId, idempotencyKey, snapshot } = body;
-  if (!cheque?.id || !newStatus || !cheque?.locationId) {
-    throw new Error('cheque, locationId, and newStatus are required.');
+  const { cheque, newStatus, bankAccountId, idempotencyKey, snapshot } = body;
+  const chqId = String(cheque?.id || body.chequeId || '').trim();
+  const allowedStatuses = new Set(['cleared', 'bounced', 'deposited', 'cancelled']);
+  if (!chqId || !isValidFirestoreDocId(chqId) || !newStatus) {
+    throw new Error('cheque id and newStatus are required.');
   }
-  if (!userHasBranchAccess(session, cheque.locationId)) {
-    throw new Error(`BRANCH_SCOPE_DENIED: Cannot update cheque in branch ${cheque.locationId}.`);
+  if (!allowedStatuses.has(String(newStatus))) {
+    throw new RedTeamSecurityError('INVALID_CHEQUE_STATUS', `Unsupported cheque status "${newStatus}".`, 400);
   }
 
-  const idemKey = String(idempotencyKey || `cheque_${cheque.id}_${newStatus}`);
+  const idemKey = String(idempotencyKey || `cheque_${chqId}_${newStatus}`);
+  const requestHash = computeCanonicalPayloadHash({
+    op: 'cheque_clearing',
+    chequeId: chqId,
+    newStatus,
+  });
   const coa = await resolveCoaForServerTx(db, snapshot?.coa);
   const baseSnapshot = buildServerSnapshot(session, coa, snapshot);
   const periodId = getPeriodId();
@@ -2881,56 +3221,95 @@ export async function executeAdminFirestoreChequeStatus(params: {
   const res = await db.runTransaction(async (tx) => {
     const idemRef = db.collection('syncIdempotencyKeys').doc(idemKey);
     const periodRef = db.collection('fiscalPeriods').doc(periodId);
-    const chqRef = db.collection('cheques').doc(String(cheque.id));
+    const chqRef = db.collection('cheques').doc(chqId);
     const bankRef = bankAccountId ? db.collection('bankAccounts').doc(String(bankAccountId)) : null;
-    const partyCustRef =
-      newStatus === 'bounced' && cheque.type === 'received' && cheque.partyId
-        ? db.collection('customers').doc(String(cheque.partyId))
-        : null;
-    const partyCreditAccRef =
-      newStatus === 'bounced' && cheque.type === 'received' && cheque.partyId
-        ? db.collection('customerCreditAccounts').doc(String(cheque.partyId))
-        : null;
-    const partySupRef =
-      newStatus === 'bounced' && cheque.type === 'issued' && cheque.partyId
-        ? db.collection('suppliers').doc(String(cheque.partyId))
-        : null;
 
-    const [idemSnap, periodSnap, chqSnap, bankSnap, custSnap, accSnap, supSnap, ovrInfo] =
-      await Promise.all([
-        tx.get(idemRef),
-        tx.get(periodRef),
-        tx.get(chqRef),
-        bankRef ? tx.get(bankRef) : Promise.resolve(null),
-        partyCustRef ? tx.get(partyCustRef) : Promise.resolve(null),
-        partyCreditAccRef ? tx.get(partyCreditAccRef) : Promise.resolve(null),
-        partySupRef ? tx.get(partySupRef) : Promise.resolve(null),
-        verifyAndConsumeOverrideAdminTx(db, tx, session, {
-          overrideToken,
-          expectedAction: 'cash_operation',
-          branchId: cheque.locationId,
-          signingSecret,
-        }),
-      ]);
+    const [idemSnap, periodSnap, chqSnap, bankSnap] = await Promise.all([
+      tx.get(idemRef),
+      tx.get(periodRef),
+      tx.get(chqRef),
+      bankRef ? tx.get(bankRef) : Promise.resolve(null),
+    ]);
 
     if (idemSnap.exists) {
       const existing = idemSnap.data() || {};
+      const existingHash = existing.resultPayload?.__requestHash;
+      if (existingHash && existingHash !== requestHash) {
+        throw new RedTeamSecurityError(
+          'IDEMPOTENCY_PAYLOAD_MISMATCH',
+          'Idempotency key was already used with a different cheque status payload.',
+          409
+        );
+      }
       if (existing.status === 'applied' || existing.status === 'duplicate_ignored') {
         return {
           status: 'duplicate_ignored' as const,
-          resultDocId: String(existing.resultDocId || cheque.id),
+          resultDocId: String(existing.resultDocId || chqId),
           extra: existing.resultPayload || {},
         };
       }
       throw new Error('IDEMPOTENCY_IN_FLIGHT: Concurrent duplicate cheque update request.');
     }
 
-    const liveChq = chqSnap.exists ? (chqSnap.data() as ChequeRecord) : (cheque as ChequeRecord);
-    if (liveChq.status === 'cleared' || liveChq.status === 'bounced') {
+    if (!chqSnap.exists) {
+      throw new RedTeamSecurityError(
+        'CHEQUE_NOT_FOUND',
+        `Cheque "${chqId}" does not exist in authoritative database.`,
+        404
+      );
+    }
+    const liveChq = chqSnap.data() as ChequeRecord;
+    if (!userHasBranchAccess(session, liveChq.locationId)) {
+      throw new RedTeamSecurityError(
+        'BRANCH_SCOPE_DENIED',
+        `Cannot update cheque "${chqId}" belonging to branch "${liveChq.locationId}".`,
+        403
+      );
+    }
+    if (liveChq.status === 'cleared' || liveChq.status === 'bounced' || liveChq.status === 'cancelled') {
       throw new Error(
         `ALREADY_FINALIZED: Cheque #${liveChq.chequeNumber} is already finalized as "${liveChq.status}".`
       );
     }
+
+    const ovrInfo = await verifyAndConsumeOverrideAdminTx(db, tx, session, {
+      overrideToken,
+      expectedAction: 'cash_operation',
+      branchId: liveChq.locationId,
+      signingSecret,
+      targetId: liveChq.id,
+      amount: Number(liveChq.amount || 0),
+    });
+
+    if (bankRef && bankSnap?.exists) {
+      const liveBankLoc = String((bankSnap.data() as any)?.locationId || '').trim();
+      if (liveBankLoc && liveBankLoc !== liveChq.locationId && !userHasBranchAccess(session, liveBankLoc)) {
+        throw new RedTeamSecurityError(
+          'BRANCH_SCOPE_DENIED',
+          `Bank account "${bankAccountId}" does not belong to branch "${liveChq.locationId}".`,
+          403
+        );
+      }
+    }
+
+    const partyCustRef =
+      newStatus === 'bounced' && liveChq.type === 'received' && liveChq.partyId
+        ? db.collection('customers').doc(String(liveChq.partyId))
+        : null;
+    const partyCreditAccRef =
+      newStatus === 'bounced' && liveChq.type === 'received' && liveChq.partyId
+        ? db.collection('customerCreditAccounts').doc(String(liveChq.partyId))
+        : null;
+    const partySupRef =
+      newStatus === 'bounced' && liveChq.type === 'issued' && liveChq.partyId
+        ? db.collection('suppliers').doc(String(liveChq.partyId))
+        : null;
+
+    const [custSnap, accSnap, supSnap] = await Promise.all([
+      partyCustRef ? tx.get(partyCustRef) : Promise.resolve(null),
+      partyCreditAccRef ? tx.get(partyCreditAccRef) : Promise.resolve(null),
+      partySupRef ? tx.get(partySupRef) : Promise.resolve(null),
+    ]);
 
     const liveSnapshot: ErpLedgerContextSnapshot = {
       ...baseSnapshot,
@@ -2941,7 +3320,11 @@ export async function executeAdminFirestoreChequeStatus(params: {
     };
 
     const delta = orchestrateChequeStatusErpEffects(liveSnapshot, liveChq, newStatus);
-    const nextCheque = updatedCheque || { ...liveChq, status: newStatus };
+    const nextCheque = {
+      ...liveChq,
+      status: newStatus,
+      updatedAt: new Date().toISOString(),
+    };
 
     if (ovrInfo.claims) {
       commitConsumedOverrideInTx(tx, ovrInfo, 'cash_operation');
@@ -3006,10 +3389,11 @@ export async function executeAdminFirestoreChequeStatus(params: {
       journalEntryId: delta.newJournalEntries[0]?.id,
       status: newStatus,
       delta,
+      __requestHash: requestHash,
     };
-    writeIdempotencyAppliedAdminTx(db, tx, idemKey, 'cheque_clearing', cheque.id, extra);
+    writeIdempotencyAppliedAdminTx(db, tx, idemKey, 'cheque_clearing', liveChq.id, extra);
 
-    return { status: 'applied' as const, resultDocId: cheque.id, extra };
+    return { status: 'applied' as const, resultDocId: liveChq.id, extra };
   });
 
   if (consumedOverrideId) {

@@ -380,15 +380,324 @@ export async function updateOriginalSaleReturnStatusSql(
   conn: mysql.Connection,
   saleId: string,
   status: string,
-  branchId: string
+  branchId?: string
 ): Promise<void> {
   if (!saleId || !ALLOWED_RETURN_STATUSES.has(status)) return;
   try {
+    if (branchId) {
+      await conn.query(
+        'UPDATE `sales` SET `returnStatus` = ? WHERE `id` = ? AND `locationId` = ?',
+        [status, saleId, branchId]
+      );
+    } else {
+      await conn.query('UPDATE `sales` SET `returnStatus` = ? WHERE `id` = ?', [
+        status,
+        saleId,
+      ]);
+    }
+  } catch (err: any) {
+    if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+  }
+}
+
+export async function insertReturnStrictSql(
+  conn: mysql.Connection,
+  params: {
+    id: string;
+    returnNumber: string;
+    originalInvoiceNumber: string | null;
+    locationId: string;
+    date: string;
+    type: string;
+    totalRefundValue: number;
+    differenceAmount: number;
+    settlementMethod: string;
+    returnedItems: any[];
+  }
+): Promise<void> {
+  await conn.query(
+    'INSERT INTO `returns` (`id`, `returnNumber`, `originalInvoiceNumber`, `locationId`, `date`, `type`, `totalRefundValue`, `differenceAmount`, `settlementMethod`, `returnedItems`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    [
+      params.id,
+      params.returnNumber,
+      params.originalInvoiceNumber,
+      params.locationId,
+      params.date,
+      params.type,
+      roundMoney(params.totalRefundValue),
+      roundMoney(params.differenceAmount),
+      params.settlementMethod,
+      JSON.stringify(params.returnedItems || []),
+    ]
+  );
+}
+
+export async function insertReturnVoucherStrictSql(
+  conn: mysql.Connection,
+  voucher: {
+    id: string;
+    voucherNumber: string;
+    originalInvoiceNumber?: string;
+    originLocationId: string;
+    originLocationName?: string;
+    totalCreditAmount: number;
+    remainingBalance: number;
+    status: string;
+    issuedAt: string;
+  }
+): Promise<void> {
+  const total = roundMoney(Number(voucher.totalCreditAmount));
+  const rem = roundMoney(Number(voucher.remainingBalance));
+  if (total <= 0 || rem < 0 || rem > total + 0.05) {
+    throw new Error('INVALID_VOUCHER: Voucher balances must be positive and remaining <= total.');
+  }
+  try {
     await conn.query(
-      'UPDATE `sales` SET `returnStatus` = ? WHERE `id` = ? AND `locationId` = ?',
-      [status, saleId, branchId]
+      'INSERT INTO `return_vouchers` (`id`, `voucherNumber`, `originalInvoiceNumber`, `originLocationId`, `originLocationName`, `totalCreditAmount`, `remainingBalance`, `status`, `issuedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        voucher.id,
+        voucher.voucherNumber,
+        voucher.originalInvoiceNumber || null,
+        voucher.originLocationId,
+        voucher.originLocationName || null,
+        total,
+        rem,
+        voucher.status || 'active',
+        voucher.issuedAt,
+      ]
     );
   } catch (err: any) {
     if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
   }
 }
+
+export async function insertPaymentAllocationStrictSql(
+  conn: mysql.Connection,
+  alloc: {
+    id: string;
+    paymentTransactionId: string;
+    supplierInvoiceId: string;
+    supplierId: string;
+    allocatedAmount: number;
+    allocatedDate: string;
+    createdBy: string;
+  }
+): Promise<void> {
+  const amt = roundMoney(Number(alloc.allocatedAmount));
+  if (amt <= 0) return;
+  await conn.query(
+    'INSERT INTO `payment_allocations` (`id`, `paymentTransactionId`, `supplierInvoiceId`, `supplierId`, `allocatedAmount`, `allocatedDate`, `createdBy`) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [
+      alloc.id,
+      alloc.paymentTransactionId,
+      alloc.supplierInvoiceId,
+      alloc.supplierId,
+      amt,
+      alloc.allocatedDate,
+      alloc.createdBy,
+    ]
+  );
+}
+
+export async function insertSupplierTransactionStrictSql(
+  conn: mysql.Connection,
+  tx: {
+    id: string;
+    supplierId: string;
+    locationId: string;
+    type: string;
+    amount: number;
+    paymentMethod?: string;
+    referenceNumber?: string;
+    date: string;
+    createdBy: string;
+  }
+): Promise<void> {
+  const amt = roundMoney(Number(tx.amount));
+  if (!tx.id || !tx.supplierId || amt <= 0) return;
+  try {
+    await conn.query(
+      'INSERT INTO `supplier_transactions` (`id`, `supplierId`, `locationId`, `type`, `amount`, `paymentMethod`, `referenceNumber`, `date`, `createdBy`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        tx.id,
+        tx.supplierId,
+        tx.locationId,
+        tx.type || 'payment',
+        amt,
+        tx.paymentMethod || 'bank_transfer',
+        tx.referenceNumber || null,
+        tx.date,
+        tx.createdBy,
+      ]
+    );
+  } catch (err: any) {
+    if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+  }
+}
+
+export async function updateShiftNonSaleCashSql(
+  conn: mysql.Connection,
+  params: {
+    shiftId: string;
+    locationId: string;
+    cashRefundsDelta?: number;
+    cashExpensesDelta?: number;
+    nonSaleCashInDelta?: number;
+  }
+): Promise<boolean> {
+  if (!params.shiftId) return false;
+  try {
+    const [rows]: any = await conn.query(
+      'SELECT `id`, `locationId`, `status` FROM `pos_shifts` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+      [params.shiftId]
+    );
+    const live = rows?.[0];
+    if (!live) return false;
+    if (live.locationId && live.locationId !== params.locationId) {
+      throw new Error(
+        `BRANCH_SCOPE_DENIED: Shift "${params.shiftId}" belongs to branch "${live.locationId}", not "${params.locationId}".`
+      );
+    }
+    if (live.status === 'closed') {
+      throw new Error(`SHIFT_CLOSED: Cannot post cash movements to closed shift "${params.shiftId}".`);
+    }
+    const refundsD = roundMoney(params.cashRefundsDelta || 0);
+    const expensesD = roundMoney(params.cashExpensesDelta || 0);
+    const inD = roundMoney(params.nonSaleCashInDelta || 0);
+    const expectedDelta = roundMoney(inD - refundsD - expensesD);
+
+    await conn.query(
+      'UPDATE `pos_shifts` SET `cashRefunds` = COALESCE(`cashRefunds`, 0) + ?, `cashExpenses` = COALESCE(`cashExpenses`, 0) + ?, `nonSaleCashIn` = COALESCE(`nonSaleCashIn`, 0) + ?, `expectedCashAtClose` = COALESCE(`expectedCashAtClose`, 0) + ? WHERE `id` = ?',
+      [refundsD, expensesD, inD, expectedDelta, params.shiftId]
+    );
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') return false;
+    throw err;
+  }
+}
+
+export async function updateBankBalanceScopedSql(
+  conn: mysql.Connection,
+  params: { bankAccountId: string; branchId: string; deltaAmount: number }
+): Promise<void> {
+  if (!params.bankAccountId) return;
+  try {
+    const [rows]: any = await conn.query(
+      'SELECT * FROM `bank_accounts` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+      [params.bankAccountId]
+    );
+    const live = rows?.[0];
+    if (!live) return;
+    if (live.locationId && live.locationId !== 'all' && live.locationId !== params.branchId) {
+      throw new Error(
+        `BRANCH_SCOPE_DENIED: Bank account "${params.bankAccountId}" belongs to branch "${live.locationId}", not "${params.branchId}".`
+      );
+    }
+    await conn.query(
+      'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) + ? WHERE `id` = ?',
+      [roundMoney(params.deltaAmount), params.bankAccountId]
+    );
+  } catch (err: any) {
+    if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') return;
+    throw err;
+  }
+}
+
+export async function upsertStockBalanceNonDestructiveSql(
+  conn: mysql.Connection,
+  balance: {
+    id: string;
+    fabricId: string;
+    variantId: string;
+    branchId: string;
+    warehouseLocationId: string;
+    onHandQty: number;
+    reservedQty: number;
+    inTransitQty: number;
+    availableQty: number;
+    avgUnitCost: number;
+    totalValuation: number;
+    updatedAt: string;
+  },
+  isExisting: boolean
+): Promise<void> {
+  if (isExisting) {
+    await conn.query(
+      'UPDATE `stock_balances` SET `onHandQty` = ?, `reservedQty` = ?, `inTransitQty` = ?, `availableQty` = ?, `avgUnitCost` = ?, `totalValuation` = ?, `updatedAt` = ? WHERE `id` = ?',
+      [
+        balance.onHandQty,
+        balance.reservedQty,
+        balance.inTransitQty,
+        balance.availableQty,
+        balance.avgUnitCost,
+        balance.totalValuation,
+        balance.updatedAt,
+        balance.id,
+      ]
+    );
+  } else {
+    await conn.query(
+      'INSERT INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        balance.id,
+        balance.fabricId,
+        balance.variantId,
+        balance.branchId,
+        balance.warehouseLocationId,
+        balance.onHandQty,
+        balance.reservedQty,
+        balance.inTransitQty,
+        balance.availableQty,
+        balance.avgUnitCost,
+        balance.totalValuation,
+        balance.updatedAt,
+      ]
+    );
+  }
+}
+
+export async function insertChequeStrictSql(
+  conn: mysql.Connection,
+  chequeRecord: Record<string, any>
+): Promise<void> {
+  const chqNumber = String(chequeRecord.chequeNumber || '').trim();
+  if (!chequeRecord.id || !chqNumber) return;
+  try {
+    const [dupRows]: any = await conn.query(
+      'SELECT id, chequeNumber FROM `cheques` WHERE chequeNumber = ? AND id <> ? LIMIT 1 FOR UPDATE',
+      [chqNumber, chequeRecord.id]
+    );
+    if (dupRows?.[0]) {
+      throw new Error(
+        `DUPLICATE_CHEQUE: Cheque #${chqNumber} is already recorded (ID: ${dupRows[0].id}).`
+      );
+    }
+  } catch (err: any) {
+    if (String(err?.message || '').startsWith('DUPLICATE_CHEQUE:')) throw err;
+    if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+  }
+  try {
+    await conn.query(
+      'INSERT INTO `cheques` (`id`, `chequeNumber`, `type`, `partyId`, `partyName`, `locationId`, `amount`, `status`, `bankName`, `dueDate`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        String(chequeRecord.id),
+        chqNumber,
+        String(chequeRecord.type || 'received'),
+        String(chequeRecord.partyId || ''),
+        String(chequeRecord.partyName || ''),
+        String(chequeRecord.locationId || ''),
+        roundMoney(Number(chequeRecord.amount || 0)),
+        'pending',
+        chequeRecord.bankName || null,
+        chequeRecord.dueDate || null,
+      ]
+    );
+  } catch (err: any) {
+    if (err?.code === 'ER_DUP_ENTRY') {
+      throw new Error(`DUPLICATE_CHEQUE: Cheque #${chqNumber} already exists.`);
+    }
+    if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+  }
+}
+

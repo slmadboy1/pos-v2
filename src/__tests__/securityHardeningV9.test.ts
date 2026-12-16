@@ -848,7 +848,10 @@ describe('V9 Final Security Hardening Regression Suite', () => {
           if (sql.includes('FROM `erp_bootstrap_state`')) {
             return [sealed ? [{ completed: 1 }] : []];
           }
-          if (sql.startsWith('REPLACE INTO `erp_bootstrap_state`')) {
+          if (
+            sql.startsWith('INSERT INTO `erp_bootstrap_state`') ||
+            sql.startsWith('REPLACE INTO `erp_bootstrap_state`')
+          ) {
             sealed = Boolean(params?.[1]);
             return [{}];
           }

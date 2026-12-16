@@ -39,6 +39,9 @@ export interface ErpOverrideClaims {
   approverRole: string;
   action: SensitiveActionType | string;
   branchId: string;
+  requestedByStaffId?: string;
+  targetId?: string;
+  maxAmount?: number;
   iat: number;
   exp: number;
 }
@@ -273,11 +276,13 @@ export function rolePermitsAction(role: string, action: SensitiveActionType): bo
 }
 
 export function userHasBranchAccess(session: ErpSessionUser, branchId: string): boolean {
-  if (!branchId || branchId === 'all') return true;
-  if (session.role === 'super_admin' || session.role === 'accountant' || session.role === 'auditor') {
-    return true;
+  const isGlobalRole =
+    session.role === 'super_admin' || session.role === 'accountant' || session.role === 'auditor';
+  const isGlobalAssignment = !session.assignedLocationId || session.assignedLocationId === 'all';
+  if (!branchId || branchId === 'all') {
+    return isGlobalRole || isGlobalAssignment;
   }
-  if (!session.assignedLocationId || session.assignedLocationId === 'all') {
+  if (isGlobalRole || isGlobalAssignment) {
     return true;
   }
   return session.assignedLocationId === branchId;
@@ -311,12 +316,24 @@ export function issueSessionTokenForUser(
 }
 
 export function issueOverrideToken(
-  approver: { id: string; name?: string; role: string },
+  approver: { id: string; name?: string; role: string; assignedLocationId?: string },
   action: SensitiveActionType | string,
   branchId: string,
-  signingSecret: string
+  signingSecret: string,
+  bindings?: { requestedByStaffId?: string; targetId?: string; maxAmount?: number }
 ): string {
   const now = Date.now();
+  const isGlobalApprover =
+    approver.role === 'super_admin' ||
+    approver.role === 'accountant' ||
+    !approver.assignedLocationId ||
+    approver.assignedLocationId === 'all';
+  const scopedBranch =
+    branchId && branchId !== 'all'
+      ? branchId
+      : isGlobalApprover
+      ? 'all'
+      : String(approver.assignedLocationId);
   return signErpToken(
     {
       overrideId: `ovr_${crypto.randomBytes(8).toString('hex')}`,
@@ -324,7 +341,12 @@ export function issueOverrideToken(
       approverName: approver.name || approver.id,
       approverRole: approver.role,
       action,
-      branchId: branchId || 'all',
+      branchId: scopedBranch,
+      ...(bindings?.requestedByStaffId ? { requestedByStaffId: bindings.requestedByStaffId } : {}),
+      ...(bindings?.targetId ? { targetId: bindings.targetId } : {}),
+      ...(bindings?.maxAmount !== undefined && Number.isFinite(Number(bindings.maxAmount))
+        ? { maxAmount: Number(bindings.maxAmount) }
+        : {}),
       iat: now,
       exp: now + OVERRIDE_TTL_MS,
     },
@@ -336,7 +358,8 @@ export function verifyOverrideTokenClaims(
   token: string,
   expectedAction: SensitiveActionType,
   expectedBranchId: string,
-  signingSecret: string
+  signingSecret: string,
+  context?: { requestingStaffId?: string; targetId?: string; amount?: number }
 ): { valid: boolean; claims?: ErpOverrideClaims; reason?: string } {
   const claims = verifyErpToken<ErpOverrideClaims>(token, signingSecret);
   if (!claims || !claims.overrideId) {
@@ -353,6 +376,32 @@ export function verifyOverrideTokenClaims(
   }
   if (!rolePermitsAction(claims.approverRole, expectedAction)) {
     return { valid: false, reason: `Approver role "${claims.approverRole}" cannot authorize "${expectedAction}".` };
+  }
+  if (
+    claims.requestedByStaffId &&
+    context?.requestingStaffId &&
+    claims.requestedByStaffId !== context.requestingStaffId
+  ) {
+    return {
+      valid: false,
+      reason: 'Override token was issued for a different operator session.',
+    };
+  }
+  if (claims.targetId && context?.targetId && claims.targetId !== context.targetId) {
+    return {
+      valid: false,
+      reason: `Override token was issued for target "${claims.targetId}", not "${context.targetId}".`,
+    };
+  }
+  if (
+    claims.maxAmount !== undefined &&
+    context?.amount !== undefined &&
+    Number(context.amount) > Number(claims.maxAmount) + 0.05
+  ) {
+    return {
+      valid: false,
+      reason: `Transaction amount (${Number(context.amount).toFixed(2)}) exceeds authorized override limit (${Number(claims.maxAmount).toFixed(2)}).`,
+    };
   }
   return { valid: true, claims };
 }
@@ -400,9 +449,16 @@ export async function consumeOverrideTokenPersistent(
   token: string,
   expectedAction: SensitiveActionType,
   expectedBranchId: string,
-  signingSecret: string
+  signingSecret: string,
+  context?: { requestingStaffId?: string; targetId?: string; amount?: number }
 ): Promise<{ valid: boolean; claims?: ErpOverrideClaims; reason?: string }> {
-  const check = verifyOverrideTokenClaims(token, expectedAction, expectedBranchId, signingSecret);
+  const check = verifyOverrideTokenClaims(
+    token,
+    expectedAction,
+    expectedBranchId,
+    signingSecret,
+    context
+  );
   if (!check.valid || !check.claims) {
     return check;
   }
@@ -625,8 +681,15 @@ export async function sealMySqlBootstrapState(
       bootstrapAdminId VARCHAR(64) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
   );
+  const [existingRows]: any = await conn.query(
+    'SELECT completed FROM `erp_bootstrap_state` WHERE id = ? LIMIT 1',
+    ['singleton']
+  );
+  if (Array.isArray(existingRows) && existingRows.length > 0 && Number(existingRows[0]?.completed) === 1) {
+    return;
+  }
   await conn.query(
-    'REPLACE INTO `erp_bootstrap_state` (id, completed, completedAt, bootstrapAdminId) VALUES (?, ?, ?, ?)',
+    'INSERT INTO `erp_bootstrap_state` (id, completed, completedAt, bootstrapAdminId) VALUES (?, ?, ?, ?)',
     ['singleton', 1, new Date().toISOString(), bootstrapAdminId]
   );
 }
