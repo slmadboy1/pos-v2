@@ -824,16 +824,7 @@ export function authorizeMySqlOperation(params: {
           'apBalance',
         ];
         const protectedFields = normalizedTable === 'customers' ? protectedCustomerFields : protectedSupplierFields;
-        const touchedProtected = protectedFields.find((f) => {
-          if (data[f] === undefined) return false;
-          if (operation === 'INSERT') {
-            if (typeof data[f] === 'number' || (typeof data[f] === 'string' && data[f].trim() !== '' && Number.isFinite(Number(data[f])))) {
-              return Number(data[f]) !== 0;
-            }
-            return Boolean(data[f]);
-          }
-          return true;
-        });
+        const touchedProtected = protectedFields.find((f) => data[f] !== undefined);
         if (touchedProtected) {
           return {
             allowed: false,
@@ -991,15 +982,9 @@ export function authorizeMySqlOperation(params: {
         ];
         const touchedProtected = protectedTailoringFields.find((f) => {
           if (data[f] === undefined) return false;
-          if (operation === 'INSERT') {
-            if (f === 'locationId') return false;
-            if (typeof data[f] === 'number' || (typeof data[f] === 'string' && data[f].trim() !== '' && Number.isFinite(Number(data[f])))) {
-              return Number(data[f]) !== 0;
-            }
-            return Boolean(data[f]);
-          }
-          if (f === 'locationId' && existingData) {
-            return String(data[f]) !== String(existingData[f]);
+          if (f === 'locationId') {
+            if (operation === 'INSERT') return false;
+            if (existingData) return String(data[f]) !== String(existingData[f]);
           }
           return true;
         });
@@ -1261,6 +1246,42 @@ export function authorizeMySqlOperation(params: {
     case 'fiscal_periods': {
       if (!auth.authenticated || (!isBootstrap && role !== 'super_admin' && role !== 'accountant' && role !== 'branch_admin')) {
         return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Accountant or Admin authority required for Chart of Accounts / Fiscal Periods.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'rfqs':
+    case 'supplier_quotations': {
+      if (!managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: `Manager, Inventory Manager, or Accountant authority required to modify "${normalizedTable}".`,
+        };
+      }
+      if (data.id !== undefined && !isValidDocId(data.id)) {
+        return {
+          allowed: false,
+          statusCode: 400,
+          code: 'VALIDATION_FAILED',
+          reason: `Invalid document id on "${normalizedTable}".`,
+        };
+      }
+      if (operation === 'UPDATE' && existingData) {
+        if (
+          (data.locationId !== undefined &&
+            String(data.locationId || '') !== String(existingData.locationId || '')) ||
+          (data.branchId !== undefined &&
+            String(data.branchId || '') !== String(existingData.branchId || ''))
+        ) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'BRANCH_SCOPE_DENIED',
+            reason: `Cannot reassign branch ownership (locationId/branchId) on "${normalizedTable}".`,
+          };
+        }
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }

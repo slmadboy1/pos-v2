@@ -286,13 +286,20 @@ service cloud.firestore {
     // =========================================================================
     // 13. AUDIT TRAIL (Append-Only Tamper-Proof Forensic Logs, Branch-Scoped)
     // =========================================================================
+    // Operational activity stream only — NEVER authoritative accounting/security evidence.
+    // Authoritative ERP audit trails live strictly in /auditEvents (Admin SDK only).
     match /activityLogs/{id} {
       allow read: if isStaff() && (isSuperAdmin() || (getTerminalRole() in ['auditor', 'accountant'] && getTerminalBranch() == 'all') || hasBranchAccess(resource.data.locationId));
       allow create: if isStaff()
                     && request.resource.data.actorId == getTerminalStaffId()
-                    && hasBranchAccessIfPresent(request.resource.data)
+                    && (!('actorRole' in request.resource.data) || request.resource.data.actorRole == getTerminalRole())
+                    && hasBranchFieldAccess(request.resource.data)
                     && !('approvedById' in request.resource.data)
+                    && !('approvedByName' in request.resource.data)
                     && !('overrideTokenId' in request.resource.data)
+                    && !('overrideClaims' in request.resource.data)
+                    && !('previousValue' in request.resource.data)
+                    && !('newValue' in request.resource.data)
                     && (
                       (request.resource.data.actionType is string && request.resource.data.actionType.size() <= 100) ||
                       (request.resource.data.action is string && request.resource.data.action.size() <= 100) ||

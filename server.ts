@@ -197,6 +197,7 @@ function extractBootstrapSecret(req: express.Request): string {
 }
 
 interface ResolvedMySqlAuth extends MySqlAuthContext {
+  name?: string;
   sessionVersion?: number;
   authErrorStatus?: number;
   authErrorCode?: string;
@@ -227,6 +228,7 @@ async function resolveMySqlAuthContext(
         return {
           authenticated: true,
           staffId: liveCheck.user.id,
+          name: liveCheck.user.name,
           role: liveCheck.user.role,
           assignedLocationId: liveCheck.user.assignedLocationId,
           sessionVersion: liveCheck.user.sessionVersion,
@@ -1389,9 +1391,22 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
 
     let existingRow: Record<string, any> | null = null;
     if (
-      (normalizedOp === 'UPDATE' || normalizedOp === 'INSERT') &&
+      (normalizedOp === 'UPDATE' || normalizedOp === 'INSERT' || normalizedOp === 'DELETE') &&
       data.id &&
-      ['return_vouchers', 'system_alerts', 'staff_users', 'fabrics', 'customers', 'suppliers', 'tailoring_orders', 'bank_accounts'].includes(safeTable)
+      [
+        'return_vouchers',
+        'system_alerts',
+        'staff_users',
+        'fabrics',
+        'customers',
+        'suppliers',
+        'tailoring_orders',
+        'bank_accounts',
+        'rfqs',
+        'supplier_quotations',
+        'locations',
+        'float_discrepancy_alerts',
+      ].includes(safeTable)
     ) {
       try {
         const [rows]: any = await conn.query(`SELECT * FROM \`${safeTable}\` WHERE id = ? LIMIT 1`, [data.id]);
@@ -1428,18 +1443,59 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
       }
     }
 
+    if (
+      (safeTable === 'rfqs' || safeTable === 'supplier_quotations') &&
+      normalizedOp !== 'DELETE' &&
+      sanitizedWriteData.supplierId
+    ) {
+      const [supRows]: any = await conn.query(
+        'SELECT `id`, `locationId` FROM `suppliers` WHERE `id` = ? LIMIT 1',
+        [String(sanitizedWriteData.supplierId)]
+      );
+      const supRow = supRows?.[0];
+      if (!supRow) {
+        await conn.end();
+        conn = null;
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_SUPPLIER_REFERENCE',
+          error: `Referenced supplier "${sanitizedWriteData.supplierId}" does not exist.`,
+        });
+      }
+      const isGlobalCaller =
+        resolvedAuth.role === 'super_admin' ||
+        ((resolvedAuth.role === 'accountant' || resolvedAuth.role === 'auditor') &&
+          (!resolvedAuth.assignedLocationId || resolvedAuth.assignedLocationId === 'all'));
+      if (
+        !isGlobalCaller &&
+        resolvedAuth.assignedLocationId &&
+        resolvedAuth.assignedLocationId !== 'all' &&
+        supRow.locationId &&
+        String(supRow.locationId) !== String(resolvedAuth.assignedLocationId)
+      ) {
+        await conn.end();
+        conn = null;
+        return res.status(403).json({
+          success: false,
+          code: 'BRANCH_SCOPE_DENIED',
+          error: `Supplier "${sanitizedWriteData.supplierId}" belongs to another branch.`,
+        });
+      }
+    }
+
     if (normalizedOp === 'DELETE' && sanitizedWriteData.id) {
       await conn.query(`DELETE FROM \`${safeTable}\` WHERE id = ?`, [sanitizedWriteData.id]);
     } else if (safeTable === 'activity_logs') {
-      // Append-only, server-stamped audit log: NEVER accept client-forged actor, timestamp, or REPLACE INTO overwrite
+      // Append-only, strictly server-stamped activity log (NOT authoritative audit_events):
+      // Never accept client-forged actorId, actorName, actorRole, timestamp, branchId, or approval fields.
       await insertActivityLogAppendOnlySql(conn, {
         id: String(sanitizedWriteData.id || `act_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`),
         action: String(sanitizedWriteData.action || sanitizedWriteData.actionType || 'STAFF_ACTIVITY'),
         summary: sanitizedWriteData.summary ? String(sanitizedWriteData.summary) : undefined,
         actorId: resolvedAuth.staffId || 'unknown',
-        actorName: resolvedAuth.staffId || 'unknown',
+        actorName: resolvedAuth.name || resolvedAuth.staffId || 'unknown',
         actorRole: resolvedAuth.role || 'staff',
-        branchId: String(sanitizedWriteData.locationId || 'all'),
+        branchId: resolvedAuth.assignedLocationId || 'all',
         targetEntity: sanitizedWriteData.targetEntity ? String(sanitizedWriteData.targetEntity) : undefined,
         targetId: sanitizedWriteData.targetId ? String(sanitizedWriteData.targetId) : undefined,
         amount: sanitizedWriteData.amount !== undefined ? Number(sanitizedWriteData.amount) : undefined,
@@ -1591,6 +1647,25 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
       }
       if (safeTable === 'staff_users') return sanitizeStaffRecordForRead(copy);
       if (safeTable === 'store_settings') return sanitizePublicSettingsRow(copy);
+      if (safeTable === 'fabrics') {
+        const canSeeCostAndSupplier = [
+          'super_admin',
+          'branch_admin',
+          'store_manager',
+          'inventory_manager',
+          'accountant',
+          'auditor',
+          'wholesale_manager',
+        ].includes(resolvedAuth.role);
+        if (!canSeeCostAndSupplier) {
+          delete copy.costPrice;
+          delete copy.avgUnitCost;
+          delete copy.wholesalePrice;
+          delete copy.minWholesaleQty;
+          delete copy.supplierId;
+          delete copy.supplier;
+        }
+      }
       return copy;
     });
 
