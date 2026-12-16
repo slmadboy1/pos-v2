@@ -275,19 +275,35 @@ export function rolePermitsAction(role: string, action: SensitiveActionType): bo
   return Boolean(perms && perms.has(action));
 }
 
+/**
+ * Normalizes assignedLocationId fail-closed: only `super_admin` defaults to `'all'`.
+ * Every other role with a missing/null/empty branch assignment resolves to `''` (deny).
+ */
+export function normalizeAssignedBranch(
+  role: string | undefined | null,
+  rawBranch: unknown
+): string {
+  const clean = typeof rawBranch === 'string' ? rawBranch.trim() : '';
+  if (clean) return clean;
+  return role === 'super_admin' ? 'all' : '';
+}
+
 export function userHasBranchAccess(session: ErpSessionUser, branchId: string): boolean {
-  const isSuperAdmin = session.role === 'super_admin';
-  const isGlobalAssignment = !session.assignedLocationId || session.assignedLocationId === 'all';
-  const isGlobalRole =
-    isSuperAdmin ||
-    ((session.role === 'accountant' || session.role === 'auditor') && isGlobalAssignment);
-  if (!branchId || branchId === 'all') {
-    return isGlobalRole || isGlobalAssignment;
-  }
-  if (isGlobalRole || isGlobalAssignment) {
+  if (session.role === 'super_admin') {
     return true;
   }
-  return session.assignedLocationId === branchId;
+  const assigned = typeof session.assignedLocationId === 'string' ? session.assignedLocationId.trim() : '';
+  if (!assigned) {
+    // Fail-closed: missing/null/undefined/empty assignedLocationId NEVER grants access
+    return false;
+  }
+  if (assigned === 'all') {
+    return true;
+  }
+  if (!branchId || branchId === 'all') {
+    return false;
+  }
+  return assigned === branchId;
 }
 
 export function issueSessionTokenForUser(
@@ -308,7 +324,7 @@ export function issueSessionTokenForUser(
       username: user.username,
       name: user.name || user.username,
       role: user.role,
-      assignedLocationId: user.assignedLocationId || 'all',
+      assignedLocationId: normalizeAssignedBranch(user.role, user.assignedLocationId),
       sessionVersion: Number(user.sessionVersion ?? 1) || 1,
       iat: now,
       exp: now + SESSION_TTL_MS,
@@ -325,17 +341,15 @@ export function issueOverrideToken(
   bindings?: { requestedByStaffId?: string; targetId?: string; maxAmount?: number }
 ): string {
   const now = Date.now();
+  const approverBranch = normalizeAssignedBranch(approver.role, approver.assignedLocationId);
   const isGlobalApprover =
-    approver.role === 'super_admin' ||
-    approver.role === 'accountant' ||
-    !approver.assignedLocationId ||
-    approver.assignedLocationId === 'all';
+    approver.role === 'super_admin' || approverBranch === 'all';
   const scopedBranch =
     branchId && branchId !== 'all'
       ? branchId
       : isGlobalApprover
       ? 'all'
-      : String(approver.assignedLocationId);
+      : approverBranch || 'unassigned';
   return signErpToken(
     {
       overrideId: `ovr_${crypto.randomBytes(8).toString('hex')}`,
@@ -578,7 +592,7 @@ export async function resolveMySqlLiveStaff(
       username: String(userRow.username || userRow.id),
       name: String(userRow.name || userRow.username || userRow.id),
       role: String(userRow.role || 'staff'),
-      assignedLocationId: userRow.assignedLocationId ? String(userRow.assignedLocationId) : 'all',
+      assignedLocationId: normalizeAssignedBranch(String(userRow.role || 'staff'), userRow.assignedLocationId),
       active: true,
       sessionVersion: dbSessionVersion,
     },
@@ -785,7 +799,7 @@ export async function verifyMySqlStaffCredential(params: {
       username: String(userRow.username),
       name: String(userRow.name || userRow.username),
       role: String(userRow.role),
-      assignedLocationId: String(userRow.assignedLocationId || 'all'),
+      assignedLocationId: normalizeAssignedBranch(String(userRow.role), userRow.assignedLocationId),
       active: true,
       sessionVersion: Number(userRow.sessionVersion ?? 1) || 1,
     },
@@ -852,8 +866,8 @@ export async function upsertMySqlStaffWithCredentials(params: {
     const prevVersion = Number(existingRow?.sessionVersion ?? 1) || 1;
     const prevActive = existingRow ? existingRow.active !== 0 && existingRow.active !== false : true;
     const nextActive = staffUser.active !== false;
-    const prevLoc = String(existingRow?.assignedLocationId || 'all');
-    const nextLoc = String(staffUser.assignedLocationId || 'all');
+    const prevLoc = normalizeAssignedBranch(existingRow?.role, existingRow?.assignedLocationId);
+    const nextLoc = normalizeAssignedBranch(staffUser.role, staffUser.assignedLocationId);
 
     const securityChanged = Boolean(
       invalidateSessions ||

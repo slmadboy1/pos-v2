@@ -530,7 +530,7 @@ describe('Black-Hat Security Hardening Pass', () => {
         table: 'fabrics',
         operation: 'UPDATE',
         data: { name: 'Silk', retailPrice: 50000, costPrice: 1 },
-        auth: { authenticated: true, role: 'cashier', staffId: 'usr_c' },
+        auth: { authenticated: true, role: 'cashier', staffId: 'usr_c', assignedLocationId: 'loc_main' },
       });
       expect(costRes.allowed).toBe(false);
       expect(costRes.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');

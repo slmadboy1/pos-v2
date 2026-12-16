@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { hashSecretScrypt, verifySecretAgainstStoredHash, verifyServerBootstrapSecret } from './erpAuth';
+import { hashSecretScrypt, normalizeAssignedBranch, verifySecretAgainstStoredHash, verifyServerBootstrapSecret } from './erpAuth';
 
 export interface FirestoreDocSnapLike {
   exists: boolean;
@@ -147,7 +147,7 @@ export async function resolveFirestoreLiveStaff(
     username: String(data.username || snap.id),
     name: String(data.name || data.username || snap.id),
     role: String(data.role || 'staff'),
-    assignedLocationId: String(data.assignedLocationId || 'all'),
+    assignedLocationId: normalizeAssignedBranch(String(data.role || 'staff'), data.assignedLocationId),
     active: true,
     sessionVersion: Number(data.sessionVersion ?? 1) || 1,
   };
@@ -226,7 +226,7 @@ export async function verifyFirestoreStaffCredential(params: {
       username: String(matchedUserDoc.data.username || matchedUserDoc.id),
       name: String(matchedUserDoc.data.name || matchedUserDoc.data.username || matchedUserDoc.id),
       role: String(matchedUserDoc.data.role || 'staff'),
-      assignedLocationId: String(matchedUserDoc.data.assignedLocationId || 'all'),
+      assignedLocationId: normalizeAssignedBranch(String(matchedUserDoc.data.role || 'staff'), matchedUserDoc.data.assignedLocationId),
       active: true,
       sessionVersion: Number(matchedUserDoc.data.sessionVersion ?? 1) || 1,
     },
@@ -270,7 +270,7 @@ export async function syncFirestoreTerminalSessionDoc(params: {
         staffId: user.id,
         username: user.username,
         role: user.role,
-        assignedLocationId: user.assignedLocationId || 'all',
+        assignedLocationId: normalizeAssignedBranch(user.role, user.assignedLocationId),
         sessionVersion: Number(user.sessionVersion ?? 1) || 1,
         updatedAt: new Date().toISOString(),
         serverIssued: true,
@@ -321,7 +321,8 @@ export async function upsertFirestoreStaffWithCredentials(params: {
           (hasPwd ||
             hasPin ||
             existingStaff.role !== cleanStaff.role ||
-            String(existingStaff.assignedLocationId || 'all') !== String(cleanStaff.assignedLocationId || 'all') ||
+            normalizeAssignedBranch(existingStaff.role, existingStaff.assignedLocationId) !==
+              normalizeAssignedBranch(cleanStaff.role, cleanStaff.assignedLocationId) ||
             prevActive !== nextActive))
     );
     const nextSessionVersion = securityChanged

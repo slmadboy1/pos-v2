@@ -312,7 +312,9 @@ describe('Round 7: Complete 9-Role Generic MySQL CRUD Matrix (INSERT / UPDATE / 
     const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
     // Verify activity_logs stamps actorName from live DB name and branchId strictly from assignedLocationId
     expect(serverSrc).toContain('actorName: resolvedAuth.name || resolvedAuth.staffId || \'unknown\'');
-    expect(serverSrc).toContain('branchId: resolvedAuth.assignedLocationId || \'all\'');
+    expect(serverSrc).toContain(
+      "branchId: resolvedAuth.assignedLocationId || (resolvedAuth.role === 'super_admin' ? 'all' : 'unassigned')"
+    );
     // Verify DELETE is included in pre-read for branch ownership check
     expect(serverSrc).toContain("(normalizedOp === 'UPDATE' || normalizedOp === 'INSERT' || normalizedOp === 'DELETE')");
     // Verify fetch-table strips fabric cost/wholesale/supplier fields for non-privileged roles

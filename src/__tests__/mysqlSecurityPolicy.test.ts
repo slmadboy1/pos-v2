@@ -158,7 +158,7 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
 
   it('makes activity_logs append-only and enforces voidReason + authorizedBy for voided sales/cash transactions', () => {
     const superAdmin = { authenticated: true, role: 'super_admin', staffId: 'u_admin' };
-    const cashier = { authenticated: true, role: 'cashier', staffId: 'u_cashier' };
+    const cashier = { authenticated: true, role: 'cashier', staffId: 'u_cashier', assignedLocationId: 'loc_main' };
 
     expect(
       authorizeMySqlOperation({
@@ -208,8 +208,8 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
   });
 
   it('validates prices, blocks direct stockByLocation writes on fabrics, and restricts master deletions by role', () => {
-    const cashier = { authenticated: true, role: 'cashier', staffId: 'u_cashier' };
-    const manager = { authenticated: true, role: 'store_manager', staffId: 'u_mgr' };
+    const cashier = { authenticated: true, role: 'cashier', staffId: 'u_cashier', assignedLocationId: 'loc_main' };
+    const manager = { authenticated: true, role: 'store_manager', staffId: 'u_mgr', assignedLocationId: 'loc_main' };
     const superAdmin = { authenticated: true, role: 'super_admin', staffId: 'u_admin' };
 
     expect(

@@ -351,7 +351,7 @@ async function verifyAndConsumeOverrideAdminTx(
   const check = verifyOverrideTokenClaims(
     rawToken,
     action,
-    ctx.branchId || session.assignedLocationId || 'all',
+    ctx.branchId || session.assignedLocationId || (session.role === 'super_admin' ? 'all' : ''),
     ctx.signingSecret,
     {
       requestingStaffId: session.staffId,
@@ -3980,7 +3980,7 @@ export async function executeAdminFirestoreAuditEvent(params: {
     actorId: session.staffId,
     actorName: session.name || session.username,
     actorRole: session.role,
-    branchId: session.assignedLocationId || 'all',
+    branchId: session.assignedLocationId || (session.role === 'super_admin' ? 'all' : 'unassigned'),
     action: String(auditEvent.action || 'CLIENT_AUDIT_EVENT').slice(0, 100),
     targetEntity: String(auditEvent.targetEntity || 'general').slice(0, 80),
     targetId: String(auditEvent.targetId || auditEvent.id).slice(0, 128),
@@ -4476,7 +4476,7 @@ export async function executeFirestoreOperationalBatch(params: {
       actorId: session.staffId,
       actorName: session.name || session.username,
       actorRole: session.role,
-      branchId: session.assignedLocationId || 'all',
+      branchId: session.assignedLocationId || (session.role === 'super_admin' ? 'all' : 'unassigned'),
       action: `OPERATIONAL_${firstOp.collection.toUpperCase()}_${firstOp.op.toUpperCase()}`,
       targetEntity: firstOp.collection,
       targetId: firstOp.docId,

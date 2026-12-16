@@ -59,10 +59,13 @@ service cloud.firestore {
     }
 
     function hasBranchAccessIfPresent(data) {
-      return !('locationId' in data)
-        || data.locationId == null
-        || data.locationId == ''
-        || hasBranchAccess(data.locationId);
+      return (isSuperAdmin() || (getTerminalBranch() is string && getTerminalBranch().size() > 0))
+        && (
+          !('locationId' in data)
+          || data.locationId == null
+          || data.locationId == ''
+          || hasBranchAccess(data.locationId)
+        );
     }
 
     // Checks both locationId and branchId (e.g., rfqs / supplierQuotations use branchId).

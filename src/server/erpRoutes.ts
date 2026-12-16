@@ -990,11 +990,23 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     branchId: string,
     rawOverrideToken?: string
   ): { overrideToken?: string; overrideAction?: SensitiveActionType } | null {
+    const assignedBranch =
+      typeof liveSession.assignedLocationId === 'string'
+        ? liveSession.assignedLocationId.trim()
+        : '';
+    if (liveSession.role !== 'super_admin' && !assignedBranch) {
+      res.status(403).json({
+        success: false,
+        code: 'BRANCH_SCOPE_DENIED',
+        error: `Staff (${liveSession.role}) has no assigned branch scope; missing branch assignment never grants access.`,
+      });
+      return null;
+    }
     if (branchId && !userHasBranchAccess(liveSession, branchId)) {
       res.status(403).json({
         success: false,
         code: 'BRANCH_SCOPE_DENIED',
-        error: `User is assigned to branch "${liveSession.assignedLocationId}" and cannot mutate branch "${branchId}".`,
+        error: `User is assigned to branch "${assignedBranch}" and cannot mutate branch "${branchId}".`,
       });
       return null;
     }
@@ -5206,7 +5218,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         actorId: liveCheck.user.id,
         actorName: liveCheck.user.name,
         actorRole: liveCheck.user.role,
-        branchId: liveCheck.user.assignedLocationId || 'all',
+        branchId: liveCheck.user.assignedLocationId || (liveCheck.user.role === 'super_admin' ? 'all' : 'unassigned'),
         action: String(auditEvent.action || 'CLIENT_AUDIT_EVENT').slice(0, 100),
         targetEntity: String(auditEvent.targetEntity || 'general').slice(0, 80),
         targetId: String(auditEvent.targetId || auditEvent.id).slice(0, 128),
@@ -5461,26 +5473,32 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   // -------------------------------------------------------------
   function parseScopedQueryParams(req: express.Request, liveUser: { role: string; assignedLocationId: string }) {
     const body = req.body || {};
-    const isGlobalReader =
-      liveUser.role === 'super_admin' ||
-      liveUser.role === 'accountant' ||
-      liveUser.role === 'auditor' ||
-      liveUser.assignedLocationId === 'all';
+    const assigned = typeof liveUser.assignedLocationId === 'string' ? liveUser.assignedLocationId.trim() : '';
+    const isGlobalReader = liveUser.role === 'super_admin' || assigned === 'all';
 
     const requestedBranch = typeof body.branchId === 'string' ? body.branchId.trim() : '';
     let effectiveBranch: string | null = null;
 
     if (!isGlobalReader) {
-      if (requestedBranch && requestedBranch !== 'all' && requestedBranch !== liveUser.assignedLocationId) {
+      if (!assigned) {
         return {
           error: {
             status: 403,
             code: 'BRANCH_SCOPE_DENIED',
-            message: `Staff assigned to branch "${liveUser.assignedLocationId}" cannot query branch "${requestedBranch}".`,
+            message: `Staff (${liveUser.role}) has no assigned branch scope; missing branch assignment never grants access.`,
           },
         };
       }
-      effectiveBranch = liveUser.assignedLocationId;
+      if (requestedBranch && requestedBranch !== 'all' && requestedBranch !== assigned) {
+        return {
+          error: {
+            status: 403,
+            code: 'BRANCH_SCOPE_DENIED',
+            message: `Staff assigned to branch "${assigned}" cannot query branch "${requestedBranch}".`,
+          },
+        };
+      }
+      effectiveBranch = assigned;
     } else if (requestedBranch && requestedBranch !== 'all') {
       effectiveBranch = requestedBranch;
     }
@@ -5914,7 +5932,6 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const scoped = rawStaff.filter(
         (u) =>
           !scope.effectiveBranch ||
-          !u.assignedLocationId ||
           u.assignedLocationId === 'all' ||
           u.assignedLocationId === scope.effectiveBranch
       );
@@ -5923,7 +5940,11 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         name: u.name,
         username: u.username,
         role: u.role,
-        assignedLocationId: u.assignedLocationId || 'all',
+        assignedLocationId: u.assignedLocationId
+          ? String(u.assignedLocationId).trim()
+          : u.role === 'super_admin'
+          ? 'all'
+          : '',
         active: u.active !== 0 && u.active !== false,
         sessionVersion: Number(u.sessionVersion ?? 1) || 1,
         phone: u.phone || '',

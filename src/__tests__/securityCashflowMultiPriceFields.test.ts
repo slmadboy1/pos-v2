@@ -78,7 +78,7 @@ describe('1. MySQL Security Parity with firestore.rules', () => {
     const alertBlocked = authorizeMySqlOperation({
       table: 'system_alerts',
       operation: 'UPDATE',
-      auth: { authenticated: true, role: 'branch_admin' },
+      auth: { authenticated: true, role: 'branch_admin', assignedLocationId: 'loc_1' },
       existingData: {
         id: 'alt_1',
         sourceType: 'security',
@@ -104,7 +104,7 @@ describe('1. MySQL Security Parity with firestore.rules', () => {
       authorizeMySqlOperation({
         table: 'fabrics',
         operation: 'DELETE',
-        auth: { authenticated: true, role: 'inventory_manager' },
+        auth: { authenticated: true, role: 'inventory_manager', assignedLocationId: 'loc_1' },
       }).allowed
     ).toBe(true);
 

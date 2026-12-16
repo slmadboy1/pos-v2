@@ -97,7 +97,7 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
           name: 'Royal Silk Updated',
           retailPrice: 1250,
         },
-        auth: { authenticated: true, role: 'store_manager', staffId: 'usr_mgr' },
+        auth: { authenticated: true, role: 'store_manager', staffId: 'usr_mgr', assignedLocationId: 'loc_main' },
       });
       expect(blockedPrice.allowed).toBe(false);
       expect(blockedPrice.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
@@ -109,7 +109,7 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
           id: 'fab_1',
           name: 'Royal Silk Updated',
         },
-        auth: { authenticated: true, role: 'store_manager', staffId: 'usr_mgr' },
+        auth: { authenticated: true, role: 'store_manager', staffId: 'usr_mgr', assignedLocationId: 'loc_main' },
       });
       expect(allowed.allowed).toBe(true);
     });

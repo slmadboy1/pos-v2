@@ -1462,23 +1462,23 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
           error: `Referenced supplier "${sanitizedWriteData.supplierId}" does not exist.`,
         });
       }
-      const isGlobalCaller =
-        resolvedAuth.role === 'super_admin' ||
-        ((resolvedAuth.role === 'accountant' || resolvedAuth.role === 'auditor') &&
-          (!resolvedAuth.assignedLocationId || resolvedAuth.assignedLocationId === 'all'));
+      const callerBranch =
+        typeof resolvedAuth.assignedLocationId === 'string'
+          ? resolvedAuth.assignedLocationId.trim()
+          : '';
+      const isGlobalCaller = resolvedAuth.role === 'super_admin' || callerBranch === 'all';
       if (
         !isGlobalCaller &&
-        resolvedAuth.assignedLocationId &&
-        resolvedAuth.assignedLocationId !== 'all' &&
-        supRow.locationId &&
-        String(supRow.locationId) !== String(resolvedAuth.assignedLocationId)
+        (!callerBranch || (supRow.locationId && String(supRow.locationId) !== callerBranch))
       ) {
         await conn.end();
         conn = null;
         return res.status(403).json({
           success: false,
           code: 'BRANCH_SCOPE_DENIED',
-          error: `Supplier "${sanitizedWriteData.supplierId}" belongs to another branch.`,
+          error: !callerBranch
+            ? 'Operator has no assigned branch scope for supplier validation.'
+            : `Supplier "${sanitizedWriteData.supplierId}" belongs to another branch.`,
         });
       }
     }
@@ -1495,7 +1495,7 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
         actorId: resolvedAuth.staffId || 'unknown',
         actorName: resolvedAuth.name || resolvedAuth.staffId || 'unknown',
         actorRole: resolvedAuth.role || 'staff',
-        branchId: resolvedAuth.assignedLocationId || 'all',
+        branchId: resolvedAuth.assignedLocationId || (resolvedAuth.role === 'super_admin' ? 'all' : 'unassigned'),
         targetEntity: sanitizedWriteData.targetEntity ? String(sanitizedWriteData.targetEntity) : undefined,
         targetId: sanitizedWriteData.targetId ? String(sanitizedWriteData.targetId) : undefined,
         amount: sanitizedWriteData.amount !== undefined ? Number(sanitizedWriteData.amount) : undefined,

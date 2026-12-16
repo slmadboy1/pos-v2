@@ -439,33 +439,44 @@ export function authorizeMySqlOperation(params: {
     };
   }
 
-  // Branch isolation check on generic mutations for branch-scoped staff
+  // Branch isolation check on generic mutations (fail-closed: missing branch NEVER grants global access)
   if (auth.authenticated && !isBootstrap) {
-    const isGlobalUser =
-      isSuperAdminRole(role) ||
-      ((role === 'accountant' || role === 'auditor') &&
-        (!auth.assignedLocationId || auth.assignedLocationId === 'all'));
-    if (!isGlobalUser && auth.assignedLocationId && auth.assignedLocationId !== 'all') {
+    const assigned =
+      typeof auth.assignedLocationId === 'string' ? auth.assignedLocationId.trim() : '';
+    const isGlobalUser = isSuperAdminRole(role) || assigned === 'all';
+    if (!isGlobalUser) {
+      if (!assigned) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'BRANCH_SCOPE_DENIED',
+          reason: `Operator (${role}) has no assigned branch scope; missing branch assignment never grants access on "${normalizedTable}".`,
+        };
+      }
       const targetBranch = String(
         data.locationId || data.branchId || data.fromLocationId || data.originLocationId || ''
       ).trim();
       const existingBranch = String(
-        existingData?.locationId || existingData?.branchId || existingData?.fromLocationId || existingData?.originLocationId || ''
+        existingData?.locationId ||
+          existingData?.branchId ||
+          existingData?.fromLocationId ||
+          existingData?.originLocationId ||
+          ''
       ).trim();
-      if (targetBranch && targetBranch !== auth.assignedLocationId) {
+      if (targetBranch && targetBranch !== assigned) {
         return {
           allowed: false,
           statusCode: 403,
           code: 'BRANCH_SCOPE_DENIED',
-          reason: `Operator assigned to branch "${auth.assignedLocationId}" cannot write to branch "${targetBranch}" on "${normalizedTable}".`,
+          reason: `Operator assigned to branch "${assigned}" cannot write to branch "${targetBranch}" on "${normalizedTable}".`,
         };
       }
-      if (existingBranch && existingBranch !== auth.assignedLocationId) {
+      if (existingBranch && existingBranch !== assigned) {
         return {
           allowed: false,
           statusCode: 403,
           code: 'BRANCH_SCOPE_DENIED',
-          reason: `Operator assigned to branch "${auth.assignedLocationId}" cannot modify record belonging to branch "${existingBranch}" on "${normalizedTable}".`,
+          reason: `Operator assigned to branch "${assigned}" cannot modify record belonging to branch "${existingBranch}" on "${normalizedTable}".`,
         };
       }
     }
