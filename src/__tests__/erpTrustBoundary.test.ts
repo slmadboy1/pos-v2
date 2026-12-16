@@ -45,6 +45,7 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
       'fabric_remnants',
       'pricing_rules',
       'warehouse_locations',
+      'bank_accounts',
       'cash_transactions',
       'pos_shifts',
       'cheques',
@@ -55,7 +56,7 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
       'staff_credentials_private',
     ];
 
-    it('locks all 31 authoritative ERP ledger, financial, balance, and credential tables', () => {
+    it('locks all 32 authoritative ERP ledger, financial, balance, and credential tables', () => {
       expect(ATOMIC_ERP_ONLY_TABLES.size).toBe(expectedLockedTables.length);
       for (const table of expectedLockedTables) {
         expect(isAtomicErpOnlyTable(table)).toBe(true);
@@ -73,7 +74,7 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
       }
     });
 
-    it('blocks direct stockByLocation writes on fabrics while permitting catalog metadata edits', () => {
+    it('blocks direct stockByLocation and retailPrice writes on fabrics even for managers while permitting metadata-only edits', () => {
       const blocked = authorizeMySqlOperation({
         table: 'fabrics',
         operation: 'UPDATE',
@@ -88,13 +89,25 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
       expect(blocked.allowed).toBe(false);
       expect(blocked.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
-      const allowed = authorizeMySqlOperation({
+      const blockedPrice = authorizeMySqlOperation({
         table: 'fabrics',
         operation: 'UPDATE',
         data: {
           id: 'fab_1',
           name: 'Royal Silk Updated',
           retailPrice: 1250,
+        },
+        auth: { authenticated: true, role: 'store_manager', staffId: 'usr_mgr' },
+      });
+      expect(blockedPrice.allowed).toBe(false);
+      expect(blockedPrice.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
+
+      const allowed = authorizeMySqlOperation({
+        table: 'fabrics',
+        operation: 'UPDATE',
+        data: {
+          id: 'fab_1',
+          name: 'Royal Silk Updated',
         },
         auth: { authenticated: true, role: 'store_manager', staffId: 'usr_mgr' },
       });

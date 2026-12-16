@@ -335,7 +335,7 @@ describe('Round 4 Deep Red-Team Bypass Matrix (MySQL + Firestore Parity)', () =>
     for (const op of blockedOps) {
       await expect(
         executeFirestoreOperationalBatch({ db: fsDb.db as any, session: cashierSession, operations: [op] })
-      ).rejects.toThrow(/(RBAC_FORBIDDEN|FORBIDDEN_COLLECTION)/);
+      ).rejects.toThrow(/(MUTATION_VIA_ATOMIC_ERP_ONLY|RBAC_FORBIDDEN|FORBIDDEN_COLLECTION)/);
     }
   });
 

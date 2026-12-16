@@ -106,6 +106,7 @@ export const ATOMIC_ERP_ONLY_TABLES = new Set<string>([
   'fabric_remnants',
   'pricing_rules',
   'warehouse_locations',
+  'bank_accounts',
   'cash_transactions',
   'pos_shifts',
   'cheques',
@@ -610,66 +611,60 @@ export function authorizeMySqlOperation(params: {
           reason: 'Operational staff session required to modify inventory.',
         };
       }
-      if (operation === 'UPDATE' && data.stockByLocation !== undefined) {
-        return {
-          allowed: false,
-          statusCode: 403,
-          code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
-          reason: 'Direct stockByLocation updates on fabrics are forbidden. Use /api/erp/stock/adjust or atomic ERP transactions.',
-        };
-      }
-      const touchesPriceOrMaster =
-        data.costPrice !== undefined ||
-        data.avgUnitCost !== undefined ||
-        data.retailPrice !== undefined ||
-        data.offerPrice !== undefined ||
-        data.wholesalePrice !== undefined ||
-        data.minWholesaleQty !== undefined ||
-        data.taxRatePercent !== undefined ||
-        data.discountType !== undefined ||
-        data.discountValue !== undefined ||
-        data.sameBarcodeMultiPrice !== undefined ||
-        data.barcodePriceVariants !== undefined ||
-        data.colorSizeVariants !== undefined ||
-        data.supplierId !== undefined ||
-        data.supplier !== undefined;
-      if (touchesPriceOrMaster && !managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
-        return {
-          allowed: false,
-          statusCode: 403,
-          code: 'RBAC_FORBIDDEN',
-          reason: 'Manager, Inventory Manager, or Accountant privileges required to modify product pricing, tax, promo, variant, cost, or supplier fields.',
-        };
-      }
-      if (
-        operation === 'UPDATE' &&
-        existingData &&
-        (data.retailPrice !== undefined && Number(data.retailPrice) !== Number(existingData.retailPrice) ||
-          data.offerPrice !== undefined && Number(data.offerPrice) !== Number(existingData.offerPrice) ||
-          data.wholesalePrice !== undefined && Number(data.wholesalePrice) !== Number(existingData.wholesalePrice) ||
-          data.costPrice !== undefined && Number(data.costPrice) !== Number(existingData.costPrice)) &&
-        !managerAllowed &&
-        role !== 'inventory_manager' &&
-        role !== 'accountant'
-      ) {
-        return {
-          allowed: false,
-          statusCode: 403,
-          code: 'RBAC_FORBIDDEN',
-          reason: 'Only Manager, Inventory Manager, or Accountant may alter authoritative product prices.',
-        };
+      if (!isBootstrap) {
+        const protectedFabricFields = [
+          'stockByLocation',
+          'costPrice',
+          'avgUnitCost',
+          'retailPrice',
+          'offerPrice',
+          'wholesalePrice',
+          'minWholesaleQty',
+          'taxRatePercent',
+          'discountType',
+          'discountValue',
+          'sameBarcodeMultiPrice',
+          'barcodePriceVariants',
+          'colorSizeVariants',
+          'supplierId',
+          'supplier',
+          'locationId',
+        ];
+        const touchedFabricField = protectedFabricFields.find((f) => {
+          if (data[f] === undefined) return false;
+          if (f === 'locationId' && operation === 'UPDATE' && existingData) {
+            return String(data[f]) !== String(existingData[f]);
+          }
+          return true;
+        });
+        if (touchedFabricField) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
+            reason: `Authoritative fabric field "${touchedFabricField}" cannot be mutated via generic CRUD for any role. Use the dedicated ERP product/pricing or stock workflow.`,
+          };
+        }
       }
       if (
-        typeof data.name !== 'string' ||
-        data.name.trim().length === 0 ||
-        data.name.length > 200 ||
-        !isValidPrice(Number(data.retailPrice))
+        (operation === 'INSERT' || data.name !== undefined) &&
+        (typeof data.name !== 'string' ||
+          data.name.trim().length === 0 ||
+          data.name.length > 200)
       ) {
         return {
           allowed: false,
           statusCode: 400,
           code: 'VALIDATION_FAILED',
-          reason: 'Fabric record requires a valid name (1-200 chars) and non-negative retailPrice.',
+          reason: 'Fabric record requires a valid name (1-200 chars).',
+        };
+      }
+      if (data.retailPrice !== undefined && !isValidPrice(Number(data.retailPrice))) {
+        return {
+          allowed: false,
+          statusCode: 400,
+          code: 'VALIDATION_FAILED',
+          reason: 'Fabric retailPrice must be a non-negative finite number.',
         };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
@@ -810,32 +805,60 @@ export function authorizeMySqlOperation(params: {
           reason: 'Manager, Inventory Manager, or Accountant authority required to create or modify suppliers.',
         };
       }
-      const protectedCustomerFields = ['outstandingBalance', 'creditLimit', 'totalPurchases', 'totalPaid', 'loyaltyPoints', 'storeCreditBalance'];
-      const protectedSupplierFields = ['outstandingPayable', 'paidAmount', 'totalPurchases'];
-      const protectedFields = normalizedTable === 'customers' ? protectedCustomerFields : protectedSupplierFields;
-      const touchesProtected = protectedFields.some((f) => {
-        if (data[f] === undefined) return false;
-        if (operation === 'INSERT') return Number(data[f] || 0) !== 0;
-        if (existingData) return Number(data[f]) !== Number(existingData[f]);
-        return true;
-      });
-      if (touchesProtected && !managerAllowed && role !== 'accountant') {
-        return {
-          allowed: false,
-          statusCode: 403,
-          code: 'RBAC_FORBIDDEN',
-          reason: `Manager or Accountant authority required to modify financial fields on "${normalizedTable}".`,
-        };
+      if (!isBootstrap) {
+        const protectedCustomerFields = [
+          'outstandingBalance',
+          'creditLimit',
+          'totalPurchases',
+          'totalPaid',
+          'loyaltyPoints',
+          'storeCreditBalance',
+        ];
+        const protectedSupplierFields = [
+          'outstandingPayable',
+          'paidAmount',
+          'totalPurchases',
+          'lastPaymentRef',
+          'supplierTransactionRefs',
+          'balance',
+          'apBalance',
+        ];
+        const protectedFields = normalizedTable === 'customers' ? protectedCustomerFields : protectedSupplierFields;
+        const touchedProtected = protectedFields.find((f) => {
+          if (data[f] === undefined) return false;
+          if (operation === 'INSERT') {
+            if (typeof data[f] === 'number' || (typeof data[f] === 'string' && data[f].trim() !== '' && Number.isFinite(Number(data[f])))) {
+              return Number(data[f]) !== 0;
+            }
+            return Boolean(data[f]);
+          }
+          return true;
+        });
+        if (touchedProtected) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
+            reason: `Authoritative financial field "${touchedProtected}" on "${normalizedTable}" cannot be modified via generic CRUD for any role. Use the authoritative /api/erp/* workflow.`,
+          };
+        }
+        if (
+          operation === 'UPDATE' &&
+          data.locationId !== undefined &&
+          (!existingData || String(data.locationId) !== String(existingData.locationId))
+        ) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'BRANCH_SCOPE_DENIED',
+            reason: `Branch ownership (locationId) on "${normalizedTable}" cannot be reassigned via generic CRUD.`,
+          };
+        }
       }
-      if (operation === 'UPDATE' && existingData && data.locationId !== undefined && String(data.locationId) !== String(existingData.locationId) && !superAdminAllowed) {
-        return {
-          allowed: false,
-          statusCode: 403,
-          code: 'BRANCH_SCOPE_DENIED',
-          reason: `Cannot reassign branch ownership on "${normalizedTable}".`,
-        };
-      }
-      if (typeof data.name !== 'string' || data.name.trim().length === 0 || data.name.length > 150) {
+      if (
+        (operation === 'INSERT' || data.name !== undefined) &&
+        (typeof data.name !== 'string' || data.name.trim().length === 0 || data.name.length > 150)
+      ) {
         return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Name is required (1-150 chars).' };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
@@ -949,6 +972,46 @@ export function authorizeMySqlOperation(params: {
 
     case 'tailoring_orders': {
       if (!staffAllowed) return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Staff session required for tailoring orders.' };
+      if (!isBootstrap) {
+        const protectedTailoringFields = [
+          'totalAmount',
+          'advancePaid',
+          'balanceDue',
+          'stitchingCharge',
+          'materialCharge',
+          'actualMaterialCost',
+          'materialUnitCostAtConsumption',
+          'paymentStatus',
+          'locationId',
+          'linkedFabricId',
+          'fabricMetersConsumed',
+          'metersConsumed',
+          'materialConsumedMovementId',
+          'materialConsumedAt',
+        ];
+        const touchedProtected = protectedTailoringFields.find((f) => {
+          if (data[f] === undefined) return false;
+          if (operation === 'INSERT') {
+            if (f === 'locationId') return false;
+            if (typeof data[f] === 'number' || (typeof data[f] === 'string' && data[f].trim() !== '' && Number.isFinite(Number(data[f])))) {
+              return Number(data[f]) !== 0;
+            }
+            return Boolean(data[f]);
+          }
+          if (f === 'locationId' && existingData) {
+            return String(data[f]) !== String(existingData[f]);
+          }
+          return true;
+        });
+        if (touchedProtected) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
+            reason: `Authoritative tailoring field "${touchedProtected}" cannot be mutated via generic CRUD for any role. Use the authoritative tailoring workflow.`,
+          };
+        }
+      }
       if (operation === 'INSERT' && !managerAllowed) {
         return {
           allowed: false,
@@ -956,26 +1019,6 @@ export function authorizeMySqlOperation(params: {
           code: 'RBAC_FORBIDDEN',
           reason: 'Manager privileges required to create tailoring orders directly.',
         };
-      }
-      if (operation === 'UPDATE' && !managerAllowed) {
-        const protectedTailoringFields = [
-          'totalAmount', 'advancePaid', 'balanceDue', 'stitchingCharge', 'materialCharge',
-          'actualMaterialCost', 'paymentStatus', 'locationId', 'linkedFabricId',
-          'fabricMetersConsumed', 'metersConsumed', 'materialConsumedMovementId', 'materialConsumedAt',
-        ];
-        const touchesProtected = protectedTailoringFields.some((f) => {
-          if (data[f] === undefined) return false;
-          if (!existingData) return true;
-          return String(data[f]) !== String(existingData[f]);
-        });
-        if (touchesProtected) {
-          return {
-            allowed: false,
-            statusCode: 403,
-            code: 'RBAC_FORBIDDEN',
-            reason: 'Non-manager staff may only update workflow/profile fields on tailoring_orders.',
-          };
-        }
       }
       if (
         (data.id !== undefined && !isValidDocId(data.id)) ||

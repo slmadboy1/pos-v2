@@ -4182,6 +4182,10 @@ const PROTECTED_SUPPLIER_FIN_FIELDS = new Set([
   'outstandingPayable',
   'paidAmount',
   'totalPurchases',
+  'lastPaymentRef',
+  'supplierTransactionRefs',
+  'balance',
+  'apBalance',
 ]);
 
 function assertOperationalPermission(
@@ -4270,36 +4274,26 @@ function assertOperationalPermission(
     }
   }
 
-  // Round 4 P0: Lock fabrics stock, pricing, tax, promo, variant & supplier fields via generic commit
+  // Round 6 P0: Lock fabrics stock, pricing, tax, promo, variant & supplier fields via generic commit for ALL roles
   if (item.collection === 'fabrics' && item.op === 'set') {
-    if (item.data?.stockByLocation !== undefined) {
+    const touchedProtected = Object.keys(item.data || {}).find((k) =>
+      PROTECTED_FABRIC_FIELDS.has(k)
+    );
+    if (touchedProtected) {
       throw new Error(
-        'RBAC_FORBIDDEN: Direct stockByLocation updates on fabrics are forbidden. Use /api/erp/stock/adjust or atomic ERP transactions.'
-      );
-    }
-    const touchesProtected = Object.keys(item.data || {}).some((k) => PROTECTED_FABRIC_FIELDS.has(k));
-    if (
-      touchesProtected &&
-      !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
-      session.role !== 'inventory_manager' &&
-      session.role !== 'accountant'
-    ) {
-      throw new Error(
-        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify protected fabric pricing/cost/variant/supplier fields.`
+        `MUTATION_VIA_ATOMIC_ERP_ONLY: Authoritative fabric field "${touchedProtected}" cannot be mutated via /api/erp/operational/commit for any role.`
       );
     }
   }
 
-  // Round 4 P0: Lock customer & supplier financial fields via generic commit
+  // Round 6 P0: Lock customer financial fields via generic commit for ALL roles
   if (item.collection === 'customers' && item.op === 'set') {
-    const touchesProtected = Object.keys(item.data || {}).some((k) => PROTECTED_CUSTOMER_FIN_FIELDS.has(k));
-    if (
-      touchesProtected &&
-      !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
-      session.role !== 'accountant'
-    ) {
+    const touchedProtected = Object.keys(item.data || {}).find((k) =>
+      PROTECTED_CUSTOMER_FIN_FIELDS.has(k)
+    );
+    if (touchedProtected) {
       throw new Error(
-        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify protected customer financial fields.`
+        `MUTATION_VIA_ATOMIC_ERP_ONLY: Authoritative customer financial field "${touchedProtected}" cannot be mutated via /api/erp/operational/commit for any role.`
       );
     }
   }
@@ -4346,16 +4340,12 @@ function assertOperationalPermission(
       );
     }
     if (item.op === 'set') {
-      const touchesProtected = Object.keys(item.data || {}).some((k) =>
+      const touchedProtected = Object.keys(item.data || {}).find((k) =>
         PROTECTED_SUPPLIER_FIN_FIELDS.has(k)
       );
-      if (
-        touchesProtected &&
-        !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
-        session.role !== 'accountant'
-      ) {
+      if (touchedProtected) {
         throw new Error(
-          `RBAC_FORBIDDEN: Role "${session.role}" cannot modify protected supplier financial fields.`
+          `MUTATION_VIA_ATOMIC_ERP_ONLY: Authoritative supplier financial field "${touchedProtected}" cannot be mutated via /api/erp/operational/commit for any role.`
         );
       }
     }

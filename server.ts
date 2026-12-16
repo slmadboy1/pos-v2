@@ -1391,7 +1391,7 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
     if (
       (normalizedOp === 'UPDATE' || normalizedOp === 'INSERT') &&
       data.id &&
-      ['return_vouchers', 'system_alerts', 'staff_users', 'fabrics', 'customers', 'suppliers'].includes(safeTable)
+      ['return_vouchers', 'system_alerts', 'staff_users', 'fabrics', 'customers', 'suppliers', 'tailoring_orders', 'bank_accounts'].includes(safeTable)
     ) {
       try {
         const [rows]: any = await conn.query(`SELECT * FROM \`${safeTable}\` WHERE id = ? LIMIT 1`, [data.id]);

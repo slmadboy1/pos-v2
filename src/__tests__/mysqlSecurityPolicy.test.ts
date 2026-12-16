@@ -239,14 +239,15 @@ describe('MySQL Security Policy & RBAC Parity with Firestore Rules', () => {
       }).allowed
     ).toBe(false);
 
-    expect(
-      authorizeMySqlOperation({
-        table: 'bank_accounts',
-        operation: 'INSERT',
-        data: { accountNumber: '123456' },
-        auth: manager,
-      }).allowed
-    ).toBe(true);
+    const mgrBankInsert = authorizeMySqlOperation({
+      table: 'bank_accounts',
+      operation: 'INSERT',
+      data: { accountNumber: '123456' },
+      auth: manager,
+    });
+    expect(mgrBankInsert.allowed).toBe(false);
+    expect(mgrBankInsert.statusCode).toBe(403);
+    expect(mgrBankInsert.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
     expect(authorizeMySqlOperation({ table: 'sales', operation: 'DELETE', data: { id: 's1' }, auth: superAdmin }).allowed).toBe(false);
     expect(authorizeMySqlOperation({ table: 'fabrics', operation: 'DELETE', data: { id: 'f1' }, auth: cashier }).allowed).toBe(false);

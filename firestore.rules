@@ -65,6 +65,17 @@ service cloud.firestore {
         || hasBranchAccess(data.locationId);
     }
 
+    // Checks both locationId and branchId (e.g., rfqs / supplierQuotations use branchId).
+    function hasBranchFieldAccess(data) {
+      return hasBranchAccessIfPresent(data)
+        && (
+          !('branchId' in data)
+          || data.branchId == null
+          || data.branchId == ''
+          || hasBranchAccess(data.branchId)
+        );
+    }
+
     // Role Hierarchy Definitions:
     // 1. Super Admin: full unrestricted system, security, settings, and staff control
     function isSuperAdmin() {
@@ -177,6 +188,10 @@ service cloud.firestore {
     // =========================================================================
     // 8. CUSTOMERS DIRECTORY (Profile-Only Updates; Zero Financial/Branch Edits)
     // =========================================================================
+    // EXPLICIT BUSINESS RULE (Shared Customer Directory):
+    // Customers are intentionally readable across all authenticated branches so returning
+    // customers can be looked up for loyalty/credit sales at any branch (matching
+    // /api/erp/query/customers, which also strips email/notes PII for cashiers).
     // Financial fields (outstandingBalance, creditLimit, totalPurchases, totalPaid,
     // loyaltyPoints, storeCreditBalance, branch ownership, AR refs) are strictly server-owned.
     match /customers/{customerId} {
@@ -528,27 +543,29 @@ service cloud.firestore {
     }
 
     match /rfqs/{rfqId} {
-      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow read: if isStaff() && hasBranchFieldAccess(resource.data);
       allow create: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
                     && isValidDocId(rfqId)
-                    && hasBranchAccessIfPresent(request.resource.data);
+                    && hasBranchFieldAccess(request.resource.data);
       allow update: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
                     && isValidDocId(rfqId)
-                    && hasBranchAccessIfPresent(resource.data)
-                    && (!('locationId' in request.resource.data) || request.resource.data.locationId == resource.data.locationId);
-      allow delete: if isManager() && hasBranchAccessIfPresent(resource.data);
+                    && hasBranchFieldAccess(resource.data)
+                    && (!('locationId' in request.resource.data) || request.resource.data.locationId == resource.data.locationId)
+                    && (!('branchId' in request.resource.data) || request.resource.data.branchId == resource.data.branchId);
+      allow delete: if isManager() && hasBranchFieldAccess(resource.data);
     }
 
     match /supplierQuotations/{quoteId} {
-      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow read: if isStaff() && hasBranchFieldAccess(resource.data);
       allow create: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
                     && isValidDocId(quoteId)
-                    && hasBranchAccessIfPresent(request.resource.data);
+                    && hasBranchFieldAccess(request.resource.data);
       allow update: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
                     && isValidDocId(quoteId)
-                    && hasBranchAccessIfPresent(resource.data)
-                    && (!('locationId' in request.resource.data) || request.resource.data.locationId == resource.data.locationId);
-      allow delete: if isManager() && hasBranchAccessIfPresent(resource.data);
+                    && hasBranchFieldAccess(resource.data)
+                    && (!('locationId' in request.resource.data) || request.resource.data.locationId == resource.data.locationId)
+                    && (!('branchId' in request.resource.data) || request.resource.data.branchId == resource.data.branchId);
+      allow delete: if isManager() && hasBranchFieldAccess(resource.data);
     }
 
     match /supplierInvoices/{invId} {

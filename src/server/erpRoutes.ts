@@ -231,7 +231,14 @@ async function insertAuditEventSql(
       ]
     );
   } catch (err: any) {
-    if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+    if (err?.code === 'ER_NO_SUCH_TABLE') {
+      throw new RedTeamSecurityError(
+        'AUDIT_UNAVAILABLE',
+        'AUDIT_UNAVAILABLE: audit_events table is missing. Financial and inventory transactions fail closed without durable audit logging.',
+        503
+      );
+    }
+    throw err;
   }
   return event;
 }
@@ -1768,7 +1775,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('INVOICE_OWNERSHIP_DENIED') ||
             message.startsWith('IMMUTABLE_')
           ? 403
-          : message.startsWith('IDEMPOTENCY_UNAVAILABLE')
+          : message.startsWith('IDEMPOTENCY_UNAVAILABLE') ||
+            message.startsWith('AUDIT_UNAVAILABLE')
           ? 503
           : message.startsWith('CHEQUE_NOT_FOUND') ||
             message.startsWith('ORIGINAL_SALE_NOT_FOUND') ||
@@ -5216,6 +5224,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return res.json({ success: true, status: 'applied', auditEvent: inserted });
     } catch (err: any) {
       if (conn) try { await conn.end(); } catch {}
+      if (err instanceof RedTeamSecurityError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+        });
+      }
       if (err?.code === 'ER_DUP_ENTRY') {
         return res.status(409).json({
           success: false,
@@ -5291,7 +5306,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const codeStatus =
         msg.startsWith('RBAC_FORBIDDEN') ||
         msg.startsWith('BRANCH_SCOPE_DENIED') ||
-        msg.startsWith('FORBIDDEN_COLLECTION')
+        msg.startsWith('FORBIDDEN_COLLECTION') ||
+        msg.startsWith('MUTATION_VIA_ATOMIC_ERP_ONLY')
           ? 403
           : msg.startsWith('DUPLICATE_')
           ? 409

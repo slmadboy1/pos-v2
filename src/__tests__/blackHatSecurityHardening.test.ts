@@ -425,7 +425,7 @@ describe('Black-Hat Security Hardening Pass', () => {
           session: cashier,
           operations: [{ op: 'set', collection: 'fabrics', docId: 'fab_1', data: { costPrice: 1 } }],
         })
-      ).rejects.toThrow(/RBAC_FORBIDDEN/);
+      ).rejects.toThrow(/MUTATION_VIA_ATOMIC_ERP_ONLY|RBAC_FORBIDDEN/);
     });
   });
 
@@ -533,7 +533,7 @@ describe('Black-Hat Security Hardening Pass', () => {
         auth: { authenticated: true, role: 'cashier', staffId: 'usr_c' },
       });
       expect(costRes.allowed).toBe(false);
-      expect(costRes.code).toBe('RBAC_FORBIDDEN');
+      expect(costRes.code).toBe('MUTATION_VIA_ATOMIC_ERP_ONLY');
 
       const logUpd = authorizeMySqlOperation({
         table: 'activity_logs',

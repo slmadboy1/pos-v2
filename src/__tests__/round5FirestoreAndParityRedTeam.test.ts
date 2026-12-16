@@ -341,7 +341,7 @@ describe('Round 5: Firestore Direct-Client Lockdown, Branch Isolation & MySQL/Fi
     for (const op of attacks) {
       await expect(
         executeFirestoreOperationalBatch({ db: fsDb.db as any, session: cashierSession, operations: [op] })
-      ).rejects.toThrow(/(RBAC_FORBIDDEN|FORBIDDEN_COLLECTION|BRANCH_SCOPE_DENIED)/);
+      ).rejects.toThrow(/(MUTATION_VIA_ATOMIC_ERP_ONLY|RBAC_FORBIDDEN|FORBIDDEN_COLLECTION|BRANCH_SCOPE_DENIED)/);
     }
 
     // Assert authoritative DB state remained completely untouched
