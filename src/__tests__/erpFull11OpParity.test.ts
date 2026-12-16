@@ -744,6 +744,7 @@ describe('Full 11-Operation Firestore/Orchestrator vs MySQL HTTP ACID Parity Sui
       locationId: 'loc_main',
       takenBy: 'Super Admin',
     };
+    cluster.seedTable('tailoring_orders', [tlrOrder]);
     const fsTlr = orchestrateTailoringConsumptionErpEffects(makeFsSnap(), tlrOrder);
     applyDelta(fsState, fsTlr);
     const sqlTlr = await postSql(

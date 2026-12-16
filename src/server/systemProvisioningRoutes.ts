@@ -193,13 +193,23 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
       );
 
       const isProd = isProductionNodeEnv(env);
-      const allowReplace = !isProd || currentState.setupRequired || Boolean(req.body?.forceReplace);
-      if (alreadyConfigured && !allowReplace && reqSession?.role !== 'super_admin' && !bootstrapValid) {
+      const bootstrapRequiredForInitialSetup =
+        String(env.ERP_BOOTSTRAP_ENABLED || '').trim().toLowerCase() === 'true';
+      // SECURITY: `forceReplace` is NEVER an authorization bypass.
+      const isAuthorizedAdminOrBootstrap = reqSession?.role === 'super_admin' || bootstrapValid;
+      if (isProd && alreadyConfigured && !isAuthorizedAdminOrBootstrap) {
         return res.status(403).json({
           success: false,
           code: 'SETUP_ALREADY_CONFIGURED',
           error:
-            'Database configuration is already initialized. Super Admin authentication is required to modify Firebase configuration in production.',
+            'Database configuration is already initialized. Super Admin authentication or valid bootstrap secret is required to modify Firebase configuration in production.',
+        });
+      }
+      if (isProd && !alreadyConfigured && bootstrapRequiredForInitialSetup && !isAuthorizedAdminOrBootstrap) {
+        return res.status(403).json({
+          success: false,
+          code: 'BOOTSTRAP_SECRET_REQUIRED',
+          error: 'Valid server bootstrap secret or Super Admin session is required for initial production setup.',
         });
       }
 
@@ -288,6 +298,24 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         providedBootstrap &&
           verifyServerBootstrapSecret({ providedSecret: providedBootstrap, env }).valid
       );
+
+      const isProdActivate = isProductionNodeEnv(env);
+      const bootstrapEnabledActivate =
+        String(env.ERP_BOOTSTRAP_ENABLED || '').trim().toLowerCase() === 'true';
+      const isAuthorizedActivate = reqSession?.role === 'super_admin' || bootstrapValid;
+
+      if (
+        isProdActivate &&
+        !currentState.persistedAuthoritativeBackend &&
+        bootstrapEnabledActivate &&
+        !isAuthorizedActivate
+      ) {
+        return res.status(403).json({
+          success: false,
+          code: 'BOOTSTRAP_SECRET_REQUIRED',
+          error: 'Valid server bootstrap secret or Super Admin session is required to activate the initial production backend.',
+        });
+      }
 
       // Once a backend is persisted on the server, switching to the other backend requires
       // explicit Super Admin authorization + confirmCutover=true.

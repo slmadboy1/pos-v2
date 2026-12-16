@@ -578,18 +578,45 @@ export function authorizeMySqlOperation(params: {
           reason: 'Direct stockByLocation updates on fabrics are forbidden. Use /api/erp/stock/adjust or atomic ERP transactions.',
         };
       }
-      const touchesCostOrSupplier =
+      const touchesPriceOrMaster =
         data.costPrice !== undefined ||
         data.avgUnitCost !== undefined ||
+        data.retailPrice !== undefined ||
+        data.offerPrice !== undefined ||
         data.wholesalePrice !== undefined ||
+        data.minWholesaleQty !== undefined ||
+        data.taxRatePercent !== undefined ||
+        data.discountType !== undefined ||
+        data.discountValue !== undefined ||
+        data.sameBarcodeMultiPrice !== undefined ||
+        data.barcodePriceVariants !== undefined ||
+        data.colorSizeVariants !== undefined ||
         data.supplierId !== undefined ||
         data.supplier !== undefined;
-      if (touchesCostOrSupplier && !managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
+      if (touchesPriceOrMaster && !managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
         return {
           allowed: false,
           statusCode: 403,
           code: 'RBAC_FORBIDDEN',
-          reason: 'Manager, Inventory Manager, or Accountant privileges required to modify product cost, wholesale, or supplier fields.',
+          reason: 'Manager, Inventory Manager, or Accountant privileges required to modify product pricing, tax, promo, variant, cost, or supplier fields.',
+        };
+      }
+      if (
+        operation === 'UPDATE' &&
+        existingData &&
+        (data.retailPrice !== undefined && Number(data.retailPrice) !== Number(existingData.retailPrice) ||
+          data.offerPrice !== undefined && Number(data.offerPrice) !== Number(existingData.offerPrice) ||
+          data.wholesalePrice !== undefined && Number(data.wholesalePrice) !== Number(existingData.wholesalePrice) ||
+          data.costPrice !== undefined && Number(data.costPrice) !== Number(existingData.costPrice)) &&
+        !managerAllowed &&
+        role !== 'inventory_manager' &&
+        role !== 'accountant'
+      ) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Only Manager, Inventory Manager, or Accountant may alter authoritative product prices.',
         };
       }
       if (
@@ -735,8 +762,49 @@ export function authorizeMySqlOperation(params: {
       if (!staffAllowed) {
         return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: `Staff session required for ${normalizedTable}.` };
       }
+      const protectedCustomerFields = ['outstandingBalance', 'creditLimit', 'totalPurchases', 'totalPaid', 'loyaltyPoints', 'storeCreditBalance'];
+      const protectedSupplierFields = ['outstandingPayable', 'paidAmount', 'totalPurchases'];
+      const protectedFields = normalizedTable === 'customers' ? protectedCustomerFields : protectedSupplierFields;
+      const touchesProtected = protectedFields.some((f) => {
+        if (data[f] === undefined) return false;
+        if (operation === 'INSERT') return Number(data[f] || 0) !== 0;
+        if (existingData) return Number(data[f]) !== Number(existingData[f]);
+        return true;
+      });
+      if (touchesProtected && !managerAllowed && role !== 'accountant') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: `Manager or Accountant authority required to modify financial fields on "${normalizedTable}".`,
+        };
+      }
       if (typeof data.name !== 'string' || data.name.trim().length === 0 || data.name.length > 150) {
         return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Name is required (1-150 chars).' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'pricing_rules': {
+      if (!managerAllowed && role !== 'accountant') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Manager or Accountant authority required to create or modify pricing_rules.',
+        };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'warehouse_locations': {
+      if (!superAdminAllowed && role !== 'branch_admin') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Admin authority required to modify warehouse_locations.',
+        };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }

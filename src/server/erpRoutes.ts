@@ -117,13 +117,18 @@ import {
   upsertStockBalanceNonDestructiveSql,
 } from './mysqlDomainWrites';
 import {
+  assertWarehouseBelongsToBranch,
   buildServerVerifiedChequeRecord,
+  CASHIER_MAX_CASH_OUT_WITHOUT_OVERRIDE,
   computeCanonicalPayloadHash,
   RedTeamSecurityError,
   validateAndBuildAuthoritativeReturn,
   validateAndSanitizeCashTx,
+  validateGrnAgainstAuthoritativePo,
+  validatePositiveAdjustmentUnitCost,
   validatePositiveMoneyAmount,
   validateSupplierAllocationsAgainstLiveInvoices,
+  validateSupplierInvoiceAgainstPoGrn,
 } from './returnAndPaymentSecurity';
 
 export interface ErpRouteDependencies {
@@ -514,12 +519,36 @@ async function applyStockMovementSql(
   costSnapshot?: InventoryCostSnapshot;
 }> {
   const variantId = params.variantId || 'base';
+  // Enforce authoritative warehouse -> branch ownership before touching stock_balances
+  let warehouseRow: Record<string, any> | null = null;
+  try {
+    const [whRows]: any = await conn.query(
+      'SELECT * FROM `warehouse_locations` WHERE `id` = ? LIMIT 1',
+      [params.warehouseLocationId]
+    );
+    warehouseRow = whRows?.[0] || null;
+  } catch (whErr: any) {
+    if (whErr?.code !== 'ER_NO_SUCH_TABLE') throw whErr;
+  }
+  assertWarehouseBelongsToBranch({
+    warehouseLocationId: params.warehouseLocationId,
+    branchId: params.branchId,
+    warehouseRow,
+  });
+
   const balanceId = `${params.fabricId}__${variantId}__${params.warehouseLocationId}`;
   const [rows]: any = await conn.query(
     'SELECT * FROM `stock_balances` WHERE id = ? LIMIT 1 FOR UPDATE',
     [balanceId]
   );
   const existingRow = rows?.[0] || null;
+  if (existingRow?.branchId && String(existingRow.branchId) !== String(params.branchId)) {
+    throw new RedTeamSecurityError(
+      'WAREHOUSE_BRANCH_MISMATCH',
+      `Stock balance "${balanceId}" belongs to branch "${existingRow.branchId}", not "${params.branchId}".`,
+      403
+    );
+  }
 
   if (!existingRow && params.deltaQty < 0 && !params.allowUninitializedBalance) {
     throw new Error(
@@ -1420,13 +1449,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         message.startsWith('OVERRIDE_REQUIRED') ||
         message.startsWith('INVALID_OVERRIDE') ||
         message.startsWith('BRANCH_SCOPE_DENIED') ||
+        message.startsWith('WAREHOUSE_BRANCH_MISMATCH') ||
+        message.startsWith('COST_OVERRIDE_REQUIRED') ||
+        message.startsWith('CASHIER_CASHOUT_OVERRIDE_REQUIRED') ||
+        message.startsWith('PO_SUPPLIER_MISMATCH') ||
+        message.startsWith('PO_BRANCH_MISMATCH') ||
+        message.startsWith('GRN_SUPPLIER_MISMATCH') ||
+        message.startsWith('GRN_BRANCH_MISMATCH') ||
+        message.startsWith('JOURNAL_BRANCH_DENIED') ||
         message.startsWith('RBAC_FORBIDDEN') ||
         message.startsWith('CUSTOMER_MISMATCH') ||
         message.startsWith('INVOICE_OWNERSHIP_DENIED')
           ? 403
+          : message.startsWith('IDEMPOTENCY_UNAVAILABLE')
+          ? 503
           : message.startsWith('CHEQUE_NOT_FOUND') ||
             message.startsWith('ORIGINAL_SALE_NOT_FOUND') ||
-            message.startsWith('BANK_ACCOUNT_NOT_FOUND')
+            message.startsWith('BANK_ACCOUNT_NOT_FOUND') ||
+            message.startsWith('PO_NOT_FOUND') ||
+            message.startsWith('GRN_NOT_FOUND') ||
+            message.startsWith('TAILORING_ORDER_NOT_FOUND')
           ? 404
           : message.startsWith('INSUFFICIENT_') ||
             message.startsWith('UNBALANCED_') ||
@@ -1434,6 +1476,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('DUPLICATE_') ||
             message.startsWith('CREDIT_LIMIT_') ||
             message.startsWith('OVER_RECEIPT_') ||
+            message.startsWith('GRN_EXCEEDS_PO') ||
+            message.startsWith('PO_CANCELLED') ||
+            message.startsWith('SALE_HAS_RETURNS') ||
+            message.startsWith('TAILORING_ALREADY_CONSUMED') ||
             message.startsWith('MISSING_STOCK_BALANCE') ||
             message.startsWith('MISSING_COST_DATA') ||
             message.startsWith('VARIANCE_HOLD') ||
@@ -1645,7 +1691,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               code: 'IDEMPOTENCY_IN_FLIGHT',
               error: 'Concurrent duplicate request in progress for this idempotency key.',
             });
-          } else if (lockErr?.code !== 'ER_NO_SUCH_TABLE') {
+          } else if (lockErr?.code === 'ER_NO_SUCH_TABLE') {
+            throw new RedTeamSecurityError(
+              'IDEMPOTENCY_UNAVAILABLE',
+              'IDEMPOTENCY_UNAVAILABLE: sync_idempotency_keys table is missing. Financial transactions fail closed without durable idempotency.',
+              503
+            );
+          } else {
             throw lockErr;
           }
         }
@@ -1704,13 +1756,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('DISCOUNT_OVERRIDE_REQUIRED') ||
             message.startsWith('RBAC_FORBIDDEN') ||
             message.startsWith('BRANCH_SCOPE_DENIED') ||
+            message.startsWith('WAREHOUSE_BRANCH_MISMATCH') ||
+            message.startsWith('COST_OVERRIDE_REQUIRED') ||
+            message.startsWith('CASHIER_CASHOUT_OVERRIDE_REQUIRED') ||
+            message.startsWith('PO_SUPPLIER_MISMATCH') ||
+            message.startsWith('PO_BRANCH_MISMATCH') ||
+            message.startsWith('GRN_SUPPLIER_MISMATCH') ||
+            message.startsWith('GRN_BRANCH_MISMATCH') ||
+            message.startsWith('JOURNAL_BRANCH_DENIED') ||
             message.startsWith('CUSTOMER_MISMATCH') ||
             message.startsWith('INVOICE_OWNERSHIP_DENIED') ||
             message.startsWith('IMMUTABLE_')
           ? 403
+          : message.startsWith('IDEMPOTENCY_UNAVAILABLE')
+          ? 503
           : message.startsWith('CHEQUE_NOT_FOUND') ||
             message.startsWith('ORIGINAL_SALE_NOT_FOUND') ||
-            message.startsWith('BANK_ACCOUNT_NOT_FOUND')
+            message.startsWith('BANK_ACCOUNT_NOT_FOUND') ||
+            message.startsWith('PO_NOT_FOUND') ||
+            message.startsWith('GRN_NOT_FOUND') ||
+            message.startsWith('TAILORING_ORDER_NOT_FOUND')
           ? 404
           : message.startsWith('INSUFFICIENT_') ||
             message.startsWith('UNBALANCED_') ||
@@ -1718,6 +1783,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             message.startsWith('DUPLICATE_') ||
             message.startsWith('CREDIT_LIMIT_') ||
             message.startsWith('OVER_RECEIPT_') ||
+            message.startsWith('GRN_EXCEEDS_PO') ||
+            message.startsWith('PO_CANCELLED') ||
+            message.startsWith('SALE_HAS_RETURNS') ||
+            message.startsWith('TAILORING_ALREADY_CONSUMED') ||
             message.startsWith('MISSING_STOCK_BALANCE') ||
             message.startsWith('MISSING_COST_DATA') ||
             message.startsWith('VARIANCE_HOLD') ||
@@ -2290,6 +2359,31 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           throw new Error(
             `BRANCH_SCOPE_DENIED: Operator lacks permission to void sales in branch ${parsedSale.locationId}.`
           );
+        }
+        // Reject voiding a sale that already has partial/full returns or exchanges
+        const retStatusLower = String(parsedSale.returnStatus || '').toLowerCase();
+        if (retStatusLower === 'partial_return' || retStatusLower === 'full_return' || retStatusLower === 'exchanged') {
+          throw new RedTeamSecurityError(
+            'SALE_HAS_RETURNS',
+            `Sale "${parsedSale.invoiceNumber || saleId}" has status "${parsedSale.returnStatus}" and cannot be voided.`,
+            409
+          );
+        }
+        try {
+          const [existingRets]: any = await conn.query(
+            'SELECT `id` FROM `returns` WHERE `originalSaleId` = ? LIMIT 1 FOR UPDATE',
+            [saleId]
+          );
+          if (existingRets?.[0]) {
+            throw new RedTeamSecurityError(
+              'SALE_HAS_RETURNS',
+              `Sale "${parsedSale.invoiceNumber || saleId}" already has return record "${existingRets[0].id}" and cannot be voided.`,
+              409
+            );
+          }
+        } catch (retErr: any) {
+          if (retErr instanceof RedTeamSecurityError) throw retErr;
+          if (retErr?.code !== 'ER_NO_SUCH_TABLE') throw retErr;
         }
 
         const delta = createEmptyDelta();
@@ -3050,13 +3144,32 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         const qtyNum = Number(deltaQty);
         const whId = warehouseLocationId || getDefaultWarehouseId(branchId, 'showroom');
 
+        let validatedIncomingCost = unitCost !== undefined ? Number(unitCost) : undefined;
+        if (qtyNum > 0) {
+          const existingAvg = await resolveBranchExistingAvgCostSql(
+            conn,
+            fabricId,
+            variantId || 'base',
+            branchId
+          );
+          validatedIncomingCost = validatePositiveAdjustmentUnitCost({
+            existingAvgCost: existingAvg,
+            clientUnitCost: validatedIncomingCost,
+            hasOverride: Boolean(overrideClaims),
+            isManagerOrAbove:
+              session.role === 'super_admin' ||
+              session.role === 'branch_admin' ||
+              session.role === 'store_manager',
+          });
+        }
+
         const mov = await applyStockMovementSql(conn, {
           fabricId,
           variantId: variantId || 'base',
           branchId,
           warehouseLocationId: whId,
           deltaQty: qtyNum,
-          unitCostIncoming: unitCost !== undefined ? Number(unitCost) : undefined,
+          unitCostIncoming: validatedIncomingCost,
           movementType: movementType || 'stock_adjustment',
           referenceDocType: 'stock_adjustment',
           referenceDocId: key,
@@ -3628,6 +3741,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
         }
         let lockedPo: any = null;
+        let poUnitCostMap = new Map<string, number>();
         if (grn.purchaseOrderId) {
           try {
             const [poRows]: any = await conn.query(
@@ -3635,28 +3749,36 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               [grn.purchaseOrderId]
             );
             lockedPo = poRows?.[0] || null;
-            if (lockedPo && lockedPo.status === 'cancelled') {
-              throw new Error(
-                `PO ${grn.poNumber || grn.purchaseOrderId} is cancelled and cannot receive stock.`
-              );
-            }
           } catch (err: any) {
             if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
           }
+          if (!lockedPo) {
+            throw new RedTeamSecurityError(
+              'PO_NOT_FOUND',
+              `Referenced PO "${grn.purchaseOrderId}" does not exist.`,
+              404
+            );
+          }
+          poUnitCostMap = validateGrnAgainstAuthoritativePo({ grn, po: lockedPo });
         }
 
         let inventoryAmount = 0;
-        const backstoreWh = getDefaultWarehouseId(grn.locationId, 'back_store');
+        const backstoreWh = grn.warehouseLocationId || getDefaultWarehouseId(grn.locationId, 'back_store');
         for (let idx = 0; idx < grn.items.length; idx += 1) {
           const norm = normalizeGrnLineItem(grn.items[idx]);
           if (!norm.fabricId || norm.acceptedMeters <= 0) continue;
+          const rawLine = grn.items[idx];
+          const poAuthCost =
+            (rawLine?.poItemId && poUnitCostMap.get(String(rawLine.poItemId))) ||
+            poUnitCostMap.get(norm.fabricId);
+          const effectiveUnitCost = poAuthCost !== undefined && poAuthCost > 0 ? poAuthCost : norm.unitCostRate;
           const mov = await applyStockMovementSql(conn, {
             fabricId: norm.fabricId,
             variantId: norm.variantId,
             branchId: grn.locationId,
             warehouseLocationId: backstoreWh,
             deltaQty: norm.acceptedMeters,
-            unitCostIncoming: norm.unitCostRate,
+            unitCostIncoming: effectiveUnitCost,
             movementType: 'purchase_receipt',
             referenceDocType: 'grn',
             referenceDocId: grn.id,
@@ -3683,9 +3805,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           }
         }
 
-        const effectiveAmount =
-          inventoryAmount ||
-          Number(grn.totalAcceptedValue ?? grn.totalAcceptedAmount ?? 0);
+        const effectiveAmount = roundMoney(inventoryAmount);
         let journalEntryId: string | undefined;
         if (effectiveAmount > 0) {
           const je = await insertJournalAndLinesSql(
@@ -3848,25 +3968,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
         }
 
-        // Duplicate GRN invoice guard
-        if (rawInv.grnId) {
-          const [dupInv]: any = await conn.query(
-            'SELECT id, invoiceNumber FROM `supplier_invoices` WHERE grnId = ? AND id <> ? AND status <> ? LIMIT 1',
-            [rawInv.grnId, invId, 'voided']
-          );
-          if (dupInv?.[0]) {
-            throw new Error(
-              `DUPLICATE_GRN_INVOICE: GRN ${rawInv.grnNumber || rawInv.grnId} has already been billed on Invoice ${dupInv[0].invoiceNumber}.`
-            );
-          }
-        }
-
-        // Server-side 3-Way Match verification when PO/GRN exist in MySQL
+        // Lock referenced PO and GRN BEFORE checking duplicate invoice (prevents concurrent double-invoicing)
         let poDoc: any = undefined;
         let grnDoc: any = undefined;
         if (rawInv.purchaseOrderId) {
           const [poRows]: any = await conn.query(
-            'SELECT * FROM `inward_purchase_orders` WHERE id = ? LIMIT 1',
+            'SELECT * FROM `inward_purchase_orders` WHERE id = ? LIMIT 1 FOR UPDATE',
             [rawInv.purchaseOrderId]
           );
           if (poRows?.[0]) {
@@ -3881,7 +3988,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
         if (rawInv.grnId) {
           const [grnRows]: any = await conn.query(
-            'SELECT * FROM `goods_received_notes` WHERE id = ? LIMIT 1',
+            'SELECT * FROM `goods_received_notes` WHERE id = ? LIMIT 1 FOR UPDATE',
             [rawInv.grnId]
           );
           if (grnRows?.[0]) {
@@ -3892,6 +3999,25 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                   ? JSON.parse(grnRows[0].items)
                   : grnRows[0].items || [],
             };
+          }
+        }
+
+        const verifiedTotals = validateSupplierInvoiceAgainstPoGrn({
+          invoice: rawInv,
+          po: poDoc,
+          grn: grnDoc,
+        });
+
+        // Duplicate GRN invoice guard (serialized under the FOR UPDATE lock above)
+        if (rawInv.grnId) {
+          const [dupInv]: any = await conn.query(
+            'SELECT id, invoiceNumber FROM `supplier_invoices` WHERE grnId = ? AND id <> ? AND status <> ? LIMIT 1 FOR UPDATE',
+            [rawInv.grnId, invId, 'voided']
+          );
+          if (dupInv?.[0]) {
+            throw new Error(
+              `DUPLICATE_GRN_INVOICE: GRN ${rawInv.grnNumber || rawInv.grnId} has already been billed on Invoice ${dupInv[0].invoiceNumber}.`
+            );
           }
         }
 
@@ -3912,14 +4038,17 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           ...rawInv,
           id: invId,
           invoiceNumber: invNum,
+          subtotal: verifiedTotals.subtotal,
+          taxTotal: verifiedTotals.taxTotal,
+          grandTotal: verifiedTotals.grandTotal,
           threeWayMatchStatus: finalMatchStatus,
           matchVarianceAmount: matchRes.varianceAmount,
           matchNotes: matchRes.issues.join(' | '),
           status: finalInvStatus,
           paidAmount: Number(rawInv.paidAmount || 0),
-          balanceDue: Number(rawInv.balanceDue ?? rawInv.grandTotal ?? 0),
-          createdBy: rawInv.createdBy || session.name || session.username,
-          createdAt: rawInv.createdAt || new Date().toISOString(),
+          balanceDue: verifiedTotals.balanceDue,
+          createdBy: session.name || session.username,
+          createdAt: new Date().toISOString(),
         };
 
         let journalEntryId: string | undefined;
@@ -4279,6 +4408,53 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       'tailoring_consumption',
       async (conn, session, overrideClaims) => {
         const delta = createEmptyDelta();
+
+        // Lock and verify authoritative tailoring order BEFORE consuming stock
+        const [tlrRows]: any = await conn.query(
+          'SELECT * FROM `tailoring_orders` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+          [orderId]
+        );
+        const liveOrder = tlrRows?.[0];
+        if (!liveOrder) {
+          throw new RedTeamSecurityError(
+            'TAILORING_ORDER_NOT_FOUND',
+            `Tailoring order "${orderId}" does not exist.`,
+            404
+          );
+        }
+        if (liveOrder.locationId && !userHasBranchAccess(session, String(liveOrder.locationId))) {
+          throw new RedTeamSecurityError(
+            'BRANCH_SCOPE_DENIED',
+            `Tailoring order "${orderId}" belongs to branch "${liveOrder.locationId}".`,
+            403
+          );
+        }
+        const liveBranchId = String(liveOrder.locationId || branchId);
+        if (liveOrder.materialConsumedMovementId) {
+          throw new RedTeamSecurityError(
+            'TAILORING_ALREADY_CONSUMED',
+            `Tailoring order "${orderId}" has already consumed fabric (movement "${liveOrder.materialConsumedMovementId}").`,
+            409
+          );
+        }
+        const expectedFabricId = String(liveOrder.linkedFabricId || '').trim();
+        if (expectedFabricId && expectedFabricId !== String(fabricId).trim()) {
+          throw new RedTeamSecurityError(
+            'MATERIAL_NOT_IN_ORDER',
+            `Fabric "${fabricId}" does not match tailoring order "${orderId}" assigned fabric "${expectedFabricId}".`,
+            400
+          );
+        }
+        const maxOrderMeters = Number(liveOrder.fabricMetersConsumed ?? liveOrder.metersConsumed ?? 0);
+        if (maxOrderMeters > 0 && Number(metersConsumed) > maxOrderMeters + 0.0001) {
+          throw new RedTeamSecurityError(
+            'INVALID_QUANTITY',
+            `Requested consumption (${metersConsumed}) exceeds order allocation (${maxOrderMeters}) on "${orderId}".`,
+            400
+          );
+        }
+        const safeMeters = maxOrderMeters > 0 ? Math.min(Number(metersConsumed), maxOrderMeters) : Number(metersConsumed);
+
         const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
         const allowNegative =
           storeAllowsNegative ||
@@ -4289,13 +4465,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         const mov = await applyStockMovementSql(conn, {
           fabricId,
           variantId,
-          branchId,
+          branchId: liveBranchId,
           warehouseLocationId,
-          deltaQty: -Math.abs(Number(metersConsumed)),
+          deltaQty: -Math.abs(safeMeters),
           movementType: 'tailoring_consumption',
           referenceDocType: 'tailoring_order',
           referenceDocId: orderId,
-          referenceNumber: orderObj?.orderNumber || orderId,
+          referenceNumber: liveOrder.orderNumber || orderId,
           actorId: session.staffId,
           actorName: session.name || session.username,
           idempotencyKey: idempotencyKey || `tail_${orderId}`,
@@ -4309,10 +4485,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           buildTailoringConsumptionJournalInput({
             order: {
               id: orderId,
-              orderNumber: req.body?.orderNumber || orderObj?.orderNumber || orderId,
-              locationId: branchId,
-              bookingDate:
-                req.body?.bookingDate || orderObj?.bookingDate || new Date().toISOString(),
+              orderNumber: liveOrder.orderNumber || orderId,
+              locationId: liveBranchId,
+              bookingDate: liveOrder.bookingDate || new Date().toISOString(),
             } as any,
             materialCost: mov.totalCostImpact,
             createdBy: session.name || session.username,
@@ -4322,41 +4497,20 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         delta.newJournalLines.push(...je.lines);
 
         const updatedOrder = {
-          ...(orderObj || { id: orderId, locationId: branchId }),
+          ...liveOrder,
           actualMaterialCost: mov.totalCostImpact,
           materialUnitCostAtConsumption: mov.unitCostAtEvent,
           materialConsumedMovementId: mov.movement?.id,
         };
-        try {
-          const [existingTlr]: any = await conn.query(
-            'SELECT `id` FROM `tailoring_orders` WHERE `id` = ? LIMIT 1 FOR UPDATE',
-            [updatedOrder.id]
-          );
-          if (existingTlr?.[0]) {
-            await conn.query(
-              'UPDATE `tailoring_orders` SET `actualMaterialCost` = ?, `materialUnitCostAtConsumption` = ?, `materialConsumedMovementId` = ? WHERE `id` = ?',
-              [
-                mov.totalCostImpact,
-                mov.unitCostAtEvent,
-                mov.movement?.id || null,
-                updatedOrder.id,
-              ]
-            );
-          } else {
-            await conn.query(
-              'INSERT INTO `tailoring_orders` (`id`, `locationId`, `actualMaterialCost`, `materialUnitCostAtConsumption`, `materialConsumedMovementId`) VALUES (?, ?, ?, ?, ?)',
-              [
-                updatedOrder.id,
-                branchId,
-                mov.totalCostImpact,
-                mov.unitCostAtEvent,
-                mov.movement?.id || null,
-              ]
-            );
-          }
-        } catch (err: any) {
-          if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
-        }
+        await conn.query(
+          'UPDATE `tailoring_orders` SET `actualMaterialCost` = ?, `materialUnitCostAtConsumption` = ?, `materialConsumedMovementId` = ? WHERE `id` = ?',
+          [
+            mov.totalCostImpact,
+            mov.unitCostAtEvent,
+            mov.movement?.id || null,
+            orderId,
+          ]
+        );
 
         const audit = await insertAuditEventSql(
           conn,
@@ -4428,12 +4582,25 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       cashTx.locationId,
       idempotencyKey || `cash_exp_${cashTx.id}`,
       'cash_transaction',
-      async (conn, session) => {
+      async (conn, session, overrideClaims) => {
         const safeCashTx = validateAndSanitizeCashTx(
           cashTx,
           session.staffId,
           session.name || session.username
         );
+        if (
+          session.role === 'cashier' &&
+          safeCashTx.type === 'cash_out' &&
+          safeCashTx.category !== 'sale' &&
+          safeCashTx.amount > CASHIER_MAX_CASH_OUT_WITHOUT_OVERRIDE &&
+          !overrideClaims
+        ) {
+          throw new RedTeamSecurityError(
+            'CASHIER_CASHOUT_OVERRIDE_REQUIRED',
+            'Cashier cash-out expenses require manager override authorization.',
+            403
+          );
+        }
         const delta = createEmptyDelta();
         let journalEntryId: string | undefined;
 
@@ -4794,6 +4961,16 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || entry.idempotencyKey || `man_je_${Date.now()}`,
       'manual_journal',
       async (conn, session) => {
+        for (const line of entry.lines || []) {
+          const lineBranch = String(line?.locationId || entry.locationId || '').trim();
+          if (lineBranch && !userHasBranchAccess(session, lineBranch)) {
+            throw new RedTeamSecurityError(
+              'JOURNAL_BRANCH_DENIED',
+              `Journal line targets unauthorized branch "${lineBranch}".`,
+              403
+            );
+          }
+        }
         const delta = createEmptyDelta();
         const je = await insertJournalAndLinesSql(conn, {
           ...entry,

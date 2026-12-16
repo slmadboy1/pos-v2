@@ -840,8 +840,8 @@ describe('Real Database ACID Concurrency, Failure Rollback & Fail-Closed Securit
       },
       { Authorization: `Bearer ${mgrToken}` }
     );
-    expect(badReturn.status).toBe(409);
-    expect(String(badReturn.data.error)).toContain('MISSING_COST_DATA');
+    expect(badReturn.status).toBe(400);
+    expect(String(badReturn.data.error)).toContain('ORIGINAL_SALE_REQUIRED');
   });
 
   it('10. Executes 55+ mixed ERP transactions over real HTTP + SQL ACID DB and passes 12/12 Integrity Check invariants', async () => {
@@ -1166,6 +1166,17 @@ describe('Real Database ACID Concurrency, Failure Rollback & Fail-Closed Securit
 
     // 7) 5 Tailoring Consumptions + 5 Cash Expenses
     for (let tl = 1; tl <= 5; tl++) {
+      cluster.seedTable('tailoring_orders', [
+        {
+          id: `tlr_bulk_${tl}`,
+          orderNumber: `TLR-BLK-${tl}`,
+          locationId: 'loc_main',
+          linkedFabricId: 'fab_wool',
+          fabricMetersConsumed: 2,
+          bookingDate: '2026-11-15',
+          status: 'fabric_cut',
+        },
+      ]);
       const tRes = await harness.postJson(
         '/api/erp/tailoring/consume',
         {

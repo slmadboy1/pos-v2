@@ -836,21 +836,23 @@ describe('Firestore Backend ACID Concurrency, Rollback, Missing-Cost, Integrity 
     }
 
     for (let i = 1; i <= 2; i++) {
+      const orderDoc = {
+        id: `tlr_s_${i}`,
+        orderNumber: `TLR-S-${i}`,
+        locationId: 'loc_main',
+        customerName: 'Bespoke Guest',
+        linkedFabricId: 'fab_merino_1',
+        metersConsumed: 2,
+        bookingDate: '2026-11-15',
+        stitchingCharge: 3500,
+      };
+      cluster.seedDoc('tailoringOrders', orderDoc.id, orderDoc);
       const res = await harness.postJson(
         '/api/erp/tailoring/consume',
         {
           config: { activeProvider: 'firestore' },
           idempotencyKey: `idem_tlr_s_${i}`,
-          order: {
-            id: `tlr_s_${i}`,
-            orderNumber: `TLR-S-${i}`,
-            locationId: 'loc_main',
-            customerName: 'Bespoke Guest',
-            linkedFabricId: 'fab_merino_1',
-            metersConsumed: 2,
-            bookingDate: '2026-11-15',
-            stitchingCharge: 3500,
-          },
+          order: orderDoc,
         },
         authHeader
       );
@@ -1091,18 +1093,21 @@ describe('Firestore Backend ACID Concurrency, Rollback, Missing-Cost, Integrity 
     });
 
     // 7. Tailoring Consumption
+    const parTlrOrder = {
+      id: 'tlr_par_1',
+      orderNumber: 'TLR-PAR-1',
+      locationId: 'loc_main',
+      customerName: 'Suit Client',
+      linkedFabricId: 'fab_merino_1',
+      metersConsumed: 3,
+      bookingDate: '2026-11-15',
+      stitchingCharge: 4500,
+    };
+    fsCluster.seedDoc('tailoringOrders', parTlrOrder.id, parTlrOrder);
+    sqlCluster.seedTable('tailoring_orders', [parTlrOrder]);
     await execBoth('/api/erp/tailoring/consume', {
       idempotencyKey: 'par_tlr_1',
-      order: {
-        id: 'tlr_par_1',
-        orderNumber: 'TLR-PAR-1',
-        locationId: 'loc_main',
-        customerName: 'Suit Client',
-        linkedFabricId: 'fab_merino_1',
-        metersConsumed: 3,
-        bookingDate: '2026-11-15',
-        stitchingCharge: 4500,
-      },
+      order: parTlrOrder,
     });
 
     // 8. Stock Adjustment

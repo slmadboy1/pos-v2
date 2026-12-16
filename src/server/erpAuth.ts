@@ -233,7 +233,6 @@ export const ROLE_PERMISSION_MATRIX: Record<string, ReadonlySet<SensitiveActionT
     'transfer_dispatch',
     'transfer_receive',
     'tailoring_consume',
-    'journal_post',
   ]),
   store_manager: new Set<SensitiveActionType>([
     'discount_override',
@@ -276,9 +275,11 @@ export function rolePermitsAction(role: string, action: SensitiveActionType): bo
 }
 
 export function userHasBranchAccess(session: ErpSessionUser, branchId: string): boolean {
-  const isGlobalRole =
-    session.role === 'super_admin' || session.role === 'accountant' || session.role === 'auditor';
+  const isSuperAdmin = session.role === 'super_admin';
   const isGlobalAssignment = !session.assignedLocationId || session.assignedLocationId === 'all';
+  const isGlobalRole =
+    isSuperAdmin ||
+    ((session.role === 'accountant' || session.role === 'auditor') && isGlobalAssignment);
   if (!branchId || branchId === 'all') {
     return isGlobalRole || isGlobalAssignment;
   }

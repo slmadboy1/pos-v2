@@ -336,10 +336,10 @@ export function validateAndBuildAuthoritativeReturn(params: {
         404
       );
     }
-    if (params.allowStandaloneReturn === false) {
+    if (params.allowStandaloneReturn !== true) {
       throw new RedTeamSecurityError(
         'ORIGINAL_SALE_REQUIRED',
-        'Refund requires a verified originalSaleId.',
+        'Return/refund requires a verified originalSaleId from an authoritative sale.',
         400
       );
     }
@@ -613,3 +613,258 @@ export function buildServerVerifiedChequeRecord(params: {
     status: 'pending',
   } as ChequeRecord;
 }
+
+/**
+ * Verifies a requested warehouse belongs to the authorized branch.
+ * Checks both live DB warehouse row (when present) and deterministic `wh_<branch>_...` ID encoding.
+ */
+export function assertWarehouseBelongsToBranch(params: {
+  warehouseLocationId: string;
+  branchId: string;
+  warehouseRow?: Record<string, any> | null;
+}): void {
+  const { warehouseLocationId, branchId, warehouseRow } = params;
+  const whId = String(warehouseLocationId || '').trim();
+  const bId = String(branchId || '').trim();
+  if (!whId || !bId) return;
+
+  if (warehouseRow) {
+    const ownerBranch = String(warehouseRow.branchId || warehouseRow.locationId || '').trim();
+    if (ownerBranch && ownerBranch !== bId) {
+      throw new RedTeamSecurityError(
+        'WAREHOUSE_BRANCH_MISMATCH',
+        `Warehouse "${whId}" belongs to branch "${ownerBranch}", not "${bId}".`,
+        403
+      );
+    }
+    return;
+  }
+
+  // Deterministic warehouse naming guard even when warehouse_locations table is unseeded
+  if (whId.startsWith('wh_')) {
+    const isKnownForBranch =
+      whId === `wh_branch_${bId}` ||
+      whId === `wh_main_${bId}` ||
+      whId.startsWith(`wh_${bId}_`);
+    if (!isKnownForBranch) {
+      throw new RedTeamSecurityError(
+        'WAREHOUSE_BRANCH_MISMATCH',
+        `Warehouse "${whId}" does not belong to branch "${bId}".`,
+        403
+      );
+    }
+  }
+}
+
+/**
+ * Validates positive stock adjustment valuation so clients cannot manufacture inventory value.
+ * - If existing balance has avgUnitCost > 0: defaults to existing avgUnitCost; if client supplies a
+ *   unitCost deviating > 50% from existing avgUnitCost, requires an authorized manager override.
+ * - If balance is uninitialized: requires positive finite unitCost and rejects absurd unit costs (> 1,000,000)
+ *   without explicit manager override.
+ */
+export function validatePositiveAdjustmentUnitCost(params: {
+  existingAvgCost?: number;
+  clientUnitCost?: number;
+  hasOverride: boolean;
+  isManagerOrAbove: boolean;
+}): number | undefined {
+  const { existingAvgCost, clientUnitCost, hasOverride, isManagerOrAbove } = params;
+  const hasExisting = existingAvgCost !== undefined && Number.isFinite(existingAvgCost) && existingAvgCost > 0;
+  const hasClient = clientUnitCost !== undefined && Number.isFinite(clientUnitCost);
+
+  if (hasClient && Number(clientUnitCost) < 0) {
+    throw new RedTeamSecurityError('INVALID_AMOUNT', 'Adjustment unitCost cannot be negative.', 400);
+  }
+  if (hasClient && Number(clientUnitCost) > MAX_SINGLE_MONEY_AMOUNT) {
+    throw new RedTeamSecurityError('AMOUNT_EXCEEDS_LIMIT', 'Adjustment unitCost exceeds safety limit.', 400);
+  }
+
+  if (hasExisting) {
+    if (!hasClient || Number(clientUnitCost) <= 0) {
+      return roundMoney(Number(existingAvgCost));
+    }
+    const cleanClient = roundMoney(Number(clientUnitCost));
+    const ratio = cleanClient / Number(existingAvgCost);
+    if ((ratio > 1.5 || ratio < 0.5) && !hasOverride) {
+      throw new RedTeamSecurityError(
+        'COST_OVERRIDE_REQUIRED',
+        `Adjustment unitCost (${cleanClient}) deviates >50% from authoritative avg cost (${existingAvgCost}). Manager override is required.`,
+        403
+      );
+    }
+    return cleanClient;
+  }
+
+  if (hasClient && Number(clientUnitCost) > 0) {
+    const cleanClient = roundMoney(Number(clientUnitCost));
+    if (cleanClient > 1_000_000 && !hasOverride && !isManagerOrAbove) {
+      throw new RedTeamSecurityError(
+        'COST_OVERRIDE_REQUIRED',
+        `Initial adjustment unitCost (${cleanClient}) exceeds safe threshold without manager override.`,
+        403
+      );
+    }
+    return cleanClient;
+  }
+
+  return undefined;
+}
+
+/**
+ * Validates GRN lines against an authoritative locked PO record.
+ */
+export function validateGrnAgainstAuthoritativePo(params: {
+  grn: Record<string, any>;
+  po: Record<string, any>;
+}): Map<string, number> {
+  const { grn, po } = params;
+  if (po.status === 'cancelled') {
+    throw new RedTeamSecurityError(
+      'PO_CANCELLED',
+      `PO "${po.poNumber || po.id}" is cancelled and cannot receive stock.`,
+      409
+    );
+  }
+  if (po.supplierId && grn.supplierId && String(po.supplierId) !== String(grn.supplierId)) {
+    throw new RedTeamSecurityError(
+      'PO_SUPPLIER_MISMATCH',
+      `GRN supplier "${grn.supplierId}" does not match PO supplier "${po.supplierId}".`,
+      403
+    );
+  }
+  if (po.locationId && grn.locationId && String(po.locationId) !== String(grn.locationId)) {
+    throw new RedTeamSecurityError(
+      'PO_BRANCH_MISMATCH',
+      `GRN branch "${grn.locationId}" does not match PO branch "${po.locationId}".`,
+      403
+    );
+  }
+
+  const poItems: any[] = Array.isArray(po.items)
+    ? po.items
+    : typeof po.items === 'string'
+      ? (() => { try { return JSON.parse(po.items); } catch { return []; } })()
+      : [];
+
+  const authoritativeUnitCostByKey = new Map<string, number>();
+  for (const rawItem of Array.isArray(grn.items) ? grn.items : []) {
+    const fId = String(rawItem?.fabricIdTarget || rawItem?.fabricId || '').trim();
+    const qty = Number(rawItem?.acceptedMeters ?? rawItem?.acceptedQty ?? 0);
+    if (!fId || qty <= 0) continue;
+    const match = poItems.find(
+      (p: any) =>
+        (rawItem?.poItemId && p?.id === rawItem.poItemId) ||
+        String(p?.fabricId || p?.fabricIdTarget || '').trim() === fId
+    );
+    if (!match) {
+      throw new RedTeamSecurityError(
+        'PO_ITEM_NOT_FOUND',
+        `Product "${fId}" is not present on PO "${po.poNumber || po.id}".`,
+        400
+      );
+    }
+    const ordered = Number(match.orderedMeters ?? match.orderedQty ?? 0);
+    const received = Number(match.receivedMeters ?? match.receivedQty ?? 0);
+    const remaining = roundQty(Math.max(0, ordered - received));
+    if (qty > remaining + 0.0001) {
+      throw new RedTeamSecurityError(
+        'GRN_EXCEEDS_PO',
+        `Accepted qty (${qty}) for "${fId}" exceeds remaining PO qty (${remaining}) on PO "${po.poNumber || po.id}".`,
+        409
+      );
+    }
+    const poCost = Number(match.unitCostRate ?? match.unitCost ?? 0);
+    if (Number.isFinite(poCost) && poCost > 0) {
+      authoritativeUnitCostByKey.set(fId, roundMoney(poCost));
+      if (rawItem?.poItemId) {
+        authoritativeUnitCostByKey.set(String(rawItem.poItemId), roundMoney(poCost));
+      }
+    }
+  }
+  return authoritativeUnitCostByKey;
+}
+
+/**
+ * Validates supplier invoice relationships against locked PO/GRN rows and computes authoritative totals.
+ */
+export function validateSupplierInvoiceAgainstPoGrn(params: {
+  invoice: Record<string, any>;
+  po?: Record<string, any> | null;
+  grn?: Record<string, any> | null;
+}): { subtotal: number; taxTotal: number; grandTotal: number; balanceDue: number } {
+  const { invoice, po, grn } = params;
+  if (invoice.purchaseOrderId && !po) {
+    throw new RedTeamSecurityError(
+      'PO_NOT_FOUND',
+      `Referenced PO "${invoice.purchaseOrderId}" does not exist.`,
+      404
+    );
+  }
+  if (invoice.grnId && !grn) {
+    throw new RedTeamSecurityError(
+      'GRN_NOT_FOUND',
+      `Referenced GRN "${invoice.grnId}" does not exist.`,
+      404
+    );
+  }
+  if (po) {
+    if (po.supplierId && String(po.supplierId) !== String(invoice.supplierId)) {
+      throw new RedTeamSecurityError('PO_SUPPLIER_MISMATCH', 'Invoice supplier does not match PO supplier.', 403);
+    }
+    if (po.locationId && String(po.locationId) !== String(invoice.locationId)) {
+      throw new RedTeamSecurityError('PO_BRANCH_MISMATCH', 'Invoice branch does not match PO branch.', 403);
+    }
+  }
+  if (grn) {
+    if (grn.supplierId && String(grn.supplierId) !== String(invoice.supplierId)) {
+      throw new RedTeamSecurityError('GRN_SUPPLIER_MISMATCH', 'Invoice supplier does not match GRN supplier.', 403);
+    }
+    if (grn.locationId && String(grn.locationId) !== String(invoice.locationId)) {
+      throw new RedTeamSecurityError('GRN_BRANCH_MISMATCH', 'Invoice branch does not match GRN branch.', 403);
+    }
+  }
+
+  const lines: any[] = Array.isArray(invoice.lines) ? invoice.lines : [];
+  if (lines.length > 0) {
+    let subtotal = 0;
+    let taxTotal = 0;
+    for (const line of lines) {
+      const qty = Math.max(0, Number(line?.billedQty ?? line?.quantity ?? 0));
+      const unitCost = Math.max(0, Number(line?.billedUnitCost ?? line?.unitCost ?? 0));
+      const taxRate = Math.max(0, Math.min(100, Number(line?.taxRatePercent ?? 0)));
+      const lineSub = roundMoney(qty * unitCost);
+      const lineTax =
+        line?.taxAmount !== undefined && Number.isFinite(Number(line.taxAmount)) && Number(line.taxAmount) >= 0
+          ? roundMoney(Math.min(Number(line.taxAmount), roundMoney(lineSub * 0.5) + 0.01))
+          : roundMoney((lineSub * taxRate) / 100);
+      subtotal = roundMoney(subtotal + lineSub);
+      taxTotal = roundMoney(taxTotal + lineTax);
+    }
+    const grandTotal = roundMoney(subtotal + taxTotal);
+    const paid = Math.max(0, Math.min(grandTotal, roundMoney(Number(invoice.paidAmount || 0))));
+    return {
+      subtotal,
+      taxTotal,
+      grandTotal,
+      balanceDue: roundMoney(Math.max(0, grandTotal - paid)),
+    };
+  }
+
+  const subtotal = validateNonNegativeMoneyAmount(invoice.subtotal ?? invoice.grandTotal ?? 0, 'invoice.subtotal');
+  const taxTotal = validateNonNegativeMoneyAmount(invoice.taxTotal ?? 0, 'invoice.taxTotal');
+  const grandTotal = roundMoney(subtotal + taxTotal);
+  const paid = Math.max(0, Math.min(grandTotal, roundMoney(Number(invoice.paidAmount || 0))));
+  return {
+    subtotal,
+    taxTotal,
+    grandTotal,
+    balanceDue: roundMoney(Math.max(0, grandTotal - paid)),
+  };
+}
+
+/**
+ * Policy limit for cashier petty-cash out transactions without a manager override.
+ * Default is 0: any non-sale cash_out by a cashier requires an explicit manager override.
+ */
+export const CASHIER_MAX_CASH_OUT_WITHOUT_OVERRIDE = 0;

@@ -874,6 +874,30 @@ export function sanitizeSettingsForCloud(settings: StoreSettings): StoreSettings
 }
 
 /**
+ * Extracts strictly public storefront branding & display fields (never database/admin/PIN/internal settings).
+ */
+export function extractPublicStoreSettings(settings: StoreSettings): Record<string, any> {
+  const s = settings as Record<string, any>;
+  return {
+    storeName: s.storeName || '',
+    tagline: s.tagline || '',
+    address: s.address || '',
+    phone: s.phone || '',
+    email: s.email || '',
+    website: s.website || '',
+    currency: s.currency || '',
+    currencySymbol: s.currencySymbol || '',
+    taxLabel: s.taxLabel || '',
+    taxInclusivePricing: Boolean(s.taxInclusivePricing),
+    dashboardLogoUrl: s.dashboardLogoUrl || '',
+    websiteLogoUrl: s.websiteLogoUrl || '',
+    faviconUrl: s.faviconUrl || '',
+    webTheme: s.webTheme || undefined,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
  * Save store settings to Firestore DB with deep payload sanitization
  */
 export async function saveStoreSettingsToFirestore(settings: StoreSettings): Promise<boolean> {
@@ -882,12 +906,26 @@ export async function saveStoreSettingsToFirestore(settings: StoreSettings): Pro
   if (!db) return false;
 
   try {
-    const cleanSettings = sanitizeFirestorePayload({
-      ...sanitizeSettingsForCloud(settings),
-      lastSavedToDbAt: new Date().toISOString(),
-    });
+    const cleanSettings = sanitizeFirestorePayload(
+      stripOversizedStrings(
+        {
+          ...sanitizeSettingsForCloud(settings),
+          lastSavedToDbAt: new Date().toISOString(),
+        },
+        150000
+      )
+    );
     const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
     await withTimeout(setDoc(docRef, cleanSettings, { merge: true }), 10000);
+
+    // Also maintain dedicated public storefront settings doc (no internal config or credentials)
+    try {
+      const publicDocRef = doc(db, SETTINGS_COLLECTION, 'public_config');
+      await withTimeout(
+        setDoc(publicDocRef, sanitizeFirestorePayload(extractPublicStoreSettings(settings)), { merge: true }),
+        5000
+      );
+    } catch {}
 
     // Also persist dedicated branding assets document in Firestore DB (non-blocking)
     if (
@@ -920,12 +958,17 @@ export async function saveStoreSettingsToFirestore(settings: StoreSettings): Pro
     return true;
   } catch (err: any) {
     console.warn('[Firestore DB] Failed to save settings to DB:', err?.message || err);
-    // If saving full settings failed (e.g. payload too large due to base64 images), strip heavy strings across the entire structure
+    // Fallback MUST still run sanitizeSettingsForCloud() -> stripOversizedStrings() -> sanitizeFirestorePayload()
     try {
-      const lightweightSettings = sanitizeFirestorePayload({
-        ...stripOversizedStrings(settings, 12000),
-        lastSavedToDbAt: new Date().toISOString(),
-      });
+      const lightweightSettings = sanitizeFirestorePayload(
+        stripOversizedStrings(
+          {
+            ...sanitizeSettingsForCloud(settings),
+            lastSavedToDbAt: new Date().toISOString(),
+          },
+          12000
+        )
+      );
       const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
       await withTimeout(setDoc(docRef, lightweightSettings, { merge: true }), 15000);
       return true;

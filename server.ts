@@ -1388,9 +1388,9 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
 
     let existingRow: Record<string, any> | null = null;
     if (
-      normalizedOp === 'UPDATE' &&
+      (normalizedOp === 'UPDATE' || normalizedOp === 'INSERT') &&
       data.id &&
-      (safeTable === 'return_vouchers' || safeTable === 'system_alerts' || safeTable === 'staff_users')
+      ['return_vouchers', 'system_alerts', 'staff_users', 'fabrics', 'customers', 'suppliers'].includes(safeTable)
     ) {
       try {
         const [rows]: any = await conn.query(`SELECT * FROM \`${safeTable}\` WHERE id = ? LIMIT 1`, [data.id]);
@@ -1444,13 +1444,45 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
         amount: sanitizedWriteData.amount !== undefined ? Number(sanitizedWriteData.amount) : undefined,
       });
     } else {
-      const values = keys.map((k) => {
+      const writeKeys = Object.keys(sanitizedWriteData).filter((k) => isValidSqlIdentifier(k));
+      const serializeVal = (k: string) => {
         const v = sanitizedWriteData[k];
         return typeof v === 'object' && v !== null ? JSON.stringify(v) : v;
-      });
-      const placeholders = keys.map(() => '?').join(', ');
-      const query = `REPLACE INTO \`${safeTable}\` (\`${keys.join('`, `')}\`) VALUES (${placeholders})`;
-      await conn.query(query, values);
+      };
+      if (sanitizedWriteData.id !== undefined) {
+        let rowExists = Boolean(existingRow);
+        if (!rowExists) {
+          try {
+            const [chk]: any = await conn.query(
+              `SELECT \`id\` FROM \`${safeTable}\` WHERE \`id\` = ? LIMIT 1`,
+              [sanitizedWriteData.id]
+            );
+            rowExists = Boolean(chk?.[0]);
+          } catch {}
+        }
+        if (rowExists) {
+          const updateKeys = writeKeys.filter((k) => k !== 'id');
+          if (updateKeys.length > 0) {
+            const setClause = updateKeys.map((k) => `\`${k}\` = ?`).join(', ');
+            await conn.query(
+              `UPDATE \`${safeTable}\` SET ${setClause} WHERE \`id\` = ?`,
+              [...updateKeys.map(serializeVal), sanitizedWriteData.id]
+            );
+          }
+        } else {
+          const placeholders = writeKeys.map(() => '?').join(', ');
+          await conn.query(
+            `INSERT INTO \`${safeTable}\` (\`${writeKeys.join('`, `')}\`) VALUES (${placeholders})`,
+            writeKeys.map(serializeVal)
+          );
+        }
+      } else {
+        const placeholders = writeKeys.map(() => '?').join(', ');
+        await conn.query(
+          `INSERT INTO \`${safeTable}\` (\`${writeKeys.join('`, `')}\`) VALUES (${placeholders})`,
+          writeKeys.map(serializeVal)
+        );
+      }
     }
 
     await conn.end();

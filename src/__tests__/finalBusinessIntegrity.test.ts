@@ -476,6 +476,17 @@ describe('Final Business Integrity Verification (55+ Mixed ERP Transactions Acro
 
     // 7. 5 Tailoring Consumptions
     for (let tl = 1; tl <= 5; tl++) {
+      cluster.seedTable('tailoring_orders', [
+        {
+          id: `tlr_int_${tl}`,
+          orderNumber: `TLR-INT-${tl}`,
+          locationId: 'loc_main',
+          linkedFabricId: 'fab_wool',
+          fabricMetersConsumed: 2,
+          bookingDate: '2026-11-15',
+          status: 'fabric_cut',
+        },
+      ]);
       const tRes = await postJson(
         '/api/erp/tailoring/consume',
         {

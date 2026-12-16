@@ -39,13 +39,18 @@ import {
   reconcileSaleAgainstServerAuthority,
 } from './saleSecurityEngine';
 import {
+  assertWarehouseBelongsToBranch,
   buildServerVerifiedChequeRecord,
+  CASHIER_MAX_CASH_OUT_WITHOUT_OVERRIDE,
   computeCanonicalPayloadHash,
   RedTeamSecurityError,
   validateAndBuildAuthoritativeReturn,
   validateAndSanitizeCashTx,
+  validateGrnAgainstAuthoritativePo,
+  validatePositiveAdjustmentUnitCost,
   validatePositiveMoneyAmount,
   validateSupplierAllocationsAgainstLiveInvoices,
+  validateSupplierInvoiceAgainstPoGrn,
 } from './returnAndPaymentSecurity';
 import { getDefaultWarehouseId } from '../erp/warehouseEngine';
 import {
@@ -102,6 +107,24 @@ function roundMoney(n: number): number {
 
 function roundQty(n: number): number {
   return Math.round((Number(n || 0) + Number.EPSILON) * 10000) / 10000;
+}
+
+async function verifyWarehouseInAdminTx(
+  db: FirestoreAdminLike,
+  tx: FirestoreTransactionLike,
+  warehouseId: string,
+  expectedBranchId: string
+): Promise<void> {
+  const cleanWh = String(warehouseId || '').trim();
+  if (!cleanWh) return;
+  const whSnap = isValidFirestoreDocId(cleanWh)
+    ? await tx.get(db.collection('warehouseLocations').doc(cleanWh))
+    : null;
+  assertWarehouseBelongsToBranch({
+    warehouseLocationId: cleanWh,
+    branchId: expectedBranchId,
+    warehouseRow: whSnap?.exists ? (whSnap.data() as Record<string, any>) : null,
+  });
 }
 
 function getPeriodId(dateIso?: string): string {
@@ -524,6 +547,18 @@ export async function executeAdminFirestoreSale(params: {
       );
     }
 
+    // Round 4 P0: Enforce warehouseLocationId -> branchId ownership on every sale line
+    const lineWarehouseIds = Array.from(
+      new Set(
+        validatedSale.lines
+          .map((l) => String(l.raw?.warehouseLocationId || '').trim())
+          .filter(Boolean)
+      )
+    );
+    for (const whId of lineWarehouseIds) {
+      await verifyWarehouseInAdminTx(db, tx, whId, validatedSale.locationId);
+    }
+
     const storeAllowsNegative = parseStoreAllowsNegativeStock(
       settingsSnap.exists ? settingsSnap.data() : undefined
     );
@@ -927,6 +962,26 @@ export async function executeAdminFirestoreSaleVoid(params: {
     if (!userHasBranchAccess(session, liveSale.locationId)) {
       throw new Error(
         `BRANCH_SCOPE_DENIED: Operator lacks permission to void sales in branch ${liveSale.locationId}.`
+      );
+    }
+    // Round 4 P0: Prevent voiding a sale that has any partial/full return or exchange
+    const retStatus = String(liveSale.returnStatus || '');
+    if (retStatus === 'partial_return' || retStatus === 'full_return' || retStatus === 'exchanged') {
+      throw new RedTeamSecurityError(
+        'SALE_HAS_RETURNS',
+        `Cannot void sale ${liveSale.invoiceNumber || saleId} because it has status "${retStatus}".`,
+        409
+      );
+    }
+    const existingReturnsSnap = await db
+      .collection('returns')
+      .where('originalSaleId', '==', String(saleId))
+      .get();
+    if (existingReturnsSnap.docs.length > 0) {
+      throw new RedTeamSecurityError(
+        'SALE_HAS_RETURNS',
+        `Cannot void sale ${liveSale.invoiceNumber || saleId} because return record(s) already reference it.`,
+        409
       );
     }
 
@@ -1908,13 +1963,44 @@ export async function executeAdminFirestoreStockAdjust(params: {
       ),
     };
 
+    // Round 4 P0: Enforce warehouseLocationId -> branchId ownership
+    await verifyWarehouseInAdminTx(db, tx, whId, branchId);
+    if (balSnap.exists) {
+      const existingBalBranch = String((balSnap.data() as any)?.branchId || '').trim();
+      if (existingBalBranch && existingBalBranch !== branchId) {
+        throw new RedTeamSecurityError(
+          'WAREHOUSE_BRANCH_MISMATCH',
+          `Stock balance "${balId}" belongs to branch "${existingBalBranch}", not "${branchId}".`,
+          403
+        );
+      }
+    }
+
+    // Round 4 P1: Guard positive stock adjustment unit cost against absurd/unapproved valuation
+    let effectiveUnitCost = unitCost !== undefined ? Number(unitCost) : undefined;
+    if (Number(deltaQty) > 0) {
+      const liveFabData = fabSnap.exists ? (fabSnap.data() as FabricItem) : undefined;
+      const liveBalData = balSnap.exists ? (balSnap.data() as StockBalance) : undefined;
+      const existingAvgCost = Number(liveBalData?.avgUnitCost ?? liveFabData?.costPrice ?? 0);
+      const isManager =
+        MANAGER_OR_ADMIN_ROLES.has(session.role) ||
+        session.role === 'inventory_manager' ||
+        session.role === 'accountant';
+      effectiveUnitCost = validatePositiveAdjustmentUnitCost({
+        existingAvgCost,
+        clientUnitCost: effectiveUnitCost,
+        hasOverride: Boolean(ovrInfo.claims),
+        isManagerOrAbove: isManager,
+      });
+    }
+
     const delta = orchestrateManualStockAdjustmentErpEffects(liveSnapshot, {
       fabricId,
       variantId: cleanVariant,
       branchId,
       warehouseLocationId: whId,
       deltaQty: Number(deltaQty),
-      unitCost: unitCost !== undefined ? Number(unitCost) : undefined,
+      unitCost: effectiveUnitCost,
       movementType: (movementType || 'stock_adjustment') as StockMovementType,
       reason: reason || 'Manual stock adjustment',
       allowNegativeStock: allowNegative,
@@ -2348,12 +2434,42 @@ export async function executeAdminFirestoreGrn(params: {
       throw new Error('IDEMPOTENCY_IN_FLIGHT: Concurrent duplicate GRN request.');
     }
 
-    const livePo = poSnap?.exists
-      ? (poSnap.data() as InwardPurchaseOrder)
-      : (body.linkedPo as InwardPurchaseOrder | undefined);
-    if (livePo && livePo.status === 'cancelled') {
-      throw new Error(`PO ${grn.poNumber || grn.purchaseOrderId} is cancelled and cannot receive stock.`);
+    // Round 4 P0: Enforce warehouseLocationId -> branchId ownership if supplied
+    const grnWhId = String((grn as any).warehouseLocationId || getDefaultWarehouseId(grn.locationId, 'back_store')).trim();
+    await verifyWarehouseInAdminTx(db, tx, grnWhId, grn.locationId);
+
+    // Round 4 P1: Never trust client-supplied body.linkedPo fallback!
+    const livePo = poSnap?.exists ? (poSnap.data() as InwardPurchaseOrder) : undefined;
+    if (grn.purchaseOrderId && !livePo) {
+      throw new RedTeamSecurityError(
+        'PO_NOT_FOUND',
+        `Purchase order "${grn.purchaseOrderId}" not found.`,
+        404
+      );
     }
+
+    const authoritativePoUnitCosts = livePo
+      ? validateGrnAgainstAuthoritativePo({
+          grn: grn as unknown as Record<string, any>,
+          po: livePo as unknown as Record<string, any>,
+        })
+      : new Map<string, number>();
+
+    // Apply authoritative PO unit costs so client cannot spoof inventory valuation
+    const serverGrn: GoodsReceivedNote = livePo
+      ? {
+          ...grn,
+          items: (grn.items || []).map((item) => {
+            const key = String(item.poItemId || item.fabricIdTarget || item.fabricId || '');
+            const fabKey = String(item.fabricIdTarget || item.fabricId || '');
+            const authCost =
+              authoritativePoUnitCosts.get(key) ?? authoritativePoUnitCosts.get(fabKey);
+            return authCost !== undefined && Number.isFinite(authCost)
+              ? { ...item, unitCostRate: authCost }
+              : item;
+          }),
+        }
+      : grn;
 
     const liveSnapshot: ErpLedgerContextSnapshot = {
       ...baseSnapshot,
@@ -2371,13 +2487,13 @@ export async function executeAdminFirestoreGrn(params: {
       ),
     };
 
-    const delta = orchestrateGrnErpEffects(liveSnapshot, grn);
+    const delta = orchestrateGrnErpEffects(liveSnapshot, serverGrn);
     const computedAcceptedAmount = roundMoney(
       delta.newMovements.reduce((s, m) => s + Math.abs(Number(m.totalCostImpact || 0)), 0)
     );
     const persistedGrn: GoodsReceivedNote = {
-      ...grn,
-      totalAcceptedAmount: Number(grn.totalAcceptedAmount ?? computedAcceptedAmount),
+      ...serverGrn,
+      totalAcceptedAmount: computedAcceptedAmount,
     };
 
     if (ovrInfo.claims) {
@@ -2495,6 +2611,9 @@ export async function executeAdminFirestoreSupplierInvoice(params: {
 
   const res = await db.runTransaction(async (tx) => {
     const idemRef = db.collection('syncIdempotencyKeys').doc(idemKey);
+    const grnInvLockRef = rawInv.grnId
+      ? db.collection('syncIdempotencyKeys').doc(`grn_inv_lock_${String(rawInv.grnId)}`)
+      : null;
     const periodRef = db.collection('fiscalPeriods').doc(periodId);
     const poRef = rawInv.purchaseOrderId
       ? db.collection('inwardPurchaseOrders').doc(String(rawInv.purchaseOrderId))
@@ -2504,8 +2623,9 @@ export async function executeAdminFirestoreSupplierInvoice(params: {
       : null;
     const supRef = db.collection('suppliers').doc(String(rawInv.supplierId));
 
-    const [idemSnap, periodSnap, poSnap, grnSnap, supSnap, ovrInfo] = await Promise.all([
+    const [idemSnap, grnInvLockSnap, periodSnap, poSnap, grnSnap, supSnap, ovrInfo] = await Promise.all([
       tx.get(idemRef),
+      grnInvLockRef ? tx.get(grnInvLockRef) : Promise.resolve(null),
       tx.get(periodRef),
       poRef ? tx.get(poRef) : Promise.resolve(null),
       grnRef ? tx.get(grnRef) : Promise.resolve(null),
@@ -2530,6 +2650,18 @@ export async function executeAdminFirestoreSupplierInvoice(params: {
       throw new Error('IDEMPOTENCY_IN_FLIGHT: Concurrent duplicate supplier invoice request.');
     }
 
+    // Round 4 P1: Transactional lock prevents two concurrent supplier invoices for the same GRN
+    if (grnInvLockSnap?.exists) {
+      const lockData = grnInvLockSnap.data() || {};
+      if (lockData.resultDocId && lockData.resultDocId !== rawInv.id && lockData.status === 'applied') {
+        throw new RedTeamSecurityError(
+          'DUPLICATE_GRN_INVOICE',
+          `DUPLICATE_GRN_INVOICE: GRN ${rawInv.grnNumber || rawInv.grnId} has already been billed on Invoice ${lockData.resultDocId}.`,
+          409
+        );
+      }
+    }
+
     const liveSnapshot: ErpLedgerContextSnapshot = {
       ...baseSnapshot,
       fiscalPeriods: mergeLivePeriod(
@@ -2537,20 +2669,46 @@ export async function executeAdminFirestoreSupplierInvoice(params: {
         periodSnap.exists ? (periodSnap.data() as FiscalPeriod) : null
       ),
     };
-    const livePo = poSnap?.exists ? (poSnap.data() as InwardPurchaseOrder) : body.po;
-    const liveGrn = grnSnap?.exists ? (grnSnap.data() as GoodsReceivedNote) : body.grn;
+    // Round 4 P1: Never trust client-supplied body.po / body.grn / body.existingInvoices fallbacks!
+    const livePo = poSnap?.exists ? (poSnap.data() as InwardPurchaseOrder) : undefined;
+    const liveGrn = grnSnap?.exists ? (grnSnap.data() as GoodsReceivedNote) : undefined;
+
+    const serverComputed = validateSupplierInvoiceAgainstPoGrn({
+      invoice: rawInv as Record<string, any>,
+      po: livePo ? (livePo as unknown as Record<string, any>) : null,
+      grn: liveGrn ? (liveGrn as unknown as Record<string, any>) : null,
+    });
+
+    const sanitizedInvInput = {
+      ...rawInv,
+      subtotal: serverComputed.subtotal,
+      taxTotal: serverComputed.taxTotal,
+      grandTotal: serverComputed.grandTotal,
+      balanceDue: serverComputed.balanceDue,
+      createdBy: session.name || session.username,
+      createdAt: new Date().toISOString(),
+    };
 
     const delta = orchestrateSupplierInvoiceErpEffects(liveSnapshot, {
-      invoiceInput: rawInv,
+      invoiceInput: sanitizedInvInput,
       existingCount: Number(body.existingCount || 0),
       po: livePo,
       grn: liveGrn,
-      existingInvoices:
-        existingInvoicesFromDb.length > 0 ? existingInvoicesFromDb : body.existingInvoices,
+      existingInvoices: existingInvoicesFromDb,
       approveOverride: Boolean(
         body.approveOverride && (rolePermitsAction(session.role, 'supplier_payment') || ovrInfo.claims)
       ),
     });
+
+    if (grnInvLockRef) {
+      tx.set(grnInvLockRef, {
+        idempotencyKey: `grn_inv_lock_${String(rawInv.grnId)}`,
+        operationType: 'grn_invoice_lock',
+        status: 'applied',
+        resultDocId: delta.invoice.id,
+        processedAt: new Date().toISOString(),
+      });
+    }
 
     if (ovrInfo.claims) {
       commitConsumedOverrideInTx(tx, ovrInfo, 'supplier_payment');
@@ -2935,13 +3093,15 @@ export async function executeAdminFirestoreTailoringConsume(params: {
     const idemRef = db.collection('syncIdempotencyKeys').doc(idemKey);
     const settingsRef = db.collection('storeSettings').doc('global_config');
     const periodRef = db.collection('fiscalPeriods').doc(periodId);
+    const orderRef = db.collection('tailoringOrders').doc(String(orderObj.id));
     const fabRef = db.collection('fabrics').doc(fabricId);
     const balRef = db.collection('stockBalances').doc(balId);
 
-    const [idemSnap, settingsSnap, periodSnap, fabSnap, balSnap, ovrInfo] = await Promise.all([
+    const [idemSnap, settingsSnap, periodSnap, orderSnap, fabSnap, balSnap, ovrInfo] = await Promise.all([
       tx.get(idemRef),
       tx.get(settingsRef),
       tx.get(periodRef),
+      tx.get(orderRef),
       tx.get(fabRef),
       tx.get(balRef),
       verifyAndConsumeOverrideAdminTx(db, tx, session, {
@@ -2963,6 +3123,56 @@ export async function executeAdminFirestoreTailoringConsume(params: {
       }
       throw new Error('IDEMPOTENCY_IN_FLIGHT: Concurrent duplicate tailoring request.');
     }
+
+    // Round 4 P0: Enforce warehouseLocationId -> branchId ownership
+    await verifyWarehouseInAdminTx(db, tx, whId, branchId);
+
+    // Round 4 P0: Require authoritative tailoringOrders record to exist in DB
+    if (!orderSnap.exists) {
+      throw new RedTeamSecurityError(
+        'TAILORING_ORDER_NOT_FOUND',
+        `Tailoring order "${orderObj.id}" not found.`,
+        404
+      );
+    }
+    const liveOrder = orderSnap.data() as TailoringOrder;
+    const liveOrderBranch = String(liveOrder.locationId || '').trim();
+    if (liveOrderBranch && liveOrderBranch !== branchId) {
+      throw new RedTeamSecurityError(
+        'BRANCH_SCOPE_DENIED',
+        `Tailoring order "${orderObj.id}" belongs to branch "${liveOrderBranch}", not "${branchId}".`,
+        403
+      );
+    }
+    if (liveOrder.materialConsumedMovementId) {
+      throw new RedTeamSecurityError(
+        'TAILORING_ALREADY_CONSUMED',
+        `Tailoring order "${orderObj.id}" has already consumed material.`,
+        409
+      );
+    }
+    const liveNorm = normalizeTailoringOrderConsumption(liveOrder);
+    if (liveNorm.fabricId && liveNorm.fabricId !== fabricId) {
+      throw new RedTeamSecurityError(
+        'MATERIAL_NOT_IN_ORDER',
+        `Fabric "${fabricId}" does not match tailoring order's linked fabric "${liveNorm.fabricId}".`,
+        400
+      );
+    }
+    const allocatedMeters = Number(liveNorm.meters || 0);
+    if (allocatedMeters > 0 && resolvedMeters > allocatedMeters + 0.0001) {
+      throw new RedTeamSecurityError(
+        'INVALID_QUANTITY',
+        `Requested consumption (${resolvedMeters}m) exceeds allocated meters (${allocatedMeters}m) on tailoring order "${orderObj.id}".`,
+        400
+      );
+    }
+
+    const authoritativeOrderObj: TailoringOrder = {
+      ...liveOrder,
+      linkedFabricId: liveNorm.fabricId || fabricId,
+      fabricMetersConsumed: resolvedMeters,
+    };
 
     const storeAllowsNegative = parseStoreAllowsNegativeStock(
       settingsSnap.exists ? settingsSnap.data() : undefined
@@ -2989,7 +3199,7 @@ export async function executeAdminFirestoreTailoringConsume(params: {
       ),
     };
 
-    const delta = orchestrateTailoringConsumptionErpEffects(liveSnapshot, canonicalOrderObj, {
+    const delta = orchestrateTailoringConsumptionErpEffects(liveSnapshot, authoritativeOrderObj, {
       allowNegativeStock: allowNegative,
       strictMissingBalance: true,
       allowMigrationSeed: false,
@@ -3000,10 +3210,7 @@ export async function executeAdminFirestoreTailoringConsume(params: {
       consumedOverrideId = ovrInfo.claims.overrideId;
     }
 
-    tx.set(
-      db.collection('tailoringOrders').doc(orderObj.id),
-      sanitizeFirestoreAdminData(delta.updatedOrder)
-    );
+    tx.set(orderRef, sanitizeFirestoreAdminData(delta.updatedOrder), { merge: true });
 
     const baseFab = liveSnapshot.fabrics.find((f) => f.id === fabricId);
     if (baseFab) {
@@ -3145,6 +3352,21 @@ export async function executeAdminFirestoreCashExpense(params: {
           403
         );
       }
+    }
+
+    // Round 4 P0: Cashier cash_out (expenses / petty cash) above limit requires manager override
+    if (
+      session.role === 'cashier' &&
+      safeCashTx.type === 'cash_out' &&
+      safeCashTx.category !== 'sale' &&
+      safeCashTx.amount > CASHIER_MAX_CASH_OUT_WITHOUT_OVERRIDE &&
+      !ovrInfo.claims
+    ) {
+      throw new RedTeamSecurityError(
+        'CASHIER_CASHOUT_OVERRIDE_REQUIRED',
+        `Cashier cash-out of ${safeCashTx.amount} requires a valid manager override token.`,
+        403
+      );
     }
 
     const liveSnapshot: ErpLedgerContextSnapshot = {
@@ -3474,6 +3696,17 @@ export async function executeAdminFirestoreManualJournal(params: {
   }
   if (!userHasBranchAccess(session, entryInput.locationId)) {
     throw new Error(`BRANCH_SCOPE_DENIED: Cannot post journal for ${entryInput.locationId}.`);
+  }
+  // Round 4 P2: Validate branch access on every manual journal line
+  for (const line of entryInput.lines) {
+    const lineLoc = String((line as any)?.locationId || entryInput.locationId);
+    if (!userHasBranchAccess(session, lineLoc)) {
+      throw new RedTeamSecurityError(
+        'JOURNAL_BRANCH_DENIED',
+        `Operator lacks access to branch "${lineLoc}" on manual journal line.`,
+        403
+      );
+    }
   }
 
   const idemKey = String(
@@ -3918,6 +4151,39 @@ const AUTHORITATIVE_FINANCIAL_COLLECTIONS = new Set([
   'cheques',
 ]);
 
+const PROTECTED_FABRIC_FIELDS = new Set([
+  'stockByLocation',
+  'costPrice',
+  'avgUnitCost',
+  'retailPrice',
+  'offerPrice',
+  'wholesalePrice',
+  'minWholesaleQty',
+  'taxRatePercent',
+  'discountType',
+  'discountValue',
+  'sameBarcodeMultiPrice',
+  'barcodePriceVariants',
+  'colorSizeVariants',
+  'supplierId',
+  'supplier',
+]);
+
+const PROTECTED_CUSTOMER_FIN_FIELDS = new Set([
+  'outstandingBalance',
+  'creditLimit',
+  'totalPurchases',
+  'totalPaid',
+  'loyaltyPoints',
+  'storeCreditBalance',
+]);
+
+const PROTECTED_SUPPLIER_FIN_FIELDS = new Set([
+  'outstandingPayable',
+  'paidAmount',
+  'totalPurchases',
+]);
+
 function assertOperationalPermission(
   session: ErpSessionUser,
   item: OperationalMutationItem
@@ -3941,7 +4207,6 @@ function assertOperationalPermission(
 
   // SECURITY HARDENING: `staffUsers` identity/RBAC/branch/permission fields can NEVER be mutated
   // through the generic operational/commit endpoint — only self `lastLogin` is allowed here.
-  // All staff role, branch, permission, active, or sessionVersion changes MUST go through /api/auth/staff-upsert (Super Admin only).
   if (item.collection === 'staffUsers') {
     const keys = Object.keys(item.data || {});
     const isSelfLoginOnly =
@@ -3973,43 +4238,72 @@ function assertOperationalPermission(
     return;
   }
 
-  // Prevent non-manager/non-admin from mutating authoritative financial collections directly
+  if (item.collection === 'pricingRules') {
+    if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
+      throw new Error(`RBAC_FORBIDDEN: Role "${session.role}" cannot mutate pricingRules.`);
+    }
+    return;
+  }
+
+  if (item.collection === 'warehouseLocations') {
+    if (session.role !== 'super_admin' && session.role !== 'branch_admin') {
+      throw new Error(`RBAC_FORBIDDEN: Role "${session.role}" cannot mutate warehouseLocations.`);
+    }
+    return;
+  }
+
+  // Round 4 P0: Prevent non-manager/non-admin/non-accountant from mutating ANY authoritative financial collection directly
   if (AUTHORITATIVE_FINANCIAL_COLLECTIONS.has(item.collection)) {
-    if (item.op === 'delete') {
-      if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
-        throw new Error(`RBAC_FORBIDDEN: Deleting "${item.collection}" requires Manager/Admin/Accountant role.`);
-      }
-    } else if (
-      item.collection === 'sales' ||
-      item.collection === 'returns' ||
-      item.collection === 'returnVouchers' ||
-      item.collection === 'interBranchSettlements'
-    ) {
-      if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
-        throw new Error(`RBAC_FORBIDDEN: Direct mutation of "${item.collection}" requires Manager/Admin/Accountant role.`);
-      }
-    } else if (item.collection === 'cashTransactions') {
-      if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
-        throw new Error('RBAC_FORBIDDEN: Direct cashTransactions mutation is restricted. Use authoritative /api/erp/cash-expense or /api/erp/sales/post.');
-      }
+    if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
+      throw new Error(
+        `RBAC_FORBIDDEN: Direct mutation of "${item.collection}" requires Manager/Admin/Accountant role.`
+      );
     }
   }
 
-  // Prevent direct stockByLocation or costPrice tampering on fabrics via generic commit
+  // Round 4 P0: Lock fabrics stock, pricing, tax, promo, variant & supplier fields via generic commit
   if (item.collection === 'fabrics' && item.op === 'set') {
     if (item.data?.stockByLocation !== undefined) {
       throw new Error(
         'RBAC_FORBIDDEN: Direct stockByLocation updates on fabrics are forbidden. Use /api/erp/stock/adjust or atomic ERP transactions.'
       );
     }
+    const touchesProtected = Object.keys(item.data || {}).some((k) => PROTECTED_FABRIC_FIELDS.has(k));
     if (
-      (item.data?.costPrice !== undefined || item.data?.avgUnitCost !== undefined) &&
+      touchesProtected &&
       !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
       session.role !== 'inventory_manager' &&
       session.role !== 'accountant'
     ) {
       throw new Error(
-        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify fabric cost fields.`
+        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify protected fabric pricing/cost/variant/supplier fields.`
+      );
+    }
+  }
+
+  // Round 4 P0: Lock customer & supplier financial fields via generic commit
+  if (item.collection === 'customers' && item.op === 'set') {
+    const touchesProtected = Object.keys(item.data || {}).some((k) => PROTECTED_CUSTOMER_FIN_FIELDS.has(k));
+    if (
+      touchesProtected &&
+      !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
+      session.role !== 'accountant'
+    ) {
+      throw new Error(
+        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify protected customer financial fields.`
+      );
+    }
+  }
+
+  if (item.collection === 'suppliers' && item.op === 'set') {
+    const touchesProtected = Object.keys(item.data || {}).some((k) => PROTECTED_SUPPLIER_FIN_FIELDS.has(k));
+    if (
+      touchesProtected &&
+      !MANAGER_OR_ADMIN_ROLES.has(session.role) &&
+      session.role !== 'accountant'
+    ) {
+      throw new Error(
+        `RBAC_FORBIDDEN: Role "${session.role}" cannot modify protected supplier financial fields.`
       );
     }
   }
