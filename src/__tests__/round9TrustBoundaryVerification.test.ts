@@ -304,6 +304,9 @@ describe('Round 9: Trust-Boundary Verification (No REPLACE INTO, Fail-Closed Aud
 
       const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
       expect(serverSrc).toContain("code: 'SCHEMA_TABLE_MISSING'");
+      expect(serverSrc).toContain("'branch_chats'");
+      expect(serverSrc).toContain("'storefront_orders'");
+      expect(serverSrc).not.toMatch(/SELECT \* FROM `\\\$\{safeTable\}` WHERE id = \? LIMIT 1[\s\S]{0,120}catch\s*\{\s*\}/);
     } finally {
       await srv.close();
     }

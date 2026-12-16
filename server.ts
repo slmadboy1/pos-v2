@@ -1413,12 +1413,12 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
         'supplier_quotations',
         'locations',
         'float_discrepancy_alerts',
+        'branch_chats',
+        'storefront_orders',
       ].includes(safeTable)
     ) {
-      try {
-        const [rows]: any = await conn.query(`SELECT * FROM \`${safeTable}\` WHERE id = ? LIMIT 1`, [data.id]);
-        existingRow = rows?.[0] || null;
-      } catch {}
+      const [rows]: any = await conn.query(`SELECT * FROM \`${safeTable}\` WHERE id = ? LIMIT 1`, [data.id]);
+      existingRow = rows?.[0] || null;
     }
 
     if (existingRow) {
@@ -1519,13 +1519,11 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
       if (sanitizedWriteData.id !== undefined) {
         let rowExists = Boolean(existingRow);
         if (!rowExists) {
-          try {
-            const [chk]: any = await conn.query(
-              `SELECT \`id\` FROM \`${safeTable}\` WHERE \`id\` = ? LIMIT 1`,
-              [sanitizedWriteData.id]
-            );
-            rowExists = Boolean(chk?.[0]);
-          } catch {}
+          const [chk]: any = await conn.query(
+            `SELECT \`id\` FROM \`${safeTable}\` WHERE \`id\` = ? LIMIT 1`,
+            [sanitizedWriteData.id]
+          );
+          rowExists = Boolean(chk?.[0]);
         }
         if (rowExists) {
           const updateKeys = writeKeys.filter((k) => k !== 'id');
@@ -1558,6 +1556,13 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
   } catch (err: any) {
     if (conn) {
       try { await conn.end(); } catch {}
+    }
+    if (err?.code === 'ER_NO_SUCH_TABLE') {
+      return res.status(503).json({
+        success: false,
+        code: 'SCHEMA_TABLE_MISSING',
+        error: `Required table "${table}" does not exist. Failing closed instead of skipping branch/ownership validation.`,
+      });
     }
     const isConnRefused = ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'PROTOCOL_CONNECTION_LOST'].includes(err?.code);
     if (isConnRefused) {
