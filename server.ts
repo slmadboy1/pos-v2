@@ -447,7 +447,14 @@ app.get('/api/public/catalog', apiRateLimiter, async (_req, res) => {
     return res.json({ success: true, data: sanitized });
   } catch (err: any) {
     if (conn) try { await conn.end(); } catch {}
-    if (err?.code === 'ER_NO_SUCH_TABLE') return res.json({ success: true, data: [] });
+    if (err?.code === 'ER_NO_SUCH_TABLE') {
+      return res.status(503).json({
+        success: false,
+        code: 'SCHEMA_TABLE_MISSING',
+        data: [],
+        error: 'Public catalog table is missing; failing closed instead of returning empty data.',
+      });
+    }
     return res.status(500).json({ success: false, data: [], error: 'Failed to load public catalog.' });
   }
 });
@@ -1466,7 +1473,10 @@ app.post('/api/db/mysql/mutate', apiRateLimiter, async (req, res) => {
         typeof resolvedAuth.assignedLocationId === 'string'
           ? resolvedAuth.assignedLocationId.trim()
           : '';
-      const isGlobalCaller = resolvedAuth.role === 'super_admin' || callerBranch === 'all';
+      const isGlobalCaller =
+        resolvedAuth.role === 'super_admin' ||
+        ((resolvedAuth.role === 'accountant' || resolvedAuth.role === 'auditor') &&
+          callerBranch === 'all');
       if (
         !isGlobalCaller &&
         (!callerBranch || (supRow.locationId && String(supRow.locationId) !== callerBranch))
@@ -1636,7 +1646,25 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
     await conn.end();
     conn = null;
 
-    const parsed = rows.map((row: any) => {
+    const callerBranch =
+      typeof resolvedAuth.assignedLocationId === 'string'
+        ? resolvedAuth.assignedLocationId.trim()
+        : '';
+    const isGlobalReader =
+      resolvedAuth.role === 'super_admin' ||
+      ((resolvedAuth.role === 'accountant' || resolvedAuth.role === 'auditor') &&
+        callerBranch === 'all');
+    const branchScopedFetchTables = new Set(['fabrics', 'fabric_remnants', 'warehouse_locations']);
+
+    const parsed = rows
+      .filter((row: any) => {
+        if (isGlobalReader || !branchScopedFetchTables.has(safeTable)) return true;
+        if (!callerBranch) return false;
+        const rowBranch = String(row?.locationId || row?.branchId || '').trim();
+        if (!rowBranch || rowBranch === 'all') return true;
+        return rowBranch === callerBranch;
+      })
+      .map((row: any) => {
       const copy = { ...row };
       for (const k of Object.keys(copy)) {
         if (typeof copy[k] === 'string' && (copy[k].startsWith('{') || copy[k].startsWith('['))) {
@@ -1675,7 +1703,12 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
       try { await conn.end(); } catch {}
     }
     if (err?.code === 'ER_NO_SUCH_TABLE') {
-      return res.json({ success: true, data: [] });
+      return res.status(503).json({
+        success: false,
+        code: 'SCHEMA_TABLE_MISSING',
+        data: [],
+        error: `Required table "${table}" does not exist. Failing closed instead of returning empty data.`,
+      });
     }
     const isConnRefused = ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'PROTOCOL_CONNECTION_LOST'].includes(err?.code);
     if (isConnRefused) {

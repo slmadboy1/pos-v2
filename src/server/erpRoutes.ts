@@ -183,7 +183,11 @@ function mergeBalanceIntoDelta(delta: ErpMutationDelta, bal: StockBalance) {
   }
 }
 
-async function safeSelectTable(conn: mysql.Connection, table: string): Promise<any[]> {
+async function safeSelectTable(
+  conn: mysql.Connection,
+  table: string,
+  options?: { allowMissing?: boolean }
+): Promise<any[]> {
   try {
     const [rows]: any = await conn.query(`SELECT * FROM \`${table}\``);
     return Array.isArray(rows)
@@ -200,7 +204,14 @@ async function safeSelectTable(conn: mysql.Connection, table: string): Promise<a
         })
       : [];
   } catch (err: any) {
-    if (err?.code === 'ER_NO_SUCH_TABLE') return [];
+    if (err?.code === 'ER_NO_SUCH_TABLE') {
+      if (options?.allowMissing) return [];
+      throw new RedTeamSecurityError(
+        'SCHEMA_TABLE_MISSING',
+        `SCHEMA_TABLE_MISSING: Required table "${table}" does not exist. Failing closed instead of returning empty data.`,
+        503
+      );
+    }
     throw err;
   }
 }
@@ -3292,6 +3303,147 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   app.post('/api/erp/inventory/adjust', apiRateLimiter, handleStockAdjust);
   app.post('/api/erp/stock/adjust', apiRateLimiter, handleStockAdjust);
 
+  // POST /api/erp/fabrics/pricing (Audited, locked, idempotent pricing/cost/tax/supplier updates)
+  app.post('/api/erp/fabrics/pricing', apiRateLimiter, async (req, res) => {
+    const { idempotencyKey, fabricId, branchId, updates, reason } = req.body || {};
+    if (!fabricId || typeof fabricId !== 'string') {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'fabricId is required.' });
+    }
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'updates object is required.' });
+    }
+    const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+    if (cleanReason.length < 3) {
+      return res.status(400).json({
+        success: false,
+        code: 'REASON_REQUIRED',
+        error: 'A clear business reason (min 3 chars) is required for product pricing/cost changes.',
+      });
+    }
+    const allowedFields = new Set([
+      'retailPrice',
+      'offerPrice',
+      'wholesalePrice',
+      'minWholesaleQty',
+      'costPrice',
+      'taxRatePercent',
+      'discountType',
+      'discountValue',
+      'supplierId',
+      'supplier',
+      'sameBarcodeMultiPrice',
+      'barcodePriceVariants',
+      'colorSizeVariants',
+    ]);
+    const numericFields = new Set([
+      'retailPrice',
+      'offerPrice',
+      'wholesalePrice',
+      'minWholesaleQty',
+      'costPrice',
+      'taxRatePercent',
+      'discountValue',
+    ]);
+    const patchKeys = Object.keys(updates).filter((k) => updates[k] !== undefined);
+    if (patchKeys.length === 0) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'At least one pricing field is required.' });
+    }
+    for (const k of patchKeys) {
+      if (!allowedFields.has(k)) {
+        return res.status(400).json({
+          success: false,
+          code: 'DISALLOWED_PRICING_FIELD',
+          error: `Field "${k}" cannot be updated via /api/erp/fabrics/pricing.`,
+        });
+      }
+      if (numericFields.has(k)) {
+        const n = Number(updates[k]);
+        if (!Number.isFinite(n) || n < 0) {
+          return res.status(400).json({
+            success: false,
+            code: 'INVALID_PRICE',
+            error: `Field "${k}" must be a non-negative finite number.`,
+          });
+        }
+      }
+    }
+    const key = String(idempotencyKey || `fp_${fabricId}_${Date.now()}`);
+    await runMySqlErpTx(
+      req,
+      res,
+      'price_override',
+      String(branchId || '').trim(),
+      key,
+      'fabric_pricing_update',
+      async (conn, session, overrideClaims) => {
+        const allowedRoles = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant'];
+        if (!allowedRoles.includes(session.role) && !overrideClaims) {
+          throw new RedTeamSecurityError(
+            'RBAC_FORBIDDEN',
+            `Role "${session.role}" cannot modify authoritative fabric pricing/cost fields.`,
+            403
+          );
+        }
+        const [rows]: any = await conn.query(
+          'SELECT * FROM `fabrics` WHERE id = ? LIMIT 1 FOR UPDATE',
+          [fabricId]
+        );
+        const existing = rows?.[0];
+        if (!existing) {
+          throw new RedTeamSecurityError('NOT_FOUND', `Fabric "${fabricId}" not found.`, 404);
+        }
+        const liveBranch = String(existing.locationId || branchId || '').trim();
+        if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+          throw new RedTeamSecurityError(
+            'BRANCH_SCOPE_DENIED',
+            `Operator cannot update pricing for fabric "${fabricId}" belonging to branch "${liveBranch}".`,
+            403
+          );
+        }
+        const previousValue: Record<string, any> = {};
+        const newValue: Record<string, any> = {};
+        const setClauses: string[] = [];
+        const params: any[] = [];
+        for (const k of patchKeys) {
+          previousValue[k] = existing[k] ?? null;
+          const v = updates[k];
+          newValue[k] = v;
+          setClauses.push(`\`${k}\` = ?`);
+          params.push(typeof v === 'object' && v !== null ? JSON.stringify(v) : v);
+        }
+        params.push(fabricId);
+        await conn.query(`UPDATE \`fabrics\` SET ${setClauses.join(', ')} WHERE id = ?`, params);
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+            action: 'FABRIC_PRICING_UPDATED',
+            targetEntity: 'fabrics',
+            targetId: fabricId,
+            previousValue,
+            newValue,
+            reason: cleanReason,
+            approvedById: overrideClaims?.approverId,
+            approvedByName: overrideClaims?.approverName,
+            referenceTxId: key,
+          })
+        );
+        return {
+          docId: fabricId,
+          extra: {
+            previousValue,
+            newValue,
+            auditEventId: audit.id,
+          },
+        };
+      }
+    );
+  });
+
   // POST /api/erp/transfers/dispatch (Atomic In-Transit Dispatch DR 1210 / CR 1200)
   app.post('/api/erp/transfers/dispatch', apiRateLimiter, async (req, res) => {
     const stn = req.body?.stn;
@@ -5463,6 +5615,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return res.json({ success: true, report });
     } catch (err: any) {
       if (conn) try { await conn.end(); } catch {}
+      if (err instanceof RedTeamSecurityError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+        });
+      }
       return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
     }
   });
@@ -5474,7 +5633,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   function parseScopedQueryParams(req: express.Request, liveUser: { role: string; assignedLocationId: string }) {
     const body = req.body || {};
     const assigned = typeof liveUser.assignedLocationId === 'string' ? liveUser.assignedLocationId.trim() : '';
-    const isGlobalReader = liveUser.role === 'super_admin' || assigned === 'all';
+    const isGlobalReader =
+      liveUser.role === 'super_admin' ||
+      ((liveUser.role === 'accountant' || liveUser.role === 'auditor') && assigned === 'all');
 
     const requestedBranch = typeof body.branchId === 'string' ? body.branchId.trim() : '';
     let effectiveBranch: string | null = null;
@@ -5664,6 +5825,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return res.json({ success: true, ...payload });
     } catch (err: any) {
       if (conn) try { await conn.end(); } catch {}
+      if (err instanceof RedTeamSecurityError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+        });
+      }
       return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
     }
   }
