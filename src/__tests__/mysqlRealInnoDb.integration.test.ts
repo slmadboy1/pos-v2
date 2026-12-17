@@ -1,4 +1,5 @@
 import http from 'http';
+import { execFileSync } from 'child_process';
 import express from 'express';
 import mysql from 'mysql2/promise';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -10,6 +11,8 @@ import {
   RealMysqlTestConfig,
   resetAndSeedRealMysqlTestDb,
 } from '../test-utils/mysqlRealInnoDbSchema';
+import { buildDefaultChartOfAccounts } from '../erp/accountingEngine';
+import { runErpIntegrityCheck } from '../erp/integrityChecker';
 import { FabricItem } from '../types';
 
 const SIGNING_SECRET = 'real_mysql_innodb_integration_secret_32_bytes_min';
@@ -215,6 +218,86 @@ describe('Real MySQL 8.x/InnoDB Integration Harness Configuration & DDL Self-Che
     for (const tbl of REAL_MYSQL_INNODB_TABLES) {
       expect(tbl.ddl).toContain('ENGINE=InnoDB');
     }
+  });
+
+  it('detects incomplete/corrupted backup or restore state instead of silently accepting it', () => {
+    const validateSqlDumpCompleteness = (sqlText: string, expectedTables: string[]) => {
+      const missingTables = expectedTables.filter(
+        (t) => !new RegExp(`CREATE TABLE(?: IF NOT EXISTS)?\\s+\`?${t}\`?`, 'i').test(sqlText)
+      );
+      const hasCompletionFooter = /--\s*Dump completed/i.test(sqlText);
+      return {
+        valid: missingTables.length === 0 && hasCompletionFooter,
+        missingTables,
+        hasCompletionFooter,
+      };
+    };
+
+    const truncatedDump = `
+      CREATE TABLE \`sales\` (id VARCHAR(64) PRIMARY KEY) ENGINE=InnoDB;
+      CREATE TABLE \`fabrics\` (id VARCHAR(64) PRIMARY KEY) ENGINE=InnoDB;
+      -- Connection lost mid-dump
+    `;
+    const dumpCheck = validateSqlDumpCompleteness(truncatedDump, ['sales', 'fabrics', 'journal_entries', 'stock_balances']);
+    expect(dumpCheck.valid).toBe(false);
+    expect(dumpCheck.hasCompletionFooter).toBe(false);
+    expect(dumpCheck.missingTables).toEqual(['journal_entries', 'stock_balances']);
+
+    // Partial/corrupted DB restore where journal_entries header exists without matching lines or inventory valuation mismatches GL 1200
+    const corruptedReport = runErpIntegrityCheck({
+      chartOfAccounts: buildDefaultChartOfAccounts(),
+      journalEntries: [
+        {
+          id: 'je_corrupt_1',
+          entryNumber: 'JE-CORR-1',
+          postingDate: '2026-11-15',
+          fiscalPeriodId: 'fp_2026_11',
+          locationId: 'loc_main',
+          sourceModule: 'pos_sale',
+          sourceDocumentId: 'sale_corrupt_1',
+          description: 'Corrupted restore test',
+          status: 'posted',
+          createdBy: 'Admin',
+          createdAt: '2026-11-15T10:00:00.000Z',
+          totalDebit: 500,
+          totalCredit: 0,
+          linesCount: 1,
+          idempotencyKey: 'idem_corr_1',
+        },
+      ],
+      journalLines: [
+        {
+          id: 'jl_orphan_1',
+          journalEntryId: 'je_missing_parent',
+          lineNumber: 1,
+          accountId: 'coa_1200',
+          accountCode: '1200',
+          accountName: 'Inventory Asset',
+          debit: 500,
+          credit: 0,
+          locationId: 'loc_main',
+        },
+      ],
+      stockBalances: [
+        {
+          id: 'fab_v1__col_red_m__wh_loc_main_showroom',
+          fabricId: 'fab_v1',
+          variantId: 'col_red_m',
+          branchId: 'loc_main',
+          warehouseLocationId: 'wh_loc_main_showroom',
+          onHandQty: 10,
+          reservedQty: 0,
+          inTransitQty: 0,
+          availableQty: 10,
+          avgUnitCost: 250,
+          totalValuation: 2500,
+          updatedAt: '2026-11-15T10:00:00.000Z',
+        },
+      ],
+      stockMovements: [],
+    });
+    expect(corruptedReport.overallStatus).toBe('CRITICAL');
+    expect(corruptedReport.criticalCount).toBeGreaterThanOrEqual(3);
   });
 });
 
@@ -787,6 +870,494 @@ describe.skipIf(!realMysqlConfig)(
       expect(Number(originEnd?.onHandQty)).toBe(7);
       expect(Number(originEnd?.inTransitQty)).toBe(0);
       expect(Number(destEnd?.onHandQty)).toBe(5);
+    });
+
+    it('8. Real InnoDB: concurrent returns on the same sale prevent over-return (sale vs return)', async () => {
+      const { cfg, harness, cashierToken, adminToken } = await setupFreshRealDb();
+      const fab = makeFabric();
+      await execSql(
+        cfg,
+        'INSERT INTO `fabrics` (`id`, `code`, `name`, `unit`, `costPrice`, `retailPrice`, `wholesalePrice`, `taxRatePercent`, `stockByLocation`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [fab.id, fab.code, fab.name, fab.unit, fab.costPrice, fab.retailPrice, fab.wholesalePrice, fab.taxRatePercent, JSON.stringify({ loc_main: 10 })]
+      );
+      await execSql(
+        cfg,
+        'INSERT INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ['fab_merino_1__base__wh_loc_main_showroom', 'fab_merino_1', 'base', 'loc_main', 'wh_loc_main_showroom', 10, 0, 0, 10, 1000, 10000, '2026-11-15T09:00:00.000Z']
+      );
+
+      const saleRes = await harness.postJson(
+        '/api/erp/sales/post',
+        {
+          config: { activeProvider: 'mysql' },
+          idempotencyKey: 'real_ret_base_sale_01',
+          sale: {
+            id: 'sale_ret_base_01',
+            invoiceNumber: 'INV-RET-BASE-01',
+            locationId: 'loc_main',
+            customerName: 'Walk-in',
+            date: '2026-11-15',
+            items: [{ fabric: fab, quantity: 2, unitPrice: 2000, discountPercent: 0, taxRatePercent: 5 }],
+            subtotal: 4000,
+            discountTotal: 0,
+            taxTotal: 200,
+            grandTotal: 4200,
+            payments: { cash: 4200, card: 0, cheque: 0, creditHandExchange: 0, upiOnline: 0 },
+            paymentStatus: 'paid',
+          },
+        },
+        { Authorization: `Bearer ${cashierToken}` }
+      );
+      expect(saleRes.status).toBe(200);
+
+      const buildRet = (idSuffix: string) => ({
+        config: { activeProvider: 'mysql' },
+        idempotencyKey: `real_ret_race_${idSuffix}`,
+        returnRecord: {
+          id: `ret_race_${idSuffix}`,
+          returnNumber: `RET-RACE-${idSuffix}`,
+          originalSaleId: 'sale_ret_base_01',
+          originalInvoiceNumber: 'INV-RET-BASE-01',
+          locationId: 'loc_main',
+          date: '2026-11-15',
+          type: 'refund',
+          settlementMethod: 'cash',
+          returnedItems: [
+            {
+              fabricId: 'fab_merino_1',
+              fabricName: fab.name,
+              quantity: 2,
+              unitPrice: 2000,
+              taxRatePercent: 5,
+            },
+          ],
+          totalRefundValue: 4200,
+        },
+      });
+
+      const [r1, r2] = await Promise.all([
+        harness.postJson('/api/erp/returns/post', buildRet('A'), { Authorization: `Bearer ${adminToken}` }),
+        harness.postJson('/api/erp/returns/post', buildRet('B'), { Authorization: `Bearer ${adminToken}` }),
+      ]);
+      expect([r1.status, r2.status].sort((a, b) => a - b)).toEqual([200, 409]);
+      expect((await harness.queryRows('SELECT * FROM `returns`')).length).toBe(1);
+    });
+
+    it('9. Real InnoDB: concurrent return vs void on the same sale guarantees mutual exclusion (sale vs void)', async () => {
+      const { cfg, harness, cashierToken, adminToken } = await setupFreshRealDb();
+      const fab = makeFabric();
+      await execSql(
+        cfg,
+        'INSERT INTO `fabrics` (`id`, `code`, `name`, `unit`, `costPrice`, `retailPrice`, `wholesalePrice`, `taxRatePercent`, `stockByLocation`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [fab.id, fab.code, fab.name, fab.unit, fab.costPrice, fab.retailPrice, fab.wholesalePrice, fab.taxRatePercent, JSON.stringify({ loc_main: 10 })]
+      );
+      await execSql(
+        cfg,
+        'INSERT INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ['fab_merino_1__base__wh_loc_main_showroom', 'fab_merino_1', 'base', 'loc_main', 'wh_loc_main_showroom', 10, 0, 0, 10, 1000, 10000, '2026-11-15T09:00:00.000Z']
+      );
+
+      const saleRes = await harness.postJson(
+        '/api/erp/sales/post',
+        {
+          config: { activeProvider: 'mysql' },
+          idempotencyKey: 'real_sv_sale_01',
+          sale: {
+            id: 'sale_sv_01',
+            invoiceNumber: 'INV-SV-01',
+            locationId: 'loc_main',
+            customerName: 'Walk-in',
+            date: '2026-11-15',
+            items: [{ fabric: fab, quantity: 2, unitPrice: 2000, discountPercent: 0, taxRatePercent: 5 }],
+            subtotal: 4000,
+            discountTotal: 0,
+            taxTotal: 200,
+            grandTotal: 4200,
+            payments: { cash: 4200, card: 0, cheque: 0, creditHandExchange: 0, upiOnline: 0 },
+            paymentStatus: 'paid',
+          },
+        },
+        { Authorization: `Bearer ${cashierToken}` }
+      );
+      expect(saleRes.status).toBe(200);
+
+      const [retRes, voidRes] = await Promise.all([
+        harness.postJson(
+          '/api/erp/returns/post',
+          {
+            config: { activeProvider: 'mysql' },
+            idempotencyKey: 'real_sv_ret_01',
+            returnRecord: {
+              id: 'ret_sv_01',
+              returnNumber: 'RET-SV-01',
+              originalSaleId: 'sale_sv_01',
+              originalInvoiceNumber: 'INV-SV-01',
+              locationId: 'loc_main',
+              date: '2026-11-15',
+              type: 'refund',
+              settlementMethod: 'cash',
+              returnedItems: [{ fabricId: 'fab_merino_1', fabricName: fab.name, quantity: 1, unitPrice: 2000, taxRatePercent: 5 }],
+              totalRefundValue: 2100,
+            },
+          },
+          { Authorization: `Bearer ${adminToken}` }
+        ),
+        harness.postJson(
+          '/api/erp/sales/void',
+          {
+            config: { activeProvider: 'mysql' },
+            idempotencyKey: 'real_sv_void_01',
+            saleId: 'sale_sv_01',
+            locationId: 'loc_main',
+            reason: 'Customer cancelled invoice',
+          },
+          { Authorization: `Bearer ${adminToken}` }
+        ),
+      ]);
+
+      expect([retRes.status, voidRes.status].sort((a, b) => a - b)).toEqual([200, 409]);
+      const returnsCount = (await harness.queryRows('SELECT * FROM `returns`')).length;
+      const [saleRow] = await harness.queryRows('SELECT * FROM `sales` WHERE id = ?', ['sale_sv_01']);
+      const isVoided = saleRow.status === 'VOIDED' || saleRow.paymentStatus === 'VOIDED';
+      expect(returnsCount === 1 ? !isVoided : isVoided).toBe(true);
+    });
+
+    it('10. Real InnoDB: concurrent GRNs enforce PO quantity lock and compute exact weighted AVCO without lost updates', async () => {
+      const { cfg, harness, adminToken } = await setupFreshRealDb();
+      const fab = makeFabric();
+      await execSql(
+        cfg,
+        'INSERT INTO `fabrics` (`id`, `code`, `name`, `unit`, `costPrice`, `retailPrice`, `wholesalePrice`, `taxRatePercent`, `stockByLocation`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [fab.id, fab.code, fab.name, fab.unit, 1000, fab.retailPrice, fab.wholesalePrice, fab.taxRatePercent, JSON.stringify({ loc_main: 10 })]
+      );
+      await execSql(
+        cfg,
+        'INSERT INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ['fab_merino_1__base__wh_loc_main_backstore', 'fab_merino_1', 'base', 'loc_main', 'wh_loc_main_backstore', 10, 0, 0, 10, 1000, 10000, '2026-11-15T09:00:00.000Z']
+      );
+      await execSql(
+        cfg,
+        'INSERT INTO `inward_purchase_orders` (`id`, `poNumber`, `supplierId`, `supplierName`, `locationId`, `date`, `subtotal`, `taxTotal`, `grandTotal`, `status`, `items`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          'po_real_1',
+          'PO-REAL-1',
+          'sup_real_1',
+          'Mill A',
+          'loc_main',
+          '2026-11-15',
+          12000,
+          0,
+          12000,
+          'approved',
+          JSON.stringify([
+            {
+              id: 'po_item_1',
+              fabricId: 'fab_merino_1',
+              fabricName: fab.name,
+              orderedMeters: 10,
+              receivedMeters: 0,
+              unitCost: 1200,
+            },
+          ]),
+        ]
+      );
+
+      const buildGrn = (suffix: string) => ({
+        config: { activeProvider: 'mysql' },
+        idempotencyKey: `real_grn_race_${suffix}`,
+        grn: {
+          id: `grn_real_${suffix}`,
+          grnNumber: `GRN-REAL-${suffix}`,
+          purchaseOrderId: 'po_real_1',
+          poNumber: 'PO-REAL-1',
+          supplierId: 'sup_real_1',
+          supplierName: 'Mill A',
+          locationId: 'loc_main',
+          date: '2026-11-15',
+          items: [
+            {
+              poItemId: 'po_item_1',
+              fabricId: 'fab_merino_1',
+              fabricIdTarget: 'fab_merino_1',
+              acceptedMeters: 6,
+              unitCostRate: 1200,
+            },
+          ],
+        },
+      });
+
+      const [g1, g2] = await Promise.all([
+        harness.postJson('/api/erp/purchasing/grn', buildGrn('1'), { Authorization: `Bearer ${adminToken}` }),
+        harness.postJson('/api/erp/purchasing/grn', buildGrn('2'), { Authorization: `Bearer ${adminToken}` }),
+      ]);
+      expect([g1.status, g2.status].sort((a, b) => a - b)).toEqual([200, 409]);
+
+      const [bal] = await harness.queryRows(
+        'SELECT * FROM `stock_balances` WHERE id = ?',
+        ['fab_merino_1__base__wh_loc_main_backstore']
+      );
+      expect(Number(bal.onHandQty)).toBe(16);
+      // AVCO = (10*1000 + 6*1200) / 16 = 17200 / 16 = 1075
+      expect(Number(bal.avgUnitCost)).toBeCloseTo(1075, 2);
+      expect(Number(bal.totalValuation)).toBeCloseTo(17200, 2);
+    });
+
+    it('11. Real InnoDB: balanced journal posting succeeds and fiscal-period close blocks concurrent/subsequent posting', async () => {
+      const { harness, adminToken } = await setupFreshRealDb();
+
+      const jeOk = await harness.postJson(
+        '/api/erp/accounting/journal',
+        {
+          config: { activeProvider: 'mysql' },
+          idempotencyKey: 'real_man_je_01',
+          entry: {
+            postingDate: '2026-11-15',
+            locationId: 'loc_main',
+            sourceModule: 'manual',
+            sourceDocumentId: 'man_doc_01',
+            description: 'Opening capital injection',
+            lines: [
+              { accountCode: '1010', debit: 5000, credit: 0, locationId: 'loc_main' },
+              { accountCode: '3000', debit: 0, credit: 5000, locationId: 'loc_main' },
+            ],
+          },
+        },
+        { Authorization: `Bearer ${adminToken}` }
+      );
+      expect(jeOk.status).toBe(200);
+
+      const closeRes = await harness.postJson(
+        '/api/erp/accounting/close-period',
+        {
+          config: { activeProvider: 'mysql' },
+          idempotencyKey: 'real_close_2026_11',
+          locationId: 'loc_main',
+          fiscalPeriod: {
+            id: 'fp_2026_11',
+            code: '2026-11',
+            name: 'November 2026',
+            startDate: '2026-11-01',
+            endDate: '2026-11-30',
+            status: 'open',
+          },
+        },
+        { Authorization: `Bearer ${adminToken}` }
+      );
+      expect(closeRes.status).toBe(200);
+
+      const postAfterClose = await harness.postJson(
+        '/api/erp/accounting/journal',
+        {
+          config: { activeProvider: 'mysql' },
+          idempotencyKey: 'real_man_je_after_close',
+          entry: {
+            postingDate: '2026-11-20',
+            locationId: 'loc_main',
+            sourceModule: 'manual',
+            sourceDocumentId: 'man_doc_02',
+            description: 'Should fail on closed period',
+            lines: [
+              { accountCode: '1010', debit: 100, credit: 0, locationId: 'loc_main' },
+              { accountCode: '3000', debit: 0, credit: 100, locationId: 'loc_main' },
+            ],
+          },
+        },
+        { Authorization: `Bearer ${adminToken}` }
+      );
+      expect(postAfterClose.status).toBe(409);
+      expect(String(postAfterClose.data.error)).toContain('FISCAL_PERIOD');
+    });
+
+    it('12. Real InnoDB: ER_LOCK_DEADLOCK (errno 1213) triggers bounded retry and commits cleanly once', async () => {
+      let injectDeadlockOnce = true;
+      const { cfg, harness, cashierToken } = await setupFreshRealDb((realConn) => {
+        const origQuery = realConn.query.bind(realConn);
+        (realConn as any).query = async (sql: any, params?: any) => {
+          if (injectDeadlockOnce && typeof sql === 'string' && sql.includes('INSERT INTO `sales`')) {
+            injectDeadlockOnce = false;
+            const dl = new Error('Deadlock found when trying to get lock; try restarting transaction') as any;
+            dl.code = 'ER_LOCK_DEADLOCK';
+            dl.errno = 1213;
+            throw dl;
+          }
+          return origQuery(sql, params);
+        };
+        return realConn;
+      });
+
+      const fab = makeFabric();
+      await execSql(
+        cfg,
+        'INSERT INTO `fabrics` (`id`, `code`, `name`, `unit`, `costPrice`, `retailPrice`, `wholesalePrice`, `taxRatePercent`, `stockByLocation`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [fab.id, fab.code, fab.name, fab.unit, fab.costPrice, fab.retailPrice, fab.wholesalePrice, fab.taxRatePercent, JSON.stringify({ loc_main: 5 })]
+      );
+      await execSql(
+        cfg,
+        'INSERT INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ['fab_merino_1__base__wh_loc_main_showroom', 'fab_merino_1', 'base', 'loc_main', 'wh_loc_main_showroom', 5, 0, 0, 5, 1000, 5000, '2026-11-15T09:00:00.000Z']
+      );
+
+      const res = await harness.postJson(
+        '/api/erp/sales/post',
+        {
+          config: { activeProvider: 'mysql' },
+          idempotencyKey: 'real_dl_retry_01',
+          sale: {
+            id: 'sale_dl_01',
+            invoiceNumber: 'INV-DL-01',
+            locationId: 'loc_main',
+            customerName: 'Walk-in',
+            date: '2026-11-15',
+            items: [{ fabric: fab, quantity: 1, unitPrice: 2000, discountPercent: 0, taxRatePercent: 5 }],
+            subtotal: 2000,
+            discountTotal: 0,
+            taxTotal: 100,
+            grandTotal: 2100,
+            payments: { cash: 2100, card: 0, cheque: 0, creditHandExchange: 0, upiOnline: 0 },
+            paymentStatus: 'paid',
+          },
+        },
+        { Authorization: `Bearer ${cashierToken}` }
+      );
+      expect(res.status).toBe(200);
+      expect((await harness.queryRows('SELECT * FROM `sales`')).length).toBe(1);
+      expect((await harness.queryRows('SELECT * FROM `journal_entries`')).length).toBe(1);
+      expect(Number((await harness.queryRows('SELECT * FROM `stock_balances`'))[0].onHandQty)).toBe(4);
+    });
+
+    it('13. Real InnoDB: mysqldump backup -> clean MySQL 8 restore preserves Color x Size variants & passes /api/erp/integrity-check', async () => {
+      let hasDumpTools = true;
+      try {
+        execFileSync('mysqldump', ['--version'], { stdio: 'ignore' });
+        execFileSync('mysql', ['--version'], { stdio: 'ignore' });
+      } catch {
+        hasDumpTools = false;
+      }
+      if (!hasDumpTools) {
+        return;
+      }
+
+      const { cfg, harness, adminToken, cashierToken } = await setupFreshRealDb();
+      const variantFab = makeFabric({
+        id: 'fab_var_1',
+        code: 'VAR-CS-01',
+        variants: [
+          {
+            id: 'var_crimson_m',
+            color: 'Crimson',
+            colorHex: '#991b1b',
+            size: 'M',
+            stockByLocation: { loc_main: 8 },
+            retailPrice: 2200,
+          } as any,
+        ],
+      });
+      await execSql(
+        cfg,
+        'INSERT INTO `fabrics` (`id`, `code`, `name`, `unit`, `costPrice`, `retailPrice`, `wholesalePrice`, `taxRatePercent`, `stockByLocation`, `variants`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          variantFab.id,
+          variantFab.code,
+          variantFab.name,
+          variantFab.unit,
+          1000,
+          2000,
+          1600,
+          5,
+          JSON.stringify({ loc_main: 8 }),
+          JSON.stringify(variantFab.variants),
+        ]
+      );
+      await execSql(
+        cfg,
+        'INSERT INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ['fab_var_1__var_crimson_m__wh_loc_main_showroom', 'fab_var_1', 'var_crimson_m', 'loc_main', 'wh_loc_main_showroom', 8, 0, 0, 8, 1000, 8000, '2026-11-15T09:00:00.000Z']
+      );
+
+      const saleRes = await harness.postJson(
+        '/api/erp/sales/post',
+        {
+          config: { activeProvider: 'mysql' },
+          idempotencyKey: 'real_backup_var_sale_1',
+          sale: {
+            id: 'sale_var_1',
+            invoiceNumber: 'INV-VAR-1',
+            locationId: 'loc_main',
+            customerName: 'Walk-in',
+            date: '2026-11-15',
+            items: [
+              {
+                fabric: variantFab,
+                selectedVariantId: 'var_crimson_m',
+                quantity: 2,
+                unitPrice: 2200,
+                discountPercent: 0,
+                taxRatePercent: 5,
+              },
+            ],
+            subtotal: 4400,
+            discountTotal: 0,
+            taxTotal: 220,
+            grandTotal: 4620,
+            payments: { cash: 4620, card: 0, cheque: 0, creditHandExchange: 0, upiOnline: 0 },
+            paymentStatus: 'paid',
+          },
+        },
+        { Authorization: `Bearer ${cashierToken}` }
+      );
+      expect(saleRes.status).toBe(200);
+
+      const dumpSql = execFileSync(
+        'mysqldump',
+        [
+          `--host=${cfg.host}`,
+          `--port=${cfg.port}`,
+          `--user=${cfg.user}`,
+          '--single-transaction',
+          '--routines',
+          '--triggers',
+          cfg.database,
+        ],
+        { env: { ...process.env, MYSQL_PWD: cfg.password }, encoding: 'utf8', maxBuffer: 50 * 1024 * 1024 }
+      );
+      expect(dumpSql).toContain('-- Dump completed');
+
+      const restoredDb = `${cfg.database}_restore_verify`;
+      const rootConn = await mysql.createConnection({
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        ssl: cfg.ssl,
+      });
+      try {
+        await rootConn.query(`DROP DATABASE IF EXISTS \`${restoredDb}\``);
+        await rootConn.query(`CREATE DATABASE \`${restoredDb}\` DEFAULT CHARACTER SET utf8mb4`);
+      } finally {
+        await rootConn.end();
+      }
+
+      execFileSync(
+        'mysql',
+        [`--host=${cfg.host}`, `--port=${cfg.port}`, `--user=${cfg.user}`, restoredDb],
+        { env: { ...process.env, MYSQL_PWD: cfg.password }, input: dumpSql, maxBuffer: 50 * 1024 * 1024 }
+      );
+
+      const restoredHarness = await createRealMysqlHttpHarness({ ...cfg, database: restoredDb });
+      openClosers.push(restoredHarness.close);
+      const restoredFabs = await restoredHarness.queryRows('SELECT `variants` FROM `fabrics` WHERE id = ?', ['fab_var_1']);
+      const parsedVars = typeof restoredFabs[0].variants === 'string' ? JSON.parse(restoredFabs[0].variants) : restoredFabs[0].variants;
+      expect(parsedVars[0].color).toBe('Crimson');
+      expect(parsedVars[0].size).toBe('M');
+
+      const integrityRes = await restoredHarness.postJson(
+        '/api/erp/integrity-check',
+        { config: { activeProvider: 'mysql' } },
+        { Authorization: `Bearer ${adminToken}` }
+      );
+      expect(integrityRes.status).toBe(200);
+      expect(integrityRes.data.report.overallStatus).toBe('PASS');
+      expect(integrityRes.data.report.criticalCount).toBe(0);
     });
   }
 );
