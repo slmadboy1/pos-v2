@@ -601,6 +601,42 @@ export async function resolveMySqlLiveStaff(
 }
 
 /**
+ * Increments `sessionVersion` for a staff user in MySQL so previously minted
+ * Bearer tokens and captured session cookies are immediately rejected everywhere.
+ */
+export async function revokeMySqlStaffSessions(
+  conn: mysql.Connection,
+  staffId: string
+): Promise<{ revoked: boolean; nextSessionVersion?: number }> {
+  if (!staffId || typeof staffId !== 'string') {
+    return { revoked: false };
+  }
+  try {
+    const [res]: any = await conn.query(
+      'UPDATE `staff_users` SET `sessionVersion` = COALESCE(`sessionVersion`, 1) + 1 WHERE `id` = ?',
+      [staffId]
+    );
+    const affected = Number(res?.affectedRows ?? 0);
+    if (affected <= 0) {
+      return { revoked: false };
+    }
+    const [rows]: any = await conn.query(
+      'SELECT `sessionVersion` FROM `staff_users` WHERE `id` = ? LIMIT 1',
+      [staffId]
+    );
+    return {
+      revoked: true,
+      nextSessionVersion: Number(rows?.[0]?.sessionVersion ?? 2) || 2,
+    };
+  } catch (err: any) {
+    if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') {
+      return { revoked: false };
+    }
+    throw err;
+  }
+}
+
+/**
  * Verifies explicit server-side bootstrap enablement and timing-safe secret match.
  */
 export function verifyServerBootstrapSecret(params: {
@@ -987,3 +1023,49 @@ export async function upsertMySqlStaffWithCredentials(params: {
     throw err;
   }
 }
+
+export function cookieCsrfProtection(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  const hasCookie = Boolean(req.headers.cookie && req.headers.cookie.includes('razt_erp_session='));
+  const hasBearer = Boolean(
+    req.headers.authorization && String(req.headers.authorization).startsWith('Bearer ')
+  );
+  if (hasCookie && !hasBearer) {
+    const requestedWith = String(req.headers['x-requested-with'] || '');
+    const originHeader = String(req.headers['origin'] || '').trim();
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers['host'] || '')
+      .split(',')[0]
+      .trim();
+    if (originHeader) {
+      let originHostMatches = false;
+      if (hostHeader) {
+        try {
+          originHostMatches = new URL(originHeader).host === hostHeader;
+        } catch {
+          originHostMatches = false;
+        }
+      }
+      if (!originHostMatches) {
+        return res.status(403).json({
+          success: false,
+          code: 'CSRF_BLOCKED',
+          error: 'Cross-site mutation rejected.',
+        });
+      }
+    } else if (requestedWith !== 'XMLHttpRequest') {
+      return res.status(403).json({
+        success: false,
+        code: 'CSRF_BLOCKED',
+        error: 'Cross-site mutation rejected.',
+      });
+    }
+  }
+  return next();
+}
+

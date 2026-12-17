@@ -32,6 +32,37 @@ export function isProductionNodeEnv(env: Record<string, string | undefined> = pr
   return String(env.NODE_ENV || '').trim().toLowerCase() === 'production';
 }
 
+const SAFE_DOMAIN_ERROR_PREFIX_RE = /^[A-Z][A-Z0-9_]{2,}:/;
+const INTERNAL_LEAK_RE =
+  /(sql syntax|you have an error in your sql|unknown column|table ['"`]|er_[a-z_]+|econnrefused|etimedout|enotfound|errno\s+\d|\/app\/|node_modules|\.ts:\d+|\.js:\d+|\bat\s+\S+\s+\()/i;
+
+export function sanitizeServerErrorMessage(
+  err: any,
+  fallback: string,
+  env: Record<string, string | undefined> = process.env
+): string {
+  const isProd = isProductionNodeEnv(env);
+  const raw = String(err?.message || '').trim();
+  if (!raw) return fallback;
+  if (!isProd) return raw;
+
+  if (SAFE_DOMAIN_ERROR_PREFIX_RE.test(raw)) {
+    const colonIdx = raw.indexOf(':');
+    const code = raw.slice(0, colonIdx);
+    const detail = raw.slice(colonIdx + 1).trim();
+    if (!INTERNAL_LEAK_RE.test(detail)) {
+      return raw;
+    }
+    return `${code}: Operation rejected or failed server verification.`;
+  }
+
+  if (INTERNAL_LEAK_RE.test(raw)) {
+    return fallback;
+  }
+
+  return fallback;
+}
+
 /**
  * Self-hosted browser-configurable MySQL mode defaults strictly to DISABLED
  * unless explicitly enabled via server environment configuration (`ERP_SELF_HOSTED_DB_CONFIG=true`).

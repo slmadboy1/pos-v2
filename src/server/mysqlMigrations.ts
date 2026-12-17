@@ -91,15 +91,34 @@ export const SERVER_MYSQL_MIGRATIONS: readonly ServerMigrationStep[] = [
         timestamp VARCHAR(64),
         action VARCHAR(128),
         actorId VARCHAR(64),
+        performedBy VARCHAR(128),
+        actorRole VARCHAR(64),
         summary TEXT,
-        locationId VARCHAR(64)
+        locationId VARCHAR(64),
+        targetEntity VARCHAR(80),
+        targetId VARCHAR(128),
+        amount DECIMAL(14,2)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
       `CREATE TABLE IF NOT EXISTS pos_shifts (
         id VARCHAR(64) PRIMARY KEY,
         shiftNumber VARCHAR(64) UNIQUE NOT NULL,
         locationId VARCHAR(64),
         cashierId VARCHAR(64),
+        operatorId VARCHAR(64),
+        operatorName VARCHAR(128),
         openingFloat DECIMAL(14,2) DEFAULT 0,
+        cashSales DECIMAL(14,2) DEFAULT 0,
+        cardSales DECIMAL(14,2) DEFAULT 0,
+        creditSales DECIMAL(14,2) DEFAULT 0,
+        chequeSales DECIMAL(14,2) DEFAULT 0,
+        totalSalesAmount DECIMAL(14,2) DEFAULT 0,
+        expectedCashAtClose DECIMAL(14,2) DEFAULT 0,
+        totalBillsProcessed INT DEFAULT 0,
+        cashRefunds DECIMAL(14,2) DEFAULT 0,
+        cashExpenses DECIMAL(14,2) DEFAULT 0,
+        nonSaleCashIn DECIMAL(14,2) DEFAULT 0,
+        openedAt VARCHAR(64),
+        closedAt VARCHAR(64),
         status VARCHAR(32) DEFAULT 'open'
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
       `CREATE TABLE IF NOT EXISTS system_alerts (
@@ -120,6 +139,142 @@ export const SERVER_MYSQL_MIGRATIONS: readonly ServerMigrationStep[] = [
     statements: [
       'ALTER TABLE `staff_users` ADD COLUMN `sessionVersion` INT NOT NULL DEFAULT 1',
       'ALTER TABLE `sync_idempotency_keys` ADD COLUMN `resultPayload` LONGTEXT',
+    ],
+  },
+  {
+    version: 'migration_004',
+    description: 'Full production column parity (void/shift/transfer/cash/ledger) & operational tables',
+    statements: [
+      "ALTER TABLE `sales` ADD COLUMN `status` VARCHAR(32) DEFAULT 'completed'",
+      'ALTER TABLE `sales` ADD COLUMN `voidReason` TEXT',
+      'ALTER TABLE `sales` ADD COLUMN `authorizedBy` VARCHAR(128)',
+      'ALTER TABLE `sales` ADD COLUMN `voidedAt` VARCHAR(64)',
+      'ALTER TABLE `stock_transfer_notes` ADD COLUMN `inTransitDispatchedAt` VARCHAR(64)',
+      'ALTER TABLE `stock_transfer_notes` ADD COLUMN `inTransitTotalCost` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `stock_transfer_notes` ADD COLUMN `receiptConfirmedAt` VARCHAR(64)',
+      'ALTER TABLE `cash_transactions` ADD COLUMN `shiftId` VARCHAR(96)',
+      'ALTER TABLE `cash_transactions` ADD COLUMN `referenceId` VARCHAR(128)',
+      'ALTER TABLE `cash_transactions` ADD COLUMN `paymentMode` VARCHAR(32)',
+      'ALTER TABLE `cash_transactions` ADD COLUMN `performedBy` VARCHAR(128)',
+      'ALTER TABLE `cash_transactions` ADD COLUMN `timestamp` VARCHAR(64)',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `operatorId` VARCHAR(64)',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `operatorName` VARCHAR(128)',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `cashSales` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `cardSales` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `creditSales` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `chequeSales` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `totalSalesAmount` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `expectedCashAtClose` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `totalBillsProcessed` INT DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `cashRefunds` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `cashExpenses` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `pos_shifts` ADD COLUMN `nonSaleCashIn` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `bank_accounts` ADD COLUMN `bankName` VARCHAR(128)',
+      'ALTER TABLE `bank_accounts` ADD COLUMN `locationId` VARCHAR(64)',
+      'ALTER TABLE `bank_accounts` ADD COLUMN `balance` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `customer_credit_txs` ADD COLUMN `locationId` VARCHAR(64)',
+      'ALTER TABLE `customer_credit_txs` ADD COLUMN `description` TEXT',
+      'ALTER TABLE `customer_credit_txs` ADD COLUMN `createdBy` VARCHAR(128)',
+      'ALTER TABLE `supplier_transactions` ADD COLUMN `locationId` VARCHAR(64)',
+      'ALTER TABLE `supplier_transactions` ADD COLUMN `createdBy` VARCHAR(128)',
+      'ALTER TABLE `inter_branch_settlements` ADD COLUMN `originLocationId` VARCHAR(64)',
+      'ALTER TABLE `inter_branch_settlements` ADD COLUMN `returningLocationId` VARCHAR(64)',
+      'ALTER TABLE `inter_branch_settlements` ADD COLUMN `referenceId` VARCHAR(128)',
+      'ALTER TABLE `inter_branch_settlements` ADD COLUMN `createdBy` VARCHAR(128)',
+      'ALTER TABLE `inter_branch_settlements` ADD COLUMN `date` VARCHAR(64)',
+      'ALTER TABLE `activity_logs` ADD COLUMN `performedBy` VARCHAR(128)',
+      'ALTER TABLE `activity_logs` ADD COLUMN `actorRole` VARCHAR(64)',
+      'ALTER TABLE `activity_logs` ADD COLUMN `targetEntity` VARCHAR(80)',
+      'ALTER TABLE `activity_logs` ADD COLUMN `targetId` VARCHAR(128)',
+      'ALTER TABLE `activity_logs` ADD COLUMN `amount` DECIMAL(14,2)',
+      'ALTER TABLE `tailoring_orders` ADD COLUMN `linkedFabricId` VARCHAR(64)',
+      'ALTER TABLE `tailoring_orders` ADD COLUMN `fabricMetersConsumed` DECIMAL(14,4) DEFAULT 0',
+      'ALTER TABLE `tailoring_orders` ADD COLUMN `metersConsumed` DECIMAL(14,4) DEFAULT 0',
+      'ALTER TABLE `fabrics` ADD COLUMN `locationId` VARCHAR(64)',
+      'ALTER TABLE `fabrics` ADD COLUMN `offerPrice` DECIMAL(14,2) DEFAULT 0',
+      'ALTER TABLE `fabrics` ADD COLUMN `barcodePriceVariants` JSON',
+      `CREATE TABLE IF NOT EXISTS pricing_rules (
+        id VARCHAR(64) PRIMARY KEY,
+        name VARCHAR(255) NOT NULL,
+        locationId VARCHAR(64),
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        priority INT DEFAULT 0,
+        rulesPayload JSON
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS rfqs (
+        id VARCHAR(64) PRIMARY KEY,
+        rfqNumber VARCHAR(64),
+        supplierId VARCHAR(64),
+        locationId VARCHAR(64) NOT NULL,
+        status VARCHAR(32),
+        items JSON
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS supplier_quotations (
+        id VARCHAR(64) PRIMARY KEY,
+        quotationNumber VARCHAR(64),
+        supplierId VARCHAR(64),
+        locationId VARCHAR(64) NOT NULL,
+        status VARCHAR(32),
+        items JSON
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS fabric_remnants (
+        id VARCHAR(64) PRIMARY KEY,
+        fabricId VARCHAR(64),
+        locationId VARCHAR(64) NOT NULL,
+        lengthMeters DECIMAL(14,4) NOT NULL DEFAULT 0,
+        totalDiscountedPrice DECIMAL(14,2) NOT NULL DEFAULT 0
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS branch_chats (
+        id VARCHAR(96) PRIMARY KEY,
+        locationId VARCHAR(64) NOT NULL,
+        customerName VARCHAR(150),
+        message TEXT,
+        timestamp VARCHAR(64)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS storefront_orders (
+        id VARCHAR(64) PRIMARY KEY,
+        orderNumber VARCHAR(64),
+        locationId VARCHAR(64),
+        status VARCHAR(32),
+        grandTotal DECIMAL(14,2) DEFAULT 0,
+        items JSON
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS storefront_sessions (
+        id VARCHAR(96) PRIMARY KEY,
+        durationSeconds INT DEFAULT 0,
+        deviceType VARCHAR(32),
+        timestamp VARCHAR(64)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS float_discrepancy_alerts (
+        id VARCHAR(96) PRIMARY KEY,
+        locationId VARCHAR(64) NOT NULL,
+        shiftId VARCHAR(96),
+        amount DECIMAL(14,2) DEFAULT 0,
+        status VARCHAR(32)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS day_closing_reports (
+        id VARCHAR(96) PRIMARY KEY,
+        locationId VARCHAR(64) NOT NULL,
+        date VARCHAR(32) NOT NULL,
+        totalSales DECIMAL(14,2) DEFAULT 0,
+        closedBy VARCHAR(128)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS purchase_orders (
+        id VARCHAR(64) PRIMARY KEY,
+        poNumber VARCHAR(64),
+        supplierId VARCHAR(64),
+        locationId VARCHAR(64) NOT NULL,
+        totalAmount DECIMAL(14,2) DEFAULT 0,
+        status VARCHAR(32)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS wholesale_orders (
+        id VARCHAR(64) PRIMARY KEY,
+        orderNumber VARCHAR(64),
+        customerId VARCHAR(64),
+        locationId VARCHAR(64) NOT NULL,
+        totalAmount DECIMAL(14,2) DEFAULT 0,
+        status VARCHAR(32)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
     ],
   },
 ];
@@ -186,7 +341,11 @@ export async function applyServerMysqlMigrations(params: {
       try {
         await conn.query(stmt);
       } catch (err: any) {
-        if (err?.code === 'ER_DUP_FIELDNAME' || err?.code === 'ER_TABLE_EXISTS_ERROR') {
+        if (
+          err?.code === 'ER_DUP_FIELDNAME' ||
+          err?.code === 'ER_TABLE_EXISTS_ERROR' ||
+          err?.code === 'ER_DUP_KEYNAME'
+        ) {
           continue;
         }
         throw err;

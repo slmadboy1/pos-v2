@@ -59,7 +59,7 @@ export async function recordCashMovementSql(
     if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') {
       // Schema variant fallback using explicit INSERT (still never REPLACE INTO)
       await conn.query(
-        'INSERT INTO `cash_transactions` (`id`, `locationId`, `type`, `category`, `amount`, `description`, `performedBy`, `date`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO `cash_transactions` (`id`, `locationId`, `type`, `category`, `amount`, `description`, `handledBy`, `date`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [
           String(input.id),
           String(input.locationId),
@@ -71,7 +71,9 @@ export async function recordCashMovementSql(
           input.date || now,
         ]
       ).catch((fallbackErr: any) => {
-        if (fallbackErr?.code !== 'ER_NO_SUCH_TABLE') throw fallbackErr;
+        if (fallbackErr?.code !== 'ER_NO_SUCH_TABLE' && fallbackErr?.code !== 'ER_BAD_FIELD_ERROR') {
+          throw fallbackErr;
+        }
       });
       return;
     }
@@ -405,31 +407,57 @@ export async function insertReturnStrictSql(
   params: {
     id: string;
     returnNumber: string;
+    originalSaleId?: string | null;
     originalInvoiceNumber: string | null;
     locationId: string;
     date: string;
     type: string;
+    taxReversedTotal?: number;
     totalRefundValue: number;
     differenceAmount: number;
     settlementMethod: string;
     returnedItems: any[];
   }
 ): Promise<void> {
-  await conn.query(
-    'INSERT INTO `returns` (`id`, `returnNumber`, `originalInvoiceNumber`, `locationId`, `date`, `type`, `totalRefundValue`, `differenceAmount`, `settlementMethod`, `returnedItems`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    [
-      params.id,
-      params.returnNumber,
-      params.originalInvoiceNumber,
-      params.locationId,
-      params.date,
-      params.type,
-      roundMoney(params.totalRefundValue),
-      roundMoney(params.differenceAmount),
-      params.settlementMethod,
-      JSON.stringify(params.returnedItems || []),
-    ]
-  );
+  try {
+    await conn.query(
+      'INSERT INTO `returns` (`id`, `returnNumber`, `originalSaleId`, `originalInvoiceNumber`, `locationId`, `date`, `type`, `taxReversedTotal`, `totalRefundValue`, `differenceAmount`, `settlementMethod`, `returnedItems`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        params.id,
+        params.returnNumber,
+        params.originalSaleId || null,
+        params.originalInvoiceNumber,
+        params.locationId,
+        params.date,
+        params.type,
+        roundMoney(Number(params.taxReversedTotal || 0)),
+        roundMoney(params.totalRefundValue),
+        roundMoney(params.differenceAmount),
+        params.settlementMethod,
+        JSON.stringify(params.returnedItems || []),
+      ]
+    );
+  } catch (err: any) {
+    if (err?.code === 'ER_BAD_FIELD_ERROR') {
+      await conn.query(
+        'INSERT INTO `returns` (`id`, `returnNumber`, `originalInvoiceNumber`, `locationId`, `date`, `type`, `totalRefundValue`, `differenceAmount`, `settlementMethod`, `returnedItems`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          params.id,
+          params.returnNumber,
+          params.originalInvoiceNumber,
+          params.locationId,
+          params.date,
+          params.type,
+          roundMoney(params.totalRefundValue),
+          roundMoney(params.differenceAmount),
+          params.settlementMethod,
+          JSON.stringify(params.returnedItems || []),
+        ]
+      );
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function insertReturnVoucherStrictSql(

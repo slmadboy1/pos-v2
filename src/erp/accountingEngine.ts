@@ -692,14 +692,13 @@ export function computeBalanceSheetFromGl(
   options: { locationId?: string; asOfDate?: string } = {}
 ): BalanceSheetReport {
   const tb = computeTrialBalance(coa, entries, lines, options);
-  const pl = computeIncomeStatementFromGl(coa, entries, lines, {
-    locationId: options.locationId,
-    toDate: options.asOfDate,
-  });
 
   const assets: BalanceSheetReport['assets'] = [];
   const liabilities: BalanceSheetReport['liabilities'] = [];
   const equity: BalanceSheetReport['equity'] = [];
+
+  let unclosedCredits = 0;
+  let unclosedDebits = 0;
 
   for (const row of tb) {
     if (row.classification === 'asset') {
@@ -708,13 +707,21 @@ export function computeBalanceSheetFromGl(
       liabilities.push({ accountCode: row.accountCode, accountName: row.accountName, balance: row.netBalance });
     } else if (row.classification === 'equity') {
       equity.push({ accountCode: row.accountCode, accountName: row.accountName, balance: row.netBalance });
+    } else if (['revenue', 'cogs', 'expense'].includes(row.classification)) {
+      const acc = coa.find((a) => a.id === row.accountId);
+      if (acc?.normalBalance === 'credit') {
+        unclosedCredits = roundMoney(unclosedCredits + row.netBalance);
+      } else {
+        unclosedDebits = roundMoney(unclosedDebits + row.netBalance);
+      }
     }
   }
 
+  const unclosedNetProfit = roundMoney(unclosedCredits - unclosedDebits);
   const totalAssets = roundMoney(assets.reduce((s, x) => s + x.balance, 0));
   const totalLiabilities = roundMoney(liabilities.reduce((s, x) => s + x.balance, 0));
   const baseEquity = roundMoney(equity.reduce((s, x) => s + x.balance, 0));
-  const totalEquity = roundMoney(baseEquity + pl.netProfit);
+  const totalEquity = roundMoney(baseEquity + unclosedNetProfit);
 
   return {
     asOfDate: options.asOfDate,
@@ -725,7 +732,7 @@ export function computeBalanceSheetFromGl(
     totalAssets,
     totalLiabilities,
     totalEquity,
-    currentPeriodNetProfit: pl.netProfit,
+    currentPeriodNetProfit: unclosedNetProfit,
     isBalanced: Math.abs(totalAssets - (totalLiabilities + totalEquity)) <= 0.05,
   };
 }

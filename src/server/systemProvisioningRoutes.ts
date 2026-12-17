@@ -31,23 +31,29 @@ import {
   isProductionNodeEnv,
   isSelfHostedDbConfigEnabled,
   resolveAuthoritativeBackendConstraint,
+  sanitizeServerErrorMessage,
 } from './runtimeConfig';
 import { isValidSqlIdentifier } from '../utils/mysqlSecurityPolicy';
 
-function formatProvisioningMysqlError(err: any, cfg: ServerOwnedMysqlConfig): string {
+function formatProvisioningMysqlError(err: any, cfg: ServerOwnedMysqlConfig, env?: Record<string, string | undefined>): string {
+  const isProd = isProductionNodeEnv(env);
   if (err?.code === 'SSRF_BLOCKED' || err?.code === 'SSRF_DNS_PRIVATE_IP' || err?.code === 'SSRF_PORT_BLOCKED') {
     return err.message;
   }
   if (err?.code === 'ER_ACCESS_DENIED_ERROR') {
-    return `Access denied for MySQL user "${cfg.user}". Verify credentials.`;
+    return isProd
+      ? 'MySQL authentication failed. Verify credentials.'
+      : `Access denied for MySQL user "${cfg.user}". Verify credentials.`;
   }
   if (err?.code === 'ECONNREFUSED') {
-    return `Connection refused at ${cfg.host}:${cfg.port}. Ensure MySQL is running and accessible.`;
+    return isProd
+      ? 'MySQL connection was refused.'
+      : `Connection refused at ${cfg.host}:${cfg.port}. Ensure MySQL is running and accessible.`;
   }
   if (err?.code === 'ETIMEDOUT') {
-    return `Connection timed out to ${cfg.host}:${cfg.port}.`;
+    return isProd ? 'MySQL connection timed out.' : `Connection timed out to ${cfg.host}:${cfg.port}.`;
   }
-  return err?.message || 'MySQL validation connection failed.';
+  return sanitizeServerErrorMessage(err, 'MySQL validation connection failed.', env);
 }
 
 export interface SystemProvisioningRouteDeps {
@@ -247,7 +253,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
     } catch (err: any) {
       return res.status(500).json({
         success: false,
-        error: err?.message || 'Failed to save Firebase configuration.',
+        error: sanitizeServerErrorMessage(err, 'Failed to save Firebase configuration.', getEnv()),
       });
     }
   });
@@ -456,7 +462,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         return res.status(isSsrf ? 400 : 503).json({
           success: false,
           code: err?.code || 'MYSQL_VALIDATION_FAILED',
-          error: formatProvisioningMysqlError(err, cfg),
+          error: formatProvisioningMysqlError(err, cfg, env),
         });
       }
 
@@ -510,7 +516,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
     } catch (err: any) {
       return res.status(500).json({
         success: false,
-        error: err?.message || 'Failed to activate authoritative backend.',
+        error: sanitizeServerErrorMessage(err, 'Failed to activate authoritative backend.', getEnv()),
       });
     }
   });

@@ -447,16 +447,17 @@ export class AcidSqlCluster {
           } else if (/^\d+$/.test(expr)) {
             const num = Number(expr);
             parsedAssigns.push({ col, fn: () => num });
-          } else if (/^COALESCE\(`?([a-zA-Z0-9_]+)`?,\s*0\)\s*\+\s*\?$/i.test(expr)) {
-            const cm = expr.match(/^COALESCE\(`?([a-zA-Z0-9_]+)`?,\s*0\)\s*\+\s*\?$/i)!;
+          } else if (/^COALESCE\(`?([a-zA-Z0-9_]+)`?,\s*(\d+)\)\s*([+-])\s*(\?|\d+)$/i.test(expr)) {
+            const cm = expr.match(/^COALESCE\(`?([a-zA-Z0-9_]+)`?,\s*(\d+)\)\s*([+-])\s*(\?|\d+)$/i)!;
             const srcCol = cm[1];
-            const delta = Number(params[pIdx++] || 0);
-            parsedAssigns.push({ col, fn: (row) => Number(row[srcCol] || 0) + delta });
-          } else if (/^COALESCE\(`?([a-zA-Z0-9_]+)`?,\s*0\)\s*-\s*\?$/i.test(expr)) {
-            const cm = expr.match(/^COALESCE\(`?([a-zA-Z0-9_]+)`?,\s*0\)\s*-\s*\?$/i)!;
-            const srcCol = cm[1];
-            const delta = Number(params[pIdx++] || 0);
-            parsedAssigns.push({ col, fn: (row) => Number(row[srcCol] || 0) - delta });
+            const defVal = Number(cm[2]);
+            const sign = cm[3] === '-' ? -1 : 1;
+            const rawDelta = cm[4] === '?' ? params[pIdx++] : cm[4];
+            const delta = Number(rawDelta || 0) * sign;
+            parsedAssigns.push({
+              col,
+              fn: (row) => Number(row[srcCol] ?? defVal) + delta,
+            });
           } else if (/^GREATEST\(0,\s*COALESCE\(`?([a-zA-Z0-9_]+)`?,\s*0\)\s*-\s*\?\)$/i.test(expr)) {
             const cm = expr.match(/^GREATEST\(0,\s*COALESCE\(`?([a-zA-Z0-9_]+)`?,\s*0\)\s*-\s*\?\)$/i)!;
             const srcCol = cm[1];

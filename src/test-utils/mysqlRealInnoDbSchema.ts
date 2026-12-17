@@ -142,6 +142,7 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       totalCredit DECIMAL(14,2) NOT NULL,
       linesCount INT NOT NULL,
       INDEX idx_je_date (postingDate),
+      CONSTRAINT chk_je_balanced CHECK (ABS(totalDebit - totalCredit) <= 0.01),
       CONSTRAINT fk_je_period FOREIGN KEY (fiscalPeriodId) REFERENCES fiscal_periods(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
@@ -162,6 +163,7 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       taxRateCode VARCHAR(32),
       memo VARCHAR(255),
       INDEX idx_jl_entry (journalEntryId),
+      CONSTRAINT chk_jl_nonneg CHECK (debit >= 0 AND credit >= 0),
       CONSTRAINT fk_jl_entry FOREIGN KEY (journalEntryId) REFERENCES journal_entries(id),
       CONSTRAINT fk_jl_account FOREIGN KEY (accountId) REFERENCES chart_of_accounts(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -184,14 +186,20 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       unit VARCHAR(32),
       costPrice DECIMAL(14,4) NOT NULL DEFAULT 0,
       retailPrice DECIMAL(14,2) NOT NULL DEFAULT 0,
+      offerPrice DECIMAL(14,2) DEFAULT 0,
       wholesalePrice DECIMAL(14,2) NOT NULL DEFAULT 0,
       minWholesaleQty DECIMAL(14,2) DEFAULT 0,
       taxRatePercent DECIMAL(6,2) NOT NULL DEFAULT 0,
+      discountType VARCHAR(32),
+      discountValue DECIMAL(14,2) DEFAULT 0,
+      locationId VARCHAR(64),
       hsnCode VARCHAR(32),
       featuredImage TEXT,
       description TEXT,
       stockByLocation JSON,
-      variants JSON
+      variants JSON,
+      barcodePriceVariants JSON,
+      sameBarcodeMultiPrice TINYINT(1) DEFAULT 0
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -209,7 +217,8 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       avgUnitCost DECIMAL(14,4) NOT NULL DEFAULT 0,
       totalValuation DECIMAL(14,2) NOT NULL DEFAULT 0,
       updatedAt VARCHAR(64) NOT NULL,
-      INDEX idx_sb_fabric_branch (fabricId, branchId)
+      INDEX idx_sb_fabric_branch (fabricId, branchId),
+      CONSTRAINT chk_sb_buckets_nonneg CHECK (reservedQty >= 0 AND inTransitQty >= 0)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -312,6 +321,7 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
     ddl: `CREATE TABLE customer_credit_txs (
       id VARCHAR(96) PRIMARY KEY,
       customerId VARCHAR(64) NOT NULL,
+      locationId VARCHAR(64),
       saleId VARCHAR(64),
       invoiceNumber VARCHAR(64),
       date VARCHAR(64) NOT NULL,
@@ -320,6 +330,8 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       balanceAfter DECIMAL(14,2) NOT NULL,
       paymentMode VARCHAR(32),
       referenceNumber VARCHAR(128),
+      description TEXT,
+      createdBy VARCHAR(128),
       notes TEXT
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
@@ -330,6 +342,7 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       name VARCHAR(255) NOT NULL,
       companyName VARCHAR(255),
       category VARCHAR(64),
+      locationId VARCHAR(64),
       phone VARCHAR(64),
       email VARCHAR(128),
       totalPurchases DECIMAL(14,2) DEFAULT 0,
@@ -342,11 +355,13 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
     ddl: `CREATE TABLE supplier_transactions (
       id VARCHAR(96) PRIMARY KEY,
       supplierId VARCHAR(64) NOT NULL,
+      locationId VARCHAR(64),
       date VARCHAR(64) NOT NULL,
       type VARCHAR(48) NOT NULL,
       amount DECIMAL(14,2) NOT NULL,
       paymentMethod VARCHAR(32),
       referenceNumber VARCHAR(128),
+      createdBy VARCHAR(128),
       notes TEXT
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
@@ -434,15 +449,21 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       taxTotal DECIMAL(14,2) NOT NULL DEFAULT 0,
       grandTotal DECIMAL(14,2) NOT NULL,
       costOfGoodsSold DECIMAL(14,2) NOT NULL DEFAULT 0,
+      status VARCHAR(32) DEFAULT 'completed',
       paymentStatus VARCHAR(32) NOT NULL,
       returnStatus VARCHAR(32) DEFAULT 'none',
+      voidReason TEXT,
+      authorizedBy VARCHAR(128),
+      voidedAt VARCHAR(64),
       journalEntryId VARCHAR(64),
       idempotencyKey VARCHAR(128) UNIQUE,
       cashierName VARCHAR(128),
       items JSON,
       taxBreakdown JSON,
       payments JSON,
-      INDEX idx_sales_loc_date (locationId, date)
+      INDEX idx_sales_loc_date (locationId, date),
+      INDEX idx_sales_cust (customerId),
+      CONSTRAINT chk_sales_nonneg CHECK (grandTotal >= 0 AND subtotal >= 0 AND discountTotal >= 0 AND taxTotal >= 0)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -496,11 +517,16 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
     ddl: `CREATE TABLE cash_transactions (
       id VARCHAR(96) PRIMARY KEY,
       locationId VARCHAR(64) NOT NULL,
+      shiftId VARCHAR(96),
       date VARCHAR(64) NOT NULL,
+      timestamp VARCHAR(64),
       type VARCHAR(32) NOT NULL,
       category VARCHAR(64) NOT NULL,
       amount DECIMAL(14,2) NOT NULL,
       description TEXT,
+      referenceId VARCHAR(128),
+      paymentMode VARCHAR(32),
+      performedBy VARCHAR(128),
       handledBy VARCHAR(128),
       fromType VARCHAR(32)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -509,21 +535,36 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
     name: 'pos_shifts',
     ddl: `CREATE TABLE pos_shifts (
       id VARCHAR(96) PRIMARY KEY,
-      shiftNumber VARCHAR(64),
+      shiftNumber VARCHAR(64) UNIQUE,
       operatorId VARCHAR(64),
       operatorName VARCHAR(128),
+      cashierId VARCHAR(64),
       locationId VARCHAR(64),
-      status VARCHAR(32),
+      status VARCHAR(32) DEFAULT 'open',
       openingFloat DECIMAL(14,2) DEFAULT 0,
-      cashSales DECIMAL(14,2) DEFAULT 0
+      cashSales DECIMAL(14,2) DEFAULT 0,
+      cardSales DECIMAL(14,2) DEFAULT 0,
+      creditSales DECIMAL(14,2) DEFAULT 0,
+      chequeSales DECIMAL(14,2) DEFAULT 0,
+      totalSalesAmount DECIMAL(14,2) DEFAULT 0,
+      expectedCashAtClose DECIMAL(14,2) DEFAULT 0,
+      totalBillsProcessed INT DEFAULT 0,
+      cashRefunds DECIMAL(14,2) DEFAULT 0,
+      cashExpenses DECIMAL(14,2) DEFAULT 0,
+      nonSaleCashIn DECIMAL(14,2) DEFAULT 0,
+      openedAt VARCHAR(64),
+      closedAt VARCHAR(64)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
     name: 'bank_accounts',
     ddl: `CREATE TABLE bank_accounts (
       id VARCHAR(64) PRIMARY KEY,
+      bankName VARCHAR(128),
       accountName VARCHAR(255),
       accountNumber VARCHAR(64),
+      locationId VARCHAR(64),
+      balance DECIMAL(14,2) DEFAULT 0,
       currentBalance DECIMAL(14,2) DEFAULT 0
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
@@ -536,6 +577,9 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       destinationLocationId VARCHAR(64) NOT NULL,
       status VARCHAR(32) NOT NULL,
       inTransitDispatched TINYINT(1) NOT NULL DEFAULT 0,
+      inTransitDispatchedAt VARCHAR(64),
+      inTransitTotalCost DECIMAL(14,2) DEFAULT 0,
+      receiptConfirmedAt VARCHAR(64),
       dispatchedAt VARCHAR(64),
       receivedAt VARCHAR(64),
       items JSON
@@ -546,7 +590,14 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
     ddl: `CREATE TABLE tailoring_orders (
       id VARCHAR(64) PRIMARY KEY,
       orderNumber VARCHAR(64),
+      customerId VARCHAR(64),
+      customerName VARCHAR(255),
       locationId VARCHAR(64) NOT NULL,
+      linkedFabricId VARCHAR(64),
+      fabricMetersConsumed DECIMAL(14,4) DEFAULT 0,
+      metersConsumed DECIMAL(14,4) DEFAULT 0,
+      bookingDate VARCHAR(64),
+      status VARCHAR(32),
       actualMaterialCost DECIMAL(14,2) DEFAULT 0,
       materialUnitCostAtConsumption DECIMAL(14,4) DEFAULT 0,
       materialConsumedMovementId VARCHAR(96)
@@ -556,10 +607,15 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
     name: 'inter_branch_settlements',
     ddl: `CREATE TABLE inter_branch_settlements (
       id VARCHAR(96) PRIMARY KEY,
+      originLocationId VARCHAR(64),
+      returningLocationId VARCHAR(64),
       fromLocationId VARCHAR(64),
       toLocationId VARCHAR(64),
       amount DECIMAL(14,2) DEFAULT 0,
-      status VARCHAR(32)
+      status VARCHAR(32),
+      referenceId VARCHAR(128),
+      createdBy VARCHAR(128),
+      date VARCHAR(64)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {

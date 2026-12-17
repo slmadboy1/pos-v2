@@ -153,6 +153,30 @@ export async function resolveFirestoreLiveStaff(
   };
 }
 
+/**
+ * Atomically bumps `sessionVersion` in Firestore `staffUsers/{staffId}` on logout
+ * so any stolen Bearer token or captured cookie is revoked across all instances.
+ */
+export async function revokeFirestoreStaffSessions(
+  db: FirestoreAdminLike,
+  staffId: string
+): Promise<{ revoked: boolean; nextSessionVersion?: number }> {
+  if (!isValidFirestoreDocId(staffId)) {
+    return { revoked: false };
+  }
+  const ref = db.collection('staffUsers').doc(staffId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) {
+      return { revoked: false };
+    }
+    const prev = Number(snap.data()?.sessionVersion ?? 1) || 1;
+    const next = prev + 1;
+    tx.set(ref, { sessionVersion: next, lastLogoutAt: new Date().toISOString() }, { merge: true });
+    return { revoked: true, nextSessionVersion: next };
+  });
+}
+
 export async function verifyFirestoreStaffCredential(params: {
   db: FirestoreAdminLike;
   usernameOrId: string;

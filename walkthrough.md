@@ -1,0 +1,33 @@
+# Security Summary
+
+During **SEC V11 (Final Production Readiness & Infrastructure Red-Team Audit)** on RAZT Textile POS, the codebase, database schemas/migrations, authentication & CSRF defenses, distributed rate limiting, error sanitization, accounting engine, client build bundles, and supply-chain dependencies were audited without changing the ERP architecture or UI workflows:
+
+- **Server-Side Session Revocation Across Instances (`POST /api/auth/logout`)**: Implemented persistent `sessionVersion` increments in MySQL (`revokeMySqlStaffSessions`) and Firestore (`revokeFirestoreStaffSessions`) on logout, alongside clearing the `razt_erp_session` cookie. Captured Bearer tokens and captured session cookies are immediately rejected across all server instances with `401 SESSION_REVOKED`.
+- **Cross-Origin CSRF Bypass Closure (`cookieCsrfProtection`)**: Updated `/api` mutation CSRF validation so an explicitly cross-origin `Origin` header is always rejected with `403 CSRF_BLOCKED` even when a spoofed `X-Requested-With: XMLHttpRequest` header is supplied.
+- **Public Catalog Config Boolean Bug (`GET /api/public/catalog`)**: Fixed a truthy-object check on `getFirebaseProjectConfig()` to check `getFirebaseProjectConfig().configured`, preventing unconfigured instances from mistakenly routing public catalog reads to Firestore.
+- **Post-Period-Close Balance Sheet Equilibrium (`computeBalanceSheetFromGl`)**: Fixed a production accounting defect where closing a fiscal period caused `computeBalanceSheetFromGl` to add pre-close P&L net income on top of `Retained Earnings (3100)` already closed into equity, putting the Balance Sheet out of balance and failing `BALANCE_SHEET_EQUATION`. Unclosed net profit is now derived directly from unclosed Trial Balance accounts.
+- **InnoDB Schema Parity, Migrations (`migration_004`), Deadlock Retry & Return Void Protection**:
+  - Updated `insertReturnStrictSql` to persist `originalSaleId` and `taxReversedTotal` (with legacy column fallback) so post-return void attempts (`POST /api/erp/sales/void`) always detect existing returns via SQL row checks and fail closed with `409 SALE_HAS_RETURNS`.
+  - Fixed `recordCashMovementSql` column fallback (`handledBy`) and wrapped `runMySqlErpTx` in a bounded 3-attempt rollback-and-retry loop strictly for transient InnoDB `ER_LOCK_DEADLOCK` (`1213`) errors.
+  - Synchronized `REAL_MYSQL_INNODB_TABLES` constraints (`CHECK` constraints and missing operational columns) and added idempotent `migration_004` handling `ER_DUP_FIELDNAME` and `ER_DUP_KEYNAME` safely.
+- **Missing Branch UI Filter Fix (`authSessionService.ts`) & Production Error Sanitization (`sanitizeServerErrorMessage`)**: Removed missing-branch fallback in manager override eligibility filtering and added production error sanitization across `server.ts`, `erpRoutes.ts`, and `systemProvisioningRoutes.ts` to suppress raw SQL syntax, hostnames/ports, and file paths when `NODE_ENV=production`.
+- **Dependency Remediation**: Executed `npm audit fix` (non-breaking), resolving 9 production/runtime advisories (`proxy-addr`, `body-parser`, `vite`, `websocket-driver`, `ws`, `qs`, `re2js`, `semver`, `source-map-js`). One high-severity transitive chain (`@grpc/grpc-js <=1.13.5` under `firebase@12.x`) remains and requires upgrading `firebase` to `13.5.1+`.
+
+---
+
+## PoC Verification
+
+All regression and infrastructure tests in `src/__tests__/secV11ProductionAudit.test.ts` and the full repository suite were executed after final edits:
+
+1. **Logout Token & Cookie Revocation (`V11-01`, `V11-02`)**: Verified against both MySQL (`AcidSqlCluster`) and Firestore (`AcidFirestoreCluster`) that `POST /api/auth/logout` clears the cookie (`Max-Age=0`), increments `sessionVersion`, and immediately causes replays of both the prior Bearer token and prior session cookie to return `401 SESSION_REVOKED`.
+2. **Multi-Instance Consistency & Shared Redis Rate Limiter (`V11-03`)**: Verified two independent Express server instances backed by a shared database and an embedded TCP RESP server running `RedisRateLimitStore`; logout on Instance B immediately invalidates Instance A sessions, cumulative hits enforce `429 RATE_LIMIT_EXCEEDED` across instances, and Redis failure with `RATE_LIMIT_REQUIRE_REDIS=true` in production fails closed (`503 RATE_LIMIT_STORE_UNAVAILABLE`).
+3. **CSRF Cross-Origin Spoofing & Proxy Header Validation (`V11-04`, `V11-05`)**: Verified `cookieCsrfProtection` rejects cross-origin cookie mutations (`403 CSRF_BLOCKED`) even with `X-Requested-With: XMLHttpRequest`, and `resolveTrustedClientIp` ignores untrusted `X-Forwarded-For` headers while normalizing IPv4-mapped IPv6 addresses.
+4. **InnoDB Deadlock Retry & Return -> Void Block (`V11-06`, `V11-07`)**: Injected mid-transaction `ER_LOCK_DEADLOCK` on `sales` INSERT and proved clean rollback + single-commit retry without duplicate stock/GL entries; verified `returns.originalSaleId` persistence causes subsequent `/api/erp/sales/void` to return `409 SALE_HAS_RETURNS`.
+5. **Migration Idempotency, Error Masking & Offline Replay Tampering (`V11-08`–`V11-11`)**: Verified `migration_004` partial-retry recovery (`ER_DUP_FIELDNAME` / `ER_DUP_KEYNAME`), production error sanitization preserving explicit domain codes while stripping raw SQL/paths, offline queue price-tampering rejection (`PRICE_TAMPERING_DETECTED`), idempotent duplicate suppression, and manager missing-branch exclusion.
+6. **Full-Cycle ERP Production Smoke Test (`V11-12`)**: Executed end-to-end HTTP lifecycle (`PO -> GRN -> Warehouse Staging -> Supplier Invoice -> Multi-Tender Sale -> Customer AR Payment -> Partial Return -> Supplier Payment -> Cash Expense -> Period Close -> /api/erp/integrity-check`) confirming `overallStatus: PASS`, `criticalCount: 0`, `warningCount: 0`, and balanced Assets = Liabilities + Equity after closing the fiscal period.
+7. **Suite, Build, Typecheck, Rules Lint & Bundle Scan**:
+   - `npx vitest run`: **50 / 50 test files passed (`367 passed`, `7 skipped` in `mysqlRealInnoDb.integration.test.ts` due to missing live MySQL 8 instance in container)**.
+   - `npm run build` (`vite build`) and `npx tsc --noEmit`: **succeeded cleanly**.
+   - `npx eslint firestore.rules`: **0 errors** (1 expected warning on intentional public read of sanitized `publicCatalog/{itemId}`).
+   - `dist/assets/` grep scan: **zero embedded runtime secrets** in frontend bundles.
+   - **External Verification Gap**: Live Real MySQL 8.x/InnoDB (`MYSQL_TEST_URL`), Live Redis, Live Firebase Emulator/Staging Firestore + rule deployment, and real `mysqldump` backup/restore drills could not run inside this container and remain required before production release.

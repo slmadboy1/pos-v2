@@ -313,7 +313,7 @@ describe('Complete 12-Stage Sale Failure-Injection Matrix (Pre-Commit Rollback &
           id: 'inj_idem_lock',
           table: 'sync_idempotency_keys',
           op: 'INSERT',
-          errorCode: 'ER_LOCK_DEADLOCK',
+          errorCode: 'ER_LOCK_WAIT_TIMEOUT',
           once: true,
         });
       },
@@ -398,7 +398,7 @@ describe('Complete 12-Stage Sale Failure-Injection Matrix (Pre-Commit Rollback &
           id: 'inj_credit_tx',
           table: 'customer_credit_txs',
           op: 'INSERT',
-          errorCode: 'ER_LOCK_DEADLOCK',
+          errorCode: 'ER_LOCK_WAIT_TIMEOUT',
           once: true,
         });
       },

@@ -10,6 +10,7 @@ import {
   issueSessionTokenForUser,
   markOverrideConsumedInMemory,
   resolveMySqlLiveStaff,
+  revokeMySqlStaffSessions,
   rolePermitsAction,
   SensitiveActionType,
   setSessionCookie,
@@ -20,6 +21,7 @@ import {
 import {
   isProductionNodeEnv,
   resolveAuthoritativeBackendConstraint,
+  sanitizeServerErrorMessage,
 } from './runtimeConfig';
 import {
   buildCashExpenseJournalInput,
@@ -69,6 +71,7 @@ import {
   FirebaseAdminAuthLike,
   FirestoreAdminLike,
   resolveFirestoreLiveStaff,
+  revokeFirestoreStaffSessions,
   syncFirestoreTerminalSessionDoc,
   verifyFirestoreStaffCredential,
 } from './firestoreAuth';
@@ -1137,7 +1140,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
       return res.status(500).json({
         success: false,
-        error: err?.message || 'Firestore login verification failed.',
+        error: sanitizeServerErrorMessage(err, 'Firestore login verification failed.'),
       });
     }
   });
@@ -1306,14 +1309,46 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
       return res.status(500).json({
         success: false,
-        error: err?.message || 'Firestore override verification failed.',
+        error: sanitizeServerErrorMessage(err, 'Firestore override verification failed.'),
       });
     }
   });
 
-  app.post('/api/auth/logout', (_req, res) => {
+  app.post('/api/auth/logout', async (req, res) => {
     clearSessionCookie(res);
-    return res.json({ success: true });
+    const session = extractErpSessionFromRequest(req, signingSecret);
+    if (!session?.staffId) {
+      return res.json({ success: true, sessionRevoked: false });
+    }
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      try {
+        const fsDb = getFirestoreDb();
+        const rev = await revokeFirestoreStaffSessions(fsDb, session.staffId);
+        return res.json({ success: true, sessionRevoked: rev.revoked });
+      } catch {
+        return res.json({ success: true, sessionRevoked: false });
+      }
+    }
+
+    const cfg = resolveEffectiveMysqlConfig(req, res, session.role);
+    if (!cfg) return;
+    if (cfg?.host && (!isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306)) || createConnection)) {
+      let conn: mysql.Connection | null = null;
+      try {
+        conn = await openMySqlConnection(cfg);
+        const rev = await revokeMySqlStaffSessions(conn, session.staffId);
+        await conn.end();
+        conn = null;
+        return res.json({ success: true, sessionRevoked: rev.revoked });
+      } catch {
+        if (conn) try { await conn.end(); } catch {}
+      }
+    }
+    return res.json({ success: true, sessionRevoked: false });
   });
 
   app.get('/api/auth/session', async (req, res) => {
@@ -1347,7 +1382,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return res.status(503).json({
           authenticated: false,
           code: isFirestoreAdminPermissionError(err) ? 'FIRESTORE_ADMIN_IAM_REQUIRED' : 'AUTH_DB_UNAVAILABLE',
-          error: err?.message || 'Unable to verify staff session with Firestore.',
+          error: sanitizeServerErrorMessage(err, 'Unable to verify staff session with Firestore.'),
         });
       }
     }
@@ -1526,7 +1561,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const codeMatch = message.match(/^([A-Z0-9_]+):/);
       return res.status(status).json({
         success: false,
-        error: message,
+        error: sanitizeServerErrorMessage(err, 'Transactional Firestore ERP operation failed'),
         ...(codeMatch ? { code: codeMatch[1] } : {}),
       });
     }
@@ -1595,185 +1630,198 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
       const { overrideToken, overrideAction } = authz;
 
-      await conn.beginTransaction();
-
-      // Consume single-use override token inside the ACID SQL transaction whenever provided
-      let overrideClaims: ErpOverrideClaims | undefined;
-      if (overrideToken && overrideAction) {
-        const reqTargetId =
-          req.body?.sale?.id ||
-          req.body?.returnRecord?.originalSaleId ||
-          req.body?.returnRecord?.id ||
-          req.body?.cashTx?.id ||
-          req.body?.cheque?.id ||
-          req.body?.targetId ||
-          req.body?.paymentId ||
-          req.body?.txId;
-        const reqAmt =
-          req.body?.amount ??
-          req.body?.sale?.grandTotal ??
-          req.body?.returnRecord?.totalRefundValue ??
-          req.body?.cashTx?.amount;
-        const ovrCheck = await consumeOverrideTokenPersistent(
-          conn,
-          overrideToken,
-          overrideAction,
-          branchId || session.assignedLocationId,
-          signingSecret,
-          {
-            requestingStaffId: session.staffId,
-            ...(reqTargetId ? { targetId: String(reqTargetId) } : {}),
-            ...(reqAmt !== undefined && Number.isFinite(Number(reqAmt))
-              ? { amount: Number(reqAmt) }
-              : {}),
-          }
-        );
-        if (!ovrCheck.valid || !ovrCheck.claims) {
-          await conn.rollback();
-          await conn.end();
-          conn = null;
-          return res.status(403).json({
-            success: false,
-            code: 'INVALID_OVERRIDE',
-            error: ovrCheck.reason || 'Manager override verification failed.',
-          });
-        }
-        overrideClaims = ovrCheck.claims;
-      }
-
-      const requestHash = idempotencyKey
-        ? computeCanonicalPayloadHash({
-            op: operationType,
-            branchId,
-            body: req.body || {},
-          })
-        : '';
-
-      // Atomic upfront idempotency lock inside BEGIN ... COMMIT (prevents simultaneous-terminal race)
-      if (idempotencyKey) {
+      const MAX_DEADLOCK_ATTEMPTS = 3;
+      for (let attempt = 1; attempt <= MAX_DEADLOCK_ATTEMPTS; attempt += 1) {
         try {
-          await conn.query(
-            'INSERT INTO `sync_idempotency_keys` (`idempotencyKey`, `operationType`, `status`, `resultDocId`, `processedAt`) VALUES (?, ?, ?, ?, ?)',
-            [idempotencyKey, operationType, 'processing', '', new Date().toISOString()]
-          );
-        } catch (lockErr: any) {
-          if (lockErr?.code === 'ER_DUP_ENTRY') {
-            let existing: any = null;
-            try {
-              const [dupRows]: any = await conn.query(
-                'SELECT status, resultDocId, resultPayload FROM `sync_idempotency_keys` WHERE idempotencyKey = ? LIMIT 1 FOR UPDATE',
-                [idempotencyKey]
-              );
-              existing = dupRows?.[0] || null;
-            } catch (selErr: any) {
-              if (selErr?.code === 'ER_BAD_FIELD_ERROR') {
-                const [dupRows]: any = await conn.query(
-                  'SELECT status, resultDocId FROM `sync_idempotency_keys` WHERE idempotencyKey = ? LIMIT 1 FOR UPDATE',
-                  [idempotencyKey]
-                );
-                existing = dupRows?.[0] || null;
-              } else {
-                throw selErr;
-              }
-            }
+          await conn.beginTransaction();
 
-            if (
-              existing &&
-              (existing.status === 'applied' || existing.status === 'duplicate_ignored')
-            ) {
-              let cachedExtra: Record<string, any> = {};
-              if (existing.resultPayload) {
-                try {
-                  cachedExtra =
-                    typeof existing.resultPayload === 'string'
-                      ? JSON.parse(existing.resultPayload)
-                      : existing.resultPayload;
-                } catch {}
+          // Consume single-use override token inside the ACID SQL transaction whenever provided
+          let overrideClaims: ErpOverrideClaims | undefined;
+          if (overrideToken && overrideAction) {
+            const reqTargetId =
+              req.body?.sale?.id ||
+              req.body?.returnRecord?.originalSaleId ||
+              req.body?.returnRecord?.id ||
+              req.body?.cashTx?.id ||
+              req.body?.cheque?.id ||
+              req.body?.targetId ||
+              req.body?.paymentId ||
+              req.body?.txId;
+            const reqAmt =
+              req.body?.amount ??
+              req.body?.sale?.grandTotal ??
+              req.body?.returnRecord?.totalRefundValue ??
+              req.body?.cashTx?.amount;
+            const ovrCheck = await consumeOverrideTokenPersistent(
+              conn,
+              overrideToken,
+              overrideAction,
+              branchId || session.assignedLocationId,
+              signingSecret,
+              {
+                requestingStaffId: session.staffId,
+                ...(reqTargetId ? { targetId: String(reqTargetId) } : {}),
+                ...(reqAmt !== undefined && Number.isFinite(Number(reqAmt))
+                  ? { amount: Number(reqAmt) }
+                  : {}),
               }
-              if (cachedExtra.__requestHash && cachedExtra.__requestHash !== requestHash) {
+            );
+            if (!ovrCheck.valid || !ovrCheck.claims) {
+              await conn.rollback();
+              await conn.end();
+              conn = null;
+              return res.status(403).json({
+                success: false,
+                code: 'INVALID_OVERRIDE',
+                error: ovrCheck.reason || 'Manager override verification failed.',
+              });
+            }
+            overrideClaims = ovrCheck.claims;
+          }
+
+          const requestHash = idempotencyKey
+            ? computeCanonicalPayloadHash({
+                op: operationType,
+                branchId,
+                body: req.body || {},
+              })
+            : '';
+
+          // Atomic upfront idempotency lock inside BEGIN ... COMMIT (prevents simultaneous-terminal race)
+          if (idempotencyKey) {
+            try {
+              await conn.query(
+                'INSERT INTO `sync_idempotency_keys` (`idempotencyKey`, `operationType`, `status`, `resultDocId`, `processedAt`) VALUES (?, ?, ?, ?, ?)',
+                [idempotencyKey, operationType, 'processing', '', new Date().toISOString()]
+              );
+            } catch (lockErr: any) {
+              if (lockErr?.code === 'ER_DUP_ENTRY') {
+                let existing: any = null;
+                try {
+                  const [dupRows]: any = await conn.query(
+                    'SELECT status, resultDocId, resultPayload FROM `sync_idempotency_keys` WHERE idempotencyKey = ? LIMIT 1 FOR UPDATE',
+                    [idempotencyKey]
+                  );
+                  existing = dupRows?.[0] || null;
+                } catch (selErr: any) {
+                  if (selErr?.code === 'ER_BAD_FIELD_ERROR') {
+                    const [dupRows]: any = await conn.query(
+                      'SELECT status, resultDocId FROM `sync_idempotency_keys` WHERE idempotencyKey = ? LIMIT 1 FOR UPDATE',
+                      [idempotencyKey]
+                    );
+                    existing = dupRows?.[0] || null;
+                  } else {
+                    throw selErr;
+                  }
+                }
+
+                if (
+                  existing &&
+                  (existing.status === 'applied' || existing.status === 'duplicate_ignored')
+                ) {
+                  let cachedExtra: Record<string, any> = {};
+                  if (existing.resultPayload) {
+                    try {
+                      cachedExtra =
+                        typeof existing.resultPayload === 'string'
+                          ? JSON.parse(existing.resultPayload)
+                          : existing.resultPayload;
+                    } catch {}
+                  }
+                  if (cachedExtra.__requestHash && cachedExtra.__requestHash !== requestHash) {
+                    await conn.rollback();
+                    await conn.end();
+                    conn = null;
+                    return res.status(409).json({
+                      success: false,
+                      code: 'IDEMPOTENCY_PAYLOAD_MISMATCH',
+                      error:
+                        'IDEMPOTENCY_PAYLOAD_MISMATCH: This idempotencyKey was already used for a different transaction payload.',
+                    });
+                  }
+                  await conn.commit();
+                  await conn.end();
+                  conn = null;
+                  const { __requestHash: _rh, ...publicCached } = cachedExtra;
+                  return res.json({
+                    ...publicCached,
+                    success: true,
+                    status: 'duplicate_ignored',
+                    resultDocId: existing.resultDocId,
+                    message: 'Operation already applied (idempotent replay).',
+                  });
+                }
+
                 await conn.rollback();
                 await conn.end();
                 conn = null;
                 return res.status(409).json({
                   success: false,
-                  code: 'IDEMPOTENCY_PAYLOAD_MISMATCH',
-                  error:
-                    'IDEMPOTENCY_PAYLOAD_MISMATCH: This idempotencyKey was already used for a different transaction payload.',
+                  code: 'IDEMPOTENCY_IN_FLIGHT',
+                  error: 'Concurrent duplicate request in progress for this idempotency key.',
                 });
+              } else if (lockErr?.code === 'ER_NO_SUCH_TABLE') {
+                throw new RedTeamSecurityError(
+                  'IDEMPOTENCY_UNAVAILABLE',
+                  'IDEMPOTENCY_UNAVAILABLE: sync_idempotency_keys table is missing. Financial transactions fail closed without durable idempotency.',
+                  503
+                );
+              } else {
+                throw lockErr;
               }
-              await conn.commit();
-              await conn.end();
-              conn = null;
-              const { __requestHash: _rh, ...publicCached } = cachedExtra;
-              return res.json({
-                ...publicCached,
-                success: true,
-                status: 'duplicate_ignored',
-                resultDocId: existing.resultDocId,
-                message: 'Operation already applied (idempotent replay).',
-              });
             }
+          }
 
-            await conn.rollback();
-            await conn.end();
-            conn = null;
-            return res.status(409).json({
-              success: false,
-              code: 'IDEMPOTENCY_IN_FLIGHT',
-              error: 'Concurrent duplicate request in progress for this idempotency key.',
+          const result = await work(conn, session, overrideClaims);
+          const responseBody = {
+            success: true,
+            status: 'applied',
+            resultDocId: result.docId,
+            ...(result.extra || {}),
+          };
+
+          if (idempotencyKey) {
+            const nowIso = new Date().toISOString();
+            const storedPayload = JSON.stringify({
+              ...responseBody,
+              __requestHash: requestHash,
             });
-          } else if (lockErr?.code === 'ER_NO_SUCH_TABLE') {
-            throw new RedTeamSecurityError(
-              'IDEMPOTENCY_UNAVAILABLE',
-              'IDEMPOTENCY_UNAVAILABLE: sync_idempotency_keys table is missing. Financial transactions fail closed without durable idempotency.',
-              503
-            );
-          } else {
-            throw lockErr;
+            try {
+              await conn.query(
+                'UPDATE `sync_idempotency_keys` SET `status` = ?, `resultDocId` = ?, `resultPayload` = ?, `processedAt` = ? WHERE `idempotencyKey` = ?',
+                ['applied', result.docId, storedPayload, nowIso, idempotencyKey]
+              );
+            } catch (err: any) {
+              if (err?.code === 'ER_BAD_FIELD_ERROR') {
+                await conn.query(
+                  'UPDATE `sync_idempotency_keys` SET `status` = ?, `resultDocId` = ?, `processedAt` = ? WHERE `idempotencyKey` = ?',
+                  ['applied', result.docId, nowIso, idempotencyKey]
+                );
+              } else if (err?.code !== 'ER_NO_SUCH_TABLE') {
+                throw err;
+              }
+            }
           }
+
+          await conn.commit();
+          await conn.end();
+          conn = null;
+
+          if (overrideClaims?.overrideId) {
+            markOverrideConsumedInMemory(overrideClaims.overrideId);
+          }
+
+          return res.json(responseBody);
+        } catch (txErr: any) {
+          const isDeadlock = txErr?.code === 'ER_LOCK_DEADLOCK' || txErr?.errno === 1213;
+          if (isDeadlock && attempt < MAX_DEADLOCK_ATTEMPTS) {
+            try { await conn.rollback(); } catch {}
+            await new Promise((r) => setTimeout(r, 15 * attempt));
+            continue;
+          }
+          throw txErr;
         }
       }
-
-      const result = await work(conn, session, overrideClaims);
-      const responseBody = {
-        success: true,
-        status: 'applied',
-        resultDocId: result.docId,
-        ...(result.extra || {}),
-      };
-
-      if (idempotencyKey) {
-        const nowIso = new Date().toISOString();
-        const storedPayload = JSON.stringify({
-          ...responseBody,
-          __requestHash: requestHash,
-        });
-        try {
-          await conn.query(
-            'UPDATE `sync_idempotency_keys` SET `status` = ?, `resultDocId` = ?, `resultPayload` = ?, `processedAt` = ? WHERE `idempotencyKey` = ?',
-            ['applied', result.docId, storedPayload, nowIso, idempotencyKey]
-          );
-        } catch (err: any) {
-          if (err?.code === 'ER_BAD_FIELD_ERROR') {
-            await conn.query(
-              'UPDATE `sync_idempotency_keys` SET `status` = ?, `resultDocId` = ?, `processedAt` = ? WHERE `idempotencyKey` = ?',
-              ['applied', result.docId, nowIso, idempotencyKey]
-            );
-          } else if (err?.code !== 'ER_NO_SUCH_TABLE') {
-            throw err;
-          }
-        }
-      }
-
-      await conn.commit();
-      await conn.end();
-      conn = null;
-
-      if (overrideClaims?.overrideId) {
-        markOverrideConsumedInMemory(overrideClaims.overrideId);
-      }
-
-      return res.json(responseBody);
     } catch (err: any) {
       if (conn) {
         try { await conn.rollback(); } catch {}
@@ -1836,7 +1884,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const codeMatch = message.match(/^([A-Z0-9_]+):/);
       return res.status(status).json({
         success: false,
-        error: message,
+        error: sanitizeServerErrorMessage(err, 'Transactional ERP operation failed'),
         code:
           err instanceof SaleValidationSecurityError || err instanceof RedTeamSecurityError
             ? err.code
@@ -2748,10 +2796,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         await insertReturnStrictSql(conn, {
           id: safeReturn.id,
           returnNumber: safeReturn.returnNumber || safeReturn.id,
+          originalSaleId: origSale?.id || safeReturn.originalSaleId || null,
           originalInvoiceNumber: origSale?.invoiceNumber || safeReturn.originalInvoiceNumber || null,
           locationId: safeReturn.locationId,
           date: safeReturn.date || new Date().toISOString(),
           type: safeReturn.type || 'refund',
+          taxReversedTotal: validated.serverTaxReversedTotal,
           totalRefundValue: validated.serverTotalRefundValue,
           differenceAmount: Number(safeReturn.differenceAmount || 0),
           settlementMethod: safeReturn.settlementMethod || 'cash',
@@ -5366,7 +5416,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
           });
         }
-        return res.status(400).json({ success: false, error: err?.message || 'Audit event write failed.' });
+        return res.status(400).json({
+          success: false,
+          error: sanitizeServerErrorMessage(err, 'Audit event write failed.'),
+        });
       }
     }
 
@@ -5499,7 +5552,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           : msg.startsWith('DUPLICATE_')
           ? 409
           : 400;
-      return res.status(codeStatus).json({ success: false, error: msg });
+      return res.status(codeStatus).json({
+        success: false,
+        error: sanitizeServerErrorMessage(err, 'Operational commit failed.'),
+      });
     }
   });
 
@@ -5547,7 +5603,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
         return res.status(500).json({
           success: false,
-          error: err?.message || 'Firestore integrity check failed.',
+          error: sanitizeServerErrorMessage(err, 'Firestore integrity check failed.'),
         });
       }
     }
@@ -5799,7 +5855,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         const payload = await handler({ conn: null, fsDb, liveUser: liveStaff, scope });
         return res.json({ success: true, ...payload });
       } catch (err: any) {
-        return res.status(500).json({ success: false, error: err?.message || 'Scoped query failed.' });
+        return res.status(500).json({
+          success: false,
+          error: sanitizeServerErrorMessage(err, 'Scoped query failed.'),
+        });
       }
     }
 

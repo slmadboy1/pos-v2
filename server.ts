@@ -16,6 +16,7 @@ import {
   MySqlAuthContext,
 } from './src/utils/mysqlSecurityPolicy';
 import {
+  cookieCsrfProtection,
   ErpSessionUser,
   extractErpSessionFromRequest,
   isMySqlBootstrapEligible,
@@ -67,6 +68,7 @@ import {
   isProductionNodeEnv,
   resolveAuthoritativeBackendConstraint,
   resolveSessionSecret,
+  sanitizeServerErrorMessage,
   validateProductionStartupConfig,
 } from './src/server/runtimeConfig';
 import {
@@ -307,34 +309,7 @@ app.use((_req, res, next) => {
 app.use(express.json({ limit: '25mb' }));
 
 // CSRF protection on cookie-authenticated mutating API calls
-app.use('/api', (req, res, next) => {
-  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
-    return next();
-  }
-  const hasCookie = Boolean(req.headers.cookie && req.headers.cookie.includes('razt_erp_session='));
-  const hasBearer = Boolean(req.headers.authorization && String(req.headers.authorization).startsWith('Bearer '));
-  if (hasCookie && !hasBearer) {
-    const requestedWith = String(req.headers['x-requested-with'] || '');
-    const originHeader = String(req.headers['origin'] || '');
-    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').split(',')[0].trim();
-    let originHostMatches = false;
-    if (originHeader && hostHeader) {
-      try {
-        originHostMatches = new URL(originHeader).host === hostHeader;
-      } catch {
-        originHostMatches = false;
-      }
-    }
-    if (!originHostMatches && requestedWith !== 'XMLHttpRequest') {
-      return res.status(403).json({
-        success: false,
-        code: 'CSRF_BLOCKED',
-        error: 'Cross-site mutation rejected.',
-      });
-    }
-  }
-  next();
-});
+app.use('/api', cookieCsrfProtection);
 
 // -------------------------------------------------------------
 // Rate Limiting Firewall (Shared Redis when REDIS_URL is set, Memory fallback)
@@ -384,19 +359,32 @@ function formatMySqlError(err: any, config: any): string {
     return err.message;
   }
   if (err?.code === 'EAI_AGAIN' || err?.code === 'ENOTFOUND' || err?.code === 'SSRF_DNS_RESOLUTION_FAILED') {
-    return `Cannot resolve host "${config?.host || 'database'}". The hostname does not exist on the public internet or DNS lookup timed out.`;
+    return isProd
+      ? 'Database hostname resolution failed. Contact an administrator.'
+      : `Cannot resolve host "${config?.host || 'database'}". The hostname does not exist on the public internet or DNS lookup timed out.`;
   }
   if (err?.code === 'ETIMEDOUT') {
-    return `Connection to ${config?.host}:${config?.port} timed out after 5 seconds. The host may be behind a firewall blocking port ${config?.port}, or external remote MySQL access is disabled.`;
+    return isProd
+      ? 'Database connection timed out. Contact an administrator.'
+      : `Connection to ${config?.host}:${config?.port} timed out after 5 seconds. The host may be behind a firewall blocking port ${config?.port}, or external remote MySQL access is disabled.`;
   }
   if (err?.code === 'ECONNREFUSED') {
-    return `Connection refused at ${config?.host}:${config?.port}. Ensure your MySQL server (mysqld/MariaDB) is running and accessible on this port.`;
+    return isProd
+      ? 'Database connection was refused. Contact an administrator.'
+      : `Connection refused at ${config?.host}:${config?.port}. Ensure your MySQL server (mysqld/MariaDB) is running and accessible on this port.`;
   }
   if (err?.code === 'ER_ACCESS_DENIED_ERROR') {
-    return `Access denied for user "${config?.user}". Please verify credentials.`;
+    return isProd
+      ? 'Database authentication failed. Verify server credentials.'
+      : `Access denied for user "${config?.user}". Please verify credentials.`;
   }
   if (err?.code === 'ER_DBACCESS_DENIED_ERROR') {
-    return `Access denied for user "${config?.user}" to database "${config?.database}". Verify database permissions.`;
+    return isProd
+      ? 'Database access denied. Verify server database permissions.'
+      : `Access denied for user "${config?.user}" to database "${config?.database}". Verify database permissions.`;
+  }
+  if (isProd) {
+    return sanitizeServerErrorMessage(err, 'A database error occurred. Contact an administrator if this persists.');
   }
   return err?.message || 'MySQL database error occurred';
 }
@@ -408,7 +396,7 @@ function sanitizePublicSettingsRow(row: Record<string, any>): Record<string, any
 // Sanitized public storefront catalog projection (strips costPrice, wholesalePrice, supplierId, margins, branch stock)
 app.get('/api/public/catalog', apiRateLimiter, async (_req, res) => {
   const state = resolveSystemDatabaseState({
-    firebaseConfigured: Boolean(getFirebaseProjectConfig()),
+    firebaseConfigured: getFirebaseProjectConfig().configured,
   });
   if (state.effectiveAuthoritativeBackend === 'firestore') {
     try {
@@ -633,7 +621,7 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
         }
         return res.status(500).json({
           success: false,
-          error: fsErr?.message || 'Firestore terminal session verification failed.',
+          error: sanitizeServerErrorMessage(fsErr, 'Firestore terminal session verification failed.'),
         });
       }
     }
@@ -782,7 +770,10 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
       sessionVersion: authoritativeSessionVersion,
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Session minting failed' });
+    return res.status(500).json({
+      success: false,
+      error: sanitizeServerErrorMessage(err, 'Session minting failed'),
+    });
   }
 });
 
@@ -865,7 +856,7 @@ app.post('/api/auth/staff-upsert', apiRateLimiter, async (req, res) => {
       }
       return res.status(400).json({
         success: false,
-        error: fsErr?.message || 'Failed to update staff record in Firestore.',
+        error: sanitizeServerErrorMessage(fsErr, 'Failed to update staff record in Firestore.'),
       });
     }
   }
@@ -994,7 +985,10 @@ app.post('/api/db/firestore/push-migration', apiRateLimiter, async (req, res) =>
         error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
       });
     }
-    return res.status(500).json({ success: false, error: err?.message || 'Firestore migration failed.' });
+    return res.status(500).json({
+      success: false,
+      error: sanitizeServerErrorMessage(err, 'Firestore migration failed.'),
+    });
   }
 });
 
@@ -1047,7 +1041,10 @@ app.post('/api/db/firestore/wipe-operational', apiRateLimiter, async (req, res) 
         error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
       });
     }
-    return res.status(500).json({ success: false, error: err?.message || 'Firestore wipe failed.' });
+    return res.status(500).json({
+      success: false,
+      error: sanitizeServerErrorMessage(err, 'Firestore wipe failed.'),
+    });
   }
 });
 

@@ -406,7 +406,6 @@ export async function verifyManagerOverrideService(params: {
         u.role === 'store_manager' ||
         u.role === 'accountant') &&
       (u.assignedLocationId === 'all' ||
-        !u.assignedLocationId ||
         u.assignedLocationId === params.branchId ||
         u.role === 'super_admin')
   );
