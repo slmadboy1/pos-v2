@@ -6178,9 +6178,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const prevTxs = supplierTransactions;
     const prevSuppliers = suppliers;
     const prevCash = cashTransactionsRef.current;
+    const idempotencyKey = `sup_clear_${
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    }`;
     setSupplierTransactions([]);
     localStorage.removeItem('textile_supplier_transactions');
-    clearAllSupplierTransactionsFromFirestore(operationalLocationId)
+    clearAllSupplierTransactionsFromFirestore(operationalLocationId, idempotencyKey)
       .then((ok) => {
         if (!ok) {
           setSupplierTransactions(prevTxs);
@@ -11494,9 +11499,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const clearAllCashTransactions = async (): Promise<void> => {
     const prevCash = cashTransactionsRef.current;
     const prevShifts = shifts;
+    const idempotencyKey = `cash_clear_${
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    }`;
 
     // Server determines authorized records, deletes them atomically, zeroes shift cash counters, and logs audit event
-    const ok = await clearAllCashTransactionsFromFirestore(operationalLocationId);
+    const ok = await clearAllCashTransactionsFromFirestore(operationalLocationId, idempotencyKey);
     if (!ok) {
       setCashTransactions(prevCash);
       setShifts(prevShifts);

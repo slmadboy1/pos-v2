@@ -2191,12 +2191,19 @@ export async function deleteCashTransactionFromFirestore(txId: string): Promise<
  * Clear all cash transactions via server-authoritative POST /api/erp/cash/clear
  * (Client NEVER reads/selects IDs to delete; server enforces RBAC, branch scope, shift reset, and audit log.)
  */
-export async function clearAllCashTransactionsFromFirestore(branchId = ''): Promise<boolean> {
+export async function clearAllCashTransactionsFromFirestore(
+  branchId = '',
+  idempotencyKey?: string
+): Promise<boolean> {
   try {
+    const key =
+      (idempotencyKey || '').trim() ||
+      `cash_clear_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`}`;
     const res = await callFirestoreServerEndpoint('/api/erp/cash/clear', {
       branchId,
+      idempotencyKey: key,
       reason: 'Operator cleared cash register',
-    }, 15000);
+    }, 30000);
     if (!res.ok) {
       console.warn('[ERP API] clearAllCashTransactions rejected:', res.error);
     }
@@ -2934,12 +2941,19 @@ export async function deleteSupplierTransactionFromFirestore(id: string): Promis
  * Clear all supplier transactions via server-authoritative POST /api/erp/suppliers/clear-transactions
  * (Client NEVER reads/selects IDs to delete; server enforces RBAC, branch scope, AP reset, and audit log.)
  */
-export async function clearAllSupplierTransactionsFromFirestore(branchId = ''): Promise<boolean> {
+export async function clearAllSupplierTransactionsFromFirestore(
+  branchId = '',
+  idempotencyKey?: string
+): Promise<boolean> {
   try {
+    const key =
+      (idempotencyKey || '').trim() ||
+      `sup_clear_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`}`;
     const res = await callFirestoreServerEndpoint('/api/erp/suppliers/clear-transactions', {
       branchId,
+      idempotencyKey: key,
       reason: 'Operator cleared supplier ledger',
-    }, 15000);
+    }, 30000);
     if (!res.ok) {
       console.warn('[ERP API] clearAllSupplierTransactions rejected:', res.error);
     }

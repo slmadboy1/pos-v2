@@ -2027,6 +2027,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                     ...publicCached,
                     success: true,
                     status: 'duplicate_ignored',
+                    duplicate: true,
                     resultDocId: existing.resultDocId,
                     message: 'Operation already applied (idempotent replay).',
                   });
@@ -6275,10 +6276,204 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     );
   });
 
-  // POST /api/erp/cash/clear — Server-authoritative cash register clear (client NEVER supplies IDs to delete)
+  // Shared helpers for complete, race-free, idempotent destructive clear endpoints (SEC V17)
+  const CLEAR_BATCH_SIZE = 200;
+  const CLEAR_MAX_PASSES = 250; // up to 50,000 docs per clear request; throws CLEAR_INCOMPLETE instead of truncating
+
+  const validateDestructiveIdempotencyKey = (raw: any): string | null => {
+    const key = String(raw || '').trim();
+    if (!key || key.length < 6 || key.length > 128) return null;
+    if (!/^[A-Za-z0-9_.:-]+$/.test(key)) return null;
+    return key;
+  };
+
+  async function queryFirestoreNextBatch(
+    fsDb: FirestoreAdminLike,
+    collectionName: string,
+    filters: Array<{ field: string; op: string; value: any }>,
+    batchSize: number,
+    cursorDoc?: any
+  ): Promise<{ docs: Array<Record<string, any>>; rawLastDoc: any; hasMore: boolean }> {
+    let ref: any = fsDb.collection(collectionName);
+    let pushedAll = true;
+    for (const f of filters) {
+      if (typeof ref.where === 'function') {
+        const nextRef = ref.where(f.field, f.op, f.value);
+        if (nextRef && typeof nextRef.get === 'function') {
+          ref = nextRef;
+          continue;
+        }
+      }
+      pushedAll = false;
+    }
+    const supportsCursor =
+      pushedAll &&
+      typeof ref.orderBy === 'function' &&
+      typeof ref.startAfter === 'function' &&
+      typeof ref.limit === 'function';
+    if (supportsCursor) {
+      let q = ref.orderBy('__name__');
+      if (cursorDoc) q = q.startAfter(cursorDoc);
+      q = q.limit(batchSize);
+      const snap = await q.get();
+      const rawDocs = Array.isArray(snap?.docs) ? snap.docs : [];
+      return {
+        docs: rawDocs.map((d: any) => ({ id: d.id, ...(d.data() || {}) })),
+        rawLastDoc: rawDocs.length > 0 ? rawDocs[rawDocs.length - 1] : null,
+        hasMore: rawDocs.length === batchSize,
+      };
+    }
+    const snap = await ref.get();
+    const rawDocs = Array.isArray(snap?.docs) ? snap.docs : [];
+    const mapped = rawDocs.map((d: any) => ({ id: d.id, ...(d.data() || {}) }));
+    // Apply client-side filter safety net when backend harness doesn't push all predicates
+    const filtered = filters.reduce((acc, f) => {
+      if (f.op === '==') return acc.filter((item) => item[f.field] === f.value);
+      return acc;
+    }, mapped);
+    return {
+      docs: filtered,
+      rawLastDoc: null,
+      hasMore: false,
+    };
+  }
+
+  async function hasRemainingAuthorizedFirestoreDoc(params: {
+    fsDb: FirestoreAdminLike;
+    session: ErpSessionUser;
+    collectionName: string;
+    filters: Array<{ field: string; op: string; value: any }>;
+    predicate?: (doc: Record<string, any>) => boolean;
+  }): Promise<boolean> {
+    const { fsDb, session, collectionName, filters, predicate } = params;
+    let cursorDoc: any = null;
+    for (let page = 0; page < CLEAR_MAX_PASSES; page += 1) {
+      const batch = await queryFirestoreNextBatch(fsDb, collectionName, filters, CLEAR_BATCH_SIZE, cursorDoc);
+      const found = batch.docs.some((d) => {
+        if (!d?.id) return false;
+        const docBranch = String(d.locationId || '');
+        if (docBranch && !userHasBranchAccess(session, docBranch)) return false;
+        if (predicate && !predicate(d)) return false;
+        return true;
+      });
+      if (found) return true;
+      if (!batch.hasMore || !batch.rawLastDoc) return false;
+      cursorDoc = batch.rawLastDoc;
+    }
+    throw new RedTeamSecurityError(
+      'CLEAR_INCOMPLETE',
+      `Verification scan exceeded maximum batch passes (${CLEAR_MAX_PASSES}) on "${collectionName}".`,
+      503
+    );
+  }
+
+  async function drainFirestoreAuthorizedCollection(params: {
+    fsDb: FirestoreAdminLike;
+    session: ErpSessionUser;
+    collectionName: string;
+    filters: Array<{ field: string; op: string; value: any }>;
+    predicate?: (doc: Record<string, any>) => boolean;
+    deletedIds: Set<string>;
+  }): Promise<{ passes: number }> {
+    const { fsDb, session, collectionName, filters, predicate, deletedIds } = params;
+    let passes = 0;
+    let cursorDoc: any = null;
+    while (passes < CLEAR_MAX_PASSES) {
+      passes += 1;
+      const batch = await queryFirestoreNextBatch(fsDb, collectionName, filters, CLEAR_BATCH_SIZE, cursorDoc);
+      const targets = batch.docs.filter((d) => {
+        if (!d?.id) return false;
+        const docBranch = String(d.locationId || '');
+        if (docBranch && !userHasBranchAccess(session, docBranch)) return false;
+        if (predicate && !predicate(d)) return false;
+        return true;
+      });
+      if (targets.length === 0) {
+        if (!batch.hasMore || !batch.rawLastDoc) return { passes };
+        // Advance cursor past unauthorized pages so we never stop early
+        cursorDoc = batch.rawLastDoc;
+        continue;
+      }
+      // Reset cursor after deleting so subsequent passes catch any docs raced in at earlier IDs
+      cursorDoc = null;
+      // Delete in chunks <= CLEAR_BATCH_SIZE inside atomic transactions, re-checking doc existence
+      for (let i = 0; i < targets.length; i += CLEAR_BATCH_SIZE) {
+        const chunk = targets.slice(i, i + CLEAR_BATCH_SIZE);
+        await fsDb.runTransaction(async (tx) => {
+          const refs = chunk.map((d) => fsDb.collection(collectionName).doc(String(d.id)));
+          const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+          for (let j = 0; j < chunk.length; j += 1) {
+            if (!snaps[j].exists) continue;
+            const live = snaps[j].data() || {};
+            const liveBranch = String(live.locationId || '');
+            if (liveBranch && !userHasBranchAccess(session, liveBranch)) continue;
+            if (predicate && !predicate({ id: chunk[j].id, ...live })) continue;
+            tx.delete(refs[j]);
+            deletedIds.add(String(chunk[j].id));
+          }
+        });
+      }
+    }
+    if (passes >= CLEAR_MAX_PASSES) {
+      throw new RedTeamSecurityError(
+        'CLEAR_INCOMPLETE',
+        `Clear operation exceeded maximum batch passes (${CLEAR_MAX_PASSES}) on "${collectionName}". Retry with the same idempotencyKey to finish draining.`,
+        503
+      );
+    }
+    return { passes };
+  }
+
+  async function resetFirestoreAuthorizedCollection(params: {
+    fsDb: FirestoreAdminLike;
+    session: ErpSessionUser;
+    collectionName: string;
+    filters: Array<{ field: string; op: string; value: any }>;
+    resetPatch: Record<string, any>;
+    resetIds: Set<string>;
+  }): Promise<void> {
+    const { fsDb, session, collectionName, filters, resetPatch, resetIds } = params;
+    let cursorDoc: any = null;
+    for (let page = 0; page < CLEAR_MAX_PASSES; page += 1) {
+      const res = await queryFirestoreNextBatch(fsDb, collectionName, filters, CLEAR_BATCH_SIZE, cursorDoc);
+      const targets = res.docs.filter((d) => {
+        if (!d?.id) return false;
+        const docBranch = String(d.locationId || '');
+        if (docBranch && !userHasBranchAccess(session, docBranch)) return false;
+        return true;
+      });
+      for (let i = 0; i < targets.length; i += CLEAR_BATCH_SIZE) {
+        const chunk = targets.slice(i, i + CLEAR_BATCH_SIZE);
+        await fsDb.runTransaction(async (tx) => {
+          const refs = chunk.map((d) => fsDb.collection(collectionName).doc(String(d.id)));
+          const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+          for (let j = 0; j < chunk.length; j += 1) {
+            if (!snaps[j].exists) continue;
+            const live = snaps[j].data() || {};
+            const liveBranch = String(live.locationId || '');
+            if (liveBranch && !userHasBranchAccess(session, liveBranch)) continue;
+            tx.set(refs[j], resetPatch, { merge: true });
+            resetIds.add(String(chunk[j].id));
+          }
+        });
+      }
+      if (!res.hasMore || !res.rawLastDoc) break;
+      cursorDoc = res.rawLastDoc;
+    }
+  }
+
+  // POST /api/erp/cash/clear — Server-authoritative, paginated, race-free, idempotent cash register clear
   const CASH_CLEAR_ROLES = ['super_admin', 'branch_admin', 'store_manager'];
   app.post('/api/erp/cash/clear', apiRateLimiter, async (req, res) => {
     const requestedBranch = String(req.body?.branchId || '').trim();
+    const idempotencyKey = validateDestructiveIdempotencyKey(req.body?.idempotencyKey);
+    if (!idempotencyKey) {
+      return res.status(400).json({
+        success: false,
+        code: 'IDEMPOTENCY_KEY_REQUIRED',
+        error: 'Explicit idempotencyKey (6-128 safe characters) is required for destructive clear operations.',
+      });
+    }
     const provider = resolveAuthoritativeProvider(req, res);
     if (!provider) return;
 
@@ -6294,31 +6489,86 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         if (effectiveBranch !== 'all' && !userHasBranchAccess(session, effectiveBranch)) {
           throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot clear cash register for branch "${effectiveBranch}".`, 403);
         }
-        const txDocs =
-          effectiveBranch === 'all'
-            ? await queryFirestoreFiltered(fsDb, 'cashTransactions', [], { maxDocs: 500 })
-            : await queryFirestoreFiltered(fsDb, 'cashTransactions', [{ field: 'locationId', op: '==', value: effectiveBranch }], { maxDocs: 500 });
-        const shiftDocs =
-          effectiveBranch === 'all'
-            ? await queryFirestoreFiltered(fsDb, 'posShifts', [], { maxDocs: 200 })
-            : await queryFirestoreFiltered(fsDb, 'posShifts', [{ field: 'locationId', op: '==', value: effectiveBranch }], { maxDocs: 200 });
-        return fsDb.runTransaction(async (tx) => {
-          let deletedCount = 0;
-          for (const d of txDocs) {
-            if (!d?.id) continue;
-            const docBranch = String(d.locationId || '');
-            if (docBranch && !userHasBranchAccess(session, docBranch)) continue;
-            tx.delete(fsDb.collection('cashTransactions').doc(String(d.id)));
-            deletedCount += 1;
+        const requestHash = computeCanonicalPayloadHash({ op: 'cash_clear', branchId: effectiveBranch });
+        const cleanIdemp = idempotencyKey.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 128);
+        const idempRef = fsDb.collection('syncIdempotencyKeys').doc(cleanIdemp);
+        const lockRef = fsDb.collection('branchClearLocks').doc(`cash_${effectiveBranch}`);
+
+        // Phase 1: Atomically claim idempotency lock
+        const claim = await fsDb.runTransaction(async (tx) => {
+          const idempSnap = await tx.get(idempRef);
+          if (idempSnap.exists) {
+            const existing = idempSnap.data() || {};
+            if (existing.requestHash && existing.requestHash !== requestHash) {
+              throw new RedTeamSecurityError(
+                'IDEMPOTENCY_PAYLOAD_MISMATCH',
+                'This idempotencyKey was already used for a different branch or destructive operation.',
+                409
+              );
+            }
+            if (existing.status === 'applied' || existing.status === 'duplicate_ignored') {
+              return { alreadyDone: true as const, cached: existing };
+            }
+            if (existing.status === 'in_progress') {
+              throw new RedTeamSecurityError(
+                'OPERATION_IN_PROGRESS',
+                'This clear operation is currently executing. Retry shortly with the same idempotencyKey.',
+                409
+              );
+            }
           }
-          let zeroedShifts = 0;
-          for (const s of shiftDocs) {
-            if (!s?.id) continue;
-            const sBranch = String(s.locationId || '');
-            if (sBranch && !userHasBranchAccess(session, sBranch)) continue;
-            tx.set(
-              fsDb.collection('posShifts').doc(String(s.id)),
-              {
+          tx.set(idempRef, {
+            id: cleanIdemp,
+            idempotencyKey: cleanIdemp,
+            operationType: 'cash_clear',
+            status: 'in_progress',
+            requestHash,
+            branchId: effectiveBranch,
+            actorId: session.staffId,
+            startedAt: new Date().toISOString(),
+          });
+          return { alreadyDone: false as const, cached: null };
+        });
+
+        if (claim.alreadyDone && claim.cached) {
+          return {
+            status: 'duplicate_ignored' as const,
+            resultDocId: effectiveBranch,
+            extra: {
+              duplicate: true,
+              deletedCount: Number(claim.cached.deletedCount || 0),
+              zeroedShifts: Number(claim.cached.zeroedShifts || 0),
+              clearPassCount: Number(claim.cached.clearPassCount || 0),
+              auditEventId: claim.cached.auditEventId,
+            },
+          };
+        }
+
+        const filters =
+          effectiveBranch === 'all' ? [] : [{ field: 'locationId', op: '==', value: effectiveBranch }];
+        const deletedIds = new Set<string>();
+        const zeroedShiftIds = new Set<string>();
+        let totalPasses = 0;
+
+        try {
+          // Phase 2: Repeat-until-empty paginated drain + fenced finalization
+          let finalized = false;
+          for (let fenceRound = 0; fenceRound < 5; fenceRound += 1) {
+            const drain = await drainFirestoreAuthorizedCollection({
+              fsDb,
+              session,
+              collectionName: 'cashTransactions',
+              filters,
+              deletedIds,
+            });
+            totalPasses += drain.passes;
+
+            await resetFirestoreAuthorizedCollection({
+              fsDb,
+              session,
+              collectionName: 'posShifts',
+              filters,
+              resetPatch: {
                 openingFloat: 0,
                 cashSales: 0,
                 cashRefunds: 0,
@@ -6326,34 +6576,103 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                 expectedCashAtClose: 0,
                 nonSaleCashIn: 0,
               },
-              { merge: true }
-            );
-            zeroedShifts += 1;
+              resetIds: zeroedShiftIds,
+            });
+
+            // Confirmation check: ensure zero newly raced-in authorized docs remain before sealing audit + idempotency
+            const hasRemaining = await hasRemainingAuthorizedFirestoreDoc({
+              fsDb,
+              session,
+              collectionName: 'cashTransactions',
+              filters,
+            });
+            if (hasRemaining) continue;
+
+            // Fenced commit: advance branch clearGeneration, write SINGLE audit event, mark idempotency applied
+            await fsDb.runTransaction(async (tx) => {
+              const lockSnap = await tx.get(lockRef);
+              const nextGen = Number(lockSnap.exists ? lockSnap.data()?.clearGeneration || 0 : 0) + 1;
+              tx.set(lockRef, {
+                branchId: effectiveBranch,
+                clearGeneration: nextGen,
+                lastClearedAt: new Date().toISOString(),
+                lastClearIdempotencyKey: cleanIdemp,
+              });
+              const audit = buildImmutableAuditEvent({
+                actorId: session.staffId,
+                actorName: session.name || session.username,
+                actorRole: session.role,
+                branchId: effectiveBranch,
+                action: 'CASH_LEDGER_CLEARED',
+                targetEntity: 'cashTransactions',
+                targetId: effectiveBranch,
+                newValue: {
+                  deletedCount: deletedIds.size,
+                  zeroedShifts: zeroedShiftIds.size,
+                  clearPassCount: totalPasses,
+                  clearGeneration: nextGen,
+                },
+                reason: String(req.body?.reason || 'Server-authoritative cash register clear'),
+                referenceTxId: cleanIdemp,
+              });
+              tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+              tx.set(idempRef, {
+                id: cleanIdemp,
+                idempotencyKey: cleanIdemp,
+                operationType: 'cash_clear',
+                status: 'applied',
+                requestHash,
+                branchId: effectiveBranch,
+                resultDocId: effectiveBranch,
+                deletedCount: deletedIds.size,
+                zeroedShifts: zeroedShiftIds.size,
+                clearPassCount: totalPasses,
+                clearGeneration: nextGen,
+                auditEventId: audit.id,
+                processedAt: new Date().toISOString(),
+              });
+            });
+            finalized = true;
+            break;
           }
-          const audit = buildImmutableAuditEvent({
-            actorId: session.staffId,
-            actorName: session.name || session.username,
-            actorRole: session.role,
-            branchId: effectiveBranch,
-            action: 'CASH_LEDGER_CLEARED',
-            targetEntity: 'cashTransactions',
-            targetId: effectiveBranch,
-            newValue: { deletedCount, zeroedShifts },
-            reason: String(req.body?.reason || 'Server-authoritative cash register clear'),
-          });
-          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
-          return {
-            status: 'applied' as const,
-            resultDocId: effectiveBranch,
-            extra: { deletedCount, zeroedShifts, auditEventId: audit.id },
-          };
-        });
+          if (!finalized) {
+            throw new RedTeamSecurityError(
+              'CLEAR_CONCURRENCY_RETRY',
+              'Concurrent cash transactions prevented finalization. Retry with the same idempotencyKey.',
+              503
+            );
+          }
+        } catch (err) {
+          // Mark idempotency failed so caller can safely retry with the SAME key to finish draining
+          try {
+            await fsDb.runTransaction(async (tx) => {
+              const s = await tx.get(idempRef);
+              if (s.exists && s.data()?.status === 'in_progress') {
+                tx.set(idempRef, { status: 'failed', lastErrorAt: new Date().toISOString() }, { merge: true });
+              }
+            });
+          } catch {}
+          throw err;
+        }
+
+        const finalSnap = await idempRef.get();
+        const finalData = finalSnap.data() || {};
+        return {
+          status: 'applied' as const,
+          resultDocId: effectiveBranch,
+          extra: {
+            deletedCount: deletedIds.size,
+            zeroedShifts: zeroedShiftIds.size,
+            clearPassCount: totalPasses,
+            clearGeneration: Number(finalData.clearGeneration || 1),
+            auditEventId: finalData.auditEventId,
+          },
+        };
       });
       return;
     }
 
-    const key = String(req.body?.idempotencyKey || `cash_clear_${requestedBranch || 'all'}_${Date.now()}`);
-    await runMySqlErpTx(req, res, undefined, requestedBranch, key, 'cash_clear', async (conn, session) => {
+    await runMySqlErpTx(req, res, undefined, requestedBranch, idempotencyKey, 'cash_clear', async (conn, session) => {
       if (!CASH_CLEAR_ROLES.includes(session.role)) {
         throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot clear cash transactions.`, 403);
       }
@@ -6374,6 +6693,31 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       } else {
         await conn.query('DELETE FROM `cash_transactions` WHERE locationId = ?', [effectiveBranch]);
       }
+      // Parity with Firestore: zero authorized pos_shifts counters if table exists in schema
+      let zeroedShifts = 0;
+      try {
+        const [shiftRows]: any =
+          effectiveBranch === 'all'
+            ? await conn.query('SELECT id FROM `pos_shifts`')
+            : await conn.query('SELECT id FROM `pos_shifts` WHERE locationId = ?', [effectiveBranch]);
+        zeroedShifts = Array.isArray(shiftRows) ? shiftRows.length : 0;
+        if (zeroedShifts > 0) {
+          if (effectiveBranch === 'all') {
+            await conn.query(
+              'UPDATE `pos_shifts` SET openingFloat = 0, cashSales = 0, cashRefunds = 0, cashExpenses = 0, expectedCashAtClose = 0'
+            );
+          } else {
+            await conn.query(
+              'UPDATE `pos_shifts` SET openingFloat = 0, cashSales = 0, cashRefunds = 0, cashExpenses = 0, expectedCashAtClose = 0 WHERE locationId = ?',
+              [effectiveBranch]
+            );
+          }
+        }
+      } catch (err: any) {
+        if (err?.code !== 'ER_NO_SUCH_TABLE' && !/doesn't exist/i.test(String(err?.message || ''))) {
+          throw err;
+        }
+      }
       const audit = await insertAuditEventSql(
         conn,
         buildImmutableAuditEvent({
@@ -6384,18 +6728,27 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           action: 'CASH_LEDGER_CLEARED',
           targetEntity: 'cash_transactions',
           targetId: effectiveBranch,
-          newValue: { deletedCount },
+          newValue: { deletedCount, zeroedShifts, clearPassCount: 1 },
           reason: String(req.body?.reason || 'Server-authoritative cash register clear'),
+          referenceTxId: idempotencyKey,
         })
       );
-      return { docId: effectiveBranch, extra: { deletedCount, auditEventId: audit.id } };
+      return { docId: effectiveBranch, extra: { deletedCount, zeroedShifts, clearPassCount: 1, auditEventId: audit.id } };
     });
   });
 
-  // POST /api/erp/suppliers/clear-transactions — Server-authoritative supplier ledger clear (client NEVER supplies IDs)
+  // POST /api/erp/suppliers/clear-transactions — Server-authoritative, paginated, race-free, idempotent supplier ledger clear
   const SUPPLIER_CLEAR_ROLES = ['super_admin', 'branch_admin', 'store_manager', 'accountant'];
   app.post('/api/erp/suppliers/clear-transactions', apiRateLimiter, async (req, res) => {
     const requestedBranch = String(req.body?.branchId || '').trim();
+    const idempotencyKey = validateDestructiveIdempotencyKey(req.body?.idempotencyKey);
+    if (!idempotencyKey) {
+      return res.status(400).json({
+        success: false,
+        code: 'IDEMPOTENCY_KEY_REQUIRED',
+        error: 'Explicit idempotencyKey (6-128 safe characters) is required for destructive clear operations.',
+      });
+    }
     const provider = resolveAuthoritativeProvider(req, res);
     if (!provider) return;
 
@@ -6411,74 +6764,209 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         if (effectiveBranch !== 'all' && !userHasBranchAccess(session, effectiveBranch)) {
           throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot clear supplier ledger for branch "${effectiveBranch}".`, 403);
         }
-        const stxDocs =
-          effectiveBranch === 'all'
-            ? await queryFirestoreFiltered(fsDb, 'supplierTransactions', [], { maxDocs: 500 })
-            : await queryFirestoreFiltered(fsDb, 'supplierTransactions', [{ field: 'locationId', op: '==', value: effectiveBranch }], { maxDocs: 500 });
-        const supDocs =
-          effectiveBranch === 'all'
-            ? await queryFirestoreFiltered(fsDb, 'suppliers', [], { maxDocs: 200 })
-            : await queryFirestoreFiltered(fsDb, 'suppliers', [{ field: 'locationId', op: '==', value: effectiveBranch }], { maxDocs: 200 });
-        const cashDocs = await queryFirestoreFiltered(
-          fsDb,
-          'cashTransactions',
-          [{ field: 'category', op: '==', value: 'supplier_payment' }],
-          { maxDocs: 500 }
-        );
-        return fsDb.runTransaction(async (tx) => {
-          let deletedStxCount = 0;
-          for (const d of stxDocs) {
-            if (!d?.id) continue;
-            const docBranch = String(d.locationId || '');
-            if (docBranch && !userHasBranchAccess(session, docBranch)) continue;
-            tx.delete(fsDb.collection('supplierTransactions').doc(String(d.id)));
-            deletedStxCount += 1;
+        const requestHash = computeCanonicalPayloadHash({ op: 'supplier_clear', branchId: effectiveBranch });
+        const cleanIdemp = idempotencyKey.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 128);
+        const idempRef = fsDb.collection('syncIdempotencyKeys').doc(cleanIdemp);
+        const lockRef = fsDb.collection('branchClearLocks').doc(`supplier_${effectiveBranch}`);
+
+        const claim = await fsDb.runTransaction(async (tx) => {
+          const idempSnap = await tx.get(idempRef);
+          if (idempSnap.exists) {
+            const existing = idempSnap.data() || {};
+            if (existing.requestHash && existing.requestHash !== requestHash) {
+              throw new RedTeamSecurityError(
+                'IDEMPOTENCY_PAYLOAD_MISMATCH',
+                'This idempotencyKey was already used for a different branch or destructive operation.',
+                409
+              );
+            }
+            if (existing.status === 'applied' || existing.status === 'duplicate_ignored') {
+              return { alreadyDone: true as const, cached: existing };
+            }
+            if (existing.status === 'in_progress') {
+              throw new RedTeamSecurityError(
+                'OPERATION_IN_PROGRESS',
+                'This clear operation is currently executing. Retry shortly with the same idempotencyKey.',
+                409
+              );
+            }
           }
-          let deletedCashCount = 0;
-          for (const c of cashDocs) {
-            if (!c?.id) continue;
-            const docBranch = String(c.locationId || '');
-            if (effectiveBranch !== 'all' && docBranch && docBranch !== effectiveBranch) continue;
-            if (docBranch && !userHasBranchAccess(session, docBranch)) continue;
-            tx.delete(fsDb.collection('cashTransactions').doc(String(c.id)));
-            deletedCashCount += 1;
-          }
-          let resetSupplierCount = 0;
-          for (const s of supDocs) {
-            if (!s?.id) continue;
-            const docBranch = String(s.locationId || '');
-            if (docBranch && !userHasBranchAccess(session, docBranch)) continue;
-            tx.set(
-              fsDb.collection('suppliers').doc(String(s.id)),
-              { totalPurchases: 0, paidAmount: 0, outstandingPayable: 0 },
-              { merge: true }
-            );
-            resetSupplierCount += 1;
-          }
-          const audit = buildImmutableAuditEvent({
-            actorId: session.staffId,
-            actorName: session.name || session.username,
-            actorRole: session.role,
+          tx.set(idempRef, {
+            id: cleanIdemp,
+            idempotencyKey: cleanIdemp,
+            operationType: 'supplier_clear',
+            status: 'in_progress',
+            requestHash,
             branchId: effectiveBranch,
-            action: 'SUPPLIER_LEDGER_CLEARED',
-            targetEntity: 'supplierTransactions',
-            targetId: effectiveBranch,
-            newValue: { deletedStxCount, deletedCashCount, resetSupplierCount },
-            reason: String(req.body?.reason || 'Server-authoritative supplier ledger clear'),
+            actorId: session.staffId,
+            startedAt: new Date().toISOString(),
           });
-          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
-          return {
-            status: 'applied' as const,
-            resultDocId: effectiveBranch,
-            extra: { deletedStxCount, deletedCashCount, resetSupplierCount, auditEventId: audit.id },
-          };
+          return { alreadyDone: false as const, cached: null };
         });
+
+        if (claim.alreadyDone && claim.cached) {
+          return {
+            status: 'duplicate_ignored' as const,
+            resultDocId: effectiveBranch,
+            extra: {
+              duplicate: true,
+              deletedStxCount: Number(claim.cached.deletedStxCount || 0),
+              deletedCashCount: Number(claim.cached.deletedCashCount || 0),
+              resetSupplierCount: Number(claim.cached.resetSupplierCount || 0),
+              clearPassCount: Number(claim.cached.clearPassCount || 0),
+              auditEventId: claim.cached.auditEventId,
+            },
+          };
+        }
+
+        const branchFilters =
+          effectiveBranch === 'all' ? [] : [{ field: 'locationId', op: '==', value: effectiveBranch }];
+        const cashSupFilters =
+          effectiveBranch === 'all'
+            ? [{ field: 'category', op: '==', value: 'supplier_payment' }]
+            : [
+                { field: 'category', op: '==', value: 'supplier_payment' },
+                { field: 'locationId', op: '==', value: effectiveBranch },
+              ];
+        const deletedStxIds = new Set<string>();
+        const deletedCashIds = new Set<string>();
+        const resetSupplierIds = new Set<string>();
+        let totalPasses = 0;
+
+        try {
+          let finalized = false;
+          for (let fenceRound = 0; fenceRound < 5; fenceRound += 1) {
+            const stxDrain = await drainFirestoreAuthorizedCollection({
+              fsDb,
+              session,
+              collectionName: 'supplierTransactions',
+              filters: branchFilters,
+              deletedIds: deletedStxIds,
+            });
+            const cashDrain = await drainFirestoreAuthorizedCollection({
+              fsDb,
+              session,
+              collectionName: 'cashTransactions',
+              filters: cashSupFilters,
+              predicate: (d) =>
+                d.category === 'supplier_payment' &&
+                (effectiveBranch === 'all' || !d.locationId || d.locationId === effectiveBranch),
+              deletedIds: deletedCashIds,
+            });
+            totalPasses += stxDrain.passes + cashDrain.passes;
+
+            await resetFirestoreAuthorizedCollection({
+              fsDb,
+              session,
+              collectionName: 'suppliers',
+              filters: branchFilters,
+              resetPatch: { totalPurchases: 0, paidAmount: 0, outstandingPayable: 0 },
+              resetIds: resetSupplierIds,
+            });
+
+            const hasRemainingStx = await hasRemainingAuthorizedFirestoreDoc({
+              fsDb,
+              session,
+              collectionName: 'supplierTransactions',
+              filters: branchFilters,
+            });
+            const hasRemainingCash = await hasRemainingAuthorizedFirestoreDoc({
+              fsDb,
+              session,
+              collectionName: 'cashTransactions',
+              filters: cashSupFilters,
+              predicate: (d) =>
+                d.category === 'supplier_payment' &&
+                (effectiveBranch === 'all' || !d.locationId || d.locationId === effectiveBranch),
+            });
+            if (hasRemainingStx || hasRemainingCash) continue;
+
+            await fsDb.runTransaction(async (tx) => {
+              const lockSnap = await tx.get(lockRef);
+              const nextGen = Number(lockSnap.exists ? lockSnap.data()?.clearGeneration || 0 : 0) + 1;
+              tx.set(lockRef, {
+                branchId: effectiveBranch,
+                clearGeneration: nextGen,
+                lastClearedAt: new Date().toISOString(),
+                lastClearIdempotencyKey: cleanIdemp,
+              });
+              const audit = buildImmutableAuditEvent({
+                actorId: session.staffId,
+                actorName: session.name || session.username,
+                actorRole: session.role,
+                branchId: effectiveBranch,
+                action: 'SUPPLIER_LEDGER_CLEARED',
+                targetEntity: 'supplierTransactions',
+                targetId: effectiveBranch,
+                newValue: {
+                  deletedStxCount: deletedStxIds.size,
+                  deletedCashCount: deletedCashIds.size,
+                  resetSupplierCount: resetSupplierIds.size,
+                  clearPassCount: totalPasses,
+                  clearGeneration: nextGen,
+                },
+                reason: String(req.body?.reason || 'Server-authoritative supplier ledger clear'),
+                referenceTxId: cleanIdemp,
+              });
+              tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+              tx.set(idempRef, {
+                id: cleanIdemp,
+                idempotencyKey: cleanIdemp,
+                operationType: 'supplier_clear',
+                status: 'applied',
+                requestHash,
+                branchId: effectiveBranch,
+                resultDocId: effectiveBranch,
+                deletedStxCount: deletedStxIds.size,
+                deletedCashCount: deletedCashIds.size,
+                resetSupplierCount: resetSupplierIds.size,
+                clearPassCount: totalPasses,
+                clearGeneration: nextGen,
+                auditEventId: audit.id,
+                processedAt: new Date().toISOString(),
+              });
+            });
+            finalized = true;
+            break;
+          }
+          if (!finalized) {
+            throw new RedTeamSecurityError(
+              'CLEAR_CONCURRENCY_RETRY',
+              'Concurrent supplier transactions prevented finalization. Retry with the same idempotencyKey.',
+              503
+            );
+          }
+        } catch (err) {
+          try {
+            await fsDb.runTransaction(async (tx) => {
+              const s = await tx.get(idempRef);
+              if (s.exists && s.data()?.status === 'in_progress') {
+                tx.set(idempRef, { status: 'failed', lastErrorAt: new Date().toISOString() }, { merge: true });
+              }
+            });
+          } catch {}
+          throw err;
+        }
+
+        const finalSnap = await idempRef.get();
+        const finalData = finalSnap.data() || {};
+        return {
+          status: 'applied' as const,
+          resultDocId: effectiveBranch,
+          extra: {
+            deletedStxCount: deletedStxIds.size,
+            deletedCashCount: deletedCashIds.size,
+            resetSupplierCount: resetSupplierIds.size,
+            clearPassCount: totalPasses,
+            clearGeneration: Number(finalData.clearGeneration || 1),
+            auditEventId: finalData.auditEventId,
+          },
+        };
       });
       return;
     }
 
-    const key = String(req.body?.idempotencyKey || `sup_clear_${requestedBranch || 'all'}_${Date.now()}`);
-    await runMySqlErpTx(req, res, undefined, requestedBranch, key, 'supplier_clear', async (conn, session) => {
+    await runMySqlErpTx(req, res, undefined, requestedBranch, idempotencyKey, 'supplier_clear', async (conn, session) => {
       if (!SUPPLIER_CLEAR_ROLES.includes(session.role)) {
         throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot clear supplier transactions.`, 403);
       }
@@ -6494,6 +6982,32 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           ? await conn.query('SELECT id FROM `supplier_transactions`')
           : await conn.query('SELECT id FROM `supplier_transactions` WHERE locationId = ?', [effectiveBranch]);
       const deletedStxCount = Array.isArray(stxRows) ? stxRows.length : 0;
+
+      // Parity with Firestore: delete linked supplier_payment cash transactions
+      let deletedCashCount = 0;
+      try {
+        const [cashRows]: any =
+          effectiveBranch === 'all'
+            ? await conn.query('SELECT id FROM `cash_transactions` WHERE category = ?', ['supplier_payment'])
+            : await conn.query('SELECT id FROM `cash_transactions` WHERE category = ? AND locationId = ?', ['supplier_payment', effectiveBranch]);
+        deletedCashCount = Array.isArray(cashRows) ? cashRows.length : 0;
+        if (deletedCashCount > 0) {
+          if (effectiveBranch === 'all') {
+            await conn.query('DELETE FROM `cash_transactions` WHERE category = ?', ['supplier_payment']);
+          } else {
+            await conn.query('DELETE FROM `cash_transactions` WHERE category = ? AND locationId = ?', ['supplier_payment', effectiveBranch]);
+          }
+        }
+      } catch (err: any) {
+        if (err?.code !== 'ER_BAD_FIELD_ERROR' && err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+      }
+
+      const [supRows]: any =
+        effectiveBranch === 'all'
+          ? await conn.query('SELECT id FROM `suppliers`')
+          : await conn.query('SELECT id FROM `suppliers` WHERE locationId = ?', [effectiveBranch]);
+      const resetSupplierCount = Array.isArray(supRows) ? supRows.length : 0;
+
       if (effectiveBranch === 'all') {
         await conn.query('DELETE FROM `supplier_transactions`');
         await conn.query('UPDATE `suppliers` SET totalPurchases = 0, paidAmount = 0, outstandingPayable = 0');
@@ -6514,11 +7028,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           action: 'SUPPLIER_LEDGER_CLEARED',
           targetEntity: 'supplier_transactions',
           targetId: effectiveBranch,
-          newValue: { deletedStxCount },
+          newValue: { deletedStxCount, deletedCashCount, resetSupplierCount, clearPassCount: 1 },
           reason: String(req.body?.reason || 'Server-authoritative supplier ledger clear'),
+          referenceTxId: idempotencyKey,
         })
       );
-      return { docId: effectiveBranch, extra: { deletedStxCount, auditEventId: audit.id } };
+      return {
+        docId: effectiveBranch,
+        extra: { deletedStxCount, deletedCashCount, resetSupplierCount, clearPassCount: 1, auditEventId: audit.id },
+      };
     });
   });
 

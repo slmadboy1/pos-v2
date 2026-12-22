@@ -413,16 +413,33 @@ describe('SEC V16 — Transaction Authority & Stale-Write Red-Team Audit', () =>
     fsCluster.seedDoc('posShifts', 'sh_a1', { id: 'sh_a1', locationId: BRANCH_A, openingFloat: 500, cashSales: 300, expectedCashAtClose: 800 });
     fsCluster.seedDoc('posShifts', 'sh_b1', { id: 'sh_b1', locationId: BRANCH_B, openingFloat: 400, cashSales: 100, expectedCashAtClose: 500 });
 
+    // Missing idempotencyKey rejected before executing
+    const missingKey = await post('/api/erp/cash/clear', { branchId: BRANCH_A }, 'store_manager');
+    expect(missingKey.status).toBe(400);
+    expect(missingKey.body?.code).toBe('IDEMPOTENCY_KEY_REQUIRED');
+
     // Cashier forbidden
-    const deniedCash = await post('/api/erp/cash/clear', { branchId: BRANCH_A }, 'cashier');
+    const deniedCash = await post(
+      '/api/erp/cash/clear',
+      { branchId: BRANCH_A, idempotencyKey: 'v16_cash_denied_1' },
+      'cashier'
+    );
     expect(deniedCash.status).toBe(403);
 
     // Branch A manager cannot clear Branch B even by supplying fake IDs array
-    const crossBranch = await post('/api/erp/cash/clear', { branchId: BRANCH_B, ids: ['c_b1'] }, 'store_manager');
+    const crossBranch = await post(
+      '/api/erp/cash/clear',
+      { branchId: BRANCH_B, ids: ['c_b1'], idempotencyKey: 'v16_cash_cross_1' },
+      'store_manager'
+    );
     expect(crossBranch.status).toBe(403);
 
     // Branch A manager clears Branch A -> c_a1 deleted & sh_a1 zeroed, c_b1 & sh_b1 UNTOUCHED
-    const okClear = await post('/api/erp/cash/clear', { branchId: BRANCH_A, ids: ['c_b1'] }, 'store_manager');
+    const okClear = await post(
+      '/api/erp/cash/clear',
+      { branchId: BRANCH_A, ids: ['c_b1'], idempotencyKey: 'v16_cash_ok_1' },
+      'store_manager'
+    );
     expect(okClear.status).toBe(200);
     expect(okClear.body?.deletedCount).toBe(1);
     expect(fsCluster.getDoc('cashTransactions', 'c_a1')).toBeUndefined();
@@ -437,10 +454,18 @@ describe('SEC V16 — Transaction Authority & Stale-Write Red-Team Audit', () =>
     fsCluster.seedDoc('suppliers', 'sup_a1', { id: 'sup_a1', name: 'Mill A', locationId: BRANCH_A, outstandingPayable: 900, totalPurchases: 900, paidAmount: 0 });
     fsCluster.seedDoc('suppliers', 'sup_b1', { id: 'sup_b1', name: 'Mill B', locationId: BRANCH_B, outstandingPayable: 700, totalPurchases: 700, paidAmount: 0 });
 
-    const deniedSup = await post('/api/erp/suppliers/clear-transactions', { branchId: BRANCH_A }, 'cashier');
+    const deniedSup = await post(
+      '/api/erp/suppliers/clear-transactions',
+      { branchId: BRANCH_A, idempotencyKey: 'v16_sup_denied_1' },
+      'cashier'
+    );
     expect(deniedSup.status).toBe(403);
 
-    const okSup = await post('/api/erp/suppliers/clear-transactions', { branchId: BRANCH_A, ids: ['st_b1'] }, 'accountant');
+    const okSup = await post(
+      '/api/erp/suppliers/clear-transactions',
+      { branchId: BRANCH_A, ids: ['st_b1'], idempotencyKey: 'v16_sup_ok_1' },
+      'accountant'
+    );
     expect(okSup.status).toBe(200);
     expect(okSup.body?.deletedStxCount).toBe(1);
     expect(fsCluster.getDoc('supplierTransactions', 'st_a1')).toBeUndefined();
@@ -464,11 +489,19 @@ describe('SEC V16 — Transaction Authority & Stale-Write Red-Team Audit', () =>
       { id: 'msup_b', name: 'Mill B', locationId: BRANCH_B, totalPurchases: 600, paidAmount: 0, outstandingPayable: 600 },
     ]);
 
-    const cRes = await post('/api/erp/cash/clear', { branchId: BRANCH_A }, 'store_manager');
+    const cRes = await post(
+      '/api/erp/cash/clear',
+      { branchId: BRANCH_A, idempotencyKey: 'v16_mysql_cash_1' },
+      'store_manager'
+    );
     expect(cRes.status).toBe(200);
     expect(sqlCluster.getRows('cash_transactions').map((r) => r.id)).toEqual(['mc_b1']);
 
-    const sRes = await post('/api/erp/suppliers/clear-transactions', { branchId: BRANCH_A }, 'store_manager');
+    const sRes = await post(
+      '/api/erp/suppliers/clear-transactions',
+      { branchId: BRANCH_A, idempotencyKey: 'v16_mysql_sup_1' },
+      'store_manager'
+    );
     expect(sRes.status).toBe(200);
     expect(sqlCluster.getRows('supplier_transactions').map((r) => r.id)).toEqual(['ms_b1']);
     expect(sqlCluster.getRows('suppliers').find((r) => r.id === 'msup_a')?.outstandingPayable).toBe(0);
