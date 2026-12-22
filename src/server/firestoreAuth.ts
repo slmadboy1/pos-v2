@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { hashSecretScrypt, normalizeAssignedBranch, verifySecretAgainstStoredHash, verifyServerBootstrapSecret } from './erpAuth';
+import { hashSecretScrypt, isLegacySha256Hash, normalizeAssignedBranch, verifySecretAgainstStoredHash, verifyServerBootstrapSecret } from './erpAuth';
 
 export interface FirestoreDocSnapLike {
   exists: boolean;
@@ -182,7 +182,7 @@ export async function verifyFirestoreStaffCredential(params: {
   usernameOrId: string;
   password?: string;
   pin?: string;
-}): Promise<{ ok: boolean; user?: VerifiedFirestoreStaff; error?: string }> {
+}): Promise<{ ok: boolean; user?: VerifiedFirestoreStaff; upgradedFromLegacyHash?: boolean; error?: string }> {
   const { db, usernameOrId, password, pin } = params;
   if (typeof usernameOrId !== 'string' || !usernameOrId.trim()) {
     return { ok: false, error: 'Username or staff ID is required.' };
@@ -210,11 +210,8 @@ export async function verifyFirestoreStaffCredential(params: {
     }
   }
 
-  if (!matchedUserDoc) {
-    return { ok: false, error: 'Staff user not found.' };
-  }
-  if (matchedUserDoc.data.active === false || matchedUserDoc.data.active === 0) {
-    return { ok: false, error: 'Staff account is deactivated.' };
+  if (!matchedUserDoc || matchedUserDoc.data.active === false || matchedUserDoc.data.active === 0) {
+    return { ok: false, error: 'Invalid credentials.' };
   }
 
   const credSnap = await db.collection('staffCredentialsPrivate').doc(matchedUserDoc.id).get();
@@ -225,26 +222,89 @@ export async function verifyFirestoreStaffCredential(params: {
   const salt = priv?.credentialSalt || matchedUserDoc.data.credentialSalt || null;
 
   let verified = false;
-  if (typeof password === 'string' && password.length > 0 && storedPwdHash) {
-    verified = verifySecretAgainstStoredHash(password, storedPwdHash, salt);
+  let verifiedField: 'passwordHash' | 'pinHash' | null = null;
+  let matchedSecret = '';
+
+  if (typeof password === 'string' && password.length > 0 && storedPwdHash && verifySecretAgainstStoredHash(password, storedPwdHash, salt)) {
+    verified = true;
+    verifiedField = 'passwordHash';
+    matchedSecret = password;
   }
-  if (!verified && typeof pin === 'string' && pin.length > 0 && storedPinHash) {
-    verified = verifySecretAgainstStoredHash(pin, storedPinHash, salt);
+  if (!verified && typeof pin === 'string' && pin.length > 0 && storedPinHash && verifySecretAgainstStoredHash(pin, storedPinHash, salt)) {
+    verified = true;
+    verifiedField = 'pinHash';
+    matchedSecret = pin;
   }
-  // Allow cross-entry when client passes single secret field as both password & pin
-  if (!verified && typeof password === 'string' && password.length > 0 && storedPinHash) {
-    verified = verifySecretAgainstStoredHash(password, storedPinHash, salt);
+  if (!verified && typeof password === 'string' && password.length > 0 && storedPinHash && verifySecretAgainstStoredHash(password, storedPinHash, salt)) {
+    verified = true;
+    verifiedField = 'pinHash';
+    matchedSecret = password;
   }
-  if (!verified && typeof pin === 'string' && pin.length > 0 && storedPwdHash) {
-    verified = verifySecretAgainstStoredHash(pin, storedPwdHash, salt);
+  if (!verified && typeof pin === 'string' && pin.length > 0 && storedPwdHash && verifySecretAgainstStoredHash(pin, storedPwdHash, salt)) {
+    verified = true;
+    verifiedField = 'passwordHash';
+    matchedSecret = pin;
   }
 
   if (!verified) {
     return { ok: false, error: 'Invalid credentials.' };
   }
 
+  let sessionVersion = Number(matchedUserDoc.data.sessionVersion ?? 1) || 1;
+  let upgradedFromLegacyHash = false;
+  const matchedStoredHash = verifiedField === 'passwordHash' ? storedPwdHash : storedPinHash;
+  const matchedLegacy = isLegacySha256Hash(matchedStoredHash, salt);
+  const hasSecretsOnUserDoc = Boolean(
+    matchedUserDoc.data.passwordHash ||
+    matchedUserDoc.data.pinHash ||
+    matchedUserDoc.data.credentialSalt
+  );
+
+  if (verifiedField && (matchedLegacy || hasSecretsOnUserDoc)) {
+    const scryptRes = hashSecretScrypt(matchedSecret);
+    const preserveOther = (other?: string | null): string | undefined => {
+      if (!other || typeof other !== 'string') return undefined;
+      if (other.startsWith('scrypt$') || other.startsWith('sha256$')) return other;
+      if (salt && /^[0-9a-f]{64}$/i.test(other)) return `sha256$${salt}$${other}`;
+      return other;
+    };
+    const nextPwdHash = verifiedField === 'passwordHash' ? scryptRes.hash : preserveOther(storedPwdHash);
+    const nextPinHash = verifiedField === 'pinHash' ? scryptRes.hash : preserveOther(storedPinHash);
+    const staffRef = db.collection('staffUsers').doc(matchedUserDoc.id);
+    const privRef = db.collection('staffCredentialsPrivate').doc(matchedUserDoc.id);
+    const nowIso = new Date().toISOString();
+    try {
+      sessionVersion = await db.runTransaction(async (tx) => {
+        const freshStaffSnap = await tx.get(staffRef);
+        const freshData = freshStaffSnap.exists ? freshStaffSnap.data() || {} : matchedUserDoc!.data;
+        const nextVer = (Number(freshData.sessionVersion ?? 1) || 1) + 1;
+        const cleanedStaff = stripSecretFieldsFromStaff({
+          ...freshData,
+          sessionVersion: nextVer,
+        });
+        tx.set(staffRef, cleanedStaff);
+        tx.set(
+          privRef,
+          sanitizeFirestoreAdminData({
+            staffId: String(freshData.id || matchedUserDoc!.id),
+            username: String(freshData.username || matchedUserDoc!.id),
+            ...(nextPwdHash ? { passwordHash: nextPwdHash } : {}),
+            ...(nextPinHash ? { pinHash: nextPinHash } : {}),
+            credentialSalt: scryptRes.salt,
+            updatedAt: nowIso,
+            migratedFromLegacyHashAt: nowIso,
+          }),
+          { merge: true }
+        );
+        return nextVer;
+      });
+      upgradedFromLegacyHash = true;
+    } catch {}
+  }
+
   return {
     ok: true,
+    upgradedFromLegacyHash,
     user: {
       id: String(matchedUserDoc.data.id || matchedUserDoc.id),
       username: String(matchedUserDoc.data.username || matchedUserDoc.id),
@@ -252,7 +312,7 @@ export async function verifyFirestoreStaffCredential(params: {
       role: String(matchedUserDoc.data.role || 'staff'),
       assignedLocationId: normalizeAssignedBranch(String(matchedUserDoc.data.role || 'staff'), matchedUserDoc.data.assignedLocationId),
       active: true,
-      sessionVersion: Number(matchedUserDoc.data.sessionVersion ?? 1) || 1,
+      sessionVersion,
     },
   };
 }

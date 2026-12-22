@@ -370,6 +370,35 @@ async function callFirestoreServerEndpoint<T = any>(
   }
 }
 
+async function fetchAllErpQueryPages<T = Record<string, any>>(
+  endpoint: string,
+  extractRows: (data: any) => T[],
+  hasMoreFlag: (data: any) => boolean,
+  pageSize = 200,
+  maxPages = 50
+): Promise<{ ok: boolean; rows: T[]; lastData?: any }> {
+  const collected: T[] = [];
+  let offset = 0;
+  let lastData: any = null;
+  for (let page = 0; page < maxPages; page += 1) {
+    const res = await callFirestoreServerEndpoint<any>(endpoint, {
+      limit: pageSize,
+      offset,
+    });
+    if (!res.ok || !res.data) {
+      return { ok: false, rows: [] };
+    }
+    lastData = res.data;
+    const rows = extractRows(res.data);
+    collected.push(...rows);
+    if (!hasMoreFlag(res.data) || rows.length === 0) {
+      return { ok: true, rows: collected, lastData };
+    }
+    offset += pageSize;
+  }
+  return { ok: true, rows: collected, lastData };
+}
+
 export function waitForTerminalSessionReady(): Promise<boolean> {
   return terminalSessionSyncPromise || Promise.resolve(terminalSessionSynced);
 }
@@ -468,101 +497,97 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs = 12000): Promise<T> {
 }
 
 /**
- * Load all fabrics from Firestore.
- * Returns FabricItem[] if found, [] if empty, and null if an error occurred (e.g. offline).
+ * Load least-privilege, role- and branch-projected fabrics from the server ERP API.
+ * Direct client reads on /fabrics are locked in firestore.rules to prevent costPrice,
+ * supplier, purchase ref, and cross-branch stock leakage.
  */
 export async function fetchFabricsFromFirestore(): Promise<FabricItem[] | null> {
   try {
-    await ensureAuthReady();
-    await waitForTerminalSessionReady();
-    if (!db) return null;
-    const colRef = collection(db, FABRICS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 15000);
-    if (snap.empty) return [];
-    const items: FabricItem[] = [];
-    snap.forEach((docSnap) => {
-      items.push(docSnap.data() as FabricItem);
-    });
-    return items;
+    const result = await fetchAllErpQueryPages<FabricItem>(
+      '/api/erp/query/fabrics',
+      (data) => (Array.isArray(data?.rows) ? data.rows : []),
+      (data) => Boolean(data?.hasMore)
+    );
+    return result.ok ? result.rows : null;
   } catch (err) {
-    console.warn('[Firestore DB] fetchFabrics notice:', err);
-    // Seamless fallback to local storage
+    console.warn('[ERP API] fetchFabrics notice:', err);
     return null;
   }
 }
 
 /**
- * Save or update a single fabric in Firestore
+ * Save or update a single fabric via server-authoritative `/api/erp/fabrics/save`
  */
-export async function saveFabricToFirestore(fabric: FabricItem): Promise<boolean> {
-  try {
-    const docRef = doc(db, FABRICS_COLLECTION, fabric.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(fabric), { merge: true }), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveFabric error:', err);
-    return false;
+export async function saveFabricToFirestore(
+  fabric: FabricItem,
+  options?: { profileOnly?: boolean }
+): Promise<boolean> {
+  if (!fabric?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/fabrics/save', {
+    fabric: sanitizeFirestorePayload(fabric),
+    branchId: (fabric as any).locationId || '',
+    profileOnly: Boolean(options?.profileOnly),
+  });
+  if (!res.ok) {
+    console.warn('[ERP API] saveFabric rejected:', res.error);
   }
+  return res.ok;
 }
 
 /**
- * Delete a fabric from Firestore
+ * Update authoritative fabric pricing/cost/tax/supplier fields via `/api/erp/fabrics/pricing`
  */
-export async function deleteFabricFromFirestore(id: string): Promise<boolean> {
+export async function saveFabricPricingToFirestore(
+  fabricId: string,
+  updates: Record<string, any>,
+  reason: string,
+  branchId = ''
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await callFirestoreServerEndpoint('/api/erp/fabrics/pricing', {
+    fabricId,
+    branchId,
+    updates,
+    reason,
+    idempotencyKey: `fp_${fabricId}_${Date.now()}`,
+  });
+  return { ok: res.ok, error: res.error };
+}
+
+/**
+ * Delete a fabric via server-authoritative `/api/erp/fabrics/delete`
+ */
+export async function deleteFabricFromFirestore(id: string, branchId = ''): Promise<boolean> {
   if (!id) return false;
-  try {
-    await ensureAuthReady();
-    await waitForTerminalSessionReady();
-    const docRef = doc(db, FABRICS_COLLECTION, id);
-    await withTimeout(deleteDoc(docRef), 8000);
-    return true;
-  } catch (err) {
-    console.warn(`[Firestore DB] Failed to delete fabric ${id}:`, err);
-    return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/fabrics/delete', {
+    fabricId: id,
+    branchId,
+  });
+  if (!res.ok) {
+    console.warn(`[ERP API] Failed to delete fabric ${id}:`, res.error);
   }
+  return res.ok;
 }
 
 /**
- * Batch seed initial fabrics to Firestore
+ * Batch seed initial fabrics via server-authoritative `/api/erp/fabrics/save`
  */
 export async function seedFabricsToFirestore(fabrics: FabricItem[]): Promise<boolean> {
-  try {
-    const chunkSize = 400;
-    for (let i = 0; i < fabrics.length; i += chunkSize) {
-      const chunk = fabrics.slice(i, i + chunkSize);
-      const batch = writeBatch(db);
-      chunk.forEach((f) => {
-        const docRef = doc(db, FABRICS_COLLECTION, f.id);
-        batch.set(docRef, sanitizeFirestorePayload(f), { merge: true });
-      });
-      await withTimeout(batch.commit(), 8000);
-    }
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] seedFabrics error:', err);
-    return false;
-  }
+  return bulkSaveFabricsToFirestore(fabrics);
 }
 
 /**
- * Fetch staff users from Firestore.
- * Returns StaffUser[] if found, [] if empty, and null if an error occurred (e.g. offline).
+ * Fetch staff users via server-authoritative `/api/erp/query/staff`.
+ * Returns StaffUser[] if authorized, null if forbidden/offline.
  */
 export async function fetchStaffUsersFromFirestore(): Promise<StaffUser[] | null> {
   try {
-    await ensureAuthReady();
-    await waitForTerminalSessionReady();
-    if (!db) return null;
-    const colRef = collection(db, STAFF_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 12000);
-    if (snap.empty) return [];
-    const users: StaffUser[] = [];
-    snap.forEach((docSnap) => {
-      users.push(docSnap.data() as StaffUser);
-    });
-    return users;
+    const result = await fetchAllErpQueryPages<StaffUser>(
+      '/api/erp/query/staff',
+      (data) => (Array.isArray(data?.rows) ? data.rows : []),
+      (data) => Boolean(data?.hasMore)
+    );
+    return result.ok ? result.rows : null;
   } catch {
-    // Seamless fallback to local storage
     return null;
   }
 }
@@ -750,16 +775,34 @@ export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings |
     return null;
   }
 
+  // 1. Prefer role-projected server API settings for authenticated staff sessions
+  try {
+    const apiRes = await fetch('/api/erp/query/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      credentials: 'include',
+      body: JSON.stringify({ config: { activeProvider: 'firestore' } }),
+    });
+    if (apiRes.ok) {
+      const apiData = await apiRes.json();
+      if (apiData?.success && apiData.settings && typeof apiData.settings === 'object') {
+        return apiData.settings as StoreSettings;
+      }
+    }
+  } catch {
+    // Fall through to safe public storefront config
+  }
+
   await ensureAuthReady();
   if (!db) return null;
 
-  const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
+  // 2. Direct Firestore fallback reads strictly public_config + branding_assets (never global_config)
+  const publicRef = doc(db, SETTINGS_COLLECTION, 'public_config');
   try {
-    const snap = await withTimeout(getDoc(docRef), 15000);
+    const snap = await withTimeout(getDoc(publicRef), 12000);
     if (!snap.exists()) return null;
     const settings = snap.data() as StoreSettings;
 
-    // Check if dedicated branding assets doc has newer or extra logos
     try {
       const brandingDocRef = doc(db, SETTINGS_COLLECTION, 'branding_assets');
       const brandingSnap = await withTimeout(getDoc(brandingDocRef), 6000);
@@ -783,7 +826,7 @@ export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings |
       const errInfo: FirestoreErrorInfo = {
         error: errMsg,
         operationType: OperationType.GET,
-        path: `${SETTINGS_COLLECTION}/global_config`,
+        path: `${SETTINGS_COLLECTION}/public_config`,
         authInfo: {
           userId: auth?.currentUser?.uid || null,
           email: auth?.currentUser?.email || null,
@@ -801,9 +844,8 @@ export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings |
       return null;
     }
 
-    // Fallback 1: check Firestore SDK local cache if already hydrated by listener
     try {
-      const cachedSnap = await getDocFromCache(docRef);
+      const cachedSnap = await getDocFromCache(publicRef);
       if (cachedSnap.exists()) {
         return cachedSnap.data() as StoreSettings;
       }
@@ -811,10 +853,9 @@ export async function fetchStoreSettingsFromFirestore(): Promise<StoreSettings |
       // Cache miss
     }
 
-    // Fallback 2: direct Firestore REST fetch when WebChannel/long-polling stalls on large payloads
     const restSettings = await fetchPublicDocViaFirestoreRest<StoreSettings>(
       SETTINGS_COLLECTION,
-      'global_config',
+      'public_config',
       10000
     );
     if (restSettings && Object.keys(restSettings).length > 0) {
@@ -879,16 +920,20 @@ export function sanitizeSettingsForCloud(settings: StoreSettings): StoreSettings
 export function extractPublicStoreSettings(settings: StoreSettings): Record<string, any> {
   const s = settings as Record<string, any>;
   return {
-    storeName: s.storeName || '',
+    businessName: s.businessName || s.storeName || '',
+    storeName: s.storeName || s.businessName || '',
     tagline: s.tagline || '',
     address: s.address || '',
     phone: s.phone || '',
     email: s.email || '',
     website: s.website || '',
-    currency: s.currency || '',
+    currency: s.currency || s.currencyCode || '',
+    currencyCode: s.currencyCode || s.currency || '',
     currencySymbol: s.currencySymbol || '',
     taxLabel: s.taxLabel || '',
     taxInclusivePricing: Boolean(s.taxInclusivePricing),
+    showLogoOnReceipt: Boolean(s.showLogoOnReceipt),
+    branchPhoneContacts: Array.isArray(s.branchPhoneContacts) ? s.branchPhoneContacts : [],
     dashboardLogoUrl: s.dashboardLogoUrl || '',
     websiteLogoUrl: s.websiteLogoUrl || '',
     faviconUrl: s.faviconUrl || '',
@@ -997,7 +1042,7 @@ export function subscribeStoreSettingsFromFirestore(
     try {
       await ensureAuthReady();
       if (disposed || !db) return;
-      const docRef = doc(db, SETTINGS_COLLECTION, 'global_config');
+      const docRef = doc(db, SETTINGS_COLLECTION, 'public_config');
       unsubscribeSnapshot = onSnapshot(
         docRef,
         (docSnap) => {
@@ -1102,12 +1147,14 @@ export async function deleteSaleFromFirestore(_saleId: string): Promise<boolean>
  */
 export async function fetchSalesFromFirestore(): Promise<SaleTransaction[] | null> {
   try {
-    const colRef = collection(db, SALES_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 5000);
-    if (snap.empty) return [];
-    return snap.docs.map((d) => d.data() as SaleTransaction);
+    const result = await fetchAllErpQueryPages<SaleTransaction>(
+      '/api/erp/query/sales',
+      (data) => (Array.isArray(data?.rows) ? data.rows : []),
+      (data) => Boolean(data?.hasMore)
+    );
+    return result.ok ? result.rows : null;
   } catch (err) {
-    console.warn('[Firestore DB] Failed to fetch sales:', err);
+    console.warn('[ERP API] Failed to fetch sales:', err);
     return null;
   }
 }
@@ -1128,18 +1175,22 @@ export async function fetchShiftsFromFirestore(): Promise<PosShift[] | null> {
 }
 
 /**
- * Save or update a POS shift in Firestore DB
+ * Save or update a POS shift via `/api/erp/operational/commit`
  */
 export async function saveShiftToFirestore(shift: PosShift): Promise<boolean> {
-  try {
-    const cleanShift = sanitizeFirestorePayload(shift);
-    const docRef = doc(db, SHIFTS_COLLECTION, shift.id);
-    await withTimeout(setDoc(docRef, cleanShift, { merge: true }), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to save shift to DB:', err);
-    return false;
-  }
+  if (!shift?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: SHIFTS_COLLECTION,
+        docId: shift.id,
+        data: sanitizeFirestorePayload(shift),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 /**
@@ -1192,14 +1243,11 @@ export function subscribeShiftsFromFirestore(
  * Delete a POS shift from Firestore DB
  */
 export async function deleteShiftFromFirestore(id: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, SHIFTS_COLLECTION, id);
-    await withTimeout(deleteDoc(docRef), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to delete shift from DB:', err);
-    return false;
-  }
+  if (!id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [{ op: 'delete', collection: SHIFTS_COLLECTION, docId: id }],
+  });
+  return res.ok;
 }
 
 /**
@@ -1949,14 +1997,35 @@ export async function clearAllStorefrontSessionsFromFirestore(): Promise<boolean
  */
 export async function fetchCustomerCreditAccountsFromFirestore(): Promise<CustomerCreditAccount[] | null> {
   try {
-    const colRef = collection(db, CUSTOMER_CREDIT_ACCOUNTS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 4000);
-    if (snap.empty) return [];
-    return snap.docs.map((d) => d.data() as CustomerCreditAccount);
+    const result = await fetchAllErpQueryPages<CustomerCreditAccount>(
+      '/api/erp/query/customers',
+      (data) => (Array.isArray(data?.creditAccounts) ? data.creditAccounts : []),
+      (data) => Boolean(data?.hasMore)
+    );
+    return result.ok ? result.rows : null;
   } catch (err) {
-    console.warn('[Firestore DB] Failed to fetch customerCreditAccounts:', err);
+    console.warn('[ERP API] Failed to fetch customerCreditAccounts:', err);
     return null;
   }
+}
+
+/**
+ * Update a customer's credit limit via server-authoritative `/api/erp/credit/limit`
+ */
+export async function updateCustomerCreditLimitToFirestore(
+  customerId: string,
+  creditLimit: number,
+  options?: { creditPeriodDays?: number; isBlocked?: boolean; branchId?: string; reason?: string }
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await callFirestoreServerEndpoint('/api/erp/credit/limit', {
+    customerId,
+    creditLimit,
+    ...(options?.creditPeriodDays !== undefined ? { creditPeriodDays: options.creditPeriodDays } : {}),
+    ...(options?.isBlocked !== undefined ? { isBlocked: options.isBlocked } : {}),
+    ...(options?.branchId ? { branchId: options.branchId } : {}),
+    reason: options?.reason || 'Credit limit updated',
+  });
+  return { ok: res.ok, error: res.error };
 }
 
 /**
@@ -2021,56 +2090,61 @@ export async function saveCustomerCreditTxToFirestore(tx: CustomerCreditTransact
  */
 export async function fetchBankAccountsFromFirestore(): Promise<BankAccount[] | null> {
   try {
-    const colRef = collection(db, BANK_ACCOUNTS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 4000);
-    if (snap.empty) return [];
-    return snap.docs.map((d) => d.data() as BankAccount);
+    const res = await callFirestoreServerEndpoint<any>('/api/erp/query/cash-treasury', {
+      limit: 200,
+      offset: 0,
+    });
+    if (!res.ok || !Array.isArray(res.data?.bankAccounts)) return null;
+    return res.data.bankAccounts as BankAccount[];
   } catch (err) {
-    console.warn('[Firestore DB] Failed to fetch bankAccounts:', err);
+    console.warn('[ERP API] Failed to fetch bankAccounts:', err);
     return null;
   }
 }
 
 /**
- * Save or update a bank account in Firestore DB
+ * Save or update a bank account via `/api/erp/operational/commit`
  */
 export async function saveBankAccountToFirestore(account: BankAccount): Promise<boolean> {
-  try {
-    const clean = sanitizeFirestorePayload(account);
-    const docRef = doc(db, BANK_ACCOUNTS_COLLECTION, account.id);
-    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to save bankAccount:', err);
-    return false;
-  }
+  if (!account?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: BANK_ACCOUNTS_COLLECTION,
+        docId: account.id,
+        data: sanitizeFirestorePayload(account),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 /**
- * Delete a bank account from Firestore DB
+ * Delete a bank account via `/api/erp/operational/commit`
  */
 export async function deleteBankAccountFromFirestore(accountId: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, BANK_ACCOUNTS_COLLECTION, accountId);
-    await withTimeout(deleteDoc(docRef), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to delete bankAccount:', err);
-    return false;
-  }
+  if (!accountId) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [{ op: 'delete', collection: BANK_ACCOUNTS_COLLECTION, docId: accountId }],
+  });
+  return res.ok;
 }
 
 /**
- * Fetch all cash transactions from Firestore DB
+ * Fetch cash transactions via server-authoritative `/api/erp/query/cash-treasury`
  */
 export async function fetchCashTransactionsFromFirestore(): Promise<CashTransaction[] | null> {
   try {
-    const colRef = collection(db, CASH_TRANSACTIONS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 4000);
-    if (snap.empty) return [];
-    return snap.docs.map((d) => d.data() as CashTransaction);
+    const result = await fetchAllErpQueryPages<CashTransaction>(
+      '/api/erp/query/cash-treasury',
+      (data) => (Array.isArray(data?.cashTransactions) ? data.cashTransactions : Array.isArray(data?.rows) ? data.rows : []),
+      (data) => Boolean(data?.hasMore)
+    );
+    return result.ok ? result.rows : null;
   } catch (err) {
-    console.warn('[Firestore DB] Failed to fetch cashTransactions:', err);
+    console.warn('[ERP API] Failed to fetch cashTransactions:', err);
     return null;
   }
 }
@@ -2141,200 +2215,121 @@ export async function clearAllCashTransactionsFromFirestore(): Promise<boolean> 
 // ============================================================================
 
 /**
- * Fetch all customers from Firestore DB
+ * Fetch least-privilege, role- and branch-projected customers from the server ERP API.
+ * Direct client reads on /customers are locked in firestore.rules to prevent PII
+ * and cross-branch financial bypass.
  */
 export async function fetchCustomersFromFirestore(): Promise<Customer[] | null> {
   try {
-    const colRef = collection(db, CUSTOMERS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 4000);
-    if (snap.empty) return [];
-    return snap.docs.map((d) => d.data() as Customer);
+    const result = await fetchAllErpQueryPages<Customer>(
+      '/api/erp/query/customers',
+      (data) => (Array.isArray(data?.rows) ? data.rows : []),
+      (data) => Boolean(data?.hasMore)
+    );
+    return result.ok ? result.rows : null;
   } catch (err) {
-    console.warn('[Firestore DB] Failed to fetch customers:', err);
+    console.warn('[ERP API] Failed to fetch customers:', err);
     return null;
   }
 }
 
 /**
- * Save or update a customer in Firestore DB
+ * Save or update a customer via server-authoritative `/api/erp/customers/save`
  */
 export async function saveCustomerToFirestore(cust: Customer): Promise<boolean> {
-  try {
-    const clean = sanitizeFirestorePayload(cust);
-    const docRef = doc(db, CUSTOMERS_COLLECTION, cust.id);
-    await withTimeout(setDoc(docRef, clean, { merge: true }), 4000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to save customer:', err);
-    return false;
+  if (!cust?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/customers/save', {
+    customer: sanitizeFirestorePayload(cust),
+    branchId: (cust as any).locationId || '',
+  });
+  if (!res.ok) {
+    console.warn('[ERP API] Failed to save customer:', res.error);
   }
+  return res.ok;
 }
 
 /**
- * Delete a customer from Firestore DB
+ * Delete a customer via server-authoritative `/api/erp/customers/delete`
  */
 export async function deleteCustomerFromFirestore(customerId: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, CUSTOMERS_COLLECTION, customerId);
-    await withTimeout(deleteDoc(docRef), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to delete customer:', err);
-    return false;
+  if (!customerId) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/customers/delete', {
+    customerId,
+  });
+  if (!res.ok) {
+    console.warn('[ERP API] Failed to delete customer:', res.error);
   }
+  return res.ok;
 }
 
 /**
- * Fetch all suppliers from Firestore DB
+ * Fetch all suppliers via paginated server-authoritative `/api/erp/query/suppliers`
  */
 export async function fetchSuppliersFromFirestore(): Promise<Supplier[] | null> {
   try {
-    await ensureAuthReady();
-    await waitForTerminalSessionReady();
-    const colRef = collection(db, SUPPLIERS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 10000);
-    if (snap.empty) return [];
-    return snap.docs.map((d) => d.data() as Supplier);
+    const result = await fetchAllErpQueryPages<Supplier>(
+      '/api/erp/query/suppliers',
+      (data) => (Array.isArray(data?.suppliers) ? data.suppliers : []),
+      (data) => Boolean(data?.suppliersHasMore)
+    );
+    return result.ok ? result.rows : null;
   } catch (err) {
-    console.warn('[Firestore DB] Failed to fetch suppliers:', err);
+    console.warn('[ERP API] Failed to fetch suppliers:', err);
     return null;
   }
 }
 
 /**
- * Save or update a supplier in Firestore DB
+ * Save or update a supplier via server-authoritative `/api/erp/suppliers/save`
  */
 export async function saveSupplierToFirestore(sup: Supplier): Promise<boolean> {
-  try {
-    await ensureAuthReady();
-    const safeSup: Supplier = {
-      ...sup,
-      name: String(sup.name || 'Vendor').trim().slice(0, 150) || 'Vendor',
-    };
-    const clean = sanitizeFirestorePayload(safeSup);
-    const docRef = doc(db, SUPPLIERS_COLLECTION, sup.id);
-    await withTimeout(setDoc(docRef, clean, { merge: true }), 8000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to save supplier:', err);
-    return false;
+  if (!sup?.id) return false;
+  const safeSup: Supplier = {
+    ...sup,
+    name: String(sup.name || 'Vendor').trim().slice(0, 150) || 'Vendor',
+  };
+  const res = await callFirestoreServerEndpoint('/api/erp/suppliers/save', {
+    supplier: sanitizeFirestorePayload(safeSup),
+    branchId: (safeSup as any).locationId || '',
+  });
+  if (!res.ok) {
+    console.warn('[ERP API] Failed to save supplier:', res.error);
   }
+  return res.ok;
 }
 
 /**
- * Delete a supplier from Firestore DB
+ * Delete a supplier via server-authoritative `/api/erp/suppliers/delete`
  */
 export async function deleteSupplierFromFirestore(supplierId: string): Promise<boolean> {
   if (!supplierId) return false;
-  try {
-    await ensureAuthReady();
-    await waitForTerminalSessionReady();
-    const docRef = doc(db, SUPPLIERS_COLLECTION, supplierId);
-    await withTimeout(deleteDoc(docRef), 8000);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] Failed to delete supplier:', err);
-    return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/suppliers/delete', {
+    supplierId,
+  });
+  if (!res.ok) {
+    console.warn('[ERP API] Failed to delete supplier:', res.error);
   }
+  return res.ok;
 }
 
 /**
- * Cascade-delete a supplier and all vendor-linked ledgers/orders from Firestore,
- * and unlink supplierId/supplierName from any catalog fabrics referencing the vendor.
- * Primary supplier deletion executes independently first so child permission/rule
- * restrictions or batch limits never roll back deletion of the supplier record itself.
+ * Cascade-delete a supplier via server-authoritative `/api/erp/suppliers/delete`
+ * so linked fabrics are unlinked atomically on the server without direct client /fabrics writes.
  */
 export async function deleteSupplierCascadeFromFirestore(
   supplierId: string,
   supplierName?: string
 ): Promise<boolean> {
   if (!supplierId) return false;
-  let supplierDeleted = false;
-  try {
-    await ensureAuthReady();
-    await waitForTerminalSessionReady();
-
-    // 1. Delete supplier master document independently so child collection rules cannot abort it
-    await withTimeout(deleteDoc(doc(db, SUPPLIERS_COLLECTION, supplierId)), 8000);
-    supplierDeleted = true;
-  } catch (err) {
-    console.warn(`[Firestore DB] Failed primary supplier delete (${supplierId}):`, err);
-    return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/suppliers/delete', {
+    supplierId,
+    supplierName,
+    cascade: true,
+  });
+  if (!res.ok) {
+    console.warn(`[ERP API] Failed cascade supplier delete (${supplierId}):`, res.error);
   }
-
-  // Helper to chunk-delete docs returned by a query via client batch for unlocked collections or server operational commit for locked ERP collections
-  const deleteQueryDocsChunked = async (colName: string, fieldName: string, fieldVal: string) => {
-    try {
-      const snap = await withTimeout(
-        getDocs(query(collection(db, colName), where(fieldName, '==', fieldVal))),
-        6000
-      );
-      if (snap.empty) return;
-      if (
-        colName === SUPPLIER_TXS_COLLECTION ||
-        colName === INWARD_PO_COLLECTION ||
-        colName === GRN_COLLECTION
-      ) {
-        const ops = snap.docs.map((d) => ({
-          op: 'delete' as const,
-          collection: colName,
-          docId: d.id,
-        }));
-        for (let i = 0; i < ops.length; i += 150) {
-          await callFirestoreServerEndpoint('/api/erp/operational/commit', {
-            operations: ops.slice(i, i + 150),
-          });
-        }
-        return;
-      }
-      const CHUNK_SIZE = 400;
-      for (let i = 0; i < snap.docs.length; i += CHUNK_SIZE) {
-        const chunk = snap.docs.slice(i, i + CHUNK_SIZE);
-        const batch = writeBatch(db);
-        chunk.forEach((d) => batch.delete(d.ref));
-        await withTimeout(batch.commit(), 8000);
-      }
-    } catch (err) {
-      console.warn(`[Firestore DB] Cascade cleanup notice for ${colName} (${fieldVal}):`, err);
-    }
-  };
-
-  // 2. Best-effort cleanup of vendor-scoped operational collections
-  await deleteQueryDocsChunked(SUPPLIER_TXS_COLLECTION, 'supplierId', supplierId);
-  await deleteQueryDocsChunked(INWARD_PO_COLLECTION, 'supplierId', supplierId);
-  await deleteQueryDocsChunked(GRN_COLLECTION, 'supplierId', supplierId);
-
-  if (supplierName) {
-    await deleteQueryDocsChunked(PURCHASE_ORDERS_COLLECTION, 'supplierName', supplierName);
-  }
-
-  // 3. Unlink supplier metadata on catalog fabrics safely in chunks (keep physical stock intact)
-  try {
-    const fabricSnap = await withTimeout(
-      getDocs(query(collection(db, FABRICS_COLLECTION), where('supplierId', '==', supplierId))),
-      6000
-    );
-    if (!fabricSnap.empty) {
-      const CHUNK_SIZE = 400;
-      for (let i = 0; i < fabricSnap.docs.length; i += CHUNK_SIZE) {
-        const chunk = fabricSnap.docs.slice(i, i + CHUNK_SIZE);
-        const batch = writeBatch(db);
-        chunk.forEach((d) => {
-          const safeFabric = sanitizeFabricForFirestoreRule({
-            ...(d.data() as FabricItem),
-            supplierId: '',
-            supplierName: '',
-          });
-          batch.set(d.ref, sanitizeFirestorePayload(safeFabric), { merge: true });
-        });
-        await withTimeout(batch.commit(), 8000);
-      }
-    }
-  } catch (err) {
-    console.warn(`[Firestore DB] Fabric unlink notice during supplier delete (${supplierId}):`, err);
-  }
-
-  return supplierDeleted;
+  return res.ok;
 }
 
 /**
@@ -2433,25 +2428,27 @@ export async function fetchTailoringOrdersFromFirestore(): Promise<TailoringOrde
 }
 
 export async function saveTailoringOrderToFirestore(order: TailoringOrder): Promise<boolean> {
-  try {
-    const docRef = doc(db, TAILORING_COLLECTION, order.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveTailoringOrder error:', err);
-    return false;
-  }
+  if (!order?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: TAILORING_COLLECTION,
+        docId: order.id,
+        data: sanitizeFirestorePayload(order),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function deleteTailoringOrderFromFirestore(id: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, TAILORING_COLLECTION, id);
-    await withTimeout(deleteDoc(docRef), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] deleteTailoringOrder error:', err);
-    return false;
-  }
+  if (!id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [{ op: 'delete', collection: TAILORING_COLLECTION, docId: id }],
+  });
+  return res.ok;
 }
 
 export async function fetchChequesFromFirestore(): Promise<ChequeRecord[] | null> {
@@ -2815,14 +2812,19 @@ export async function fetchDayClosingReportsFromFirestore(): Promise<DayClosingZ
 }
 
 export async function saveDayClosingReportToFirestore(report: DayClosingZReport): Promise<boolean> {
-  try {
-    const docRef = doc(db, DAY_CLOSING_COLLECTION, report.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(report), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveDayClosingReport error:', err);
-    return false;
-  }
+  if (!report?.id) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: DAY_CLOSING_COLLECTION,
+        docId: report.id,
+        data: sanitizeFirestorePayload(report),
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
 }
 
 export async function fetchInterBranchSettlementsFromFirestore(): Promise<InterBranchSettlementEntry[] | null> {
@@ -2855,13 +2857,14 @@ export async function saveInterBranchSettlementToFirestore(entry: InterBranchSet
 
 export async function fetchSupplierTransactionsFromFirestore(): Promise<SupplierTransaction[] | null> {
   try {
-    await ensureAuthReady();
-    const colRef = collection(db, SUPPLIER_TXS_COLLECTION);
-    const snap = await withTimeout(getDocs(colRef), 10000);
-    if (snap.empty) return [];
-    return snap.docs.map((d) => d.data() as SupplierTransaction);
+    const res = await callFirestoreServerEndpoint<any>('/api/erp/query/suppliers', {
+      limit: 200,
+      offset: 0,
+    });
+    if (!res.ok || !Array.isArray(res.data?.supplierTransactions)) return null;
+    return res.data.supplierTransactions as SupplierTransaction[];
   } catch (err) {
-    console.warn('[Firestore DB] fetchSupplierTransactions error:', err);
+    console.warn('[ERP API] fetchSupplierTransactions error:', err);
     return null;
   }
 }
@@ -3023,30 +3026,30 @@ export function sanitizeFabricForFirestoreRule(f: FabricItem): FabricItem {
   };
 }
 
-export async function bulkSaveFabricsToFirestore(fabricsList: FabricItem[]): Promise<boolean> {
+export async function bulkSaveFabricsToFirestore(
+  fabricsList: FabricItem[],
+  options?: { profileOnly?: boolean }
+): Promise<boolean> {
   if (!fabricsList || fabricsList.length === 0) return true;
   if (!isFirestoreActive()) {
     recordBlockedCrossDatabaseAttempt('firestore');
     return false;
   }
-  try {
-    await ensureAuthReady();
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < fabricsList.length; i += CHUNK_SIZE) {
-      const chunk = fabricsList.slice(i, i + CHUNK_SIZE);
-      const batch = writeBatch(db);
-      chunk.forEach((f) => {
-        if (!f || !f.id) return;
-        const docRef = doc(db, FABRICS_COLLECTION, f.id);
-        batch.set(docRef, sanitizeFirestorePayload(sanitizeFabricForFirestoreRule(f)), { merge: true });
-      });
-      await withTimeout(batch.commit(), 25000);
+  const validList = fabricsList.filter((f) => f && f.id).map((f) => sanitizeFirestorePayload(sanitizeFabricForFirestoreRule(f)));
+  const CHUNK_SIZE = 80;
+  let allOk = true;
+  for (let i = 0; i < validList.length; i += CHUNK_SIZE) {
+    const chunk = validList.slice(i, i + CHUNK_SIZE);
+    const res = await callFirestoreServerEndpoint('/api/erp/fabrics/save', {
+      fabrics: chunk,
+      profileOnly: Boolean(options?.profileOnly),
+    }, 25000);
+    if (!res.ok) {
+      console.warn('[ERP API] bulkSaveFabrics chunk rejected:', res.error);
+      allOk = false;
     }
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] bulkSaveFabrics error:', err);
-    return false;
   }
+  return allOk;
 }
 
 // ============================================================================
@@ -3125,23 +3128,9 @@ export async function executeAtomicCreditSettlement(
 /**
  * Atomically increments shift drawer balance using Firestore transaction
  */
-export async function atomicIncrementShiftDrawer(shiftId: string, cashDelta: number): Promise<boolean> {
-  try {
-    const shiftRef = doc(db, SHIFTS_COLLECTION, shiftId);
-    await runTransaction(db, async (transaction) => {
-      const snap = await transaction.get(shiftRef);
-      if (!snap.exists()) return;
-      const data = snap.data() as PosShift;
-      const curExpected = Number(data.expectedCashAtClose || 0);
-      transaction.update(shiftRef, {
-        expectedCashAtClose: parseFloat((curExpected + cashDelta).toFixed(2)),
-      });
-    });
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] atomicIncrementShiftDrawer failed:', err);
-    return false;
-  }
+export async function atomicIncrementShiftDrawer(_shiftId: string, _cashDelta: number): Promise<boolean> {
+  console.warn('[Security] Direct client shift drawer mutation is disabled; use server-authoritative ERP transaction endpoints.');
+  return false;
 }
 
 /**
@@ -3351,49 +3340,11 @@ export function handleFirestoreError(
  * Prevents multi-register race conditions from overwriting concurrent meterage deductions or returns.
  */
 export async function applyAtomicFabricStockDeltasToFirestore(
-  deltasByFabricId: Record<string, number>,
-  locationId: string,
-  fallbackFabricsById?: Record<string, FabricItem>
+  _deltasByFabricId: Record<string, number>,
+  _locationId: string,
+  _fallbackFabricsById?: Record<string, FabricItem>
 ): Promise<boolean> {
-  if (!isFirestoreActive()) {
-    recordBlockedCrossDatabaseAttempt('firestore');
-    return false;
-  }
-  const entries = Object.entries(deltasByFabricId).filter(([, delta]) => delta !== 0);
-  if (entries.length === 0) return true;
-
-  await ensureAuthReady();
-  if (!db) return false;
-
-  try {
-    await withTimeout(
-      runTransaction(db, async (transaction) => {
-        const refs = entries.map(([id]) => doc(db, FABRICS_COLLECTION, id));
-        const snaps = await Promise.all(refs.map((r) => transaction.get(r)));
-
-        snaps.forEach((snap, idx) => {
-          const [fabricId, delta] = entries[idx];
-          const ref = refs[idx];
-          if (snap.exists()) {
-            const data = snap.data() as FabricItem;
-            const currentStock = Number(data.stockByLocation?.[locationId] || 0);
-            const nextStock = parseFloat(Math.max(0, currentStock + delta).toFixed(2));
-            transaction.update(ref, {
-              [`stockByLocation.${locationId}`]: nextStock,
-            });
-          } else if (fallbackFabricsById?.[fabricId]) {
-            transaction.set(ref, sanitizeFirestorePayload(fallbackFabricsById[fabricId]), {
-              merge: true,
-            });
-          }
-        });
-      }),
-      8000
-    );
-    return true;
-  } catch (err) {
-    console.warn('[Firestore Transaction] applyAtomicFabricStockDeltasToFirestore failed:', err);
-    return false;
-  }
+  console.warn('[Security] Direct client /fabrics stock mutation is locked. Use server-authoritative /api/erp/stock/adjust or transactional ERP endpoints.');
+  return false;
 }
 

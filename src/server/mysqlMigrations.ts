@@ -302,12 +302,15 @@ export function resolveMigrationPlan(requestedVersion: string): {
   return { ok: true, steps: SERVER_MYSQL_MIGRATIONS.slice(0, idx + 1) };
 }
 
+const MIGRATION_ADVISORY_LOCK_NAME = 'razt_schema_migration';
+
 export async function applyServerMysqlMigrations(params: {
   conn: mysql.Connection;
   requestedVersion: string;
   actorId: string;
-}): Promise<{ appliedVersions: string[]; skippedVersions: string[]; tables: string[] }> {
-  const { conn, requestedVersion, actorId } = params;
+  lockTimeoutSec?: number;
+}): Promise<{ appliedVersions: string[]; skippedVersions: string[]; tables: string[]; retriedVersions?: string[] }> {
+  const { conn, requestedVersion, actorId, lockTimeoutSec = 30 } = params;
   const plan = resolveMigrationPlan(requestedVersion);
   if (!plan.ok || !plan.steps) {
     const err = new Error(plan.error || 'Unknown migration version.') as Error & { code: string };
@@ -315,57 +318,129 @@ export async function applyServerMysqlMigrations(params: {
     throw err;
   }
 
-  await conn.query(
-    `CREATE TABLE IF NOT EXISTS schema_migrations (
-      version VARCHAR(64) PRIMARY KEY,
-      appliedAt VARCHAR(64) NOT NULL,
-      appliedBy VARCHAR(64) NOT NULL
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
-  );
+  let lockAcquired = false;
+  const [lockRows]: any = await conn.query('SELECT GET_LOCK(?, ?) AS acquired', [
+    MIGRATION_ADVISORY_LOCK_NAME,
+    Math.max(1, Math.min(300, Math.trunc(lockTimeoutSec))),
+  ]);
+  const acquiredVal = Array.isArray(lockRows) ? lockRows[0]?.acquired : null;
+  if (acquiredVal === 1 || acquiredVal === '1') {
+    lockAcquired = true;
+  } else if (acquiredVal === 0 || acquiredVal === '0') {
+    const err = new Error(
+      `Could not acquire migration advisory lock "${MIGRATION_ADVISORY_LOCK_NAME}" within ${lockTimeoutSec}s. Another migration may be running.`
+    ) as Error & { code: string };
+    err.code = 'MIGRATION_LOCK_TIMEOUT';
+    throw err;
+  } else {
+    const err = new Error(
+      `Migration advisory lock "${MIGRATION_ADVISORY_LOCK_NAME}" returned unexpected value (${String(acquiredVal)}).`
+    ) as Error & { code: string };
+    err.code = 'MIGRATION_LOCK_ERROR';
+    throw err;
+  }
 
-  const [existingRows]: any = await conn.query('SELECT version FROM `schema_migrations`');
-  const alreadyApplied = new Set<string>(
-    Array.isArray(existingRows) ? existingRows.map((r: any) => String(r.version)) : []
-  );
+  try {
+    await conn.query(
+      `CREATE TABLE IF NOT EXISTS schema_migrations (
+        version VARCHAR(64) PRIMARY KEY,
+        appliedAt VARCHAR(64) NOT NULL,
+        appliedBy VARCHAR(64) NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'applied',
+        lastError TEXT
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+    );
 
-  const appliedVersions: string[] = [];
-  const skippedVersions: string[] = [];
-
-  for (const step of plan.steps) {
-    if (alreadyApplied.has(step.version)) {
-      skippedVersions.push(step.version);
-      continue;
+    try {
+      await conn.query(`ALTER TABLE schema_migrations ADD COLUMN status VARCHAR(24) NOT NULL DEFAULT 'applied'`);
+    } catch (err: any) {
+      if (err?.code !== 'ER_DUP_FIELDNAME') throw err;
+    }
+    try {
+      await conn.query(`ALTER TABLE schema_migrations ADD COLUMN lastError TEXT`);
+    } catch (err: any) {
+      if (err?.code !== 'ER_DUP_FIELDNAME') throw err;
     }
 
-    for (const stmt of step.statements) {
+    const [existingRows]: any = await conn.query('SELECT version, status FROM `schema_migrations`');
+    const statusByVersion = new Map<string, string>();
+    if (Array.isArray(existingRows)) {
+      for (const r of existingRows) {
+        statusByVersion.set(String(r.version), String(r.status || 'applied'));
+      }
+    }
+
+    const appliedVersions: string[] = [];
+    const skippedVersions: string[] = [];
+    const retriedVersions: string[] = [];
+
+    for (const step of plan.steps) {
+      const prevStatus = statusByVersion.get(step.version);
+      if (prevStatus === 'applied') {
+        skippedVersions.push(step.version);
+        continue;
+      }
+
+      const nowIso = new Date().toISOString();
+      if (prevStatus === 'running' || prevStatus === 'failed') {
+        retriedVersions.push(step.version);
+        await conn.query(
+          'UPDATE `schema_migrations` SET `status` = ?, `appliedAt` = ?, `appliedBy` = ?, `lastError` = NULL WHERE `version` = ?',
+          ['running', nowIso, actorId, step.version]
+        );
+      } else {
+        await conn.query(
+          'INSERT INTO `schema_migrations` (`version`, `appliedAt`, `appliedBy`, `status`, `lastError`) VALUES (?, ?, ?, ?, NULL)',
+          [step.version, nowIso, actorId, 'running']
+        );
+      }
+
       try {
-        await conn.query(stmt);
-      } catch (err: any) {
-        if (
-          err?.code === 'ER_DUP_FIELDNAME' ||
-          err?.code === 'ER_TABLE_EXISTS_ERROR' ||
-          err?.code === 'ER_DUP_KEYNAME'
-        ) {
-          continue;
+        for (const stmt of step.statements) {
+          try {
+            await conn.query(stmt);
+          } catch (err: any) {
+            if (
+              err?.code === 'ER_DUP_FIELDNAME' ||
+              err?.code === 'ER_TABLE_EXISTS_ERROR' ||
+              err?.code === 'ER_DUP_KEYNAME'
+            ) {
+              continue;
+            }
+            throw err;
+          }
         }
+        await conn.query(
+          'UPDATE `schema_migrations` SET `status` = ?, `appliedAt` = ?, `lastError` = NULL WHERE `version` = ?',
+          ['applied', new Date().toISOString(), step.version]
+        );
+        appliedVersions.push(step.version);
+      } catch (err: any) {
+        const message = String(err?.message || err || 'Unknown migration error').slice(0, 1000);
+        try {
+          await conn.query(
+            'UPDATE `schema_migrations` SET `status` = ?, `lastError` = ? WHERE `version` = ?',
+            ['failed', message, step.version]
+          );
+        } catch {}
         throw err;
       }
     }
 
-    await conn.query(
-      'INSERT INTO `schema_migrations` (version, appliedAt, appliedBy) VALUES (?, ?, ?)',
-      [step.version, new Date().toISOString(), actorId]
-    );
-    appliedVersions.push(step.version);
-  }
+    let tables: string[] = [];
+    try {
+      const [tableRows]: any = await conn.query('SHOW TABLES');
+      tables = Array.isArray(tableRows) ? tableRows.map((t: any) => String(Object.values(t)[0])) : [];
+    } catch {
+      tables = [];
+    }
 
-  let tables: string[] = [];
-  try {
-    const [tableRows]: any = await conn.query('SHOW TABLES');
-    tables = Array.isArray(tableRows) ? tableRows.map((t: any) => String(Object.values(t)[0])) : [];
-  } catch {
-    tables = [];
+    return { appliedVersions, skippedVersions, tables, retriedVersions };
+  } finally {
+    if (lockAcquired) {
+      try {
+        await conn.query('SELECT RELEASE_LOCK(?)', [MIGRATION_ADVISORY_LOCK_NAME]);
+      } catch {}
+    }
   }
-
-  return { appliedVersions, skippedVersions, tables };
 }

@@ -4135,6 +4135,7 @@ const ALLOWED_OPERATIONAL_COLLECTIONS = new Set([
   'staffUsers',
   'posShifts',
   'fabrics',
+  'pricingRules',
 ]);
 
 const MANAGER_OR_ADMIN_ROLES = new Set(['super_admin', 'branch_admin', 'store_manager']);
@@ -4174,6 +4175,12 @@ const PROTECTED_FABRIC_FIELDS = new Set([
   'stockByLocation',
   'costPrice',
   'avgUnitCost',
+  'purchasePrice',
+  'lastPurchasePrice',
+  'landedCost',
+  'unitCost',
+  'purchaseCost',
+  'purchaseBillRef',
   'retailPrice',
   'offerPrice',
   'wholesalePrice',
@@ -4181,11 +4188,21 @@ const PROTECTED_FABRIC_FIELDS = new Set([
   'taxRatePercent',
   'discountType',
   'discountValue',
+  'barcode',
+  'priceOptions',
+  'variants',
+  'locationId',
   'sameBarcodeMultiPrice',
   'barcodePriceVariants',
   'colorSizeVariants',
   'supplierId',
   'supplier',
+  'supplierName',
+  'vendorCode',
+  'millContact',
+  'sourcingNotes',
+  'sourcingInfo',
+  'marginPercent',
 ]);
 
 const PROTECTED_CUSTOMER_FIN_FIELDS = new Set([
@@ -4370,10 +4387,15 @@ function assertOperationalPermission(
     }
   }
 
-  if (item.collection === 'customerCreditAccounts' && item.data?.creditLimit !== undefined) {
-    const isInitZero = Number(item.data?.outstandingBalance || 0) === 0 && !item.merge;
-    if (!isInitZero && !rolePermitsAction(session.role, 'credit_limit_change')) {
-      throw new Error('RBAC_FORBIDDEN: Changing customer credit limit requires Manager/Accountant role.');
+  if (item.collection === 'customerCreditAccounts') {
+    if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
+      throw new Error(`RBAC_FORBIDDEN: Role "${session.role}" cannot mutate customerCreditAccounts directly.`);
+    }
+    if (item.data?.creditLimit !== undefined) {
+      const isInitZero = Number(item.data?.outstandingBalance || 0) === 0 && !item.merge;
+      if (!isInitZero && !rolePermitsAction(session.role, 'credit_limit_change')) {
+        throw new Error('RBAC_FORBIDDEN: Changing customer credit limit requires Manager/Accountant role.');
+      }
     }
   }
 }

@@ -106,6 +106,7 @@ export class AcidSqlCluster {
   };
 
   private connSeq = 0;
+  private advisoryLocks = new Map<string, number>();
   private locks = new Map<
     string,
     { holderId: number; waiters: Array<{ connId: number; resolve: () => void }> }
@@ -505,17 +506,101 @@ export class AcidSqlCluster {
         }
       }
 
+      if (upper.startsWith('DELETE FROM ')) {
+        const m = sql.match(/^DELETE\s+FROM\s+`?([a-zA-Z0-9_]+)`?\s+WHERE\s+(.+)$/i);
+        if (!m) throw new Error(`Unsupported DELETE SQL: ${sql}`);
+        const table = m[1];
+        const whereClause = m[2];
+        await checkFaults(table, 'DELETE');
+        if (this.droppedTables.has(table)) {
+          throw makeSqlError('ER_NO_SUCH_TABLE', `Table '${table}' doesn't exist`);
+        }
+        const predicate = compileWherePredicate(whereClause, params);
+        const pkCol = TABLE_PRIMARY_KEYS[table] || 'id';
+        const pkEqMatch = whereClause.match(new RegExp(`^\`?${pkCol}\`?\\s*=\\s*\\?$`, 'i'));
+        const unlock = pkEqMatch
+          ? await acquireRowLock(table, String(params[0]))
+          : () => {};
+        try {
+          const map = getTableMap(table, true);
+          let affected = 0;
+          for (const [pk, row] of Array.from(map.entries())) {
+            if (predicate(row)) {
+              map.delete(pk);
+              markDirty(table, pk);
+              affected += 1;
+            }
+          }
+          return [{ affectedRows: affected }, []];
+        } finally {
+          unlock();
+        }
+      }
+
+      // Advisory locks: SELECT GET_LOCK(?, ?) AS acquired / SELECT RELEASE_LOCK(?)
+      if (/^SELECT\s+GET_LOCK\s*\(/i.test(sql)) {
+        const lockName = String(params[0] ?? '');
+        const holder = this.advisoryLocks.get(lockName);
+        if (holder === undefined || holder === connId) {
+          this.advisoryLocks.set(lockName, connId);
+          return [[{ acquired: 1 }], []];
+        }
+        return [[{ acquired: 0 }], []];
+      }
+      if (/^SELECT\s+RELEASE_LOCK\s*\(/i.test(sql)) {
+        const lockName = String(params[0] ?? '');
+        if (this.advisoryLocks.get(lockName) === connId) {
+          this.advisoryLocks.delete(lockName);
+          return [[{ released: 1 }], []];
+        }
+        return [[{ released: 0 }], []];
+      }
+
       // SELECT ... FROM table ...
       if (upper.startsWith('SELECT ')) {
         const forUpdate = /\bFOR UPDATE$/i.test(sql);
-        const cleanedSql = sql.replace(/\s+FOR UPDATE$/i, '').trim();
-        const limitMatch = cleanedSql.match(/\s+LIMIT\s+(\d+)$/i);
-        const limit = limitMatch ? Number(limitMatch[1]) : undefined;
-        const noLimitSql = limitMatch
-          ? cleanedSql.slice(0, limitMatch.index).trim()
-          : cleanedSql;
+        let workingSql = sql.replace(/\s+FOR UPDATE$/i, '').trim();
+        let queryParams = [...params];
 
-        const m = noLimitSql.match(
+        let limit: number | undefined;
+        let offset = 0;
+
+        const limitOffsetParamMatch = workingSql.match(/\s+LIMIT\s+\?\s+OFFSET\s+\?$/i);
+        const limitOffsetLitMatch = workingSql.match(/\s+LIMIT\s+(\d+)\s+OFFSET\s+(\d+)$/i);
+        const limitParamMatch = workingSql.match(/\s+LIMIT\s+\?$/i);
+        const limitLitMatch = workingSql.match(/\s+LIMIT\s+(\d+)$/i);
+
+        if (limitOffsetParamMatch) {
+          offset = Math.max(0, Number(queryParams.pop() ?? 0));
+          limit = Math.max(0, Number(queryParams.pop() ?? 0));
+          workingSql = workingSql.slice(0, limitOffsetParamMatch.index).trim();
+        } else if (limitOffsetLitMatch) {
+          limit = Number(limitOffsetLitMatch[1]);
+          offset = Number(limitOffsetLitMatch[2]);
+          workingSql = workingSql.slice(0, limitOffsetLitMatch.index).trim();
+        } else if (limitParamMatch) {
+          limit = Math.max(0, Number(queryParams.pop() ?? 0));
+          workingSql = workingSql.slice(0, limitParamMatch.index).trim();
+        } else if (limitLitMatch) {
+          limit = Number(limitLitMatch[1]);
+          workingSql = workingSql.slice(0, limitLitMatch.index).trim();
+        }
+
+        let orderBy: Array<{ col: string; dir: 'ASC' | 'DESC' }> = [];
+        const orderMatch = workingSql.match(/\s+ORDER\s+BY\s+(.+)$/i);
+        if (orderMatch) {
+          orderBy = splitTopLevelCommas(orderMatch[1]).map((part) => {
+            const pm = part.trim().match(/^`?([a-zA-Z0-9_]+)`?(?:\s+(ASC|DESC))?$/i);
+            if (!pm) throw new Error(`Unsupported ORDER BY clause: ${orderMatch[1]}`);
+            return {
+              col: pm[1],
+              dir: String(pm[2] || 'ASC').toUpperCase() === 'DESC' ? 'DESC' : 'ASC',
+            };
+          });
+          workingSql = workingSql.slice(0, orderMatch.index).trim();
+        }
+
+        const m = workingSql.match(
           /^SELECT\s+(.+?)\s+FROM\s+`?([a-zA-Z0-9_]+)`?(?:\s+WHERE\s+(.+))?$/i
         );
         if (!m) throw new Error(`Unsupported SELECT SQL: ${sql}`);
@@ -533,13 +618,13 @@ export class AcidSqlCluster {
         if (forUpdate && whereClause) {
           const pkDirect = whereClause.match(new RegExp(`^\`?${pkCol}\`?\\s*=\\s*\\?`, 'i'));
           if (pkDirect) {
-            directLockKey = String(params[0]);
+            directLockKey = String(queryParams[0]);
           } else if (/^chequeNumber\s*=\s*\?/i.test(whereClause)) {
-            directLockKey = `uniq_cheque:${String(params[0])}`;
+            directLockKey = `uniq_cheque:${String(queryParams[0])}`;
           } else if (/^fabricId\s*=\s*\?\s+AND\s+branchId\s*=\s*\?/i.test(whereClause)) {
-            directLockKey = `branch_sku:${String(params[0])}:${String(params[1])}`;
+            directLockKey = `branch_sku:${String(queryParams[0])}:${String(queryParams[1])}`;
           } else if (/^supplierId\s*=\s*\?/i.test(whereClause)) {
-            directLockKey = `supplier_invs:${String(params[0])}`;
+            directLockKey = `supplier_invs:${String(queryParams[0])}`;
           }
         }
 
@@ -548,7 +633,7 @@ export class AcidSqlCluster {
 
         try {
           const map = getTableMap(table, forUpdate);
-          const predicate = whereClause ? compileWherePredicate(whereClause, params) : () => true;
+          const predicate = whereClause ? compileWherePredicate(whereClause, queryParams) : () => true;
           let matched: Record<string, any>[] = [];
 
           for (const [pk, row] of map.entries()) {
@@ -557,7 +642,7 @@ export class AcidSqlCluster {
                 await acquireRowLock(table, pk);
               }
               matched.push(cloneValue(row));
-              if (limit !== undefined && matched.length >= limit) break;
+              if (orderBy.length === 0 && offset === 0 && limit !== undefined && matched.length >= limit) break;
             }
           }
 
@@ -575,6 +660,26 @@ export class AcidSqlCluster {
             const alias = sumMatch[2];
             const sum = matched.reduce((acc, r) => acc + Number(r[field] || 0), 0);
             return [[{ [alias]: sum }], []];
+          }
+
+          if (orderBy.length > 0) {
+            matched.sort((a, b) => {
+              for (const spec of orderBy) {
+                const va = a[spec.col] ?? '';
+                const vb = b[spec.col] ?? '';
+                const cmp = typeof va === 'number' && typeof vb === 'number'
+                  ? va - vb
+                  : String(va).localeCompare(String(vb));
+                if (cmp !== 0) return spec.dir === 'DESC' ? -cmp : cmp;
+              }
+              return 0;
+            });
+          }
+
+          if (offset > 0 || limit !== undefined) {
+            matched = limit !== undefined
+              ? matched.slice(offset, offset + limit)
+              : matched.slice(offset);
           }
 
           if (selectCols !== '*') {
@@ -641,13 +746,30 @@ function compileWherePredicate(
   params: any[]
 ): (row: Record<string, any>) => boolean {
   let pIdx = 0;
+  let cleaned = whereClause.trim();
+  while (cleaned.startsWith('(') && cleaned.endsWith(')')) {
+    let depth = 0;
+    let balanced = true;
+    for (let i = 0; i < cleaned.length - 1; i++) {
+      if (cleaned[i] === '(') depth += 1;
+      else if (cleaned[i] === ')') depth -= 1;
+      if (depth === 0) {
+        balanced = false;
+        break;
+      }
+    }
+    if (!balanced) break;
+    cleaned = cleaned.slice(1, -1).trim();
+  }
 
-  // Handle OR between simple terms (used in staff_users: id = ? OR LOWER(username) = LOWER(?))
-  if (/\s+OR\s+/i.test(whereClause) && !/\s+AND\s+/i.test(whereClause)) {
-    const orParts = whereClause.split(/\s+OR\s+/i).map((p) => p.trim());
+  // Handle OR between simple terms (used in staff_users & customer search)
+  if (/\s+OR\s+/i.test(cleaned) && !/\s+AND\s+/i.test(cleaned)) {
+    const orParts = cleaned.split(/\s+OR\s+/i).map((p) => p.trim());
     const compiled = orParts.map((part) => buildSingleTermPredicate(part));
     return (row) => compiled.some((fn) => fn(row));
   }
+
+  whereClause = cleaned;
 
   const fullBetweenMatch = whereClause
     .trim()
@@ -691,6 +813,38 @@ function compileWherePredicate(
       const col = neqMatch[1];
       const expected = params[pIdx++];
       return (row) => row[col] !== expected;
+    }
+
+    const inMatch = term.match(/^`?([a-zA-Z0-9_]+)`?\s+IN\s*\(([^)]+)\)$/i);
+    if (inMatch) {
+      const col = inMatch[1];
+      const placeholders = inMatch[2].split(',').map((s) => s.trim());
+      const values = new Set(placeholders.map(() => params[pIdx++]));
+      return (row) => values.has(row[col]);
+    }
+
+    const leftCmpMatch = term.match(/^LEFT\(`?([a-zA-Z0-9_]+)`?,\s*(\d+)\)\s*(>=|<=|>|<|=)\s*\?$/i);
+    if (leftCmpMatch) {
+      const col = leftCmpMatch[1];
+      const len = Number(leftCmpMatch[2]);
+      const op = leftCmpMatch[3];
+      const expected = String(params[pIdx++] ?? '');
+      return (row) => {
+        const val = String(row[col] ?? '').slice(0, len);
+        if (op === '>=') return val >= expected;
+        if (op === '<=') return val <= expected;
+        if (op === '>') return val > expected;
+        if (op === '<') return val < expected;
+        return val === expected;
+      };
+    }
+
+    const likeMatch = term.match(/^LOWER\(`?([a-zA-Z0-9_]+)`?\)\s+LIKE\s+\?(?:\s+ESCAPE\s+'.')?$/i);
+    if (likeMatch) {
+      const col = likeMatch[1];
+      const rawPat = String(params[pIdx++] ?? '').toLowerCase();
+      const needle = rawPat.replace(/^%|%$/g, '').replace(/\\([%_\\])/g, '$1');
+      return (row) => String(row[col] ?? '').toLowerCase().includes(needle);
     }
 
     throw new Error(`AcidSqlCluster: Unsupported WHERE term -> ${term}`);

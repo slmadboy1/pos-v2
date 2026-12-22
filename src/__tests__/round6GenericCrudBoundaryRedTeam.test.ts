@@ -390,7 +390,7 @@ describe('Round 6: Generic CRUD Domain Boundary Hardening & Parity Red-Team Matr
     expect(rulesSrc).toContain('match /rfqs/{rfqId}');
     expect(rulesSrc).toContain('hasBranchFieldAccess(resource.data)');
     expect(rulesSrc).toContain("(!('branchId' in request.resource.data) || request.resource.data.branchId == resource.data.branchId)");
-    expect(rulesSrc).toContain('EXPLICIT BUSINESS RULE (Shared Customer Directory)');
+    expect(rulesSrc).toMatch(/match \/customers\/\{customerId\}[\s\S]*?allow read, write: if false;/);
     expect(rulesSrc).toMatch(/match \/bankAccounts\/\{bankId\}[\s\S]*?allow create, update, delete: if false;/);
   });
 });

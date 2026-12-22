@@ -40,6 +40,7 @@ const STRICTLY_SERVER_ATOMIC_ERP_KEYS = new Set<ErpCollectionKey>([
 const OPERATIONAL_VIA_SERVER_KEYS = new Set<ErpCollectionKey>([
   'chartOfAccounts',
   'fiscalPeriods',
+  'pricingRules',
 ]);
 
 export interface OperationalBatchItem {
@@ -103,6 +104,50 @@ export async function fetchErpCollection<T>(key: ErpCollectionKey): Promise<T[] 
     return fetchTableFromMySql<T>(mapping.mysql);
   }
   if (isFirestoreActive()) {
+    if (key === 'journalEntries' || key === 'journalLines') {
+      const res = await queryErpScopeFromServer<{ journalEntries?: any[]; journalLines?: any[] }>(
+        '/api/erp/query/ledger',
+        { limit: 200 }
+      );
+      if (!res.success || !res.data) return null;
+      return (key === 'journalEntries' ? res.data.journalEntries : res.data.journalLines) as T[] | null;
+    }
+    if (key === 'stockBalances' || key === 'stockMovements') {
+      const res = await queryErpScopeFromServer<{ stockBalances?: any[]; stockMovements?: any[] }>(
+        '/api/erp/query/stock',
+        { limit: 200 }
+      );
+      if (!res.success || !res.data) return null;
+      return (key === 'stockBalances' ? res.data.stockBalances : res.data.stockMovements) as T[] | null;
+    }
+    if (key === 'supplierInvoices') {
+      const res = await queryErpScopeFromServer<{ supplierInvoices?: any[] }>(
+        '/api/erp/query/suppliers',
+        { limit: 200 }
+      );
+      if (!res.success || !res.data) return null;
+      return (res.data.supplierInvoices || []) as T[];
+    }
+    if (key === 'auditEvents') {
+      const res = await queryErpScopeFromServer<{ rows?: any[] }>(
+        '/api/erp/query/audit-events',
+        { limit: 200 }
+      );
+      if (!res.success || !res.data) return null;
+      return (res.data.rows || []) as T[];
+    }
+    if (
+      key === 'rfqs' ||
+      key === 'supplierQuotations' ||
+      key === 'storefrontOrders' ||
+      key === 'paymentAllocations' ||
+      key === 'inventoryCostSnapshots' ||
+      key === 'syncIdempotencyKeys' ||
+      key === 'pricingRules'
+    ) {
+      // Locked/server-only collections are never directly queried from the client SDK
+      return null;
+    }
     try {
       await ensureAuthReady();
       await waitForTerminalSessionReady();

@@ -125,9 +125,13 @@ permanently sealed.
          "active": true,
          "isDummyAdmin": false
        },
-       "password": "StrongAdminPassword!2026",
-       "pin": "9999"
+       "password": "<REPLACE_WITH_UNIQUE_16_PLUS_CHAR_PASSWORD>",
+       "pin": "<REPLACE_WITH_6_PLUS_DIGIT_SECURITY_PIN>"
      }'
+
+   NOTE: Security-sensitive roles (super_admin, branch_admin, store_manager,
+   accountant) should use a unique 6+ digit non-sequential PIN. Never reuse
+   example passwords or PINs from documentation.
 
    What this creates atomically in Firestore:
    - `/staffUsers/usr_superadmin` (public directory profile — zero passwords/PINs)

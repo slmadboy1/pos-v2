@@ -196,7 +196,19 @@ export function buildAuthoritativeOfflineSyncHandlers(params: {
       return { success: true, status: 'applied', resultDocId: payload?.id };
     },
 
-    customer_add: async (payload) => {
+    customer_add: async (payload, item) => {
+      if (isServerManaged()) {
+        const res = await callAuthoritativeErpEndpoint<{ status?: string; resultDocId?: string }>(
+          '/api/erp/customers/save',
+          {
+            customer: payload,
+            branchId: payload?.locationId || '',
+            idempotencyKey: item.idempotencyKey,
+          }
+        );
+        return mapEndpointResult(res, payload?.id);
+      }
+      if (isProductionEnvironment()) return rejectMissingBackend('customer_add', payload?.id);
       await saveCustomerToFirestore(payload);
       return { success: true, status: 'applied', resultDocId: payload?.id };
     },

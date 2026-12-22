@@ -740,7 +740,7 @@ export function generateCompleteErpSqlDump(data: FullDatabaseExportInput): {
   matchVarianceAmount DECIMAL(14,2) NOT NULL DEFAULT 0,
   status VARCHAR(32) NOT NULL,
   journalEntryId VARCHAR(64),
-  lines JSON
+  \`lines\` JSON
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`,
 
     `CREATE TABLE IF NOT EXISTS payment_allocations (

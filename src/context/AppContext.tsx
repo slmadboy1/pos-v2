@@ -57,6 +57,7 @@ import {
 import {
   fetchFabricsFromFirestore,
   saveFabricToFirestore,
+  saveFabricPricingToFirestore,
   deleteFabricFromFirestore,
   seedFabricsToFirestore,
   fetchStaffUsersFromFirestore,
@@ -97,6 +98,7 @@ import {
   clearAllStorefrontSessionsFromFirestore,
   fetchCustomerCreditAccountsFromFirestore,
   saveCustomerCreditAccountToFirestore,
+  updateCustomerCreditLimitToFirestore,
   fetchCustomerCreditTxsFromFirestore,
   saveCustomerCreditTxToFirestore,
   fetchBankAccountsFromFirestore,
@@ -1205,16 +1207,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const ensureRemoteWrite = (
     operation: string,
-    promise: Promise<boolean | string | null | undefined | void>
+    promise: Promise<boolean | string | null | undefined | void>,
+    onFailure?: () => void
   ) => {
     promise
       .then((res) => {
         if (res === false) {
           reportRemoteSyncFailure(operation, 'Authoritative server or database rejected write.');
+          onFailure?.();
         }
       })
       .catch((err) => {
         reportRemoteSyncFailure(operation, err);
+        onFailure?.();
       });
   };
 
@@ -5261,7 +5266,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     persistTombstones(unmarkDeletedIds(tombstoneStateRef.current, 'fabrics', [id]));
     setFabrics((prev) => [fabricItem, ...prev]);
-    saveFabricToFirestore(fabricItem).catch((e) => console.warn('Firestore fabric save:', e));
+    ensureRemoteWrite(
+      'addFabric.saveFabric',
+      saveFabricToFirestore(fabricItem),
+      () => setFabrics((prev) => prev.filter((f) => f.id !== id))
+    );
 
     // Check below-cost retail/wholesale pricing alert on creation
     const belowCostViolations = detectBelowCostProductPricing(fabricItem);
@@ -5646,7 +5655,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     });
 
-    bulkSaveFabricsToFirestore(newFabricItems).catch((e) => console.warn('Firestore bulk fabrics save:', e));
+    const addedIds = new Set(newFabricItems.map((f) => f.id));
+    ensureRemoteWrite(
+      'bulkAddFabrics.saveFabrics',
+      bulkSaveFabricsToFirestore(newFabricItems),
+      () => setFabrics((prev) => prev.filter((f) => !addedIds.has(f.id)))
+    );
 
     return {
       addedCount: newFabricItems.length,
@@ -5671,7 +5685,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const updated = prev.map((f) => (f.id === id ? { ...f, ...updates } : f));
       const target = updated.find((f) => f.id === id);
       if (target) {
-        saveFabricToFirestore(target).catch((e) => console.warn('Firestore fabric update:', e));
+        const pricingKeys = new Set([
+          'retailPrice', 'offerPrice', 'wholesalePrice', 'minWholesaleQty',
+          'costPrice', 'taxRatePercent', 'discountType', 'discountValue',
+          'supplierId', 'supplier', 'sameBarcodeMultiPrice',
+          'barcodePriceVariants', 'colorSizeVariants',
+        ]);
+        const pricingPatch: Record<string, any> = {};
+        let hasPricingPatch = false;
+        let hasProfilePatch = false;
+        for (const [k, v] of Object.entries(updates)) {
+          if (k === 'stockByLocation') continue;
+          if (pricingKeys.has(k)) {
+            pricingPatch[k] = v;
+            hasPricingPatch = true;
+          } else {
+            hasProfilePatch = true;
+          }
+        }
+        const rollback = existing
+          ? () => setFabrics((curr) => curr.map((f) => (f.id === id ? existing : f)))
+          : undefined;
+        if (hasProfilePatch || !hasPricingPatch) {
+          ensureRemoteWrite(
+            'updateFabric.profileSave',
+            saveFabricToFirestore(target, { profileOnly: true }),
+            rollback
+          );
+        }
+        if (hasPricingPatch) {
+          ensureRemoteWrite(
+            'updateFabric.pricingSave',
+            saveFabricPricingToFirestore(
+              target.id,
+              pricingPatch,
+              `Product update: ${Object.keys(pricingPatch).join(', ')}`,
+              target.locationId || ''
+            ).then((r) => r.ok),
+            rollback
+          );
+        }
         if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
           dispatchMySqlMutation(
             'fabrics',
@@ -5756,13 +5809,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     markEntitiesDeleted('fabrics', [{ id }], true);
     setFabrics((prev) => prev.filter((f) => f.id !== id));
-    deleteFabricFromFirestore(id)
+    deleteFabricFromFirestore(id, existing?.locationId || '')
       .then((ok) => {
         if (ok) {
           persistTombstones(clearPendingCloudDeletes(tombstoneStateRef.current, 'fabrics', [id]));
+        } else {
+          reportRemoteSyncFailure('deleteFabric', 'Authoritative server rejected fabric deletion.');
+          if (existing) setFabrics((prev) => (prev.some((f) => f.id === id) ? prev : [existing, ...prev]));
         }
       })
-      .catch((e) => console.warn('Firestore fabric delete:', e));
+      .catch((e) => {
+        reportRemoteSyncFailure('deleteFabric', e);
+        if (existing) setFabrics((prev) => (prev.some((f) => f.id === id) ? prev : [existing, ...prev]));
+      });
 
     addActivityLog({
       actionType: 'inventory_deleted',
@@ -5794,10 +5853,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (updatedFabrics.length > 0) {
-      await bulkSaveFabricsToFirestore(updatedFabrics).catch((err) => {
-        reportRemoteSyncFailure('bulkUpdateFabricImages.bulkSave', err);
-        updatedFabrics.forEach((f) => ensureRemoteWrite('bulkUpdateFabricImages.saveFabric', saveFabricToFirestore(f)));
-      });
+      const ok = await bulkSaveFabricsToFirestore(updatedFabrics, { profileOnly: true }).catch(() => false);
+      if (!ok) {
+        reportRemoteSyncFailure('bulkUpdateFabricImages.bulkSave', 'Server rejected bulk image update.');
+      }
     }
 
     addActivityLog({
@@ -5832,7 +5891,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     persistTombstones(unmarkDeletedIds(tombstoneStateRef.current, 'suppliers', [id]));
     setSuppliers((prev) => [newSupplier, ...prev]);
-    saveSupplierToFirestore(newSupplier).catch((e) => console.warn('Firestore saveSupplier:', e));
+    ensureRemoteWrite(
+      'addSupplier.saveSupplier',
+      saveSupplierToFirestore(newSupplier),
+      () => setSuppliers((prev) => prev.filter((s) => s.id !== id))
+    );
 
     addActivityLog({
       actionType: 'supplier_created',
@@ -5863,8 +5926,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const resolvedUpdated: Supplier = sanitizedUpdates;
-    saveSupplierToFirestore(resolvedUpdated).catch((e) => console.warn('Firestore updateSupplier:', e));
     setSuppliers((prev) => prev.map((s) => (s.id === id ? resolvedUpdated : s)));
+    ensureRemoteWrite(
+      'updateSupplier.saveSupplier',
+      saveSupplierToFirestore(resolvedUpdated),
+      () => setSuppliers((prev) => prev.map((s) => (s.id === id ? existing : s)))
+    );
 
     if (resolvedUpdated.name !== existing.name) {
       const propagated = propagateSupplierRename({
@@ -5887,8 +5954,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (propagated.changedFabrics.length > 0) {
         setFabrics(propagated.fabrics);
-        bulkSaveFabricsToFirestore(propagated.changedFabrics).catch((e) =>
-          console.warn('Firestore rename propagate fabrics:', e)
+        propagated.changedFabrics.forEach((fab) =>
+          ensureRemoteWrite(
+            'updateSupplier.propagateFabricSupplier',
+            saveFabricPricingToFirestore(
+              fab.id,
+              { supplier: resolvedUpdated.name },
+              'Supplier name updated',
+              (fab as { locationId?: string }).locationId || ''
+            ).then((r) => r.ok)
+          )
         );
       }
       setVendorReturns(propagated.vendorReturns);
@@ -10709,7 +10784,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       totalPurchases: 0,
     };
     setCustomers((prev) => [newCust, ...prev]);
-    ensureRemoteWrite('addCustomer.saveCustomer', saveCustomerToFirestore(newCust));
+    ensureRemoteWrite(
+      'addCustomer.saveCustomer',
+      saveCustomerToFirestore(newCust),
+      () => {
+        setCustomers((prev) => prev.filter((c) => c.id !== newCust.id));
+        setCustomerCreditAccounts((prev) => prev.filter((a) => a.customerId !== newCust.id));
+      }
+    );
 
     if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
       dispatchMySqlMutation(
@@ -10726,7 +10808,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     }
 
-    // Simultaneously initialize matching CustomerCreditAccount
+    // Simultaneously initialize matching local CustomerCreditAccount (server /api/erp/customers/save creates it atomically)
     const newCreditAcc: CustomerCreditAccount = {
       customerId: newCust.id,
       customerName: newCust.name,
@@ -10739,7 +10821,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isBlocked: false,
     };
     setCustomerCreditAccounts((prev) => [...prev, newCreditAcc]);
-    ensureRemoteWrite('addCustomer.saveCreditAccount', saveCustomerCreditAccountToFirestore(newCreditAcc));
 
     // Automatically register this customer in Vendors under category 'Customer'
     ensureCustomerInVendors(newCust, operationalLocation.name);
@@ -10748,11 +10829,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateCustomer = (id: string, updates: Partial<Customer>) => {
+    const prevCustomer = customers.find((c) => c.id === id);
     setCustomers((prev) =>
       prev.map((c) => {
         if (c.id !== id) return c;
         const next = { ...c, ...updates };
-        ensureRemoteWrite('updateCustomer.saveCustomer', saveCustomerToFirestore(next));
+        ensureRemoteWrite(
+          'updateCustomer.saveCustomer',
+          saveCustomerToFirestore(next),
+          prevCustomer
+            ? () => setCustomers((curr) => curr.map((item) => (item.id === id ? prevCustomer : item)))
+            : undefined
+        );
         if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
           dispatchMySqlMutation(
             'customers',
@@ -10771,7 +10859,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     );
 
-    // Keep customerCreditAccounts synchronized
+    if (updates.creditLimit !== undefined) {
+      ensureRemoteWrite(
+        'updateCustomer.creditLimit',
+        updateCustomerCreditLimitToFirestore(id, Number(updates.creditLimit), {
+          reason: 'Customer credit limit updated',
+        }).then((r) => r.ok)
+      );
+    }
+
+    // Keep local customerCreditAccounts synchronized (server /api/erp/customers/save & /api/erp/credit/limit persist atomically)
     if (updates.name !== undefined || updates.phone !== undefined || updates.creditLimit !== undefined || updates.outstandingBalance !== undefined) {
       setCustomerCreditAccounts((prev) =>
         prev.map((acc) => {
@@ -10779,7 +10876,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const nextBal = updates.outstandingBalance !== undefined ? Number(updates.outstandingBalance) : acc.outstandingBalance;
           const payments = Number(acc.totalPaymentsReceived || 0);
           const nextSales = Math.max(Number(acc.totalCreditSales || 0), nextBal + payments);
-          const updated = {
+          return {
             ...acc,
             customerName: updates.name !== undefined ? updates.name : acc.customerName,
             customerPhone: updates.phone !== undefined ? updates.phone : acc.customerPhone,
@@ -10787,8 +10884,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             outstandingBalance: nextBal,
             totalCreditSales: nextSales,
           };
-          ensureRemoteWrite('updateCustomer.saveCreditAccount', saveCustomerCreditAccountToFirestore(updated));
-          return updated;
         })
       );
     }
@@ -11959,7 +12054,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setFabrics((prev) => {
             const next = prev.map((f) => (f.id === id ? { ...f, ...data } : f));
             const t = next.find((f) => f.id === id);
-            if (t) ensureRemoteWrite('approval.updateFabric', saveFabricToFirestore(t));
+            if (t) ensureRemoteWrite('approval.updateFabric', saveFabricToFirestore(t, { profileOnly: true }));
             return next;
           });
         } else if (op === 'delete' && id) {
@@ -12569,45 +12664,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateCustomerCreditLimit = (customerId: string, newLimit: number, newPeriodDays?: number) => {
+    const prevAcc = customerCreditAccounts.find((a) => a.customerId === customerId);
+    const prevCust = customers.find((c) => c.id === customerId);
+
     setCustomerCreditAccounts((prev) => {
       const existing = prev.find((a) => a.customerId === customerId);
       if (existing) {
         return prev.map((acc) => {
           if (acc.customerId !== customerId) return acc;
-          const updated = {
+          return {
             ...acc,
             creditLimit: newLimit,
             creditPeriodDays: newPeriodDays !== undefined ? newPeriodDays : acc.creditPeriodDays,
           };
-          ensureRemoteWrite('updateCustomerCreditLimit.saveAccount', saveCustomerCreditAccountToFirestore(updated));
-          return updated;
         });
-      } else {
-        const cust = customers.find((c) => c.id === customerId);
-        const currentBal = Number(cust?.outstandingBalance || 0);
-        const newAcc: CustomerCreditAccount = {
-          customerId,
-          customerName: cust?.name || 'Customer',
-          customerPhone: cust?.phone || '',
-          creditLimit: newLimit,
-          creditPeriodDays: newPeriodDays !== undefined ? newPeriodDays : 30,
-          totalCreditSales: currentBal,
-          totalPaymentsReceived: 0,
-          outstandingBalance: currentBal,
-          isBlocked: false,
-        };
-        ensureRemoteWrite('updateCustomerCreditLimit.createAccount', saveCustomerCreditAccountToFirestore(newAcc));
-        return [...prev, newAcc];
       }
+      const currentBal = Number(prevCust?.outstandingBalance || 0);
+      const newAcc: CustomerCreditAccount = {
+        customerId,
+        customerName: prevCust?.name || 'Customer',
+        customerPhone: prevCust?.phone || '',
+        creditLimit: newLimit,
+        creditPeriodDays: newPeriodDays !== undefined ? newPeriodDays : 30,
+        totalCreditSales: currentBal,
+        totalPaymentsReceived: 0,
+        outstandingBalance: currentBal,
+        isBlocked: false,
+      };
+      return [...prev, newAcc];
     });
 
     setCustomers((prev) =>
-      prev.map((c) => {
-        if (c.id !== customerId) return c;
-        const updated = { ...c, creditLimit: newLimit };
-        ensureRemoteWrite('updateCustomerCreditLimit.saveCustomer', saveCustomerToFirestore(updated));
-        return updated;
-      })
+      prev.map((c) => (c.id === customerId ? { ...c, creditLimit: newLimit } : c))
+    );
+
+    ensureRemoteWrite(
+      'updateCustomerCreditLimit',
+      updateCustomerCreditLimitToFirestore(customerId, newLimit, {
+        creditPeriodDays: newPeriodDays,
+        reason: 'Credit limit updated via ERP',
+      }).then((r) => r.ok),
+      () => {
+        if (prevAcc) {
+          setCustomerCreditAccounts((prev) =>
+            prev.map((acc) => (acc.customerId === customerId ? prevAcc : acc))
+          );
+        }
+        if (prevCust) {
+          setCustomers((prev) =>
+            prev.map((c) => (c.id === customerId ? prevCust : c))
+          );
+        }
+      }
     );
   };
 

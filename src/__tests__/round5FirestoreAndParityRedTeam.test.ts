@@ -210,20 +210,18 @@ describe('Round 5: Firestore Direct-Client Lockdown, Branch Isolation & MySQL/Fi
     for (const col of fullyLockedCollections) {
       const block = getRuleBlock(rulesSrc, col);
       expect(block, `/${col} must deny direct client create/update/delete`).toMatch(
-        /allow\s+create,\s*update,\s*delete:\s*if\s+false;/
+        /allow\s+(?:read,\s*write|create,\s*update,\s*delete):\s*if\s+false;/
       );
     }
 
-    // customers: no create/delete; update strictly profile allowlist + branch check
-    const custBlock = getRuleBlock(rulesSrc, 'customers');
-    expect(custBlock).toMatch(/allow\s+create:\s*if\s+false;/);
-    expect(custBlock).toMatch(/allow\s+delete:\s*if\s+false;/);
-    expect(custBlock).toContain('affectedKeys().hasOnly([');
-    expect(custBlock).not.toContain("'outstandingBalance'");
-    expect(custBlock).not.toContain("'creditLimit'");
-    expect(custBlock).not.toContain("'loyaltyPoints'");
-    expect(custBlock).not.toContain("'storeCreditBalance'");
-    expect(custBlock).not.toContain("'locationId'");
+    // customers, fabrics, customerCreditAccounts: strictly server-only read/write (zero client PII/cost/AR bypass)
+    for (const lockedCol of ['customers', 'fabrics', 'customerCreditAccounts']) {
+      const lockedBlock = getRuleBlock(rulesSrc, lockedCol);
+      expect(lockedBlock, `/${lockedCol} must be completely locked from direct client read/write`).toMatch(
+        /allow\s+read,\s*write:\s*if\s+false;/
+      );
+      expect(lockedBlock).not.toMatch(/allow\s+read:\s*if\s+isStaff/);
+    }
 
     // suppliers: no create/delete; update strictly profile allowlist for privileged roles
     const supBlock = getRuleBlock(rulesSrc, 'suppliers');
@@ -245,9 +243,11 @@ describe('Round 5: Firestore Direct-Client Lockdown, Branch Isolation & MySQL/Fi
     expect(tlrBlock).not.toContain("'linkedFabricId'");
     expect(tlrBlock).not.toContain("'materialConsumedMovementId'");
 
-    // storeSettings: global_config not public read
+    // storeSettings: global_config restricted to super_admin; only public_config & branding_assets are public read
     const settingsBlock = getRuleBlock(rulesSrc, 'storeSettings');
-    expect(settingsBlock).toContain("settingId == 'public_config'");
+    expect(settingsBlock).toContain("'public_config'");
+    expect(settingsBlock).toContain("'branding_assets'");
+    expect(settingsBlock).toContain('isSuperAdmin()');
     expect(settingsBlock).not.toMatch(/allow\s+read:\s*if\s+true;/);
   });
 

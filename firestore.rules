@@ -99,6 +99,38 @@ service cloud.firestore {
       ];
     }
 
+    // Least-privilege domain read predicates aligned with /api/erp/query/*
+    function isFinanceRole() {
+      return isAuthenticated() && getTerminalRole() in [
+        'super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'
+      ];
+    }
+
+    function isBankReader() {
+      return isAuthenticated() && getTerminalRole() in [
+        'super_admin', 'branch_admin', 'accountant', 'auditor'
+      ];
+    }
+
+    function isSupplierReader() {
+      return isAuthenticated() && getTerminalRole() in [
+        'super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant', 'auditor'
+      ];
+    }
+
+    function isCreditReader() {
+      return isAuthenticated() && getTerminalRole() in [
+        'super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor', 'wholesale_manager'
+      ];
+    }
+
+    function isStockReader() {
+      return isAuthenticated() && getTerminalRole() in [
+        'super_admin', 'branch_admin', 'store_manager', 'inventory_manager',
+        'cashier', 'accountant', 'auditor', 'cutting_master', 'tailor_master'
+      ];
+    }
+
     // =========================================================================
     // 0. TERMINAL SESSIONS (Server-Minted Cryptographic Session Registry)
     // =========================================================================
@@ -122,11 +154,11 @@ service cloud.firestore {
     // =========================================================================
     // 2. STORE GLOBAL SETTINGS & MASTER CONFIGURATIONS
     // =========================================================================
-    // - public_config: public read for storefront branding/name/logo/contact
-    // - global_config and other internal settings: staff-only read
-    // - Super Admin write ONLY
+    // - public_config & branding_assets: public storefront branding/logos only
+    // - global_config and all internal settings: Super Admin read/write ONLY
+    //   (operational roles fetch role-projected settings via POST /api/erp/query/settings)
     match /storeSettings/{settingId} {
-      allow read: if settingId == 'public_config' || isStaff();
+      allow read: if settingId in ['public_config', 'branding_assets'] || isSuperAdmin();
       allow create, update: if isSuperAdmin();
       allow delete: if false;
     }
@@ -134,12 +166,11 @@ service cloud.firestore {
     // =========================================================================
     // 3. FABRICS CATALOG (Server-Only Authoritative Writes) & PUBLIC PROJECTION
     // =========================================================================
-    // Direct client mutations to prices, costs, margins, tax, suppliers, variants,
-    // barcode pricing, inventory, and branch ownership are strictly blocked.
-    // All fabric mutations MUST go through the server ERP API (Admin SDK).
+    // Authoritative fabric docs hold costPrice, wholesalePrice, supplierId/Name,
+    // purchaseBillRef, barcodePriceVariants, sourcing data, and all-branch stock.
+    // All reads and writes MUST go through the server ERP API (POST /api/erp/query/fabrics).
     match /fabrics/{fabricId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     // Server-projected public storefront catalog (no cost, wholesale, supplier, margin, or branch stock)
@@ -159,13 +190,14 @@ service cloud.firestore {
     // =========================================================================
     // 5. CUSTOMER CREDIT ACCOUNTS & REPAYMENT LEDGER (Server-Only Writes)
     // =========================================================================
+    // Customer credit accounts contain authoritative cross-branch financial limits/balances.
+    // All reads and writes MUST go through the server ERP API (Admin SDK).
     match /customerCreditAccounts/{customerId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /customerCreditTxs/{txId} {
-      allow read: if isStaff();
+      allow read: if isCreditReader() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
@@ -188,29 +220,14 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 8. CUSTOMERS DIRECTORY (Profile-Only Updates; Zero Financial/Branch Edits)
+    // 8. CUSTOMERS DIRECTORY (Server-Only Read/Write — Zero Client PII/AR Bypass)
     // =========================================================================
-    // EXPLICIT BUSINESS RULE (Shared Customer Directory):
-    // Customers are intentionally readable across all authenticated branches so returning
-    // customers can be looked up for loyalty/credit sales at any branch (matching
-    // /api/erp/query/customers, which also strips email/notes PII for cashiers).
-    // Financial fields (outstandingBalance, creditLimit, totalPurchases, totalPaid,
-    // loyaltyPoints, storeCreditBalance, branch ownership, AR refs) are strictly server-owned.
+    // Customer documents mix PII (phone, email, address, taxId, notes) with
+    // authoritative financial fields (creditLimit, outstandingBalance, totalPurchases,
+    // loyaltyPoints, storeCreditBalance). Firestore rules cannot project fields, so
+    // all reads and writes MUST go through the server ERP API (POST /api/erp/query/customers).
     match /customers/{customerId} {
-      allow read: if isStaff();
-      allow create: if false;
-      allow update: if isStaff()
-                    && isValidDocId(customerId)
-                    && hasBranchAccessIfPresent(resource.data)
-                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                      'name', 'phone', 'email', 'address', 'city', 'notes', 'tags', 'customerType', 'updatedAt'
-                    ])
-                    && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 150))
-                    && (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40))
-                    && (!('email' in request.resource.data) || (request.resource.data.email is string && request.resource.data.email.size() <= 150))
-                    && (!('address' in request.resource.data) || (request.resource.data.address is string && request.resource.data.address.size() <= 400))
-                    && (!('notes' in request.resource.data) || (request.resource.data.notes is string && request.resource.data.notes.size() <= 1000));
-      allow delete: if false;
+      allow read, write: if false;
     }
 
     // =========================================================================
@@ -220,11 +237,11 @@ service cloud.firestore {
     // branch ownership) are strictly server-owned. Only manager/inventory_manager/accountant
     // may update safe contact/profile fields.
     match /suppliers/{supplierId} {
-      allow read: if isStaff();
+      allow read: if isSupplierReader() && hasBranchAccess(resource.data.locationId);
       allow create: if false;
       allow update: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
                     && isValidDocId(supplierId)
-                    && hasBranchAccessIfPresent(resource.data)
+                    && hasBranchAccess(resource.data.locationId)
                     && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                       'name', 'contactPerson', 'phone', 'email', 'address', 'notes', 'paymentTermsDays', 'leadTimeDays', 'updatedAt'
                     ])
@@ -237,10 +254,13 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 10. BANK ACCOUNTS (Server-Only Authoritative Writes)
+    // 10. BANK ACCOUNTS (Server-Only Writes; Strict Role & Branch Read Isolation)
     // =========================================================================
+    // Cashiers, store_managers, inventory staff, and cross-branch managers cannot
+    // directly read bank account balances or unmasked account numbers.
+    // Client apps should use POST /api/erp/query/cash-treasury (masked numbers).
     match /bankAccounts/{bankId} {
-      allow read: if isStaff();
+      allow read: if isBankReader() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
@@ -314,7 +334,7 @@ service cloud.firestore {
     // 14. DAY CLOSING FINANCIAL REPORTS (Server-Calculated Immutable Z-Reports)
     // =========================================================================
     match /dayClosingReports/{id} {
-      allow read: if isStaff() && (isSuperAdmin() || (getTerminalRole() in ['auditor', 'accountant'] && getTerminalBranch() == 'all') || hasBranchAccess(resource.data.locationId));
+      allow read: if isFinanceRole() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
@@ -368,12 +388,12 @@ service cloud.firestore {
     }
 
     match /stockTransferNotes/{id} {
-      allow read: if isStaff();
+      allow read: if isStockReader() && (hasBranchAccess(resource.data.sourceLocationId) || hasBranchAccess(resource.data.destinationLocationId));
       allow create, update, delete: if false;
     }
 
     match /stockTransfers/{id} {
-      allow read: if isStaff();
+      allow read: if isStockReader() && (hasBranchAccess(resource.data.sourceLocationId) || hasBranchAccess(resource.data.destinationLocationId) || hasBranchAccess(resource.data.fromLocationId) || hasBranchAccess(resource.data.toLocationId));
       allow create, update, delete: if false;
     }
 
@@ -389,12 +409,12 @@ service cloud.firestore {
     }
 
     match /interBranchSettlements/{id} {
-      allow read: if isStaff();
+      allow read: if isFinanceRole() && (hasBranchAccess(resource.data.originLocationId) || hasBranchAccess(resource.data.returningLocationId));
       allow create, update, delete: if false;
     }
 
     match /supplierTransactions/{id} {
-      allow read: if isStaff();
+      allow read: if isSupplierReader() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
@@ -402,7 +422,7 @@ service cloud.firestore {
     // 16. WEBSITE STOREFRONT VISITOR & ACTIVITY TELEMETRY
     // =========================================================================
     match /storefrontSessions/{sessionId} {
-      allow read: if isStaff();
+      allow read: if isManager() || getTerminalRole() in ['accountant', 'auditor', 'wholesale_manager'];
       allow create: if isValidDocId(sessionId)
                     && request.resource.data.id == sessionId
                     && request.resource.data.visitorId is string
@@ -436,7 +456,7 @@ service cloud.firestore {
     // 17. DEFERRED RETURN CREDIT VOUCHERS (Server-Only Writes)
     // =========================================================================
     match /returnVouchers/{voucherId} {
-      allow read: if isStaff();
+      allow read: if isStaff() && getTerminalRole() in ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor'] && hasBranchAccess(resource.data.originLocationId);
       allow create, update, delete: if false;
     }
 
@@ -512,47 +532,42 @@ service cloud.firestore {
     // 19. ERP ACCOUNTING, STOCK LEDGER, WAREHOUSE & PURCHASING COLLECTIONS
     // =========================================================================
     match /chartOfAccounts/{accountId} {
-      allow read: if isStaff();
+      allow read: if isFinanceRole();
       allow create, update, delete: if false;
     }
 
     match /fiscalPeriods/{periodId} {
-      allow read: if isStaff();
+      allow read: if isFinanceRole();
       allow create, update, delete: if false;
     }
 
     match /journalEntries/{entryId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /journalLines/{lineId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /warehouseLocations/{whId} {
-      allow read: if isStaff();
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
     match /stockBalances/{balanceId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /stockMovements/{movId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /inventoryCostSnapshots/{snapId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /rfqs/{rfqId} {
-      allow read: if isStaff() && hasBranchFieldAccess(resource.data);
+      allow read: if isSupplierReader() && hasBranchFieldAccess(resource.data);
       allow create: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
                     && isValidDocId(rfqId)
                     && hasBranchFieldAccess(request.resource.data);
@@ -565,7 +580,7 @@ service cloud.firestore {
     }
 
     match /supplierQuotations/{quoteId} {
-      allow read: if isStaff() && hasBranchFieldAccess(resource.data);
+      allow read: if isSupplierReader() && hasBranchFieldAccess(resource.data);
       allow create: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
                     && isValidDocId(quoteId)
                     && hasBranchFieldAccess(request.resource.data);
@@ -578,30 +593,26 @@ service cloud.firestore {
     }
 
     match /supplierInvoices/{invId} {
-      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow read: if isSupplierReader() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
     match /paymentAllocations/{allocId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /auditEvents/{eventId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /syncIdempotencyKeys/{idemKey} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     // Internal pricing rules expose wholesale tiers, discount %, and branch strategies.
-    // All mutations MUST go through server ERP workflow.
+    // All reads and mutations MUST go through server ERP workflow.
     match /pricingRules/{ruleId} {
-      allow read: if isStaff();
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /storefrontOrders/{orderId} {

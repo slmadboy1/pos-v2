@@ -115,6 +115,30 @@ export function verifySecretAgainstStoredHash(
   return false;
 }
 
+export function isLegacySha256Hash(
+  storedHash?: string | null,
+  fallbackSalt?: string | null
+): boolean {
+  if (!storedHash || typeof storedHash !== 'string') return false;
+  if (storedHash.startsWith('sha256$')) return true;
+  if (fallbackSalt && /^[0-9a-f]{64}$/i.test(storedHash)) return true;
+  return false;
+}
+
+function preserveLegacyHashFormat(
+  storedHash?: string | null,
+  fallbackSalt?: string | null
+): string | null {
+  if (!storedHash || typeof storedHash !== 'string') return null;
+  if (storedHash.startsWith('scrypt$') || storedHash.startsWith('sha256$')) {
+    return storedHash;
+  }
+  if (fallbackSalt && /^[0-9a-f]{64}$/i.test(storedHash)) {
+    return `sha256$${fallbackSalt}$${storedHash}`;
+  }
+  return storedHash;
+}
+
 export function signErpToken(payload: Record<string, any>, secret: string): string {
   const body = b64UrlEncode(JSON.stringify(payload));
   const sig = crypto.createHmac('sha256', secret).update(body).digest('hex');
@@ -138,17 +162,59 @@ export function verifyErpToken<T = Record<string, any>>(rawToken: string, secret
   }
 }
 
+const MAX_COOKIE_HEADER_BYTES = 8192;
+const MAX_COOKIE_VALUE_BYTES = 4096;
+const MAX_COOKIE_NAME_BYTES = 128;
+const FORBIDDEN_COOKIE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const CONTROL_CHAR_OR_SEMI_RE = /[\x00-\x1f\x7f;]/;
+
 export function parseCookies(cookieHeader?: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!cookieHeader) return out;
+  const out: Record<string, string> = Object.create(null);
+  if (!cookieHeader || typeof cookieHeader !== 'string') return out;
+  if (cookieHeader.length > MAX_COOKIE_HEADER_BYTES) return out;
+
+  let sessionCookieCount = 0;
+  let sessionCookieInvalid = false;
+
   for (const part of cookieHeader.split(';')) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    if (key) {
-      out[key] = decodeURIComponent(val);
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key || key.length > MAX_COOKIE_NAME_BYTES || FORBIDDEN_COOKIE_KEYS.has(key)) {
+      continue;
     }
+    if (key === SESSION_COOKIE_NAME) {
+      sessionCookieCount += 1;
+      if (sessionCookieCount > 1) {
+        sessionCookieInvalid = true;
+        delete out[SESSION_COOKIE_NAME];
+        continue;
+      }
+    }
+    if (rawVal.length > MAX_COOKIE_VALUE_BYTES) {
+      if (key === SESSION_COOKIE_NAME) sessionCookieInvalid = true;
+      continue;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawVal);
+    } catch {
+      if (key === SESSION_COOKIE_NAME) sessionCookieInvalid = true;
+      continue;
+    }
+    if (CONTROL_CHAR_OR_SEMI_RE.test(decoded)) {
+      if (key === SESSION_COOKIE_NAME) sessionCookieInvalid = true;
+      continue;
+    }
+    if (key === SESSION_COOKIE_NAME && sessionCookieInvalid) {
+      continue;
+    }
+    out[key] = decoded;
+  }
+
+  if (sessionCookieInvalid) {
+    delete out[SESSION_COOKIE_NAME];
   }
   return out;
 }
@@ -759,10 +825,12 @@ export async function verifyMySqlStaffCredential(params: {
 }): Promise<{
   ok: boolean;
   user?: LiveMySqlStaffRecord;
+  upgradedFromLegacyHash?: boolean;
   error?: string;
 }> {
   const { conn, usernameOrId, password, pin } = params;
   let rows: any[] = [];
+  let hasSessionVersionCol = true;
   try {
     const [res]: any = await conn.query(
       'SELECT id, username, name, role, assignedLocationId, active, sessionVersion FROM `staff_users` WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1',
@@ -771,6 +839,7 @@ export async function verifyMySqlStaffCredential(params: {
     rows = res || [];
   } catch (err: any) {
     if (err?.code === 'ER_BAD_FIELD_ERROR') {
+      hasSessionVersionCol = false;
       const [res]: any = await conn.query(
         'SELECT id, username, name, role, assignedLocationId, active FROM `staff_users` WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1',
         [usernameOrId, usernameOrId]
@@ -782,22 +851,22 @@ export async function verifyMySqlStaffCredential(params: {
   }
 
   const userRow = rows?.[0];
-  if (!userRow) {
-    return { ok: false, error: 'Staff user not found.' };
-  }
-  if (userRow.active === 0 || userRow.active === false) {
-    return { ok: false, error: 'Staff account is deactivated.' };
+  if (!userRow || userRow.active === 0 || userRow.active === false) {
+    return { ok: false, error: 'Invalid credentials.' };
   }
 
   let privateRow: any = null;
+  let hasPrivateTable = true;
   try {
     const [privRows]: any = await conn.query(
       'SELECT passwordHash, pinHash, credentialSalt FROM `staff_credentials_private` WHERE staffId = ? LIMIT 1',
       [userRow.id]
     );
     privateRow = privRows?.[0] || null;
-  } catch {
-    // Table may not exist before initial credential setup; fall back to hashed columns on staff_users only
+  } catch (err: any) {
+    if (err?.code === 'ER_NO_SUCH_TABLE') {
+      hasPrivateTable = false;
+    }
   }
 
   let legacyRow: any = null;
@@ -808,9 +877,7 @@ export async function verifyMySqlStaffCredential(params: {
         [userRow.id]
       );
       legacyRow = legRows?.[0] || null;
-    } catch {
-      // Hardened schema stores hashes strictly in staff_credentials_private
-    }
+    } catch {}
   }
 
   const storedPwdHash = privateRow?.passwordHash || legacyRow?.passwordHash;
@@ -818,19 +885,72 @@ export async function verifyMySqlStaffCredential(params: {
   const salt = privateRow?.credentialSalt || legacyRow?.credentialSalt || null;
 
   let verified = false;
-  if (password && storedPwdHash) {
-    verified = verifySecretAgainstStoredHash(password, storedPwdHash, salt);
+  let verifiedVia: 'password' | 'pin' | null = null;
+  if (password && storedPwdHash && verifySecretAgainstStoredHash(password, storedPwdHash, salt)) {
+    verified = true;
+    verifiedVia = 'password';
   }
-  if (!verified && pin && storedPinHash) {
-    verified = verifySecretAgainstStoredHash(pin, storedPinHash, salt);
+  if (!verified && pin && storedPinHash && verifySecretAgainstStoredHash(pin, storedPinHash, salt)) {
+    verified = true;
+    verifiedVia = 'pin';
   }
 
   if (!verified) {
     return { ok: false, error: 'Invalid credentials.' };
   }
 
+  let sessionVersion = Number(userRow.sessionVersion ?? 1) || 1;
+  let upgradedFromLegacyHash = false;
+  const matchedLegacy =
+    (verifiedVia === 'password' && isLegacySha256Hash(storedPwdHash, salt)) ||
+    (verifiedVia === 'pin' && isLegacySha256Hash(storedPinHash, salt));
+  const storedOnStaffUsers = Boolean(!privateRow && legacyRow && (legacyRow.passwordHash || legacyRow.pinHash));
+
+  if ((matchedLegacy || storedOnStaffUsers) && hasPrivateTable) {
+    const newSecret = verifiedVia === 'password' ? String(password) : String(pin);
+    const scryptRes = hashSecretScrypt(newSecret);
+    const nextPwdHash =
+      verifiedVia === 'password'
+        ? scryptRes.hash
+        : preserveLegacyHashFormat(storedPwdHash, salt);
+    const nextPinHash =
+      verifiedVia === 'pin'
+        ? scryptRes.hash
+        : preserveLegacyHashFormat(storedPinHash, salt);
+    const nowIso = new Date().toISOString();
+    const nextSessionVersion = sessionVersion + 1;
+
+    try {
+      await conn.beginTransaction();
+      await conn.query(
+        'INSERT INTO `staff_credentials_private` (`staffId`, `username`, `passwordHash`, `pinHash`, `credentialSalt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE `username` = VALUES(`username`), `passwordHash` = VALUES(`passwordHash`), `pinHash` = VALUES(`pinHash`), `credentialSalt` = VALUES(`credentialSalt`), `updatedAt` = VALUES(`updatedAt`)',
+        [userRow.id, userRow.username, nextPwdHash, nextPinHash, scryptRes.salt, nowIso]
+      );
+      if (storedOnStaffUsers) {
+        try {
+          await conn.query(
+            'UPDATE `staff_users` SET `passwordHash` = NULL, `pinHash` = NULL, `credentialSalt` = NULL WHERE `id` = ?',
+            [userRow.id]
+          );
+        } catch {}
+      }
+      if (hasSessionVersionCol) {
+        await conn.query(
+          'UPDATE `staff_users` SET `sessionVersion` = ? WHERE `id` = ?',
+          [nextSessionVersion, userRow.id]
+        );
+        sessionVersion = nextSessionVersion;
+      }
+      await conn.commit();
+      upgradedFromLegacyHash = true;
+    } catch {
+      try { await conn.rollback(); } catch {}
+    }
+  }
+
   return {
     ok: true,
+    upgradedFromLegacyHash,
     user: {
       id: String(userRow.id),
       username: String(userRow.username),
@@ -838,7 +958,7 @@ export async function verifyMySqlStaffCredential(params: {
       role: String(userRow.role),
       assignedLocationId: normalizeAssignedBranch(String(userRow.role), userRow.assignedLocationId),
       active: true,
-      sessionVersion: Number(userRow.sessionVersion ?? 1) || 1,
+      sessionVersion,
     },
   };
 }

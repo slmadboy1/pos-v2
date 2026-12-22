@@ -464,7 +464,7 @@
   "firestore": {
     "/fabrics/{fabricId}": {
       "schema": "fabrics",
-      "description": "Textile fabric catalog and inventory roll items"
+      "description": "Authoritative textile fabric catalog (costPrice, supplier, purchase refs, all-branch stock) — zero client read/write (server Admin SDK / POST /api/erp/query/fabrics only; storefront uses /publicCatalog)"
     },
     "/terminalSessions/{authUid}": {
       "schema": "terminalSessions",
@@ -482,9 +482,17 @@
       "schema": "sales",
       "description": "Sales invoice transaction logs"
     },
+    "/customers/{customerId}": {
+      "schema": "customers",
+      "description": "Authoritative customer directory with PII and AR balances — zero client read/write (server Admin SDK / POST /api/erp/query/customers only)"
+    },
+    "/customerCreditAccounts/{customerId}": {
+      "schema": "customerCreditAccounts",
+      "description": "Authoritative cross-branch customer credit limits and AR balances — zero client read/write (server Admin SDK only)"
+    },
     "/storeSettings/{settingId}": {
       "schema": "storeSettings",
-      "description": "Global and branch-level store settings, numbering prefixes, receipt formats, and masters"
+      "description": "Global internal store settings (super_admin read/write only; public_config and branding_assets are public read; staff use role-projected POST /api/erp/query/settings)"
     },
     "/posShifts/{shiftId}": {
       "schema": "posShifts",
@@ -552,11 +560,11 @@
     },
     "/journalEntries/{entryId}": {
       "schema": "journalEntries",
-      "description": "Double-entry journal entry headers"
+      "description": "Double-entry journal entry headers (server Admin SDK only; zero client read/write)"
     },
     "/journalLines/{lineId}": {
       "schema": "journalLines",
-      "description": "Double-entry journal debit/credit lines"
+      "description": "Double-entry journal debit/credit lines (server Admin SDK only; zero client read/write)"
     },
     "/warehouseLocations/{whId}": {
       "schema": "warehouseLocations",
@@ -564,43 +572,43 @@
     },
     "/stockBalances/{balanceId}": {
       "schema": "stockBalances",
-      "description": "Real-time SKU stock states and AVCO cost per warehouse"
+      "description": "Real-time SKU stock states and AVCO cost per warehouse (server Admin SDK only; zero client read/write)"
     },
     "/stockMovements/{movId}": {
       "schema": "stockMovements",
-      "description": "Immutable stock movement ledger"
+      "description": "Immutable stock movement ledger (server Admin SDK only; zero client read/write)"
     },
     "/supplierInvoices/{invId}": {
       "schema": "supplierInvoices",
-      "description": "Supplier invoices with 3-way matching"
+      "description": "Supplier invoices with 3-way matching (branch-scoped finance/inventory readers only; Admin SDK write-only)"
     },
     "/auditEvents/{eventId}": {
       "schema": "auditEvents",
-      "description": "Append-only immutable audit log"
+      "description": "Append-only immutable audit log (server Admin SDK only; zero client read/write)"
     },
     "/syncIdempotencyKeys/{idemKey}": {
       "schema": "syncIdempotencyKeys",
-      "description": "Atomic transaction idempotency keys"
+      "description": "Atomic transaction idempotency keys (server Admin SDK only; zero client read/write)"
     },
     "/paymentAllocations/{allocId}": {
       "schema": "paymentAllocations",
-      "description": "Supplier payment allocations"
+      "description": "Supplier payment allocations (server Admin SDK only; zero client read/write)"
     },
     "/rfqs/{rfqId}": {
       "schema": "rfqs",
-      "description": "Supplier Requests for Quotation"
+      "description": "Supplier Requests for Quotation (branch-scoped supplier readers only)"
     },
     "/supplierQuotations/{quoteId}": {
       "schema": "supplierQuotations",
-      "description": "Supplier quotations linked to RFQs"
+      "description": "Supplier quotations linked to RFQs (branch-scoped supplier readers only)"
     },
     "/pricingRules/{ruleId}": {
       "schema": "pricingRules",
-      "description": "Catalog promotional and tier pricing rules"
+      "description": "Catalog promotional and tier pricing rules (server Admin SDK only; zero client read/write)"
     },
     "/inventoryCostSnapshots/{snapId}": {
       "schema": "inventoryCostSnapshots",
-      "description": "AVCO cost valuation history snapshots"
+      "description": "AVCO cost valuation history snapshots (server Admin SDK only; zero client read/write)"
     },
     "/storefrontOrders/{orderId}": {
       "schema": "storefrontOrders",

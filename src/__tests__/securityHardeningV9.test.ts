@@ -245,6 +245,7 @@ function seedV9SqlCluster(cluster: AcidSqlCluster) {
     {
       id: 'je_1',
       entryNumber: 'JE-001',
+      postingDate: '2026-06-01',
       entryDate: '2026-06-01',
       locationId: 'loc_main',
       totalDebit: 1000,
@@ -253,6 +254,7 @@ function seedV9SqlCluster(cluster: AcidSqlCluster) {
     {
       id: 'je_2',
       entryNumber: 'JE-002',
+      postingDate: '2026-06-02',
       entryDate: '2026-06-02',
       locationId: 'loc_branch_2',
       totalDebit: 520,
@@ -934,8 +936,14 @@ describe('V9 Final Security Hardening Regression Suite', () => {
       const mockConn: any = {
         async query(sql: string, params?: any[]) {
           executedSql.push(sql);
-          if (sql.startsWith('SELECT version FROM `schema_migrations`')) {
-            return [Array.from(appliedVersionsInDb).map((version) => ({ version }))];
+          if (sql.includes('GET_LOCK')) {
+            return [[{ acquired: 1 }]];
+          }
+          if (sql.includes('RELEASE_LOCK')) {
+            return [[{ released: 1 }]];
+          }
+          if (sql.startsWith('SELECT version') && sql.includes('`schema_migrations`')) {
+            return [Array.from(appliedVersionsInDb).map((version) => ({ version, status: 'applied' }))];
           }
           if (sql.startsWith('INSERT INTO `schema_migrations`')) {
             appliedVersionsInDb.add(String(params?.[0]));

@@ -19,6 +19,13 @@ import {
   verifyMySqlStaffCredential,
 } from './erpAuth';
 import {
+  AuthThrottleGuard,
+  AuthThrottleStoreUnavailableError,
+  defaultAuthThrottleGuard,
+  isStrongSecurityPin,
+} from './authThrottle';
+import { resolveTrustedClientIp } from './rateLimiter';
+import {
   isProductionNodeEnv,
   resolveAuthoritativeBackendConstraint,
   sanitizeServerErrorMessage,
@@ -156,6 +163,7 @@ export interface ErpRouteDependencies {
     db: FirestoreAdminLike;
     auth?: FirebaseAdminAuthLike;
   };
+  authThrottleGuard?: AuthThrottleGuard;
 }
 
 function roundMoney(n: number): number {
@@ -832,7 +840,93 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     formatMySqlError,
     createConnection,
     firestoreAdmin,
+    authThrottleGuard = defaultAuthThrottleGuard,
   } = deps;
+
+  function resolveDeviceFingerprint(req: express.Request): string {
+    const headerDev =
+      String(req.headers['x-device-id'] || '').trim() ||
+      String(req.headers['x-terminal-id'] || '').trim();
+    if (headerDev) return headerDev.slice(0, 128);
+    const ua = String(req.headers['user-agent'] || '').slice(0, 200);
+    const lang = String(req.headers['accept-language'] || '').slice(0, 64);
+    return ua || lang ? `${ua}|${lang}` : 'unknown-device';
+  }
+
+  async function recordFailedOverrideAuditSql(
+    conn: mysql.Connection,
+    params: {
+      account: string;
+      action: string;
+      branchId: string;
+      clientIp: string;
+      reason: string;
+      requesterId?: string;
+    }
+  ): Promise<void> {
+    try {
+      const ev = buildImmutableAuditEvent({
+        actorId: params.requesterId || 'unauthenticated',
+        actorName: params.requesterId || 'Override Requester',
+        actorRole: 'override_requester',
+        branchId: params.branchId || 'global',
+        action: 'OVERRIDE_VERIFICATION_FAILED',
+        targetEntity: 'staff_override',
+        targetId: params.account.slice(0, 128),
+        newValue: {
+          requestedAction: params.action,
+          clientIp: params.clientIp,
+          reason: params.reason,
+        },
+        reason: `Failed manager override verification (${params.reason})`,
+      });
+      await insertAuditEventSql(conn, ev);
+    } catch {}
+  }
+
+  async function recordFailedOverrideAuditFirestore(
+    fsDb: FirestoreAdminLike,
+    params: {
+      account: string;
+      action: string;
+      branchId: string;
+      clientIp: string;
+      reason: string;
+      requesterId?: string;
+    }
+  ): Promise<void> {
+    try {
+      const ev = buildImmutableAuditEvent({
+        actorId: params.requesterId || 'unauthenticated',
+        actorName: params.requesterId || 'Override Requester',
+        actorRole: 'override_requester',
+        branchId: params.branchId || 'global',
+        action: 'OVERRIDE_VERIFICATION_FAILED',
+        targetEntity: 'staff_override',
+        targetId: params.account.slice(0, 128),
+        newValue: {
+          requestedAction: params.action,
+          clientIp: params.clientIp,
+          reason: params.reason,
+        },
+        reason: `Failed manager override verification (${params.reason})`,
+      });
+      const nowMs = Date.now();
+      await executeAdminFirestoreAuditEvent({
+        db: fsDb,
+        session: {
+          staffId: params.requesterId || 'unauthenticated',
+          username: params.requesterId || 'unauthenticated',
+          name: params.requesterId || 'Override Requester',
+          role: 'override_requester',
+          assignedLocationId: params.branchId || 'global',
+          iat: nowMs,
+          exp: nowMs + 60_000,
+        },
+        auditEvent: ev,
+      });
+    } catch {}
+  }
 
   function resolveAuthoritativeProvider(
     req: express.Request,
@@ -1061,6 +1155,34 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         .json({ success: false, error: 'Username and password or PIN are required.' });
     }
 
+    const accountKey = String(username).trim().toLowerCase();
+    const clientIp = resolveTrustedClientIp(req);
+    const deviceFingerprint = resolveDeviceFingerprint(req);
+
+    let preCheck;
+    try {
+      preCheck = await authThrottleGuard.checkAsync({
+        scope: 'login',
+        account: accountKey,
+        ip: clientIp,
+        deviceFingerprint,
+      });
+    } catch (err: any) {
+      if (err instanceof AuthThrottleStoreUnavailableError) {
+        return res.status(503).json({ success: false, code: err.code, error: err.message });
+      }
+      throw err;
+    }
+    if (!preCheck.allowed) {
+      res.setHeader('Retry-After', String(preCheck.retryAfterSec));
+      return res.status(429).json({
+        success: false,
+        code: preCheck.reason || 'AUTH_THROTTLED',
+        retryAfterSec: preCheck.retryAfterSec,
+        error: 'Too many failed sign-in attempts. Please wait before trying again.',
+      });
+    }
+
     const provider = resolveAuthoritativeProvider(req, res);
     if (!provider) return;
 
@@ -1084,15 +1206,39 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           await conn.end();
           conn = null;
           if (!result.ok || !result.user) {
+            const failState = await authThrottleGuard.recordFailureAsync({
+              scope: 'login',
+              account: accountKey,
+              ip: clientIp,
+              deviceFingerprint,
+            });
+            if (!failState.allowed) {
+              res.setHeader('Retry-After', String(failState.retryAfterSec));
+              return res.status(429).json({
+                success: false,
+                code: failState.reason || 'AUTH_LOCKED',
+                retryAfterSec: failState.retryAfterSec,
+                error: 'Too many failed sign-in attempts. Account temporarily locked.',
+              });
+            }
             return res
               .status(401)
-              .json({ success: false, error: result.error || 'Authentication failed.' });
+              .json({ success: false, error: 'Invalid credentials.' });
           }
+          await authThrottleGuard.recordSuccessAsync({
+            scope: 'login',
+            account: accountKey,
+            ip: clientIp,
+            deviceFingerprint,
+          });
           const token = issueSessionTokenForUser(result.user, signingSecret);
           setSessionCookie(res, token);
           return res.json({ success: true, token, user: result.user });
         } catch (err: any) {
           if (conn) try { await conn.end(); } catch {}
+          if (err instanceof AuthThrottleStoreUnavailableError) {
+            return res.status(503).json({ success: false, code: err.code, error: err.message });
+          }
           return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
         }
       }
@@ -1112,10 +1258,31 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         pin,
       });
       if (!result.ok || !result.user) {
+        const failState = await authThrottleGuard.recordFailureAsync({
+          scope: 'login',
+          account: accountKey,
+          ip: clientIp,
+          deviceFingerprint,
+        });
+        if (!failState.allowed) {
+          res.setHeader('Retry-After', String(failState.retryAfterSec));
+          return res.status(429).json({
+            success: false,
+            code: failState.reason || 'AUTH_LOCKED',
+            retryAfterSec: failState.retryAfterSec,
+            error: 'Too many failed sign-in attempts. Account temporarily locked.',
+          });
+        }
         return res
           .status(401)
-          .json({ success: false, error: result.error || 'Authentication failed.' });
+          .json({ success: false, error: 'Invalid credentials.' });
       }
+      await authThrottleGuard.recordSuccessAsync({
+        scope: 'login',
+        account: accountKey,
+        ip: clientIp,
+        deviceFingerprint,
+      });
       let terminalSessionSynced = false;
       if (firebaseIdToken && typeof firebaseIdToken === 'string') {
         const syncRes = await syncFirestoreTerminalSessionDoc({
@@ -1130,6 +1297,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       setSessionCookie(res, token);
       return res.json({ success: true, token, user: result.user, terminalSessionSynced });
     } catch (err: any) {
+      if (err instanceof AuthThrottleStoreUnavailableError) {
+        return res.status(503).json({ success: false, code: err.code, error: err.message });
+      }
       if (isFirestoreAdminPermissionError(err)) {
         return res.status(503).json({
           success: false,
@@ -1155,6 +1325,40 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       });
     }
 
+    const accountKey = String(staffIdOrUsername).trim().toLowerCase();
+    const actionKey = String(action).trim();
+    const branchKey = String(branchId || '').trim();
+    const requesterId =
+      extractErpSessionFromRequest(req, signingSecret)?.staffId ||
+      (req.body?.requestedByStaffId ? String(req.body.requestedByStaffId) : undefined);
+    const clientIp = resolveTrustedClientIp(req);
+    const deviceFingerprint = resolveDeviceFingerprint(req);
+
+    let preCheck;
+    try {
+      preCheck = await authThrottleGuard.checkAsync({
+        scope: 'override',
+        account: accountKey,
+        ip: clientIp,
+        deviceFingerprint,
+        action: actionKey,
+      });
+    } catch (err: any) {
+      if (err instanceof AuthThrottleStoreUnavailableError) {
+        return res.status(503).json({ success: false, code: err.code, error: err.message });
+      }
+      throw err;
+    }
+    if (!preCheck.allowed) {
+      res.setHeader('Retry-After', String(preCheck.retryAfterSec));
+      return res.status(429).json({
+        success: false,
+        code: preCheck.reason || 'OVERRIDE_LOCKED',
+        retryAfterSec: preCheck.retryAfterSec,
+        error: 'Too many failed override attempts. Approval temporarily locked.',
+      });
+    }
+
     const provider = resolveAuthoritativeProvider(req, res);
     if (!provider) return;
 
@@ -1175,14 +1379,40 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             password,
             pin,
           });
-          await conn.end();
-          conn = null;
           if (!resAuth.ok || !resAuth.user) {
+            const failState = await authThrottleGuard.recordFailureAsync({
+              scope: 'override',
+              account: accountKey,
+              ip: clientIp,
+              deviceFingerprint,
+              action: actionKey,
+            });
+            await recordFailedOverrideAuditSql(conn, {
+              account: accountKey,
+              action: actionKey,
+              branchId: branchKey,
+              clientIp,
+              reason: failState.allowed ? 'INVALID_CREDENTIALS' : (failState.reason || 'LOCKED'),
+              requesterId,
+            });
+            await conn.end();
+            conn = null;
+            if (!failState.allowed) {
+              res.setHeader('Retry-After', String(failState.retryAfterSec));
+              return res.status(429).json({
+                success: false,
+                code: failState.reason || 'OVERRIDE_LOCKED',
+                retryAfterSec: failState.retryAfterSec,
+                error: 'Too many failed override attempts. Approval temporarily locked.',
+              });
+            }
             return res.status(401).json({
               success: false,
-              error: resAuth.error || 'Approver verification failed.',
+              error: 'Approver verification failed.',
             });
           }
+          await conn.end();
+          conn = null;
           if (!rolePermitsAction(resAuth.user.role, action as SensitiveActionType)) {
             return res.status(403).json({
               success: false,
@@ -1209,6 +1439,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               error: `Approver "${resAuth.user.name}" lacks authority for branch "${branchId}".`,
             });
           }
+          await authThrottleGuard.recordSuccessAsync({
+            scope: 'override',
+            account: accountKey,
+            ip: clientIp,
+            deviceFingerprint,
+          });
           const overrideToken = issueOverrideToken(
             resAuth.user,
             action,
@@ -1220,6 +1456,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               ...(req.body?.maxAmount !== undefined ? { maxAmount: Number(req.body.maxAmount) } : {}),
             }
           );
+          const weakPin = Boolean(pin && !isStrongSecurityPin(String(pin), resAuth.user.role));
           return res.json({
             success: true,
             overrideToken,
@@ -1228,9 +1465,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               name: resAuth.user.name,
               role: resAuth.user.role,
             },
+            ...(weakPin
+              ? { securityWarning: 'Security-sensitive role should use a 6+ digit non-sequential PIN.' }
+              : {}),
           });
         } catch (err: any) {
           if (conn) try { await conn.end(); } catch {}
+          if (err instanceof AuthThrottleStoreUnavailableError) {
+            return res.status(503).json({ success: false, code: err.code, error: err.message });
+          }
           return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
         }
       }
@@ -1248,9 +1491,33 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         pin,
       });
       if (!resAuth.ok || !resAuth.user) {
+        const failState = await authThrottleGuard.recordFailureAsync({
+          scope: 'override',
+          account: accountKey,
+          ip: clientIp,
+          deviceFingerprint,
+          action: actionKey,
+        });
+        await recordFailedOverrideAuditFirestore(fsDb, {
+          account: accountKey,
+          action: actionKey,
+          branchId: branchKey,
+          clientIp,
+          reason: failState.allowed ? 'INVALID_CREDENTIALS' : (failState.reason || 'LOCKED'),
+          requesterId,
+        });
+        if (!failState.allowed) {
+          res.setHeader('Retry-After', String(failState.retryAfterSec));
+          return res.status(429).json({
+            success: false,
+            code: failState.reason || 'OVERRIDE_LOCKED',
+            retryAfterSec: failState.retryAfterSec,
+            error: 'Too many failed override attempts. Approval temporarily locked.',
+          });
+        }
         return res.status(401).json({
           success: false,
-          error: resAuth.error || 'Approver verification failed.',
+          error: 'Approver verification failed.',
         });
       }
       if (!rolePermitsAction(resAuth.user.role, action as SensitiveActionType)) {
@@ -1279,6 +1546,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           error: `Approver "${resAuth.user.name}" lacks authority for branch "${branchId}".`,
         });
       }
+      await authThrottleGuard.recordSuccessAsync({
+        scope: 'override',
+        account: accountKey,
+        ip: clientIp,
+        deviceFingerprint,
+      });
       const overrideToken = issueOverrideToken(
         resAuth.user,
         action,
@@ -1290,6 +1563,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           ...(req.body?.maxAmount !== undefined ? { maxAmount: Number(req.body.maxAmount) } : {}),
         }
       );
+      const weakPin = Boolean(pin && !isStrongSecurityPin(String(pin), resAuth.user.role));
       return res.json({
         success: true,
         overrideToken,
@@ -1298,8 +1572,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           name: resAuth.user.name,
           role: resAuth.user.role,
         },
+        ...(weakPin
+          ? { securityWarning: 'Security-sensitive role should use a 6+ digit non-sequential PIN.' }
+          : {}),
       });
     } catch (err: any) {
+      if (err instanceof AuthThrottleStoreUnavailableError) {
+        return res.status(503).json({ success: false, code: err.code, error: err.message });
+      }
       if (isFirestoreAdminPermissionError(err)) {
         return res.status(503).json({
           success: false,
@@ -3419,6 +3699,100 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
     }
     const key = String(idempotencyKey || `fp_${fabricId}_${Date.now()}`);
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    const pricingAllowedRoles = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant'];
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(
+        req,
+        res,
+        'price_override',
+        String(branchId || '').trim(),
+        async ({ db: fsDb, session, overrideToken }) => {
+          const overrideClaims = overrideToken ? verifyErpToken(overrideToken, signingSecret) as any : undefined;
+          if (!pricingAllowedRoles.includes(session.role) && !overrideClaims) {
+            throw new RedTeamSecurityError(
+              'RBAC_FORBIDDEN',
+              `Role "${session.role}" cannot modify authoritative fabric pricing/cost fields.`,
+              403
+            );
+          }
+          const cleanIdemp = key.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 128);
+          const idempRef = fsDb.collection('syncIdempotencyKeys').doc(cleanIdemp);
+          const fabRef = fsDb.collection('fabrics').doc(fabricId);
+          return fsDb.runTransaction(async (tx) => {
+            const [idempSnap, fabSnap] = await Promise.all([tx.get(idempRef), tx.get(fabRef)]);
+            if (idempSnap.exists) {
+              return {
+                status: 'duplicate_ignored' as const,
+                resultDocId: fabricId,
+                extra: {
+                  duplicate: true,
+                  previousValue: idempSnap.data()?.previousValue || {},
+                  newValue: idempSnap.data()?.newValue || {},
+                },
+              };
+            }
+            if (!fabSnap.exists) {
+              throw new RedTeamSecurityError('NOT_FOUND', `Fabric "${fabricId}" not found.`, 404);
+            }
+            const existing = fabSnap.data() || {};
+            const liveBranch = String(existing.locationId || branchId || '').trim();
+            if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+              throw new RedTeamSecurityError(
+                'BRANCH_SCOPE_DENIED',
+                `Operator cannot update pricing for fabric "${fabricId}" belonging to branch "${liveBranch}".`,
+                403
+              );
+            }
+            const previousValue: Record<string, any> = {};
+            const newValue: Record<string, any> = {};
+            for (const k of patchKeys) {
+              previousValue[k] = existing[k] ?? null;
+              newValue[k] = updates[k];
+            }
+            tx.set(fabRef, newValue, { merge: true });
+            const audit = buildImmutableAuditEvent({
+              actorId: session.staffId,
+              actorName: session.name || session.username,
+              actorRole: session.role,
+              branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+              action: 'FABRIC_PRICING_UPDATED',
+              targetEntity: 'fabrics',
+              targetId: fabricId,
+              previousValue,
+              newValue,
+              reason: cleanReason,
+              approvedById: overrideClaims?.approverId,
+              approvedByName: overrideClaims?.approverName,
+              referenceTxId: key,
+            });
+            tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+            tx.set(idempRef, {
+              id: cleanIdemp,
+              operationType: 'fabric_pricing_update',
+              resultDocId: fabricId,
+              previousValue,
+              newValue,
+              processedAt: new Date().toISOString(),
+            });
+            return {
+              status: 'applied' as const,
+              resultDocId: fabricId,
+              extra: {
+                previousValue,
+                newValue,
+                auditEventId: audit.id,
+              },
+            };
+          });
+        }
+      );
+      return;
+    }
+
     await runMySqlErpTx(
       req,
       res,
@@ -3427,8 +3801,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       key,
       'fabric_pricing_update',
       async (conn, session, overrideClaims) => {
-        const allowedRoles = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant'];
-        if (!allowedRoles.includes(session.role) && !overrideClaims) {
+        if (!pricingAllowedRoles.includes(session.role) && !overrideClaims) {
           throw new RedTeamSecurityError(
             'RBAC_FORBIDDEN',
             `Role "${session.role}" cannot modify authoritative fabric pricing/cost fields.`,
@@ -3451,19 +3824,30 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             403
           );
         }
+        let colSet: Set<string>;
+        try {
+          const [colRows]: any = await conn.query('SHOW COLUMNS FROM `fabrics`');
+          const fields = Array.isArray(colRows) ? colRows.map((c: any) => String(c.Field)).filter(Boolean) : [];
+          colSet = fields.length > 0 ? new Set(fields) : new Set(allowedFields);
+        } catch {
+          colSet = new Set(allowedFields);
+        }
         const previousValue: Record<string, any> = {};
         const newValue: Record<string, any> = {};
         const setClauses: string[] = [];
         const params: any[] = [];
         for (const k of patchKeys) {
+          if (!colSet.has(k)) continue;
           previousValue[k] = existing[k] ?? null;
           const v = updates[k];
           newValue[k] = v;
           setClauses.push(`\`${k}\` = ?`);
           params.push(typeof v === 'object' && v !== null ? JSON.stringify(v) : v);
         }
-        params.push(fabricId);
-        await conn.query(`UPDATE \`fabrics\` SET ${setClauses.join(', ')} WHERE id = ?`, params);
+        if (setClauses.length > 0) {
+          params.push(fabricId);
+          await conn.query(`UPDATE \`fabrics\` SET ${setClauses.join(', ')} WHERE id = ?`, params);
+        }
 
         const audit = await insertAuditEventSql(
           conn,
@@ -3493,6 +3877,921 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         };
       }
     );
+  });
+
+  // Helper utilities for authoritative master-data endpoints (fabrics / customers / credit limit / suppliers)
+  const sanitizePlainForDb = (obj: Record<string, any>): Record<string, any> => {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj || {})) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) {
+        out[k] = v.map((item) =>
+          item && typeof item === 'object' && !Array.isArray(item) ? sanitizePlainForDb(item) : item
+        );
+      } else if (v && typeof v === 'object') {
+        out[k] = sanitizePlainForDb(v);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+  const isSafeMasterDocId = (raw: any): boolean =>
+    typeof raw === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(raw);
+  const CANONICAL_MYSQL_COLS: Record<string, string[]> = {
+    fabrics: [
+      'id', 'code', 'barcode', 'name', 'category', 'weave', 'color', 'colorHex',
+      'widthInches', 'gsm', 'rollId', 'batchNumber', 'unit', 'costPrice',
+      'retailPrice', 'offerPrice', 'wholesalePrice', 'minWholesaleQty',
+      'taxRatePercent', 'discountType', 'discountValue', 'locationId',
+      'hsnCode', 'featuredImage', 'description', 'stockByLocation', 'variants',
+      'barcodePriceVariants', 'sameBarcodeMultiPrice',
+    ],
+    customers: [
+      'id', 'name', 'phone', 'email', 'loyaltyPoints', 'creditLimit',
+      'outstandingBalance', 'totalPurchases',
+    ],
+    customer_credit_accounts: [
+      'customerId', 'customerName', 'customerPhone', 'creditLimit',
+      'creditPeriodDays', 'totalCreditSales', 'totalPaymentsReceived',
+      'outstandingBalance', 'isBlocked', 'lastPaymentDate', 'lastPaymentAmount',
+    ],
+    suppliers: [
+      'id', 'name', 'companyName', 'category', 'locationId', 'phone', 'email',
+      'totalPurchases', 'paidAmount', 'outstandingPayable',
+    ],
+  };
+  const getTableCols = async (conn: mysql.Connection, table: string): Promise<Set<string>> => {
+    try {
+      const [rows]: any = await conn.query(`SHOW COLUMNS FROM \`${table}\``);
+      const fields = Array.isArray(rows) ? rows.map((r: any) => String(r.Field)).filter(Boolean) : [];
+      if (fields.length > 0) return new Set<string>(fields);
+    } catch {
+      // Fallback for in-memory SQL harnesses without SHOW COLUMNS support
+    }
+    return new Set<string>(CANONICAL_MYSQL_COLS[table] || []);
+  };
+  const upsertMysqlFiltered = async (
+    conn: mysql.Connection,
+    table: string,
+    colSet: Set<string>,
+    row: Record<string, any>,
+    isUpdate: boolean,
+    pkCol = 'id'
+  ): Promise<void> => {
+    const entries = Object.entries(row).filter(([k, v]) => colSet.has(k) && v !== undefined);
+    if (entries.length === 0) return;
+    if (isUpdate) {
+      const upd = entries.filter(([k]) => k !== pkCol);
+      if (upd.length === 0) return;
+      const setSql = upd.map(([k]) => `\`${k}\` = ?`).join(', ');
+      const vals = upd.map(([, v]) => (typeof v === 'object' && v !== null ? JSON.stringify(v) : v));
+      vals.push(row[pkCol]);
+      await conn.query(`UPDATE \`${table}\` SET ${setSql} WHERE \`${pkCol}\` = ?`, vals);
+    } else {
+      const colsSql = entries.map(([k]) => `\`${k}\``).join(', ');
+      const phSql = entries.map(() => '?').join(', ');
+      const vals = entries.map(([, v]) => (typeof v === 'object' && v !== null ? JSON.stringify(v) : v));
+      await conn.query(`INSERT INTO \`${table}\` (${colsSql}) VALUES (${phSql})`, vals);
+    }
+  };
+
+  const MASTER_FABRIC_ROLES = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager'];
+  const PROTECTED_FABRIC_UPDATE_FIELDS = new Set([
+    'stockByLocation',
+    'costPrice',
+    'avgUnitCost',
+    'purchasePrice',
+    'lastPurchasePrice',
+    'landedCost',
+    'unitCost',
+    'purchaseCost',
+    'purchaseBillRef',
+    'retailPrice',
+    'offerPrice',
+    'wholesalePrice',
+    'minWholesaleQty',
+    'taxRatePercent',
+    'discountType',
+    'discountValue',
+    'sameBarcodeMultiPrice',
+    'barcodePriceVariants',
+    'colorSizeVariants',
+    'supplierId',
+    'supplier',
+    'supplierName',
+    'vendorCode',
+    'millContact',
+    'sourcingNotes',
+    'sourcingInfo',
+    'marginPercent',
+  ]);
+  const PROTECTED_CUSTOMER_FIN_KEYS = new Set([
+    'outstandingBalance',
+    'creditLimit',
+    'totalPurchases',
+    'totalPaid',
+    'loyaltyPoints',
+    'storeCreditBalance',
+  ]);
+  const PROTECTED_SUPPLIER_FIN_KEYS = new Set([
+    'outstandingPayable',
+    'paidAmount',
+    'totalPurchases',
+    'lastPaymentRef',
+    'supplierTransactionRefs',
+    'balance',
+    'apBalance',
+  ]);
+
+  // POST /api/erp/fabrics/save — Authoritative create or profile/image update (single or bulk)
+  app.post('/api/erp/fabrics/save', apiRateLimiter, async (req, res) => {
+    const rawList: any[] = Array.isArray(req.body?.fabrics)
+      ? req.body.fabrics
+      : req.body?.fabric && typeof req.body.fabric === 'object'
+      ? [req.body.fabric]
+      : [];
+    const allowPartialProfile = Boolean(req.body?.profileOnly);
+    const idempotencyKey = String(req.body?.idempotencyKey || `fab_save_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+
+    if (rawList.length === 0 || rawList.length > 100) {
+      return res.status(400).json({
+        success: false,
+        code: 'VALIDATION_FAILED',
+        error: 'Provide fabric object or fabrics[] array (1-100 items).',
+      });
+    }
+    for (const f of rawList) {
+      if (!f || !isSafeMasterDocId(f.id)) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'Each fabric requires a valid id.' });
+      }
+      if (!f.name || typeof f.name !== 'string' || !f.name.trim()) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: `Fabric "${f.id}" requires a non-empty name.` });
+      }
+    }
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    const requestedBranch = String(req.body?.branchId || rawList[0]?.locationId || '').trim();
+
+    const validateFabricStock = (stockObj: any, session: ErpSessionUser): Record<string, number> => {
+      const safe: Record<string, number> = {};
+      if (!stockObj || typeof stockObj !== 'object' || Array.isArray(stockObj)) return safe;
+      for (const [bId, qtyRaw] of Object.entries(stockObj)) {
+        if (!isSafeMasterDocId(bId)) continue;
+        if (!userHasBranchAccess(session, bId)) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot initialize stock for unauthorized branch "${bId}".`, 403);
+        }
+        const n = Number(qtyRaw);
+        if (!Number.isFinite(n) || n < 0) {
+          throw new RedTeamSecurityError('INVALID_STOCK', `Initial stock for branch "${bId}" must be a non-negative finite number.`, 400);
+        }
+        safe[bId] = n;
+      }
+      return safe;
+    };
+
+    const prepareFabricWrite = (
+      item: Record<string, any>,
+      existing: Record<string, any> | null,
+      session: ErpSessionUser
+    ): { payload: Record<string, any>; isUpdate: boolean; targetBranch: string } => {
+      const isUpdate = Boolean(existing);
+      const targetBranch = String(existing?.locationId || item.locationId || requestedBranch || '').trim();
+      if (targetBranch && !userHasBranchAccess(session, targetBranch)) {
+        throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot modify fabric "${item.id}" in branch "${targetBranch}".`, 403);
+      }
+      if (!MASTER_FABRIC_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot create or edit fabric catalog records.`, 403);
+      }
+      const clean = sanitizePlainForDb(item);
+      if (isUpdate) {
+        if (allowPartialProfile) {
+          for (const pk of PROTECTED_FABRIC_UPDATE_FIELDS) {
+            delete clean[pk];
+          }
+        } else {
+          const touched = Object.keys(clean).find((k) => {
+            if (!PROTECTED_FABRIC_UPDATE_FIELDS.has(k)) return false;
+            return JSON.stringify(clean[k] ?? null) !== JSON.stringify(existing?.[k] ?? null);
+          });
+          if (touched) {
+            throw new RedTeamSecurityError(
+              'MUTATION_VIA_ATOMIC_ERP_ONLY',
+              `Authoritative fabric field "${touched}" cannot be changed via /api/erp/fabrics/save. Use /api/erp/fabrics/pricing or /api/erp/stock/adjust.`,
+              400
+            );
+          }
+          for (const pk of PROTECTED_FABRIC_UPDATE_FIELDS) {
+            delete clean[pk];
+          }
+        }
+        if (existing?.locationId) clean.locationId = existing.locationId;
+        return { payload: clean, isUpdate: true, targetBranch };
+      }
+
+      // Create: validate initial stock & non-negative pricing fields
+      clean.stockByLocation = validateFabricStock(clean.stockByLocation, session);
+      for (const nf of ['costPrice', 'retailPrice', 'offerPrice', 'wholesalePrice', 'minWholesaleQty', 'taxRatePercent', 'discountValue']) {
+        if (clean[nf] !== undefined) {
+          const num = Number(clean[nf]);
+          if (!Number.isFinite(num) || num < 0) {
+            throw new RedTeamSecurityError('INVALID_PRICE', `Field "${nf}" must be a non-negative finite number.`, 400);
+          }
+          clean[nf] = num;
+        }
+      }
+      if (!clean.locationId && session.role !== 'super_admin' && session.assignedLocationId) {
+        clean.locationId = session.assignedLocationId;
+      }
+      return { payload: clean, isUpdate: false, targetBranch: String(clean.locationId || targetBranch || '') };
+    };
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, requestedBranch, async ({ db: fsDb, session }) => {
+        if (!MASTER_FABRIC_ROLES.includes(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot create or edit fabric catalog records.`, 403);
+        }
+        return fsDb.runTransaction(async (tx) => {
+          const refs = rawList.map((f) => fsDb.collection('fabrics').doc(String(f.id)));
+          const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+          const savedIds: string[] = [];
+          for (let i = 0; i < rawList.length; i += 1) {
+            const existing = snaps[i].exists ? (snaps[i].data() || {}) : null;
+            const { payload, isUpdate } = prepareFabricWrite(rawList[i], existing, session);
+            tx.set(refs[i], payload, { merge: isUpdate });
+            savedIds.push(String(rawList[i].id));
+          }
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: requestedBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+            action: rawList.length > 1 ? 'FABRICS_BULK_SAVED' : 'FABRIC_SAVED',
+            targetEntity: 'fabrics',
+            targetId: savedIds[0],
+            newValue: { count: savedIds.length, ids: savedIds.slice(0, 20) },
+            reason: `Authoritative fabric catalog save (${savedIds.length})`,
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return {
+            status: 'applied' as const,
+            resultDocId: savedIds[0],
+            extra: { savedCount: savedIds.length, savedIds, auditEventId: audit.id },
+          };
+        });
+      });
+      return;
+    }
+
+    await runMySqlErpTx(req, res, undefined, requestedBranch, idempotencyKey, 'fabric_save', async (conn, session) => {
+      if (!MASTER_FABRIC_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot create or edit fabric catalog records.`, 403);
+      }
+      const colSet = await getTableCols(conn, 'fabrics');
+      const savedIds: string[] = [];
+      for (const item of rawList) {
+        const [rows]: any = await conn.query('SELECT * FROM `fabrics` WHERE id = ? LIMIT 1 FOR UPDATE', [String(item.id)]);
+        const existing = rows?.[0] ? parseRowJsonFields(rows[0]) : null;
+        const { payload, isUpdate } = prepareFabricWrite(item, existing, session);
+        await upsertMysqlFiltered(conn, 'fabrics', colSet, payload, isUpdate, 'id');
+        savedIds.push(String(item.id));
+      }
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: requestedBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+          action: rawList.length > 1 ? 'FABRICS_BULK_SAVED' : 'FABRIC_SAVED',
+          targetEntity: 'fabrics',
+          targetId: savedIds[0],
+          newValue: { count: savedIds.length, ids: savedIds.slice(0, 20) },
+          reason: `Authoritative fabric catalog save (${savedIds.length})`,
+        })
+      );
+      return { docId: savedIds[0], extra: { savedCount: savedIds.length, savedIds, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/fabrics/delete — Authoritative branch-scoped fabric deletion
+  app.post('/api/erp/fabrics/delete', apiRateLimiter, async (req, res) => {
+    const fabricId = String(req.body?.fabricId || req.body?.id || '').trim();
+    const branchId = String(req.body?.branchId || '').trim();
+    if (!isSafeMasterDocId(fabricId)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'Valid fabricId is required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, branchId, async ({ db: fsDb, session }) => {
+        if (!MASTER_FABRIC_ROLES.includes(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot delete fabric catalog records.`, 403);
+        }
+        const fabRef = fsDb.collection('fabrics').doc(fabricId);
+        return fsDb.runTransaction(async (tx) => {
+          const snap = await tx.get(fabRef);
+          if (!snap.exists) {
+            throw new RedTeamSecurityError('NOT_FOUND', `Fabric "${fabricId}" not found.`, 404);
+          }
+          const existing = snap.data() || {};
+          const liveBranch = String(existing.locationId || branchId || '').trim();
+          if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+            throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot delete fabric "${fabricId}" in branch "${liveBranch}".`, 403);
+          }
+          tx.delete(fabRef);
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+            action: 'FABRIC_DELETED',
+            targetEntity: 'fabrics',
+            targetId: fabricId,
+            previousValue: { id: fabricId, name: existing.name || '', code: existing.code || '' },
+            reason: String(req.body?.reason || 'Catalog fabric deleted'),
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return { status: 'applied' as const, resultDocId: fabricId, extra: { deleted: true, auditEventId: audit.id } };
+        });
+      });
+      return;
+    }
+
+    const key = String(req.body?.idempotencyKey || `fab_del_${fabricId}_${Date.now()}`);
+    await runMySqlErpTx(req, res, undefined, branchId, key, 'fabric_delete', async (conn, session) => {
+      if (!MASTER_FABRIC_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot delete fabric catalog records.`, 403);
+      }
+      const [rows]: any = await conn.query('SELECT * FROM `fabrics` WHERE id = ? LIMIT 1 FOR UPDATE', [fabricId]);
+      const existing = rows?.[0];
+      if (!existing) {
+        throw new RedTeamSecurityError('NOT_FOUND', `Fabric "${fabricId}" not found.`, 404);
+      }
+      const liveBranch = String(existing.locationId || branchId || '').trim();
+      if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+        throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot delete fabric "${fabricId}" in branch "${liveBranch}".`, 403);
+      }
+      await conn.query('DELETE FROM `fabrics` WHERE id = ?', [fabricId]);
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+          action: 'FABRIC_DELETED',
+          targetEntity: 'fabrics',
+          targetId: fabricId,
+          previousValue: { id: fabricId, name: existing.name || '', code: existing.code || '' },
+          reason: String(req.body?.reason || 'Catalog fabric deleted'),
+        })
+      );
+      return { docId: fabricId, extra: { deleted: true, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/customers/save — Authoritative customer create or profile update (never overwrites AR balances on update)
+  const CUSTOMER_SAVE_ROLES = ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'wholesale_manager'];
+  app.post('/api/erp/customers/save', apiRateLimiter, async (req, res) => {
+    const raw = req.body?.customer;
+    if (!raw || typeof raw !== 'object' || !isSafeMasterDocId(raw.id)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'customer object with valid id is required.' });
+    }
+    if (!raw.name || typeof raw.name !== 'string' || !raw.name.trim()) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'Customer name is required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    const requestedBranch = String(req.body?.branchId || raw.locationId || '').trim();
+
+    const prepareCustomer = (existing: Record<string, any> | null, session: ErpSessionUser) => {
+      if (!CUSTOMER_SAVE_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot create or update customers.`, 403);
+      }
+      const isUpdate = Boolean(existing);
+      const liveBranch = String(existing?.locationId || raw.locationId || requestedBranch || '').trim();
+      if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+        throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot modify customer "${raw.id}" in branch "${liveBranch}".`, 403);
+      }
+      const clean = sanitizePlainForDb(raw);
+      if (isUpdate) {
+        for (const fk of PROTECTED_CUSTOMER_FIN_KEYS) {
+          delete clean[fk];
+        }
+        if (existing?.locationId) clean.locationId = existing.locationId;
+        return { payload: clean, isUpdate: true, liveBranch };
+      }
+      // On create: financial balances always start at 0; only credit_limit_change roles may set initial creditLimit > 0
+      clean.outstandingBalance = 0;
+      clean.totalPurchases = 0;
+      clean.totalPaid = 0;
+      clean.storeCreditBalance = 0;
+      clean.loyaltyPoints = 0;
+      const reqLimit = Number(clean.creditLimit || 0);
+      clean.creditLimit = rolePermitsAction(session.role, 'credit_limit_change') && Number.isFinite(reqLimit) && reqLimit >= 0 ? reqLimit : 0;
+      if (!clean.locationId && session.role !== 'super_admin' && session.assignedLocationId) {
+        clean.locationId = session.assignedLocationId;
+      }
+      return { payload: clean, isUpdate: false, liveBranch: String(clean.locationId || liveBranch || '') };
+    };
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, requestedBranch, async ({ db: fsDb, session }) => {
+        const custRef = fsDb.collection('customers').doc(String(raw.id));
+        const accRef = fsDb.collection('customerCreditAccounts').doc(String(raw.id));
+        return fsDb.runTransaction(async (tx) => {
+          const [custSnap, accSnap] = await Promise.all([tx.get(custRef), tx.get(accRef)]);
+          const existing = custSnap.exists ? (custSnap.data() || {}) : null;
+          const { payload, isUpdate, liveBranch } = prepareCustomer(existing, session);
+          tx.set(custRef, payload, { merge: isUpdate });
+          if (!isUpdate && !accSnap.exists) {
+            tx.set(accRef, {
+              customerId: String(raw.id),
+              customerName: String(payload.name),
+              customerPhone: String(payload.phone || ''),
+              locationId: payload.locationId || '',
+              creditLimit: Number(payload.creditLimit || 0),
+              creditPeriodDays: Number(raw.creditPeriodDays || 30),
+              totalCreditSales: 0,
+              totalPaymentsReceived: 0,
+              outstandingBalance: 0,
+              isBlocked: false,
+            });
+          } else if (isUpdate && accSnap.exists) {
+            tx.set(accRef, {
+              customerName: String(payload.name),
+              customerPhone: String(payload.phone ?? accSnap.data()?.customerPhone ?? ''),
+            }, { merge: true });
+          }
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+            action: isUpdate ? 'CUSTOMER_UPDATED' : 'CUSTOMER_CREATED',
+            targetEntity: 'customers',
+            targetId: String(raw.id),
+            newValue: { id: raw.id, name: payload.name, phone: payload.phone || '' },
+            reason: isUpdate ? 'Customer profile updated' : 'Customer created',
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return { status: 'applied' as const, resultDocId: String(raw.id), extra: { customer: payload, created: !isUpdate, auditEventId: audit.id } };
+        });
+      });
+      return;
+    }
+
+    const key = String(req.body?.idempotencyKey || `cust_save_${raw.id}_${Date.now()}`);
+    await runMySqlErpTx(req, res, undefined, requestedBranch, key, 'customer_save', async (conn, session) => {
+      const [rows]: any = await conn.query('SELECT * FROM `customers` WHERE id = ? LIMIT 1 FOR UPDATE', [String(raw.id)]);
+      const existing = rows?.[0] || null;
+      const { payload, isUpdate, liveBranch } = prepareCustomer(existing, session);
+      const custCols = await getTableCols(conn, 'customers');
+      await upsertMysqlFiltered(conn, 'customers', custCols, payload, isUpdate, 'id');
+      if (!isUpdate) {
+        const accCols = await getTableCols(conn, 'customer_credit_accounts');
+        const [accRows]: any = await conn.query('SELECT customerId FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1', [String(raw.id)]);
+        if (!accRows?.[0]) {
+          await upsertMysqlFiltered(conn, 'customer_credit_accounts', accCols, {
+            customerId: String(raw.id),
+            customerName: String(payload.name),
+            customerPhone: String(payload.phone || ''),
+            creditLimit: Number(payload.creditLimit || 0),
+            creditPeriodDays: Number(raw.creditPeriodDays || 30),
+            totalCreditSales: 0,
+            totalPaymentsReceived: 0,
+            outstandingBalance: 0,
+            isBlocked: 0,
+          }, false, 'customerId');
+        }
+      }
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+          action: isUpdate ? 'CUSTOMER_UPDATED' : 'CUSTOMER_CREATED',
+          targetEntity: 'customers',
+          targetId: String(raw.id),
+          newValue: { id: raw.id, name: payload.name, phone: payload.phone || '' },
+          reason: isUpdate ? 'Customer profile updated' : 'Customer created',
+        })
+      );
+      return { docId: String(raw.id), extra: { customer: payload, created: !isUpdate, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/customers/delete — Zero-balance guarded authoritative customer delete
+  const CUSTOMER_DELETE_ROLES = ['super_admin', 'branch_admin', 'store_manager', 'accountant'];
+  app.post('/api/erp/customers/delete', apiRateLimiter, async (req, res) => {
+    const customerId = String(req.body?.customerId || req.body?.id || '').trim();
+    const branchId = String(req.body?.branchId || '').trim();
+    if (!isSafeMasterDocId(customerId)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'Valid customerId is required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, branchId, async ({ db: fsDb, session }) => {
+        if (!CUSTOMER_DELETE_ROLES.includes(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot delete customers.`, 403);
+        }
+        const custRef = fsDb.collection('customers').doc(customerId);
+        const accRef = fsDb.collection('customerCreditAccounts').doc(customerId);
+        return fsDb.runTransaction(async (tx) => {
+          const [custSnap, accSnap] = await Promise.all([tx.get(custRef), tx.get(accRef)]);
+          if (!custSnap.exists) {
+            throw new RedTeamSecurityError('NOT_FOUND', `Customer "${customerId}" not found.`, 404);
+          }
+          const existing = custSnap.data() || {};
+          const liveBranch = String(existing.locationId || branchId || '').trim();
+          if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+            throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot delete customer "${customerId}" in branch "${liveBranch}".`, 403);
+          }
+          const balance = Math.max(
+            Math.abs(Number(existing.outstandingBalance || 0)),
+            Math.abs(Number(accSnap.exists ? accSnap.data()?.outstandingBalance || 0 : 0))
+          );
+          if (balance > 0.01) {
+            throw new RedTeamSecurityError('NON_ZERO_BALANCE', `Cannot delete customer "${customerId}" with non-zero outstanding balance (${balance.toFixed(2)}).`, 409);
+          }
+          tx.delete(custRef);
+          if (accSnap.exists) tx.delete(accRef);
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+            action: 'CUSTOMER_DELETED',
+            targetEntity: 'customers',
+            targetId: customerId,
+            previousValue: { id: customerId, name: existing.name || '' },
+            reason: String(req.body?.reason || 'Customer deleted'),
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return { status: 'applied' as const, resultDocId: customerId, extra: { deleted: true, auditEventId: audit.id } };
+        });
+      });
+      return;
+    }
+
+    const key = String(req.body?.idempotencyKey || `cust_del_${customerId}_${Date.now()}`);
+    await runMySqlErpTx(req, res, undefined, branchId, key, 'customer_delete', async (conn, session) => {
+      if (!CUSTOMER_DELETE_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot delete customers.`, 403);
+      }
+      const [rows]: any = await conn.query('SELECT * FROM `customers` WHERE id = ? LIMIT 1 FOR UPDATE', [customerId]);
+      const existing = rows?.[0];
+      if (!existing) {
+        throw new RedTeamSecurityError('NOT_FOUND', `Customer "${customerId}" not found.`, 404);
+      }
+      const [accRows]: any = await conn.query('SELECT * FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE', [customerId]);
+      const balance = Math.max(
+        Math.abs(Number(existing.outstandingBalance || 0)),
+        Math.abs(Number(accRows?.[0]?.outstandingBalance || 0))
+      );
+      if (balance > 0.01) {
+        throw new RedTeamSecurityError('NON_ZERO_BALANCE', `Cannot delete customer "${customerId}" with non-zero outstanding balance (${balance.toFixed(2)}).`, 409);
+      }
+      await conn.query('DELETE FROM `customer_credit_accounts` WHERE customerId = ?', [customerId]);
+      await conn.query('DELETE FROM `customers` WHERE id = ?', [customerId]);
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: branchId || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+          action: 'CUSTOMER_DELETED',
+          targetEntity: 'customers',
+          targetId: customerId,
+          previousValue: { id: customerId, name: existing.name || '' },
+          reason: String(req.body?.reason || 'Customer deleted'),
+        })
+      );
+      return { docId: customerId, extra: { deleted: true, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/credit/limit — Authoritative customer credit limit & period update
+  app.post('/api/erp/credit/limit', apiRateLimiter, async (req, res) => {
+    const customerId = String(req.body?.customerId || '').trim();
+    const creditLimit = Number(req.body?.creditLimit);
+    const creditPeriodDays = req.body?.creditPeriodDays !== undefined ? Number(req.body.creditPeriodDays) : undefined;
+    const isBlocked = req.body?.isBlocked !== undefined ? Boolean(req.body.isBlocked) : undefined;
+    const branchId = String(req.body?.branchId || '').trim();
+    const reason = String(req.body?.reason || 'Credit limit updated').trim();
+    if (!isSafeMasterDocId(customerId)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'Valid customerId is required.' });
+    }
+    if (!Number.isFinite(creditLimit) || creditLimit < 0) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'creditLimit must be a non-negative finite number.' });
+    }
+    if (creditPeriodDays !== undefined && (!Number.isFinite(creditPeriodDays) || creditPeriodDays < 0 || creditPeriodDays > 3650)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'creditPeriodDays must be between 0 and 3650.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, 'credit_limit_change', branchId, async ({ db: fsDb, session, overrideToken }) => {
+        const overrideClaims = overrideToken ? verifyErpToken(overrideToken, signingSecret) as any : undefined;
+        if (!rolePermitsAction(session.role, 'credit_limit_change') && !overrideClaims) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot change customer credit limits.`, 403);
+        }
+        const custRef = fsDb.collection('customers').doc(customerId);
+        const accRef = fsDb.collection('customerCreditAccounts').doc(customerId);
+        return fsDb.runTransaction(async (tx) => {
+          const [custSnap, accSnap] = await Promise.all([tx.get(custRef), tx.get(accRef)]);
+          if (!custSnap.exists && !accSnap.exists) {
+            throw new RedTeamSecurityError('NOT_FOUND', `Customer "${customerId}" not found.`, 404);
+          }
+          const custData = custSnap.exists ? (custSnap.data() || {}) : {};
+          const accData = accSnap.exists ? (accSnap.data() || {}) : {};
+          const liveBranch = String(custData.locationId || accData.locationId || branchId || '').trim();
+          if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+            throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot change credit limit for customer "${customerId}" in branch "${liveBranch}".`, 403);
+          }
+          const prevLimit = Number(accData.creditLimit ?? custData.creditLimit ?? 0);
+          const accPatch: Record<string, any> = {
+            customerId,
+            customerName: String(accData.customerName || custData.name || customerId),
+            customerPhone: String(accData.customerPhone || custData.phone || ''),
+            creditLimit,
+            ...(creditPeriodDays !== undefined ? { creditPeriodDays: Math.round(creditPeriodDays) } : {}),
+            ...(isBlocked !== undefined ? { isBlocked } : {}),
+          };
+          if (!accSnap.exists) {
+            accPatch.totalCreditSales = 0;
+            accPatch.totalPaymentsReceived = 0;
+            accPatch.outstandingBalance = Number(custData.outstandingBalance || 0);
+          }
+          tx.set(accRef, accPatch, { merge: true });
+          if (custSnap.exists) {
+            tx.set(custRef, { creditLimit }, { merge: true });
+          }
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+            action: 'CREDIT_LIMIT_UPDATED',
+            targetEntity: 'customerCreditAccounts',
+            targetId: customerId,
+            previousValue: { creditLimit: prevLimit },
+            newValue: { creditLimit, ...(creditPeriodDays !== undefined ? { creditPeriodDays: Math.round(creditPeriodDays) } : {}) },
+            reason,
+            approvedById: overrideClaims?.approverId,
+            approvedByName: overrideClaims?.approverName,
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return { status: 'applied' as const, resultDocId: customerId, extra: { previousLimit: prevLimit, creditLimit, auditEventId: audit.id } };
+        });
+      });
+      return;
+    }
+
+    const key = String(req.body?.idempotencyKey || `credit_lim_${customerId}_${Date.now()}`);
+    await runMySqlErpTx(req, res, 'credit_limit_change', branchId, key, 'credit_limit_update', async (conn, session, overrideClaims) => {
+      if (!rolePermitsAction(session.role, 'credit_limit_change') && !overrideClaims) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot change customer credit limits.`, 403);
+      }
+      const [custRows]: any = await conn.query('SELECT * FROM `customers` WHERE id = ? LIMIT 1 FOR UPDATE', [customerId]);
+      const [accRows]: any = await conn.query('SELECT * FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE', [customerId]);
+      if (!custRows?.[0] && !accRows?.[0]) {
+        throw new RedTeamSecurityError('NOT_FOUND', `Customer "${customerId}" not found.`, 404);
+      }
+      const prevLimit = Number(accRows?.[0]?.creditLimit ?? custRows?.[0]?.creditLimit ?? 0);
+      if (custRows?.[0]) {
+        await conn.query('UPDATE `customers` SET creditLimit = ? WHERE id = ?', [creditLimit, customerId]);
+      }
+      if (accRows?.[0]) {
+        const sets = ['creditLimit = ?'];
+        const vals: any[] = [creditLimit];
+        if (creditPeriodDays !== undefined) { sets.push('creditPeriodDays = ?'); vals.push(Math.round(creditPeriodDays)); }
+        if (isBlocked !== undefined) { sets.push('isBlocked = ?'); vals.push(isBlocked ? 1 : 0); }
+        vals.push(customerId);
+        await conn.query(`UPDATE \`customer_credit_accounts\` SET ${sets.join(', ')} WHERE customerId = ?`, vals);
+      } else if (custRows?.[0]) {
+        await conn.query(
+          'INSERT INTO `customer_credit_accounts` (customerId, customerName, customerPhone, creditLimit, creditPeriodDays, totalCreditSales, totalPaymentsReceived, outstandingBalance, isBlocked) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)',
+          [customerId, String(custRows[0].name || customerId), String(custRows[0].phone || ''), creditLimit, Math.round(creditPeriodDays ?? 30), Number(custRows[0].outstandingBalance || 0), isBlocked ? 1 : 0]
+        );
+      }
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: branchId || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+          action: 'CREDIT_LIMIT_UPDATED',
+          targetEntity: 'customer_credit_accounts',
+          targetId: customerId,
+          previousValue: { creditLimit: prevLimit },
+          newValue: { creditLimit, ...(creditPeriodDays !== undefined ? { creditPeriodDays: Math.round(creditPeriodDays) } : {}) },
+          reason,
+          approvedById: overrideClaims?.approverId,
+          approvedByName: overrideClaims?.approverName,
+        })
+      );
+      return { docId: customerId, extra: { previousLimit: prevLimit, creditLimit, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/suppliers/save — Authoritative supplier create or profile update (AP balances strictly immutable here)
+  const SUPPLIER_SAVE_ROLES = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant'];
+  app.post('/api/erp/suppliers/save', apiRateLimiter, async (req, res) => {
+    const raw = req.body?.supplier;
+    if (!raw || typeof raw !== 'object' || !isSafeMasterDocId(raw.id)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'supplier object with valid id is required.' });
+    }
+    if (!raw.name || typeof raw.name !== 'string' || !raw.name.trim()) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'Supplier name is required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    const requestedBranch = String(req.body?.branchId || raw.locationId || '').trim();
+
+    const prepareSupplier = (existing: Record<string, any> | null, session: ErpSessionUser) => {
+      if (!SUPPLIER_SAVE_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot create or edit suppliers.`, 403);
+      }
+      const isUpdate = Boolean(existing);
+      const liveBranch = String(existing?.locationId || raw.locationId || requestedBranch || '').trim();
+      if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+        throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot modify supplier "${raw.id}" in branch "${liveBranch}".`, 403);
+      }
+      const clean = sanitizePlainForDb(raw);
+      if (isUpdate) {
+        for (const fk of PROTECTED_SUPPLIER_FIN_KEYS) {
+          delete clean[fk];
+        }
+        if (existing?.locationId) clean.locationId = existing.locationId;
+        return { payload: clean, isUpdate: true, liveBranch };
+      }
+      clean.totalPurchases = 0;
+      clean.paidAmount = 0;
+      clean.outstandingPayable = 0;
+      if (!clean.locationId && session.role !== 'super_admin' && session.assignedLocationId) {
+        clean.locationId = session.assignedLocationId;
+      }
+      return { payload: clean, isUpdate: false, liveBranch: String(clean.locationId || liveBranch || '') };
+    };
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, requestedBranch, async ({ db: fsDb, session }) => {
+        const supRef = fsDb.collection('suppliers').doc(String(raw.id));
+        return fsDb.runTransaction(async (tx) => {
+          const snap = await tx.get(supRef);
+          const existing = snap.exists ? (snap.data() || {}) : null;
+          const { payload, isUpdate, liveBranch } = prepareSupplier(existing, session);
+          tx.set(supRef, payload, { merge: isUpdate });
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+            action: isUpdate ? 'SUPPLIER_UPDATED' : 'SUPPLIER_CREATED',
+            targetEntity: 'suppliers',
+            targetId: String(raw.id),
+            newValue: { id: raw.id, name: payload.name },
+            reason: isUpdate ? 'Supplier profile updated' : 'Supplier created',
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return { status: 'applied' as const, resultDocId: String(raw.id), extra: { supplier: payload, created: !isUpdate, auditEventId: audit.id } };
+        });
+      });
+      return;
+    }
+
+    const key = String(req.body?.idempotencyKey || `sup_save_${raw.id}_${Date.now()}`);
+    await runMySqlErpTx(req, res, undefined, requestedBranch, key, 'supplier_save', async (conn, session) => {
+      const [rows]: any = await conn.query('SELECT * FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE', [String(raw.id)]);
+      const existing = rows?.[0] || null;
+      const { payload, isUpdate, liveBranch } = prepareSupplier(existing, session);
+      const colSet = await getTableCols(conn, 'suppliers');
+      await upsertMysqlFiltered(conn, 'suppliers', colSet, payload, isUpdate, 'id');
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+          action: isUpdate ? 'SUPPLIER_UPDATED' : 'SUPPLIER_CREATED',
+          targetEntity: 'suppliers',
+          targetId: String(raw.id),
+          newValue: { id: raw.id, name: payload.name },
+          reason: isUpdate ? 'Supplier profile updated' : 'Supplier created',
+        })
+      );
+      return { docId: String(raw.id), extra: { supplier: payload, created: !isUpdate, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/suppliers/delete — Authoritative supplier delete (with optional server-side fabric unlink cascade)
+  const SUPPLIER_DELETE_ROLES = ['super_admin', 'branch_admin', 'store_manager', 'accountant'];
+  app.post('/api/erp/suppliers/delete', apiRateLimiter, async (req, res) => {
+    const supplierId = String(req.body?.supplierId || req.body?.id || '').trim();
+    const cascade = Boolean(req.body?.cascade);
+    const branchId = String(req.body?.branchId || '').trim();
+    if (!isSafeMasterDocId(supplierId)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'Valid supplierId is required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, branchId, async ({ db: fsDb, session }) => {
+        if (!SUPPLIER_DELETE_ROLES.includes(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot delete suppliers.`, 403);
+        }
+        const supRef = fsDb.collection('suppliers').doc(supplierId);
+        const linkedFabrics = cascade
+          ? await queryFirestoreFiltered(fsDb, 'fabrics', [{ field: 'supplierId', op: '==', value: supplierId }])
+          : [];
+        return fsDb.runTransaction(async (tx) => {
+          const snap = await tx.get(supRef);
+          if (!snap.exists) {
+            throw new RedTeamSecurityError('NOT_FOUND', `Supplier "${supplierId}" not found.`, 404);
+          }
+          const existing = snap.data() || {};
+          const liveBranch = String(existing.locationId || branchId || '').trim();
+          if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+            throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot delete supplier "${supplierId}" in branch "${liveBranch}".`, 403);
+          }
+          if (!cascade && Math.abs(Number(existing.outstandingPayable || 0)) > 0.01) {
+            throw new RedTeamSecurityError('NON_ZERO_PAYABLE', `Cannot delete supplier "${supplierId}" with outstanding payable (${existing.outstandingPayable}).`, 409);
+          }
+          let unlinkedCount = 0;
+          if (cascade) {
+            for (const fab of linkedFabrics) {
+              if (!fab?.id) continue;
+              tx.set(fsDb.collection('fabrics').doc(String(fab.id)), { supplierId: '', supplier: '', supplierName: '' }, { merge: true });
+              unlinkedCount += 1;
+            }
+          }
+          tx.delete(supRef);
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+            action: cascade ? 'SUPPLIER_CASCADE_DELETED' : 'SUPPLIER_DELETED',
+            targetEntity: 'suppliers',
+            targetId: supplierId,
+            previousValue: { id: supplierId, name: existing.name || '' },
+            newValue: { unlinkedFabrics: unlinkedCount },
+            reason: String(req.body?.reason || 'Supplier deleted'),
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return { status: 'applied' as const, resultDocId: supplierId, extra: { deleted: true, unlinkedFabrics: unlinkedCount, auditEventId: audit.id } };
+        });
+      });
+      return;
+    }
+
+    const key = String(req.body?.idempotencyKey || `sup_del_${supplierId}_${Date.now()}`);
+    await runMySqlErpTx(req, res, undefined, branchId, key, 'supplier_delete', async (conn, session) => {
+      if (!SUPPLIER_DELETE_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot delete suppliers.`, 403);
+      }
+      const [rows]: any = await conn.query('SELECT * FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE', [supplierId]);
+      const existing = rows?.[0];
+      if (!existing) {
+        throw new RedTeamSecurityError('NOT_FOUND', `Supplier "${supplierId}" not found.`, 404);
+      }
+      const liveBranch = String(existing.locationId || branchId || '').trim();
+      if (liveBranch && !userHasBranchAccess(session, liveBranch)) {
+        throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot delete supplier "${supplierId}" in branch "${liveBranch}".`, 403);
+      }
+      if (!cascade && Math.abs(Number(existing.outstandingPayable || 0)) > 0.01) {
+        throw new RedTeamSecurityError('NON_ZERO_PAYABLE', `Cannot delete supplier "${supplierId}" with outstanding payable (${existing.outstandingPayable}).`, 409);
+      }
+      await conn.query('DELETE FROM `suppliers` WHERE id = ?', [supplierId]);
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: liveBranch || (session.role === 'super_admin' ? 'all' : session.assignedLocationId),
+          action: cascade ? 'SUPPLIER_CASCADE_DELETED' : 'SUPPLIER_DELETED',
+          targetEntity: 'suppliers',
+          targetId: supplierId,
+          previousValue: { id: supplierId, name: existing.name || '' },
+          reason: String(req.body?.reason || 'Supplier deleted'),
+        })
+      );
+      return { docId: supplierId, extra: { deleted: true, auditEventId: audit.id } };
+    });
   });
 
   // POST /api/erp/transfers/dispatch (Atomic In-Transit Dispatch DR 1210 / CR 1200)
@@ -5918,20 +7217,118 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     }
   }
 
-  async function readSourceRows(
-    conn: mysql.Connection | null,
-    fsDb: FirestoreAdminLike | null,
-    mysqlTable: string,
-    fsCollection: string
+  function parseRowJsonFields(row: any): Record<string, any> {
+    const copy = { ...row };
+    for (const k of Object.keys(copy)) {
+      if (typeof copy[k] === 'string' && (copy[k].startsWith('{') || copy[k].startsWith('['))) {
+        try { copy[k] = JSON.parse(copy[k]); } catch {}
+      }
+    }
+    return copy;
+  }
+
+  async function queryMysqlPaged(
+    conn: mysql.Connection,
+    table: string,
+    opts: {
+      columns?: string;
+      whereSql?: string;
+      params?: any[];
+      orderBySql?: string;
+      limit: number;
+      offset: number;
+    }
+  ): Promise<{ rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean }> {
+    const safeLimit = Math.min(Math.max(1, Math.trunc(opts.limit)), 200);
+    const safeOffset = Math.max(0, Math.trunc(opts.offset));
+    const whereClause = opts.whereSql ? ` WHERE ${opts.whereSql}` : '';
+    const whereParams = opts.params || [];
+    const cols = opts.columns || '*';
+    const orderClause = opts.orderBySql ? ` ORDER BY ${opts.orderBySql}` : '';
+    try {
+      const [countRows]: any = await conn.query(
+        `SELECT COUNT(*) AS cnt FROM \`${table}\`${whereClause}`,
+        whereParams
+      );
+      const total = Number(countRows?.[0]?.cnt ?? 0);
+      if (total === 0 || safeOffset >= total) {
+        return { rows: [], total, limit: safeLimit, offset: safeOffset, hasMore: false };
+      }
+      const [dataRows]: any = await conn.query(
+        `SELECT ${cols} FROM \`${table}\`${whereClause}${orderClause} LIMIT ? OFFSET ?`,
+        [...whereParams, safeLimit, safeOffset]
+      );
+      const rows = Array.isArray(dataRows) ? dataRows.map(parseRowJsonFields) : [];
+      return { rows, total, limit: safeLimit, offset: safeOffset, hasMore: safeOffset + rows.length < total };
+    } catch (err: any) {
+      if (err?.code === 'ER_NO_SUCH_TABLE') {
+        throw new RedTeamSecurityError(
+          'SCHEMA_TABLE_MISSING',
+          `SCHEMA_TABLE_MISSING: Required table "${table}" does not exist. Failing closed instead of returning empty data.`,
+          503
+        );
+      }
+      throw err;
+    }
+  }
+
+  async function queryMysqlByIds(
+    conn: mysql.Connection,
+    table: string,
+    idColumn: string,
+    ids: string[]
   ): Promise<Record<string, any>[]> {
-    if (fsDb) {
-      const snap = await fsDb.collection(fsCollection).get();
-      return snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+    const unique = Array.from(new Set(ids.filter(Boolean)));
+    if (unique.length === 0) return [];
+    const placeholders = unique.map(() => '?').join(', ');
+    try {
+      const [rows]: any = await conn.query(
+        `SELECT * FROM \`${table}\` WHERE \`${idColumn}\` IN (${placeholders})`,
+        unique
+      );
+      return Array.isArray(rows) ? rows.map(parseRowJsonFields) : [];
+    } catch (err: any) {
+      if (err?.code === 'ER_NO_SUCH_TABLE') {
+        throw new RedTeamSecurityError(
+          'SCHEMA_TABLE_MISSING',
+          `SCHEMA_TABLE_MISSING: Required table "${table}" does not exist. Failing closed instead of returning empty data.`,
+          503
+        );
+      }
+      throw err;
     }
-    if (conn) {
-      return safeSelectTable(conn, mysqlTable);
+  }
+
+  async function queryFirestoreFiltered(
+    fsDb: FirestoreAdminLike,
+    collectionName: string,
+    filters: Array<{ field: string; op: string; value: any }>,
+    opts?: { maxDocs?: number }
+  ): Promise<Record<string, any>[]> {
+    let ref: any = fsDb.collection(collectionName);
+    let pushedAll = true;
+    for (const f of filters) {
+      if (typeof ref.where === 'function') {
+        const nextRef = ref.where(f.field, f.op, f.value);
+        if (nextRef && typeof nextRef.get === 'function') {
+          ref = nextRef;
+          continue;
+        }
+      }
+      pushedAll = false;
     }
-    return [];
+    if (opts?.maxDocs && pushedAll && typeof ref.limit === 'function') {
+      const limited = ref.limit(opts.maxDocs);
+      if (limited && typeof limited.get === 'function') ref = limited;
+    }
+    const snap = await ref.get();
+    return Array.isArray(snap?.docs)
+      ? snap.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) }))
+      : [];
+  }
+
+  function escapeLikePattern(raw: string): string {
+    return raw.replace(/[\\%_]/g, (m) => `\\${m}`);
   }
 
   app.post('/api/erp/query/sales', apiRateLimiter, async (req, res) => {
@@ -5940,19 +7337,30 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     ];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
       if ('error' in scope) return {};
-      const raw = await readSourceRows(conn, fsDb, 'sales', 'sales');
-      const branchFiltered = raw.filter(
-        (s) => !scope.effectiveBranch || s.locationId === scope.effectiveBranch
-      );
-      const paged = applyDateAndPagination(
-        branchFiltered,
-        ['date', 'createdAt', 'timestamp'],
-        scope.fromDate,
-        scope.toDate,
-        scope.limit,
-        scope.offset
-      );
-      // Field restriction: ordinary cashiers only see counter-relevant invoice fields (no cost/margin internals)
+      let paged: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+      if (conn) {
+        const whereParts: string[] = [];
+        const params: any[] = [];
+        if (scope.effectiveBranch) { whereParts.push('`locationId` = ?'); params.push(scope.effectiveBranch); }
+        if (scope.fromDate) { whereParts.push('LEFT(`date`, 10) >= ?'); params.push(scope.fromDate); }
+        if (scope.toDate) { whereParts.push('LEFT(`date`, 10) <= ?'); params.push(scope.toDate); }
+        paged = await queryMysqlPaged(conn, 'sales', {
+          whereSql: whereParts.join(' AND '),
+          params,
+          orderBySql: '`date` DESC, `id` DESC',
+          limit: scope.limit,
+          offset: scope.offset,
+        });
+      } else if (fsDb) {
+        const filters = scope.effectiveBranch ? [{ field: 'locationId', op: '==', value: scope.effectiveBranch }] : [];
+        const raw = await queryFirestoreFiltered(fsDb, 'sales', filters, {
+          maxDocs: !scope.fromDate && !scope.toDate ? scope.offset + scope.limit : undefined,
+        });
+        const branchFiltered = raw.filter((s) => !scope.effectiveBranch || s.locationId === scope.effectiveBranch);
+        paged = applyDateAndPagination(branchFiltered, ['date', 'createdAt', 'timestamp'], scope.fromDate, scope.toDate, scope.limit, scope.offset);
+      } else {
+        paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+      }
       const hideMargin = liveUser.role === 'cashier' || liveUser.role === 'staff';
       const projected = paged.rows.map((s) => {
         if (!hideMargin) return s;
@@ -5967,29 +7375,42 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     const allowed = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, scope }) => {
       if ('error' in scope) return {};
-      const [rawEntries, rawLines] = await Promise.all([
-        readSourceRows(conn, fsDb, 'journal_entries', 'journalEntries'),
-        readSourceRows(conn, fsDb, 'journal_lines', 'journalLines'),
-      ]);
-      const scopedEntries = rawEntries.filter(
-        (je) => !scope.effectiveBranch || je.locationId === scope.effectiveBranch
-      );
-      const pagedEntries = applyDateAndPagination(
-        scopedEntries,
-        ['entryDate', 'postedAt'],
-        scope.fromDate,
-        scope.toDate,
-        scope.limit,
-        scope.offset
-      );
-      const entryIds = new Set(pagedEntries.rows.map((e) => e.id));
-      const scopedLines = rawLines.filter((l) => entryIds.has(l.journalEntryId));
-      return {
-        ...pagedEntries,
-        journalEntries: pagedEntries.rows,
-        journalLines: scopedLines,
-        branchFilter: scope.effectiveBranch || 'all',
-      };
+      let pagedEntries: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+      let scopedLines: Record<string, any>[] = [];
+
+      if (conn) {
+        const whereParts: string[] = [];
+        const params: any[] = [];
+        if (scope.effectiveBranch) { whereParts.push('`locationId` = ?'); params.push(scope.effectiveBranch); }
+        if (scope.fromDate) { whereParts.push('LEFT(`postingDate`, 10) >= ?'); params.push(scope.fromDate); }
+        if (scope.toDate) { whereParts.push('LEFT(`postingDate`, 10) <= ?'); params.push(scope.toDate); }
+        pagedEntries = await queryMysqlPaged(conn, 'journal_entries', {
+          whereSql: whereParts.join(' AND '),
+          params,
+          orderBySql: '`postingDate` DESC, `id` DESC',
+          limit: scope.limit,
+          offset: scope.offset,
+        });
+        scopedLines = await queryMysqlByIds(conn, 'journal_lines', 'journalEntryId', pagedEntries.rows.map((e) => String(e.id)));
+      } else if (fsDb) {
+        const filters = scope.effectiveBranch ? [{ field: 'locationId', op: '==', value: scope.effectiveBranch }] : [];
+        const rawEntries = await queryFirestoreFiltered(fsDb, 'journalEntries', filters);
+        const scopedEntries = rawEntries.filter((je) => !scope.effectiveBranch || je.locationId === scope.effectiveBranch);
+        pagedEntries = applyDateAndPagination(scopedEntries, ['postingDate', 'entryDate', 'postedAt'], scope.fromDate, scope.toDate, scope.limit, scope.offset);
+        const entryIds = pagedEntries.rows.map((e) => String(e.id));
+        if (entryIds.length > 0) {
+          const idSet = new Set(entryIds);
+          const chunks: string[][] = [];
+          for (let i = 0; i < entryIds.length; i += 30) chunks.push(entryIds.slice(i, i + 30));
+          const lineBatches = await Promise.all(
+            chunks.map((chunk) => queryFirestoreFiltered(fsDb, 'journalLines', [{ field: 'journalEntryId', op: 'in', value: chunk }]))
+          );
+          scopedLines = lineBatches.flat().filter((l) => idSet.has(String(l.journalEntryId)));
+        }
+      } else {
+        pagedEntries = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+      }
+      return { ...pagedEntries, journalEntries: pagedEntries.rows, journalLines: scopedLines, branchFilter: scope.effectiveBranch || 'all' };
     });
   });
 
@@ -5997,39 +7418,65 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     const allowed = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor', 'cashier'];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
       if ('error' in scope) return {};
-      const rawCash = await readSourceRows(conn, fsDb, 'cash_transactions', 'cashTransactions');
-      const scopedCash = rawCash.filter(
-        (c) => !scope.effectiveBranch || c.locationId === scope.effectiveBranch
-      );
-      const paged = applyDateAndPagination(
-        scopedCash,
-        ['date', 'timestamp'],
-        scope.fromDate,
-        scope.toDate,
-        scope.limit,
-        scope.offset
-      );
+      let paged: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
       let bankAccounts: Record<string, any>[] = [];
-      if (['super_admin', 'accountant', 'auditor', 'branch_admin'].includes(liveUser.role)) {
-        const rawBanks = await readSourceRows(conn, fsDb, 'bank_accounts', 'bankAccounts');
-        bankAccounts = rawBanks.map((b) => ({
-          id: b.id,
-          bankName: b.bankName,
-          accountName: b.accountName,
-          accountNumberMasked:
-            typeof b.accountNumber === 'string' && b.accountNumber.length > 4
-              ? `****${b.accountNumber.slice(-4)}`
-              : '****',
-          balance: b.balance,
-          locationId: b.locationId,
-        }));
+      const canReadBanks = ['super_admin', 'accountant', 'auditor', 'branch_admin'].includes(liveUser.role);
+
+      if (conn) {
+        const whereParts: string[] = [];
+        const params: any[] = [];
+        if (scope.effectiveBranch) { whereParts.push('`locationId` = ?'); params.push(scope.effectiveBranch); }
+        if (scope.fromDate) { whereParts.push('LEFT(`date`, 10) >= ?'); params.push(scope.fromDate); }
+        if (scope.toDate) { whereParts.push('LEFT(`date`, 10) <= ?'); params.push(scope.toDate); }
+        paged = await queryMysqlPaged(conn, 'cash_transactions', {
+          whereSql: whereParts.join(' AND '),
+          params,
+          orderBySql: '`date` DESC, `id` DESC',
+          limit: scope.limit,
+          offset: scope.offset,
+        });
+        if (canReadBanks) {
+          const bankPage = await queryMysqlPaged(conn, 'bank_accounts', {
+            whereSql: scope.effectiveBranch ? '`locationId` = ?' : '',
+            params: scope.effectiveBranch ? [scope.effectiveBranch] : [],
+            orderBySql: '`id` ASC',
+            limit: 200,
+            offset: 0,
+          });
+          bankAccounts = bankPage.rows
+            .filter((b) => !scope.effectiveBranch || b.locationId === scope.effectiveBranch)
+            .map((b) => ({
+              id: b.id,
+              bankName: b.bankName,
+              accountName: b.accountName,
+              accountNumberMasked: typeof b.accountNumber === 'string' && b.accountNumber.length > 4 ? `****${b.accountNumber.slice(-4)}` : '****',
+              balance: b.balance,
+              locationId: b.locationId,
+            }));
+        }
+      } else if (fsDb) {
+        const filters = scope.effectiveBranch ? [{ field: 'locationId', op: '==', value: scope.effectiveBranch }] : [];
+        const rawCash = await queryFirestoreFiltered(fsDb, 'cashTransactions', filters);
+        const scopedCash = rawCash.filter((c) => !scope.effectiveBranch || c.locationId === scope.effectiveBranch);
+        paged = applyDateAndPagination(scopedCash, ['date', 'timestamp'], scope.fromDate, scope.toDate, scope.limit, scope.offset);
+        if (canReadBanks) {
+          const rawBanks = await queryFirestoreFiltered(fsDb, 'bankAccounts', filters);
+          bankAccounts = rawBanks
+            .filter((b) => !scope.effectiveBranch || b.locationId === scope.effectiveBranch)
+            .map((b) => ({
+              id: b.id,
+              bankName: b.bankName,
+              accountName: b.accountName,
+              accountNumberMasked: typeof b.accountNumber === 'string' && b.accountNumber.length > 4 ? `****${b.accountNumber.slice(-4)}` : '****',
+              balance: b.balance,
+              locationId: b.locationId,
+            }));
+        }
+      } else {
+        paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
       }
-      return {
-        ...paged,
-        cashTransactions: paged.rows,
-        bankAccounts,
-        branchFilter: scope.effectiveBranch || 'all',
-      };
+
+      return { ...paged, cashTransactions: paged.rows, bankAccounts, branchFilter: scope.effectiveBranch || 'all' };
     });
   });
 
@@ -6039,34 +7486,116 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     ];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
       if ('error' in scope) return {};
-      const [rawCust, rawCredit] = await Promise.all([
-        readSourceRows(conn, fsDb, 'customers', 'customers'),
-        readSourceRows(conn, fsDb, 'customer_credit_accounts', 'customerCreditAccounts'),
-      ]);
-      const creditMap = new Map(rawCredit.map((c) => [c.customerId || c.id, c]));
-      const filtered = rawCust.filter((c) => {
+      let paged: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+      const creditMap = new Map<string, Record<string, any>>();
+
+      if (conn) {
+        const whereParts: string[] = [];
+        const params: any[] = [];
         if (scope.search) {
-          const hay = `${c.name || ''} ${c.phone || ''} ${c.id || ''}`.toLowerCase();
-          if (!hay.includes(scope.search)) return false;
+          const like = `%${escapeLikePattern(scope.search)}%`;
+          whereParts.push('(LOWER(`name`) LIKE ? OR LOWER(`phone`) LIKE ? OR LOWER(`id`) LIKE ?)');
+          params.push(like, like, like);
+        }
+        paged = await queryMysqlPaged(conn, 'customers', {
+          whereSql: whereParts.join(' AND '),
+          params,
+          orderBySql: '`id` ASC',
+          limit: scope.limit,
+          offset: scope.offset,
+        });
+        const creditRows = await queryMysqlByIds(conn, 'customer_credit_accounts', 'customerId', paged.rows.map((c) => String(c.id)));
+        for (const cr of creditRows) creditMap.set(String(cr.customerId || cr.id), cr);
+      } else if (fsDb) {
+        const rawCust = await queryFirestoreFiltered(fsDb, 'customers', []);
+        const filtered = rawCust.filter((c) => {
+          if (scope.search) {
+            const hay = `${c.name || ''} ${c.phone || ''} ${c.id || ''}`.toLowerCase();
+            if (!hay.includes(scope.search)) return false;
+          }
+          return true;
+        });
+        paged = applyDateAndPagination(filtered, ['createdAt'], '', '', scope.limit, scope.offset);
+        const custIds = paged.rows.map((c) => String(c.id));
+        if (custIds.length > 0) {
+          const chunks: string[][] = [];
+          for (let i = 0; i < custIds.length; i += 30) chunks.push(custIds.slice(i, i + 30));
+          const creditBatches = await Promise.all(
+            chunks.map((chunk) => queryFirestoreFiltered(fsDb, 'customerCreditAccounts', [{ field: 'customerId', op: 'in', value: chunk }]))
+          );
+          for (const cr of creditBatches.flat()) creditMap.set(String(cr.customerId || cr.id), cr);
+        }
+      } else {
+        paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+      }
+
+      const restrictPii = liveUser.role === 'cashier' || liveUser.role === 'staff';
+      const scopedRows = paged.rows.filter((c) => {
+        if (!scope.effectiveBranch) return true;
+        // Customers assigned to another branch must not expose PII or financial data cross-branch
+        if (c.locationId && String(c.locationId).trim() !== '' && String(c.locationId).trim() !== scope.effectiveBranch) {
+          return false;
         }
         return true;
       });
-      const paged = applyDateAndPagination(filtered, ['createdAt'], '', '', scope.limit, scope.offset);
-      const restrictPii = liveUser.role === 'cashier';
-      const projected = paged.rows.map((c) => {
+      const projected = scopedRows.map((c) => {
         const cr = creditMap.get(c.id);
+        const sameBranchOrShared =
+          !scope.effectiveBranch ||
+          !c.locationId ||
+          String(c.locationId).trim() === scope.effectiveBranch;
         return {
           id: c.id,
           name: c.name,
           phone: c.phone || '',
-          ...(restrictPii ? {} : { email: c.email || '', notes: c.notes || '' }),
+          ...(restrictPii
+            ? {}
+            : {
+                email: c.email || '',
+                address: c.address || '',
+                taxId: c.taxId || '',
+                notes: c.notes || '',
+                totalPurchases: c.totalPurchases ?? 0,
+                totalPaid: c.totalPaid ?? 0,
+              }),
           loyaltyPoints: c.loyaltyPoints ?? 0,
           loyaltyTier: c.loyaltyTier || 'Bronze Weaver',
-          creditLimit: cr?.creditLimit ?? c.creditLimit ?? 0,
-          outstandingBalance: cr?.outstandingBalance ?? c.outstandingBalance ?? 0,
+          ...(sameBranchOrShared
+            ? {
+                creditLimit: cr?.creditLimit ?? c.creditLimit ?? 0,
+                outstandingBalance: cr?.outstandingBalance ?? c.outstandingBalance ?? 0,
+              }
+            : {}),
         };
       });
-      return { ...paged, rows: projected };
+      const creditAccounts = scopedRows
+        .map((c) => {
+          const cr = creditMap.get(c.id);
+          if (!cr) return null;
+          const sameBranchOrShared =
+            !scope.effectiveBranch ||
+            !c.locationId ||
+            String(c.locationId).trim() === scope.effectiveBranch;
+          if (!sameBranchOrShared) return null;
+          if (restrictPii) {
+            return {
+              customerId: cr.customerId || c.id,
+              customerName: cr.customerName || c.name,
+              customerPhone: cr.customerPhone || c.phone || '',
+              creditLimit: cr.creditLimit ?? 0,
+              outstandingBalance: cr.outstandingBalance ?? 0,
+              isBlocked: Boolean(cr.isBlocked),
+            };
+          }
+          return { ...cr };
+        })
+        .filter(Boolean);
+      return {
+        ...paged,
+        rows: projected,
+        creditAccounts,
+        total: scope.effectiveBranch ? Math.min(paged.total, scopedRows.length < paged.rows.length ? projected.length : paged.total) : paged.total,
+      };
     });
   });
 
@@ -6074,33 +7603,73 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     const allowed = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant', 'auditor'];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, scope }) => {
       if ('error' in scope) return {};
-      const [rawSuppliers, rawInvoices, rawTxs] = await Promise.all([
-        readSourceRows(conn, fsDb, 'suppliers', 'suppliers'),
-        readSourceRows(conn, fsDb, 'supplier_invoices', 'supplierInvoices'),
-        readSourceRows(conn, fsDb, 'supplier_transactions', 'supplierTransactions'),
-      ]);
-      const scopedInvoices = rawInvoices.filter(
-        (inv) => !scope.effectiveBranch || inv.locationId === scope.effectiveBranch
-      );
-      const pagedInv = applyDateAndPagination(
-        scopedInvoices,
-        ['invoiceDate', 'createdAt'],
-        scope.fromDate,
-        scope.toDate,
-        scope.limit,
-        scope.offset
-      );
-      const scopedTxs = applyDateAndPagination(
-        rawTxs.filter((tx) => !scope.effectiveBranch || !tx.locationId || tx.locationId === scope.effectiveBranch),
-        ['date', 'timestamp'],
-        scope.fromDate,
-        scope.toDate,
-        scope.limit,
-        0
-      ).rows;
+      let pagedSuppliers: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+      let pagedInv: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+      let scopedTxs: Record<string, any>[] = [];
+
+      if (conn) {
+        const supWhere: string[] = [];
+        const supParams: any[] = [];
+        if (scope.effectiveBranch) { supWhere.push('`locationId` = ?'); supParams.push(scope.effectiveBranch); }
+        if (scope.search) {
+          const like = `%${escapeLikePattern(scope.search)}%`;
+          supWhere.push('(LOWER(`name`) LIKE ? OR LOWER(`companyName`) LIKE ? OR LOWER(`id`) LIKE ?)');
+          supParams.push(like, like, like);
+        }
+        const invWhere: string[] = [];
+        const invParams: any[] = [];
+        if (scope.effectiveBranch) { invWhere.push('`locationId` = ?'); invParams.push(scope.effectiveBranch); }
+        if (scope.fromDate) { invWhere.push('LEFT(`invoiceDate`, 10) >= ?'); invParams.push(scope.fromDate); }
+        if (scope.toDate) { invWhere.push('LEFT(`invoiceDate`, 10) <= ?'); invParams.push(scope.toDate); }
+        const txWhere: string[] = [];
+        const txParams: any[] = [];
+        if (scope.effectiveBranch) { txWhere.push('`locationId` = ?'); txParams.push(scope.effectiveBranch); }
+        if (scope.fromDate) { txWhere.push('LEFT(`date`, 10) >= ?'); txParams.push(scope.fromDate); }
+        if (scope.toDate) { txWhere.push('LEFT(`date`, 10) <= ?'); txParams.push(scope.toDate); }
+        const [supRes, invRes, txRes] = await Promise.all([
+          queryMysqlPaged(conn, 'suppliers', { whereSql: supWhere.join(' AND '), params: supParams, orderBySql: '`id` ASC', limit: scope.limit, offset: scope.offset }),
+          queryMysqlPaged(conn, 'supplier_invoices', { whereSql: invWhere.join(' AND '), params: invParams, orderBySql: '`invoiceDate` DESC, `id` DESC', limit: scope.limit, offset: scope.offset }),
+          queryMysqlPaged(conn, 'supplier_transactions', { whereSql: txWhere.join(' AND '), params: txParams, orderBySql: '`date` DESC, `id` DESC', limit: scope.limit, offset: 0 }),
+        ]);
+        pagedSuppliers = supRes;
+        pagedInv = invRes;
+        scopedTxs = txRes.rows;
+      } else if (fsDb) {
+        const branchFilters = scope.effectiveBranch ? [{ field: 'locationId', op: '==', value: scope.effectiveBranch }] : [];
+        const [rawSuppliers, rawInvoices, rawTxs] = await Promise.all([
+          queryFirestoreFiltered(fsDb, 'suppliers', branchFilters),
+          queryFirestoreFiltered(fsDb, 'supplierInvoices', branchFilters),
+          queryFirestoreFiltered(fsDb, 'supplierTransactions', branchFilters),
+        ]);
+        const scopedSuppliers = rawSuppliers.filter((s) => {
+          if (scope.effectiveBranch && s.locationId !== scope.effectiveBranch) return false;
+          if (scope.search) {
+            const hay = `${s.name || ''} ${s.companyName || ''} ${s.id || ''}`.toLowerCase();
+            if (!hay.includes(scope.search)) return false;
+          }
+          return true;
+        });
+        pagedSuppliers = applyDateAndPagination(scopedSuppliers, [], '', '', scope.limit, scope.offset);
+        const scopedInvoices = rawInvoices.filter((inv) => !scope.effectiveBranch || inv.locationId === scope.effectiveBranch);
+        pagedInv = applyDateAndPagination(scopedInvoices, ['invoiceDate', 'createdAt'], scope.fromDate, scope.toDate, scope.limit, scope.offset);
+        scopedTxs = applyDateAndPagination(
+          rawTxs.filter((tx) => !scope.effectiveBranch || tx.locationId === scope.effectiveBranch),
+          ['date', 'timestamp'],
+          scope.fromDate,
+          scope.toDate,
+          scope.limit,
+          0
+        ).rows;
+      } else {
+        pagedSuppliers = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+        pagedInv = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+      }
+
       return {
         ...pagedInv,
-        suppliers: rawSuppliers.slice(0, scope.limit),
+        suppliers: pagedSuppliers.rows,
+        totalSuppliers: pagedSuppliers.total,
+        suppliersHasMore: pagedSuppliers.hasMore,
         supplierInvoices: pagedInv.rows,
         supplierTransactions: scopedTxs,
         branchFilter: scope.effectiveBranch || 'all',
@@ -6112,19 +7681,23 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     const allowed = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, scope }) => {
       if ('error' in scope) return {};
-      const rawEvents = await readSourceRows(conn, fsDb, 'audit_events', 'auditEvents');
-      const scoped = rawEvents.filter(
-        (ev) => !scope.effectiveBranch || ev.branchId === scope.effectiveBranch
-      );
-      const paged = applyDateAndPagination(
-        scoped,
-        ['timestamp', 'createdAt'],
-        scope.fromDate,
-        scope.toDate,
-        scope.limit,
-        scope.offset
-      );
-      return { ...paged, branchFilter: scope.effectiveBranch || 'all' };
+      if (conn) {
+        const whereParts: string[] = [];
+        const params: any[] = [];
+        if (scope.effectiveBranch) { whereParts.push('`branchId` = ?'); params.push(scope.effectiveBranch); }
+        if (scope.fromDate) { whereParts.push('LEFT(`timestamp`, 10) >= ?'); params.push(scope.fromDate); }
+        if (scope.toDate) { whereParts.push('LEFT(`timestamp`, 10) <= ?'); params.push(scope.toDate); }
+        const paged = await queryMysqlPaged(conn, 'audit_events', { whereSql: whereParts.join(' AND '), params, orderBySql: '`timestamp` DESC, `id` DESC', limit: scope.limit, offset: scope.offset });
+        return { ...paged, branchFilter: scope.effectiveBranch || 'all' };
+      }
+      if (fsDb) {
+        const filters = scope.effectiveBranch ? [{ field: 'branchId', op: '==', value: scope.effectiveBranch }] : [];
+        const rawEvents = await queryFirestoreFiltered(fsDb, 'auditEvents', filters);
+        const scoped = rawEvents.filter((ev) => !scope.effectiveBranch || ev.branchId === scope.effectiveBranch);
+        const paged = applyDateAndPagination(scoped, ['timestamp', 'createdAt'], scope.fromDate, scope.toDate, scope.limit, scope.offset);
+        return { ...paged, branchFilter: scope.effectiveBranch || 'all' };
+      }
+      return { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false, branchFilter: scope.effectiveBranch || 'all' };
     });
   });
 
@@ -6135,30 +7708,40 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     ];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
       if ('error' in scope) return {};
-      const [rawBalances, rawMovements] = await Promise.all([
-        readSourceRows(conn, fsDb, 'stock_balances', 'stockBalances'),
-        readSourceRows(conn, fsDb, 'stock_movements', 'stockMovements'),
-      ]);
-      const scopedBal = rawBalances.filter(
-        (b) => !scope.effectiveBranch || b.branchId === scope.effectiveBranch
-      );
       const hideCosts = liveUser.role === 'cashier' || liveUser.role === 'staff';
-      const balancesOut = scopedBal.slice(scope.offset, scope.offset + scope.limit).map((b) => {
+      let balPage: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+      let movPage: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+
+      if (conn) {
+        const balWhere = scope.effectiveBranch ? '`branchId` = ?' : '';
+        const balParams = scope.effectiveBranch ? [scope.effectiveBranch] : [];
+        const movWhereParts: string[] = [];
+        const movParams: any[] = [];
+        if (scope.effectiveBranch) { movWhereParts.push('`branchId` = ?'); movParams.push(scope.effectiveBranch); }
+        if (scope.fromDate) { movWhereParts.push('LEFT(`timestamp`, 10) >= ?'); movParams.push(scope.fromDate); }
+        if (scope.toDate) { movWhereParts.push('LEFT(`timestamp`, 10) <= ?'); movParams.push(scope.toDate); }
+        [balPage, movPage] = await Promise.all([
+          queryMysqlPaged(conn, 'stock_balances', { whereSql: balWhere, params: balParams, orderBySql: '`id` ASC', limit: scope.limit, offset: scope.offset }),
+          queryMysqlPaged(conn, 'stock_movements', { whereSql: movWhereParts.join(' AND '), params: movParams, orderBySql: '`timestamp` DESC, `id` DESC', limit: scope.limit, offset: scope.offset }),
+        ]);
+      } else if (fsDb) {
+        const filters = scope.effectiveBranch ? [{ field: 'branchId', op: '==', value: scope.effectiveBranch }] : [];
+        const [rawBalances, rawMovements] = await Promise.all([
+          queryFirestoreFiltered(fsDb, 'stockBalances', filters),
+          queryFirestoreFiltered(fsDb, 'stockMovements', filters),
+        ]);
+        balPage = applyDateAndPagination(rawBalances.filter((b) => !scope.effectiveBranch || b.branchId === scope.effectiveBranch), [], '', '', scope.limit, scope.offset);
+        movPage = applyDateAndPagination(rawMovements.filter((m) => !scope.effectiveBranch || m.branchId === scope.effectiveBranch), ['timestamp'], scope.fromDate, scope.toDate, scope.limit, scope.offset);
+      } else {
+        balPage = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+        movPage = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+      }
+
+      const balancesOut = balPage.rows.map((b) => {
         if (!hideCosts) return b;
         const { avgUnitCost: _a, totalValuation: _v, ...rest } = b;
         return rest;
       });
-      const scopedMov = rawMovements.filter(
-        (m) => !scope.effectiveBranch || m.branchId === scope.effectiveBranch
-      );
-      const movPage = applyDateAndPagination(
-        scopedMov,
-        ['timestamp'],
-        scope.fromDate,
-        scope.toDate,
-        scope.limit,
-        scope.offset
-      );
       const movementsOut = movPage.rows.map((m) => {
         if (!hideCosts) return m;
         const { unitCostAtEvent: _u, totalCostImpact: _t, ...rest } = m;
@@ -6167,7 +7750,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return {
         stockBalances: balancesOut,
         stockMovements: movementsOut,
-        totalBalances: scopedBal.length,
+        totalBalances: balPage.total,
         totalMovements: movPage.total,
         branchFilter: scope.effectiveBranch || 'all',
       };
@@ -6178,35 +7761,274 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     const allowed = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, scope }) => {
       if ('error' in scope) return {};
-      const rawStaff = await readSourceRows(conn, fsDb, 'staff_users', 'staffUsers');
-      const scoped = rawStaff.filter(
-        (u) =>
-          !scope.effectiveBranch ||
-          u.assignedLocationId === 'all' ||
-          u.assignedLocationId === scope.effectiveBranch
-      );
-      const projected = scoped.slice(scope.offset, scope.offset + scope.limit).map((u) => ({
+      let paged: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+      if (conn) {
+        const whereSql = scope.effectiveBranch ? '(`assignedLocationId` = ? OR `assignedLocationId` = ?)' : '';
+        const params = scope.effectiveBranch ? [scope.effectiveBranch, 'all'] : [];
+        paged = await queryMysqlPaged(conn, 'staff_users', {
+          columns: '`id`, `name`, `username`, `role`, `assignedLocationId`, `active`, `sessionVersion`, `phone`, `email`, `customPermissions`',
+          whereSql,
+          params,
+          orderBySql: '`id` ASC',
+          limit: scope.limit,
+          offset: scope.offset,
+        });
+      } else if (fsDb) {
+        const rawStaff = await queryFirestoreFiltered(fsDb, 'staffUsers', []);
+        const scoped = rawStaff.filter((u) => !scope.effectiveBranch || u.assignedLocationId === 'all' || u.assignedLocationId === scope.effectiveBranch);
+        paged = applyDateAndPagination(scoped, [], '', '', scope.limit, scope.offset);
+      } else {
+        paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+      }
+
+      const projected = paged.rows.map((u) => ({
         id: u.id,
         name: u.name,
         username: u.username,
         role: u.role,
-        assignedLocationId: u.assignedLocationId
-          ? String(u.assignedLocationId).trim()
-          : u.role === 'super_admin'
-          ? 'all'
-          : '',
+        assignedLocationId: u.assignedLocationId ? String(u.assignedLocationId).trim() : u.role === 'super_admin' ? 'all' : '',
         active: u.active !== 0 && u.active !== false,
         sessionVersion: Number(u.sessionVersion ?? 1) || 1,
         phone: u.phone || '',
         email: u.email || '',
         customPermissions: u.customPermissions || {},
       }));
-      return {
-        rows: projected,
-        total: scoped.length,
-        limit: scope.limit,
-        offset: scope.offset,
+      return { rows: projected, total: paged.total, limit: paged.limit, offset: paged.offset, hasMore: paged.hasMore };
+    });
+  });
+
+  app.post('/api/erp/query/fabrics', apiRateLimiter, async (req, res) => {
+    const allowed = [
+      'super_admin', 'branch_admin', 'store_manager', 'inventory_manager',
+      'cashier', 'accountant', 'auditor', 'wholesale_manager',
+      'cutting_master', 'tailor_master', 'staff',
+    ];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
+      if ('error' in scope) return {};
+      const hideSensitiveCatalog = ['cashier', 'staff', 'cutting_master', 'tailor_master'].includes(liveUser.role);
+      let paged: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
+
+      if (conn) {
+        const whereParts: string[] = [];
+        const params: any[] = [];
+        if (scope.search) {
+          const like = `%${escapeLikePattern(scope.search)}%`;
+          whereParts.push('(LOWER(`name`) LIKE ? OR LOWER(`code`) LIKE ? OR LOWER(`barcode`) LIKE ?)');
+          params.push(like, like, like);
+        }
+        paged = await queryMysqlPaged(conn, 'fabrics', {
+          whereSql: whereParts.join(' AND '),
+          params,
+          orderBySql: '`id` ASC',
+          limit: scope.limit,
+          offset: scope.offset,
+        });
+      } else if (fsDb) {
+        const raw = await queryFirestoreFiltered(fsDb, 'fabrics', []);
+        const filtered = raw.filter((f) => {
+          if (scope.search) {
+            const hay = `${f.name || ''} ${f.code || ''} ${f.barcode || ''} ${f.id || ''}`.toLowerCase();
+            if (!hay.includes(scope.search)) return false;
+          }
+          return true;
+        });
+        paged = applyDateAndPagination(filtered, [], '', '', scope.limit, scope.offset);
+      } else {
+        paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
+      }
+
+      const projectStockMap = (stockObj: any): Record<string, number> => {
+        if (!stockObj || typeof stockObj !== 'object') return {};
+        if (!scope.effectiveBranch) return { ...stockObj };
+        const val = stockObj[scope.effectiveBranch];
+        return val !== undefined ? { [scope.effectiveBranch]: Number(val) } : {};
       };
+
+      const projected = paged.rows.map((fab) => {
+        const safeVariants = Array.isArray(fab.variants)
+          ? fab.variants.map((v: any) => {
+              if (!v || typeof v !== 'object') return v;
+              const vCopy: Record<string, any> = {
+                ...v,
+                stockByLocation: projectStockMap(v.stockByLocation),
+              };
+              if (hideSensitiveCatalog) {
+                delete vCopy.costPrice;
+                delete vCopy.purchaseCost;
+                delete vCopy.wholesalePrice;
+                delete vCopy.supplierId;
+                delete vCopy.supplierName;
+                delete vCopy.purchaseBillRef;
+                delete vCopy.marginPercent;
+              }
+              return vCopy;
+            })
+          : fab.variants;
+
+        const safeBarcodeVariants = Array.isArray(fab.barcodePriceVariants)
+          ? fab.barcodePriceVariants.map((bv: any) => {
+              if (!bv || typeof bv !== 'object') return bv;
+              const bvCopy: Record<string, any> = { ...bv };
+              if (bvCopy.stockByLocation) bvCopy.stockByLocation = projectStockMap(bvCopy.stockByLocation);
+              if (hideSensitiveCatalog) {
+                delete bvCopy.costPrice;
+                delete bvCopy.purchaseCost;
+                delete bvCopy.wholesalePrice;
+                delete bvCopy.supplierId;
+                delete bvCopy.supplierName;
+                delete bvCopy.purchaseBillRef;
+                delete bvCopy.marginPercent;
+              }
+              return bvCopy;
+            })
+          : fab.barcodePriceVariants;
+
+        const out: Record<string, any> = {
+          ...fab,
+          stockByLocation: projectStockMap(fab.stockByLocation),
+          ...(safeVariants !== undefined ? { variants: safeVariants } : {}),
+          ...(safeBarcodeVariants !== undefined ? { barcodePriceVariants: safeBarcodeVariants } : {}),
+        };
+
+        if (hideSensitiveCatalog) {
+          delete out.costPrice;
+          delete out.purchaseCost;
+          delete out.purchasePrice;
+          delete out.lastPurchasePrice;
+          delete out.landedCost;
+          delete out.unitCost;
+          delete out.wholesalePrice;
+          delete out.supplierId;
+          delete out.supplierName;
+          delete out.vendorCode;
+          delete out.millContact;
+          delete out.purchaseBillRef;
+          delete out.sourcingNotes;
+          delete out.sourcingInfo;
+          delete out.marginPercent;
+          delete out.avgUnitCost;
+          delete out.totalValuation;
+          delete out.valuation;
+        }
+        return out;
+      });
+
+      return { ...paged, rows: projected, fabrics: projected, branchFilter: scope.effectiveBranch || 'all' };
+    });
+  });
+
+  app.post('/api/erp/query/settings', apiRateLimiter, async (req, res) => {
+    const allowed = [
+      'super_admin', 'branch_admin', 'store_manager', 'inventory_manager',
+      'cashier', 'accountant', 'auditor', 'wholesale_manager',
+      'cutting_master', 'tailor_master', 'staff',
+    ];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser }) => {
+      let raw: Record<string, any> | null = null;
+      if (conn) {
+        try {
+          const [rows]: any = await conn.query('SELECT * FROM `store_settings` WHERE `id` = ? LIMIT 1', ['store_main']);
+          if (Array.isArray(rows) && rows[0]) {
+            raw = parseRowJsonFields(rows[0]);
+          } else {
+            const [rows2]: any = await conn.query('SELECT * FROM `store_settings` WHERE `id` = ? LIMIT 1', ['global_config']);
+            if (Array.isArray(rows2) && rows2[0]) raw = parseRowJsonFields(rows2[0]);
+          }
+        } catch (err: any) {
+          if (err?.code === 'ER_NO_SUCH_TABLE') {
+            throw new RedTeamSecurityError(
+              'SCHEMA_TABLE_MISSING',
+              'SCHEMA_TABLE_MISSING: Required table "store_settings" does not exist.',
+              503
+            );
+          }
+          throw err;
+        }
+      } else if (fsDb) {
+        const snap = await fsDb.collection('storeSettings').doc('global_config').get();
+        raw = snap.exists ? (snap.data() || {}) : null;
+      }
+
+      if (!raw) {
+        return { settings: null };
+      }
+
+      // Always scrub credentials / sensitive secrets from any API response
+      const sanitizeDbAndSecrets = (s: Record<string, any>) => {
+        const copy = { ...s };
+        delete copy.dummyAdminSettings;
+        delete copy.apiKeys;
+        delete copy.internalSecrets;
+        if (copy.databaseConfig && typeof copy.databaseConfig === 'object') {
+          copy.databaseConfig = {
+            ...copy.databaseConfig,
+            password: '',
+            connectionUri: typeof copy.databaseConfig.connectionUri === 'string'
+              ? copy.databaseConfig.connectionUri.replace(/:([^:@]+)@/, ':***@')
+              : '',
+          };
+        }
+        return copy;
+      };
+
+      if (liveUser.role === 'super_admin') {
+        return { settings: sanitizeDbAndSecrets(raw), projection: 'super_admin' };
+      }
+
+      // Public + POS-safe operational fields only (no databaseConfig, no security/infra internals)
+      const publicSafeFields = {
+        businessName: raw.businessName || raw.storeName || '',
+        tagline: raw.tagline || '',
+        phone: raw.phone || '',
+        email: raw.email || '',
+        address: raw.address || '',
+        currencySymbol: raw.currencySymbol || '',
+        currencyCode: raw.currencyCode || '',
+        dashboardLogoUrl: raw.dashboardLogoUrl || '',
+        printerLogoUrl: raw.printerLogoUrl || '',
+        websiteLogoUrl: raw.websiteLogoUrl || '',
+        faviconUrl: raw.faviconUrl || '',
+        showLogoOnReceipt: Boolean(raw.showLogoOnReceipt),
+        branchPhoneContacts: raw.branchPhoneContacts || [],
+        invoicePrefix: raw.invoicePrefix || '',
+        receiptPaperSize: raw.receiptPaperSize || 'thermal_80mm',
+        showTaxBreakupOnReceipt: Boolean(raw.showTaxBreakupOnReceipt),
+        termsAndConditions: raw.termsAndConditions || '',
+        posHeading: raw.posHeading || '',
+        posSubheading: raw.posSubheading || '',
+        posAnnouncement: raw.posAnnouncement || '',
+        posBadgeText: raw.posBadgeText || '',
+        isTaxEnabled: raw.isTaxEnabled,
+        defaultTaxRatePercent: raw.defaultTaxRatePercent,
+        taxInclusivePricing: Boolean(raw.taxInclusivePricing),
+        scannerMode: raw.scannerMode || 'instant_add',
+        customCategories: raw.customCategories || [],
+        customWeaveTypes: raw.customWeaveTypes || [],
+        customUnits: raw.customUnits || [],
+        customPaymentMethods: raw.customPaymentMethods || [],
+        customTaxSlabs: raw.customTaxSlabs || [],
+      };
+
+      if (['branch_admin', 'store_manager', 'accountant', 'auditor'].includes(liveUser.role)) {
+        return {
+          settings: {
+            ...publicSafeFields,
+            allowNegativeStockSale: Boolean(raw.allowNegativeStockSale),
+            defaultLowStockThreshold: raw.defaultLowStockThreshold ?? 5,
+            invoiceNumberingScope: raw.invoiceNumberingScope || 'branch_unique',
+            purchaseBillPrefix: raw.purchaseBillPrefix || '',
+            transferPrefix: raw.transferPrefix || '',
+            wholesalePrefix: raw.wholesalePrefix || '',
+            billingCounters: raw.billingCounters || [],
+            pettyCashCategories: raw.pettyCashCategories || [],
+            vendorCategories: raw.vendorCategories || [],
+            customCustomerCategories: raw.customCustomerCategories || [],
+          },
+          projection: 'manager_operational',
+        };
+      }
+
+      return { settings: publicSafeFields, projection: 'pos_operational' };
     });
   });
 }

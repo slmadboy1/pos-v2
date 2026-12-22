@@ -53,7 +53,34 @@ export function parseRealMysqlTestConfig(
 
 /**
  * Complete MySQL 8.x InnoDB schema matching server/erpRoutes.ts and migrationBackfillEngine.ts.
- * Includes strict PRIMARY KEYs, UNIQUE indexes, and FOREIGN KEY constraints.
+ * Includes strict PRIMARY KEYs, UNIQUE indexes, CHECK constraints, and FOREIGN KEY constraints.
+ *
+ * Referential integrity policy (SEC Audit P11):
+ * Enforced FOREIGN KEYs:
+ *   - journal_entries.fiscalPeriodId       -> fiscal_periods.id
+ *   - journal_lines.journalEntryId       -> journal_entries.id
+ *   - journal_lines.accountId            -> chart_of_accounts.id
+ *   - customer_credit_accounts.customerId-> customers.id
+ *   - customer_credit_txs.customerId     -> customers.id
+ *   - supplier_transactions.supplierId   -> suppliers.id
+ *   - inward_purchase_orders.supplierId  -> suppliers.id
+ *   - goods_received_notes.purchaseOrderId -> inward_purchase_orders.id (nullable for direct GRN)
+ *   - goods_received_notes.supplierId    -> suppliers.id
+ *   - supplier_invoices.supplierId       -> suppliers.id
+ *   - supplier_invoices.purchaseOrderId  -> inward_purchase_orders.id (nullable)
+ *   - supplier_invoices.grnId            -> goods_received_notes.id (nullable)
+ *   - payment_allocations.supplierInvoiceId -> supplier_invoices.id
+ *   - payment_allocations.supplierId     -> suppliers.id
+ *
+ * Intentionally soft-referenced (NO hard FK, by design):
+ *   - sales.customerId: walk-in/guest sales may omit or use ephemeral customer IDs.
+ *   - stock_movements / inventory_cost_snapshots: immutable forensic history; must survive archival/re-keying of operational docs or fabric catalog entries.
+ *   - audit_events: strictly independent forensic log; must commit even if target entity is transient, rejected, or later archived (e.g., failed override attempts for unknown usernames).
+ *   - sync_idempotency_keys: decoupled replay-protection store; stores operationType + resultDocId without coupling to specific doc tables.
+ *   - returns.originalSaleId / return_vouchers.originalInvoiceNumber: legacy imported returns may reference archived invoices.
+ *   - cheques.partyId / inter_branch_settlements.* / cash_transactions.referenceId: polymorphic references across customers, suppliers, banks, and branches.
+ *   - *.locationId / *.branchId: allows bootstrap/global ('all') or warehouse-node references without locking branch creation order during migrations.
+ *   - bank_accounts / staff_credentials_private: managed independently during credential/treasury migration bootstrapping.
  */
 export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
   {
@@ -313,7 +340,8 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       outstandingBalance DECIMAL(14,2) NOT NULL DEFAULT 0,
       isBlocked TINYINT(1) NOT NULL DEFAULT 0,
       lastPaymentDate VARCHAR(64),
-      lastPaymentAmount DECIMAL(14,2)
+      lastPaymentAmount DECIMAL(14,2),
+      CONSTRAINT fk_cca_customer FOREIGN KEY (customerId) REFERENCES customers(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -332,7 +360,9 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       referenceNumber VARCHAR(128),
       description TEXT,
       createdBy VARCHAR(128),
-      notes TEXT
+      notes TEXT,
+      INDEX idx_cctx_customer (customerId),
+      CONSTRAINT fk_cctx_customer FOREIGN KEY (customerId) REFERENCES customers(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -362,7 +392,9 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       paymentMethod VARCHAR(32),
       referenceNumber VARCHAR(128),
       createdBy VARCHAR(128),
-      notes TEXT
+      notes TEXT,
+      INDEX idx_stx_supplier (supplierId),
+      CONSTRAINT fk_stx_supplier FOREIGN KEY (supplierId) REFERENCES suppliers(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -378,7 +410,9 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       taxTotal DECIMAL(14,2) DEFAULT 0,
       grandTotal DECIMAL(14,2) DEFAULT 0,
       status VARCHAR(32) NOT NULL,
-      items JSON
+      items JSON,
+      INDEX idx_po_supplier (supplierId),
+      CONSTRAINT fk_po_supplier FOREIGN KEY (supplierId) REFERENCES suppliers(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -394,7 +428,11 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       date VARCHAR(32) NOT NULL,
       totalAcceptedAmount DECIMAL(14,2) NOT NULL DEFAULT 0,
       status VARCHAR(32) NOT NULL,
-      items JSON
+      items JSON,
+      INDEX idx_grn_po (purchaseOrderId),
+      INDEX idx_grn_supplier (supplierId),
+      CONSTRAINT fk_grn_po FOREIGN KEY (purchaseOrderId) REFERENCES inward_purchase_orders(id),
+      CONSTRAINT fk_grn_supplier FOREIGN KEY (supplierId) REFERENCES suppliers(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -419,7 +457,11 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       matchVarianceAmount DECIMAL(14,2) NOT NULL DEFAULT 0,
       status VARCHAR(32) NOT NULL,
       journalEntryId VARCHAR(64),
-      lines JSON
+      \`lines\` JSON,
+      INDEX idx_sinv_supplier_loc (supplierId, locationId),
+      CONSTRAINT fk_sinv_supplier FOREIGN KEY (supplierId) REFERENCES suppliers(id),
+      CONSTRAINT fk_sinv_po FOREIGN KEY (purchaseOrderId) REFERENCES inward_purchase_orders(id),
+      CONSTRAINT fk_sinv_grn FOREIGN KEY (grnId) REFERENCES goods_received_notes(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -431,7 +473,10 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       supplierId VARCHAR(64) NOT NULL,
       allocatedAmount DECIMAL(14,2) NOT NULL,
       allocatedDate VARCHAR(32) NOT NULL,
-      createdBy VARCHAR(128) NOT NULL
+      createdBy VARCHAR(128) NOT NULL,
+      INDEX idx_palloc_inv (supplierInvoiceId),
+      CONSTRAINT fk_palloc_invoice FOREIGN KEY (supplierInvoiceId) REFERENCES supplier_invoices(id),
+      CONSTRAINT fk_palloc_supplier FOREIGN KEY (supplierId) REFERENCES suppliers(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {
@@ -711,11 +756,19 @@ export async function resetAndSeedRealMysqlTestDb(
       );
     }
 
-    const fp = buildDefaultFiscalPeriod(postingDate);
-    await rootConn.query(
-      'INSERT INTO `fiscal_periods` (`id`, `code`, `name`, `startDate`, `endDate`, `status`) VALUES (?, ?, ?, ?, ?, ?)',
-      [fp.id, fp.code, fp.name, fp.startDate, fp.endDate, fp.status]
-    );
+    const periodsToSeed = new Map<string, ReturnType<typeof buildDefaultFiscalPeriod>>();
+    const fpRequested = buildDefaultFiscalPeriod(postingDate);
+    periodsToSeed.set(fpRequested.id, fpRequested);
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const fpToday = buildDefaultFiscalPeriod(todayIso);
+    periodsToSeed.set(fpToday.id, fpToday);
+
+    for (const fp of periodsToSeed.values()) {
+      await rootConn.query(
+        'INSERT INTO `fiscal_periods` (`id`, `code`, `name`, `startDate`, `endDate`, `status`) VALUES (?, ?, ?, ?, ?, ?)',
+        [fp.id, fp.code, fp.name, fp.startDate, fp.endDate, fp.status]
+      );
+    }
 
     return { mysqlVersion };
   } finally {

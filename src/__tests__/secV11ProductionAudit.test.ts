@@ -654,8 +654,14 @@ describe('SEC V11 — Production Readiness & Infrastructure Red-Team Suite', () 
     const mockConn: any = {
       query: async (sql: string) => {
         recordedStatements.push(sql);
-        if (sql.startsWith('SELECT version FROM `schema_migrations`')) {
-          return [[{ version: 'migration_001' }]];
+        if (sql.includes('GET_LOCK')) {
+          return [[{ acquired: 1 }]];
+        }
+        if (sql.includes('RELEASE_LOCK')) {
+          return [[{ released: 1 }]];
+        }
+        if (sql.startsWith('SELECT version') && sql.includes('`schema_migrations`')) {
+          return [[{ version: 'migration_001', status: 'applied' }]];
         }
         if (sql.startsWith('ALTER TABLE `staff_users` ADD COLUMN `sessionVersion`')) {
           const err: any = new Error('Duplicate column name');

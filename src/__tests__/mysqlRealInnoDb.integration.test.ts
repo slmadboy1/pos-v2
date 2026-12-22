@@ -4,6 +4,7 @@ import express from 'express';
 import mysql from 'mysql2/promise';
 import { afterAll, describe, expect, it } from 'vitest';
 import { hashSecretScrypt } from '../server/erpAuth';
+import { applyServerMysqlMigrations } from '../server/mysqlMigrations';
 import { registerErpServerRoutes } from '../server/erpRoutes';
 import {
   parseRealMysqlTestConfig,
@@ -17,6 +18,13 @@ import { FabricItem } from '../types';
 
 const SIGNING_SECRET = 'real_mysql_innodb_integration_secret_32_bytes_min';
 const realMysqlConfig = parseRealMysqlTestConfig();
+const requireRealMysql = String(process.env.REQUIRE_REAL_MYSQL || '').toLowerCase() === 'true';
+
+if (requireRealMysql && !realMysqlConfig) {
+  throw new Error(
+    'REQUIRE_REAL_MYSQL=true but neither MYSQL_TEST_URL nor MYSQL_TEST_HOST is configured. Refusing to skip real MySQL tests.'
+  );
+}
 
 function makeFabric(overrides: Partial<FabricItem> = {}): FabricItem {
   return {
@@ -301,8 +309,8 @@ describe('Real MySQL 8.x/InnoDB Integration Harness Configuration & DDL Self-Che
   });
 });
 
-describe.skipIf(!realMysqlConfig)(
-  '[OPTIONAL INTEGRATION - Real MySQL 8.x/InnoDB] Live Database ACID Concurrency & Rollback Suite',
+describe.skipIf(!realMysqlConfig && !requireRealMysql)(
+  '[Real MySQL 8.x/InnoDB] Live Database ACID Concurrency & Rollback Suite',
   () => {
     const openClosers: Array<() => Promise<void>> = [];
 
@@ -473,7 +481,7 @@ describe.skipIf(!realMysqlConfig)(
 
     it('3. Real InnoDB: concurrent credit-limit usage enforces creditLimit via FOR UPDATE and stamps balanceAfter', async () => {
       const { cfg, harness, cashierToken } = await setupFreshRealDb();
-      const fab = makeFabric();
+      const fab = makeFabric({ taxRatePercent: 0 });
       await execSql(
         cfg,
         'INSERT INTO `fabrics` (`id`, `code`, `name`, `unit`, `costPrice`, `retailPrice`, `wholesalePrice`, `taxRatePercent`, `stockByLocation`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1033,7 +1041,12 @@ describe.skipIf(!realMysqlConfig)(
       await execSql(
         cfg,
         'INSERT INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        ['fab_merino_1__base__wh_loc_main_backstore', 'fab_merino_1', 'base', 'loc_main', 'wh_loc_main_backstore', 10, 0, 0, 10, 1000, 10000, '2026-11-15T09:00:00.000Z']
+        ['fab_merino_1__base__wh_loc_main_back_store', 'fab_merino_1', 'base', 'loc_main', 'wh_loc_main_back_store', 10, 0, 0, 10, 1000, 10000, '2026-11-15T09:00:00.000Z']
+      );
+      await execSql(
+        cfg,
+        'INSERT INTO `suppliers` (`id`, `name`, `locationId`, `totalPurchases`, `paidAmount`, `outstandingPayable`) VALUES (?, ?, ?, ?, ?, ?)',
+        ['sup_real_1', 'Mill A', 'loc_main', 0, 0, 0]
       );
       await execSql(
         cfg,
@@ -1094,7 +1107,7 @@ describe.skipIf(!realMysqlConfig)(
 
       const [bal] = await harness.queryRows(
         'SELECT * FROM `stock_balances` WHERE id = ?',
-        ['fab_merino_1__base__wh_loc_main_backstore']
+        ['fab_merino_1__base__wh_loc_main_back_store']
       );
       expect(Number(bal.onHandQty)).toBe(16);
       // AVCO = (10*1000 + 6*1200) / 16 = 17200 / 16 = 1075
@@ -1113,12 +1126,12 @@ describe.skipIf(!realMysqlConfig)(
           entry: {
             postingDate: '2026-11-15',
             locationId: 'loc_main',
-            sourceModule: 'manual',
+            sourceModule: 'manual_journal',
             sourceDocumentId: 'man_doc_01',
             description: 'Opening capital injection',
             lines: [
-              { accountCode: '1010', debit: 5000, credit: 0, locationId: 'loc_main' },
-              { accountCode: '3000', debit: 0, credit: 5000, locationId: 'loc_main' },
+              { accountId: 'coa_1010', debit: 5000, credit: 0, locationId: 'loc_main' },
+              { accountId: 'coa_3100', debit: 0, credit: 5000, locationId: 'loc_main' },
             ],
           },
         },
@@ -1130,10 +1143,10 @@ describe.skipIf(!realMysqlConfig)(
         '/api/erp/accounting/close-period',
         {
           config: { activeProvider: 'mysql' },
-          idempotencyKey: 'real_close_2026_11',
+          idempotencyKey: 'real_close_2026-11',
           locationId: 'loc_main',
           fiscalPeriod: {
-            id: 'fp_2026_11',
+            id: 'fp_2026-11',
             code: '2026-11',
             name: 'November 2026',
             startDate: '2026-11-01',
@@ -1153,12 +1166,12 @@ describe.skipIf(!realMysqlConfig)(
           entry: {
             postingDate: '2026-11-20',
             locationId: 'loc_main',
-            sourceModule: 'manual',
+            sourceModule: 'manual_journal',
             sourceDocumentId: 'man_doc_02',
             description: 'Should fail on closed period',
             lines: [
-              { accountCode: '1010', debit: 100, credit: 0, locationId: 'loc_main' },
-              { accountCode: '3000', debit: 0, credit: 100, locationId: 'loc_main' },
+              { accountId: 'coa_1010', debit: 100, credit: 0, locationId: 'loc_main' },
+              { accountId: 'coa_3100', debit: 0, credit: 100, locationId: 'loc_main' },
             ],
           },
         },
@@ -1234,7 +1247,7 @@ describe.skipIf(!realMysqlConfig)(
         hasDumpTools = false;
       }
       if (!hasDumpTools) {
-        return;
+        throw new Error('Required binaries mysqldump and mysql must be installed on PATH for backup/restore verification.');
       }
 
       const { cfg, harness, adminToken, cashierToken } = await setupFreshRealDb();
@@ -1264,15 +1277,27 @@ describe.skipIf(!realMysqlConfig)(
           2000,
           1600,
           5,
-          JSON.stringify({ loc_main: 8 }),
+          JSON.stringify({ loc_main: 0 }),
           JSON.stringify(variantFab.variants),
         ]
       );
-      await execSql(
-        cfg,
-        'INSERT INTO `stock_balances` (`id`, `fabricId`, `variantId`, `branchId`, `warehouseLocationId`, `onHandQty`, `reservedQty`, `inTransitQty`, `availableQty`, `avgUnitCost`, `totalValuation`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        ['fab_var_1__var_crimson_m__wh_loc_main_showroom', 'fab_var_1', 'var_crimson_m', 'loc_main', 'wh_loc_main_showroom', 8, 0, 0, 8, 1000, 8000, '2026-11-15T09:00:00.000Z']
+      const openAdjustRes = await harness.postJson(
+        '/api/erp/inventory/adjust',
+        {
+          config: { activeProvider: 'mysql' },
+          idempotencyKey: 'real_backup_open_var_1',
+          fabricId: 'fab_var_1',
+          variantId: 'var_crimson_m',
+          branchId: 'loc_main',
+          warehouseLocationId: 'wh_loc_main_showroom',
+          deltaQty: 8,
+          unitCost: 1000,
+          movementType: 'opening_balance',
+          reason: 'Opening variant balance',
+        },
+        { Authorization: `Bearer ${adminToken}` }
       );
+      expect(openAdjustRes.status).toBe(200);
 
       const saleRes = await harness.postJson(
         '/api/erp/sales/post',
@@ -1358,6 +1383,143 @@ describe.skipIf(!realMysqlConfig)(
       expect(integrityRes.status).toBe(200);
       expect(integrityRes.data.report.overallStatus).toBe('PASS');
       expect(integrityRes.data.report.criticalCount).toBe(0);
+    });
+
+    it('14. Real InnoDB: concurrent applyServerMysqlMigrations() uses GET_LOCK advisory lock, times out blocked runner, and safely retries failed/partial step', async () => {
+      const cfg = realMysqlConfig!;
+      const rootConn = await mysql.createConnection({
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        ssl: cfg.ssl,
+      });
+      const migDb = `${cfg.database}_mig_lock_verify`;
+      try {
+        await rootConn.query(`DROP DATABASE IF EXISTS \`${migDb}\``);
+        await rootConn.query(`CREATE DATABASE \`${migDb}\` DEFAULT CHARACTER SET utf8mb4`);
+      } finally {
+        await rootConn.end();
+      }
+
+      const connA = await mysql.createConnection({
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: migDb,
+        ssl: cfg.ssl,
+      });
+      const connB = await mysql.createConnection({
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: migDb,
+        ssl: cfg.ssl,
+      });
+      try {
+        const [r1, r2] = await Promise.all([
+          applyServerMysqlMigrations({ conn: connA, requestedVersion: 'latest', actorId: 'runner_A', lockTimeoutSec: 30 }),
+          applyServerMysqlMigrations({ conn: connB, requestedVersion: 'latest', actorId: 'runner_B', lockTimeoutSec: 30 }),
+        ]);
+
+        const appliedSets = [r1.appliedVersions.length, r2.appliedVersions.length].sort((a, b) => a - b);
+        expect(appliedSets).toEqual([0, 4]);
+
+        // Verify lock contention fails cleanly with MIGRATION_LOCK_TIMEOUT
+        const [holdRows]: any = await connA.query("SELECT GET_LOCK('razt_schema_migration', 5) AS acq");
+        expect(Number(holdRows[0].acq)).toBe(1);
+        try {
+          await expect(
+            applyServerMysqlMigrations({ conn: connB, requestedVersion: 'latest', actorId: 'runner_B', lockTimeoutSec: 1 })
+          ).rejects.toThrow(/advisory lock/i);
+        } finally {
+          await connA.query("SELECT RELEASE_LOCK('razt_schema_migration')");
+        }
+
+        // Simulate partial/failed migration_004 and verify safe retry marks it 'applied'
+        await connA.query("UPDATE `schema_migrations` SET `status` = 'failed', `lastError` = 'Simulated crash' WHERE `version` = 'migration_004'");
+        const retryRes = await applyServerMysqlMigrations({
+          conn: connA,
+          requestedVersion: 'latest',
+          actorId: 'runner_retry',
+          lockTimeoutSec: 15,
+        });
+        expect(retryRes.retriedVersions).toContain('migration_004');
+        expect(retryRes.appliedVersions).toContain('migration_004');
+        const [migRow]: any = await connA.query("SELECT status, lastError FROM `schema_migrations` WHERE `version` = 'migration_004'");
+        expect(migRow[0].status).toBe('applied');
+        expect(migRow[0].lastError).toBeNull();
+      } finally {
+        await connA.end();
+        await connB.end();
+      }
+    });
+
+    it('15. Real InnoDB: /api/erp/query/customers paginates 1,200 rows at DB level (WHERE + LIMIT/OFFSET + COUNT)', async () => {
+      const { cfg, harness, adminToken } = await setupFreshRealDb();
+      const conn = await mysql.createConnection({
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database,
+        ssl: cfg.ssl,
+      });
+      try {
+        const batchSize = 200;
+        for (let start = 0; start < 1200; start += batchSize) {
+          const vals: any[] = [];
+          const placeholders: string[] = [];
+          for (let i = start; i < start + batchSize; i++) {
+            const idx = String(i + 1).padStart(4, '0');
+            placeholders.push('(?, ?, ?, ?, ?, ?, ?)');
+            vals.push(
+              `cust_pg_${idx}`,
+              i % 10 === 0 ? `VIP Silk Buyer ${idx}` : `Customer ${idx}`,
+              `07700${idx}`,
+              10000,
+              0,
+              0,
+              0
+            );
+          }
+          await conn.query(
+            `INSERT INTO \`customers\` (\`id\`, \`name\`, \`phone\`, \`creditLimit\`, \`outstandingBalance\`, \`totalPurchases\`, \`loyaltyPoints\`) VALUES ${placeholders.join(',')}`,
+            vals
+          );
+        }
+      } finally {
+        await conn.end();
+      }
+
+      const page1 = await harness.postJson(
+        '/api/erp/query/customers',
+        { config: { activeProvider: 'mysql' }, limit: 50, offset: 0 },
+        { Authorization: `Bearer ${adminToken}` }
+      );
+      expect(page1.status).toBe(200);
+      expect(page1.data.total).toBe(1200);
+      expect(page1.data.rows.length).toBe(50);
+
+      const page2 = await harness.postJson(
+        '/api/erp/query/customers',
+        { config: { activeProvider: 'mysql' }, limit: 50, offset: 1180 },
+        { Authorization: `Bearer ${adminToken}` }
+      );
+      expect(page2.status).toBe(200);
+      expect(page2.data.total).toBe(1200);
+      expect(page2.data.rows.length).toBe(20);
+
+      const filtered = await harness.postJson(
+        '/api/erp/query/customers',
+        { config: { activeProvider: 'mysql' }, search: 'VIP Silk Buyer', limit: 25, offset: 0 },
+        { Authorization: `Bearer ${adminToken}` }
+      );
+      expect(filtered.status).toBe(200);
+      expect(filtered.data.total).toBe(120);
+      expect(filtered.data.rows.length).toBe(25);
     });
   }
 );

@@ -260,7 +260,7 @@ describe('Round 9: Trust-Boundary Verification (No REPLACE INTO, Fail-Closed Aud
       const conn = await baseOpen();
       const origQuery = conn.query.bind(conn);
       conn.query = async (queryText: string, params?: any[]) => {
-        if (/SELECT\s+\*\s+FROM\s+`?sales`?/i.test(queryText)) {
+        if (/SELECT\s+(?:\*|COUNT\(\*\)(?:\s+AS\s+\w+)?)\s+FROM\s+`?sales`?/i.test(queryText)) {
           const e: any = new Error("Table 'razt.sales' doesn't exist");
           e.code = 'ER_NO_SUCH_TABLE';
           throw e;
