@@ -3636,7 +3636,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
   // POST /api/erp/fabrics/pricing (Audited, locked, idempotent pricing/cost/tax/supplier updates)
   app.post('/api/erp/fabrics/pricing', apiRateLimiter, async (req, res) => {
-    const { idempotencyKey, fabricId, branchId, updates, reason } = req.body || {};
+    const { idempotencyKey, fabricId, branchId, updates, reason, expectedPricingVersion } = req.body || {};
     if (!fabricId || typeof fabricId !== 'string') {
       return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'fabricId is required.' });
     }
@@ -3747,13 +3747,29 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                 403
               );
             }
+            if (
+              expectedPricingVersion !== undefined &&
+              expectedPricingVersion !== null &&
+              Number(existing.pricingVersion || 0) !== Number(expectedPricingVersion)
+            ) {
+              throw new RedTeamSecurityError(
+                'STALE_WRITE_CONFLICT',
+                `Fabric "${fabricId}" pricing was modified concurrently (expected v${expectedPricingVersion}, actual v${Number(existing.pricingVersion || 0)}).`,
+                409
+              );
+            }
+            const nextPricingVersion = Number(existing.pricingVersion || 0) + 1;
             const previousValue: Record<string, any> = {};
             const newValue: Record<string, any> = {};
             for (const k of patchKeys) {
               previousValue[k] = existing[k] ?? null;
               newValue[k] = updates[k];
             }
-            tx.set(fabRef, newValue, { merge: true });
+            tx.set(
+              fabRef,
+              { ...newValue, pricingVersion: nextPricingVersion, pricingUpdatedAt: new Date().toISOString() },
+              { merge: true }
+            );
             const audit = buildImmutableAuditEvent({
               actorId: session.staffId,
               actorName: session.name || session.username,
@@ -3776,6 +3792,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               resultDocId: fabricId,
               previousValue,
               newValue,
+              pricingVersion: nextPricingVersion,
               processedAt: new Date().toISOString(),
             });
             return {
@@ -3784,6 +3801,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               extra: {
                 previousValue,
                 newValue,
+                pricingVersion: nextPricingVersion,
                 auditEventId: audit.id,
               },
             };
@@ -3832,6 +3850,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         } catch {
           colSet = new Set(allowedFields);
         }
+        if (
+          expectedPricingVersion !== undefined &&
+          expectedPricingVersion !== null &&
+          Number(existing.pricingVersion || 0) !== Number(expectedPricingVersion)
+        ) {
+          throw new RedTeamSecurityError(
+            'STALE_WRITE_CONFLICT',
+            `Fabric "${fabricId}" pricing was modified concurrently (expected v${expectedPricingVersion}, actual v${Number(existing.pricingVersion || 0)}).`,
+            409
+          );
+        }
+        const nextPricingVersion = Number(existing.pricingVersion || 0) + 1;
         const previousValue: Record<string, any> = {};
         const newValue: Record<string, any> = {};
         const setClauses: string[] = [];
@@ -3843,6 +3873,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           newValue[k] = v;
           setClauses.push(`\`${k}\` = ?`);
           params.push(typeof v === 'object' && v !== null ? JSON.stringify(v) : v);
+        }
+        if (colSet.has('pricingVersion')) {
+          setClauses.push('`pricingVersion` = ?');
+          params.push(nextPricingVersion);
+        }
+        if (colSet.has('pricingUpdatedAt')) {
+          setClauses.push('`pricingUpdatedAt` = ?');
+          params.push(new Date().toISOString());
         }
         if (setClauses.length > 0) {
           params.push(fabricId);
@@ -3872,6 +3910,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           extra: {
             previousValue,
             newValue,
+            pricingVersion: nextPricingVersion,
             auditEventId: audit.id,
           },
         };
@@ -3985,6 +4024,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     'sourcingNotes',
     'sourcingInfo',
     'marginPercent',
+    'averageCost',
+    'inventoryValue',
+    'stockBalances',
+    'costSnapshots',
+    'stockValuation',
+    'totalValuation',
+    'pricingVersion',
+    'pricingUpdatedAt',
+    'barcode',
+    'priceOptions',
+    'variants',
+    'locationId',
   ]);
   const PROTECTED_CUSTOMER_FIN_KEYS = new Set([
     'outstandingBalance',
@@ -3993,6 +4044,16 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     'totalPaid',
     'loyaltyPoints',
     'storeCreditBalance',
+    'creditBalance',
+    'totalCreditSales',
+    'totalPaymentsReceived',
+    'outstandingAmount',
+    'balance',
+    'arBalance',
+    'accountingTotals',
+    'lifetimeValue',
+    'lastPaymentRef',
+    'lastSaleRef',
   ]);
   const PROTECTED_SUPPLIER_FIN_KEYS = new Set([
     'outstandingPayable',
@@ -4002,6 +4063,11 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     'supplierTransactionRefs',
     'balance',
     'apBalance',
+    'creditBalance',
+    'totalPayments',
+    'totalReturns',
+    'totalDebitNotes',
+    'accountingTotals',
   ]);
 
   // POST /api/erp/fabrics/save — Authoritative create or profile/image update (single or bulk)
@@ -6207,6 +6273,253 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return { docId: safeCashTx.id, extra: { cashTx: safeCashTx, journalEntryId, delta } };
       }
     );
+  });
+
+  // POST /api/erp/cash/clear — Server-authoritative cash register clear (client NEVER supplies IDs to delete)
+  const CASH_CLEAR_ROLES = ['super_admin', 'branch_admin', 'store_manager'];
+  app.post('/api/erp/cash/clear', apiRateLimiter, async (req, res) => {
+    const requestedBranch = String(req.body?.branchId || '').trim();
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, requestedBranch, async ({ db: fsDb, session }) => {
+        if (!CASH_CLEAR_ROLES.includes(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot clear cash transactions.`, 403);
+        }
+        const effectiveBranch =
+          session.role === 'super_admin' && (!requestedBranch || requestedBranch === 'all')
+            ? 'all'
+            : requestedBranch || session.assignedLocationId;
+        if (effectiveBranch !== 'all' && !userHasBranchAccess(session, effectiveBranch)) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot clear cash register for branch "${effectiveBranch}".`, 403);
+        }
+        const txDocs =
+          effectiveBranch === 'all'
+            ? await queryFirestoreFiltered(fsDb, 'cashTransactions', [], { maxDocs: 500 })
+            : await queryFirestoreFiltered(fsDb, 'cashTransactions', [{ field: 'locationId', op: '==', value: effectiveBranch }], { maxDocs: 500 });
+        const shiftDocs =
+          effectiveBranch === 'all'
+            ? await queryFirestoreFiltered(fsDb, 'posShifts', [], { maxDocs: 200 })
+            : await queryFirestoreFiltered(fsDb, 'posShifts', [{ field: 'locationId', op: '==', value: effectiveBranch }], { maxDocs: 200 });
+        return fsDb.runTransaction(async (tx) => {
+          let deletedCount = 0;
+          for (const d of txDocs) {
+            if (!d?.id) continue;
+            const docBranch = String(d.locationId || '');
+            if (docBranch && !userHasBranchAccess(session, docBranch)) continue;
+            tx.delete(fsDb.collection('cashTransactions').doc(String(d.id)));
+            deletedCount += 1;
+          }
+          let zeroedShifts = 0;
+          for (const s of shiftDocs) {
+            if (!s?.id) continue;
+            const sBranch = String(s.locationId || '');
+            if (sBranch && !userHasBranchAccess(session, sBranch)) continue;
+            tx.set(
+              fsDb.collection('posShifts').doc(String(s.id)),
+              {
+                openingFloat: 0,
+                cashSales: 0,
+                cashRefunds: 0,
+                cashExpenses: 0,
+                expectedCashAtClose: 0,
+                nonSaleCashIn: 0,
+              },
+              { merge: true }
+            );
+            zeroedShifts += 1;
+          }
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: effectiveBranch,
+            action: 'CASH_LEDGER_CLEARED',
+            targetEntity: 'cashTransactions',
+            targetId: effectiveBranch,
+            newValue: { deletedCount, zeroedShifts },
+            reason: String(req.body?.reason || 'Server-authoritative cash register clear'),
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return {
+            status: 'applied' as const,
+            resultDocId: effectiveBranch,
+            extra: { deletedCount, zeroedShifts, auditEventId: audit.id },
+          };
+        });
+      });
+      return;
+    }
+
+    const key = String(req.body?.idempotencyKey || `cash_clear_${requestedBranch || 'all'}_${Date.now()}`);
+    await runMySqlErpTx(req, res, undefined, requestedBranch, key, 'cash_clear', async (conn, session) => {
+      if (!CASH_CLEAR_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot clear cash transactions.`, 403);
+      }
+      const effectiveBranch =
+        session.role === 'super_admin' && (!requestedBranch || requestedBranch === 'all')
+          ? 'all'
+          : requestedBranch || session.assignedLocationId;
+      if (effectiveBranch !== 'all' && !userHasBranchAccess(session, effectiveBranch)) {
+        throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot clear cash register for branch "${effectiveBranch}".`, 403);
+      }
+      const [existingRows]: any =
+        effectiveBranch === 'all'
+          ? await conn.query('SELECT id FROM `cash_transactions`')
+          : await conn.query('SELECT id FROM `cash_transactions` WHERE locationId = ?', [effectiveBranch]);
+      const deletedCount = Array.isArray(existingRows) ? existingRows.length : 0;
+      if (effectiveBranch === 'all') {
+        await conn.query('DELETE FROM `cash_transactions`');
+      } else {
+        await conn.query('DELETE FROM `cash_transactions` WHERE locationId = ?', [effectiveBranch]);
+      }
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: effectiveBranch,
+          action: 'CASH_LEDGER_CLEARED',
+          targetEntity: 'cash_transactions',
+          targetId: effectiveBranch,
+          newValue: { deletedCount },
+          reason: String(req.body?.reason || 'Server-authoritative cash register clear'),
+        })
+      );
+      return { docId: effectiveBranch, extra: { deletedCount, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/suppliers/clear-transactions — Server-authoritative supplier ledger clear (client NEVER supplies IDs)
+  const SUPPLIER_CLEAR_ROLES = ['super_admin', 'branch_admin', 'store_manager', 'accountant'];
+  app.post('/api/erp/suppliers/clear-transactions', apiRateLimiter, async (req, res) => {
+    const requestedBranch = String(req.body?.branchId || '').trim();
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, requestedBranch, async ({ db: fsDb, session }) => {
+        if (!SUPPLIER_CLEAR_ROLES.includes(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot clear supplier transactions.`, 403);
+        }
+        const effectiveBranch =
+          session.role === 'super_admin' && (!requestedBranch || requestedBranch === 'all')
+            ? 'all'
+            : requestedBranch || session.assignedLocationId;
+        if (effectiveBranch !== 'all' && !userHasBranchAccess(session, effectiveBranch)) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot clear supplier ledger for branch "${effectiveBranch}".`, 403);
+        }
+        const stxDocs =
+          effectiveBranch === 'all'
+            ? await queryFirestoreFiltered(fsDb, 'supplierTransactions', [], { maxDocs: 500 })
+            : await queryFirestoreFiltered(fsDb, 'supplierTransactions', [{ field: 'locationId', op: '==', value: effectiveBranch }], { maxDocs: 500 });
+        const supDocs =
+          effectiveBranch === 'all'
+            ? await queryFirestoreFiltered(fsDb, 'suppliers', [], { maxDocs: 200 })
+            : await queryFirestoreFiltered(fsDb, 'suppliers', [{ field: 'locationId', op: '==', value: effectiveBranch }], { maxDocs: 200 });
+        const cashDocs = await queryFirestoreFiltered(
+          fsDb,
+          'cashTransactions',
+          [{ field: 'category', op: '==', value: 'supplier_payment' }],
+          { maxDocs: 500 }
+        );
+        return fsDb.runTransaction(async (tx) => {
+          let deletedStxCount = 0;
+          for (const d of stxDocs) {
+            if (!d?.id) continue;
+            const docBranch = String(d.locationId || '');
+            if (docBranch && !userHasBranchAccess(session, docBranch)) continue;
+            tx.delete(fsDb.collection('supplierTransactions').doc(String(d.id)));
+            deletedStxCount += 1;
+          }
+          let deletedCashCount = 0;
+          for (const c of cashDocs) {
+            if (!c?.id) continue;
+            const docBranch = String(c.locationId || '');
+            if (effectiveBranch !== 'all' && docBranch && docBranch !== effectiveBranch) continue;
+            if (docBranch && !userHasBranchAccess(session, docBranch)) continue;
+            tx.delete(fsDb.collection('cashTransactions').doc(String(c.id)));
+            deletedCashCount += 1;
+          }
+          let resetSupplierCount = 0;
+          for (const s of supDocs) {
+            if (!s?.id) continue;
+            const docBranch = String(s.locationId || '');
+            if (docBranch && !userHasBranchAccess(session, docBranch)) continue;
+            tx.set(
+              fsDb.collection('suppliers').doc(String(s.id)),
+              { totalPurchases: 0, paidAmount: 0, outstandingPayable: 0 },
+              { merge: true }
+            );
+            resetSupplierCount += 1;
+          }
+          const audit = buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            actorRole: session.role,
+            branchId: effectiveBranch,
+            action: 'SUPPLIER_LEDGER_CLEARED',
+            targetEntity: 'supplierTransactions',
+            targetId: effectiveBranch,
+            newValue: { deletedStxCount, deletedCashCount, resetSupplierCount },
+            reason: String(req.body?.reason || 'Server-authoritative supplier ledger clear'),
+          });
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+          return {
+            status: 'applied' as const,
+            resultDocId: effectiveBranch,
+            extra: { deletedStxCount, deletedCashCount, resetSupplierCount, auditEventId: audit.id },
+          };
+        });
+      });
+      return;
+    }
+
+    const key = String(req.body?.idempotencyKey || `sup_clear_${requestedBranch || 'all'}_${Date.now()}`);
+    await runMySqlErpTx(req, res, undefined, requestedBranch, key, 'supplier_clear', async (conn, session) => {
+      if (!SUPPLIER_CLEAR_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot clear supplier transactions.`, 403);
+      }
+      const effectiveBranch =
+        session.role === 'super_admin' && (!requestedBranch || requestedBranch === 'all')
+          ? 'all'
+          : requestedBranch || session.assignedLocationId;
+      if (effectiveBranch !== 'all' && !userHasBranchAccess(session, effectiveBranch)) {
+        throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot clear supplier ledger for branch "${effectiveBranch}".`, 403);
+      }
+      const [stxRows]: any =
+        effectiveBranch === 'all'
+          ? await conn.query('SELECT id FROM `supplier_transactions`')
+          : await conn.query('SELECT id FROM `supplier_transactions` WHERE locationId = ?', [effectiveBranch]);
+      const deletedStxCount = Array.isArray(stxRows) ? stxRows.length : 0;
+      if (effectiveBranch === 'all') {
+        await conn.query('DELETE FROM `supplier_transactions`');
+        await conn.query('UPDATE `suppliers` SET totalPurchases = 0, paidAmount = 0, outstandingPayable = 0');
+      } else {
+        await conn.query('DELETE FROM `supplier_transactions` WHERE locationId = ?', [effectiveBranch]);
+        await conn.query(
+          'UPDATE `suppliers` SET totalPurchases = 0, paidAmount = 0, outstandingPayable = 0 WHERE locationId = ?',
+          [effectiveBranch]
+        );
+      }
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: effectiveBranch,
+          action: 'SUPPLIER_LEDGER_CLEARED',
+          targetEntity: 'supplier_transactions',
+          targetId: effectiveBranch,
+          newValue: { deletedStxCount },
+          reason: String(req.body?.reason || 'Server-authoritative supplier ledger clear'),
+        })
+      );
+      return { docId: effectiveBranch, extra: { deletedStxCount, auditEventId: audit.id } };
+    });
   });
 
   // POST /api/erp/cheques/status

@@ -541,16 +541,18 @@ export async function saveFabricPricingToFirestore(
   fabricId: string,
   updates: Record<string, any>,
   reason: string,
-  branchId = ''
-): Promise<{ ok: boolean; error?: string }> {
-  const res = await callFirestoreServerEndpoint('/api/erp/fabrics/pricing', {
+  branchId = '',
+  expectedPricingVersion?: number
+): Promise<{ ok: boolean; error?: string; pricingVersion?: number }> {
+  const res = await callFirestoreServerEndpoint<{ pricingVersion?: number }>('/api/erp/fabrics/pricing', {
     fabricId,
     branchId,
     updates,
     reason,
+    ...(expectedPricingVersion !== undefined ? { expectedPricingVersion } : {}),
     idempotencyKey: `fp_${fabricId}_${Date.now()}`,
   });
-  return { ok: res.ok, error: res.error };
+  return { ok: res.ok, error: res.error, pricingVersion: res.data?.pricingVersion };
 }
 
 /**
@@ -2186,26 +2188,21 @@ export async function deleteCashTransactionFromFirestore(txId: string): Promise<
 }
 
 /**
- * Clear all cash transactions via server operational batch (Manager/Admin only)
+ * Clear all cash transactions via server-authoritative POST /api/erp/cash/clear
+ * (Client NEVER reads/selects IDs to delete; server enforces RBAC, branch scope, shift reset, and audit log.)
  */
-export async function clearAllCashTransactionsFromFirestore(): Promise<boolean> {
+export async function clearAllCashTransactionsFromFirestore(branchId = ''): Promise<boolean> {
   try {
-    const snap = await withTimeout(getDocs(collection(db, CASH_TRANSACTIONS_COLLECTION)), 6000);
-    if (snap.empty) return true;
-    const ops = snap.docs.map((d) => ({
-      op: 'delete' as const,
-      collection: CASH_TRANSACTIONS_COLLECTION,
-      docId: d.id,
-    }));
-    for (let i = 0; i < ops.length; i += 150) {
-      const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
-        operations: ops.slice(i, i + 150),
-      });
-      if (!res.ok) return false;
+    const res = await callFirestoreServerEndpoint('/api/erp/cash/clear', {
+      branchId,
+      reason: 'Operator cleared cash register',
+    }, 15000);
+    if (!res.ok) {
+      console.warn('[ERP API] clearAllCashTransactions rejected:', res.error);
     }
-    return true;
+    return res.ok;
   } catch (err) {
-    console.warn('[Firestore DB] Failed to clear all cashTransactions:', err);
+    console.warn('[ERP API] Failed to clear all cashTransactions:', err);
     return false;
   }
 }
@@ -2933,24 +2930,22 @@ export async function deleteSupplierTransactionFromFirestore(id: string): Promis
   return res.ok;
 }
 
-export async function clearAllSupplierTransactionsFromFirestore(): Promise<boolean> {
+/**
+ * Clear all supplier transactions via server-authoritative POST /api/erp/suppliers/clear-transactions
+ * (Client NEVER reads/selects IDs to delete; server enforces RBAC, branch scope, AP reset, and audit log.)
+ */
+export async function clearAllSupplierTransactionsFromFirestore(branchId = ''): Promise<boolean> {
   try {
-    const snap = await withTimeout(getDocs(collection(db, SUPPLIER_TXS_COLLECTION)), 8000);
-    if (snap.empty) return true;
-    const ops = snap.docs.map((d) => ({
-      op: 'delete' as const,
-      collection: SUPPLIER_TXS_COLLECTION,
-      docId: d.id,
-    }));
-    for (let i = 0; i < ops.length; i += 150) {
-      const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
-        operations: ops.slice(i, i + 150),
-      }, 15000);
-      if (!res.ok) return false;
+    const res = await callFirestoreServerEndpoint('/api/erp/suppliers/clear-transactions', {
+      branchId,
+      reason: 'Operator cleared supplier ledger',
+    }, 15000);
+    if (!res.ok) {
+      console.warn('[ERP API] clearAllSupplierTransactions rejected:', res.error);
     }
-    return true;
+    return res.ok;
   } catch (err) {
-    console.warn('[Firestore DB] clearAllSupplierTransactions error:', err);
+    console.warn('[ERP API] clearAllSupplierTransactions error:', err);
     return false;
   }
 }

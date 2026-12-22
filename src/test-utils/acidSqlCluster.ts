@@ -261,6 +261,8 @@ export class AcidSqlCluster {
           for (const pk of dirtySet) {
             if (localRows.has(pk)) {
               target.set(pk, cloneValue(localRows.get(pk)!));
+            } else {
+              target.delete(pk);
             }
           }
         }
@@ -507,17 +509,17 @@ export class AcidSqlCluster {
       }
 
       if (upper.startsWith('DELETE FROM ')) {
-        const m = sql.match(/^DELETE\s+FROM\s+`?([a-zA-Z0-9_]+)`?\s+WHERE\s+(.+)$/i);
+        const m = sql.match(/^DELETE\s+FROM\s+`?([a-zA-Z0-9_]+)`?(?:\s+WHERE\s+(.+))?$/i);
         if (!m) throw new Error(`Unsupported DELETE SQL: ${sql}`);
         const table = m[1];
-        const whereClause = m[2];
+        const whereClause = m[2] || '';
         await checkFaults(table, 'DELETE');
         if (this.droppedTables.has(table)) {
           throw makeSqlError('ER_NO_SUCH_TABLE', `Table '${table}' doesn't exist`);
         }
-        const predicate = compileWherePredicate(whereClause, params);
+        const predicate = whereClause ? compileWherePredicate(whereClause, params) : () => true;
         const pkCol = TABLE_PRIMARY_KEYS[table] || 'id';
-        const pkEqMatch = whereClause.match(new RegExp(`^\`?${pkCol}\`?\\s*=\\s*\\?$`, 'i'));
+        const pkEqMatch = whereClause ? whereClause.match(new RegExp(`^\`?${pkCol}\`?\\s*=\\s*\\?$`, 'i')) : null;
         const unlock = pkEqMatch
           ? await acquireRowLock(table, String(params[0]))
           : () => {};

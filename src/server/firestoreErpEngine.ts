@@ -4203,6 +4203,12 @@ const PROTECTED_FABRIC_FIELDS = new Set([
   'sourcingNotes',
   'sourcingInfo',
   'marginPercent',
+  'averageCost',
+  'inventoryValue',
+  'stockBalances',
+  'costSnapshots',
+  'stockValuation',
+  'totalValuation',
 ]);
 
 const PROTECTED_CUSTOMER_FIN_FIELDS = new Set([
@@ -4212,6 +4218,16 @@ const PROTECTED_CUSTOMER_FIN_FIELDS = new Set([
   'totalPaid',
   'loyaltyPoints',
   'storeCreditBalance',
+  'creditBalance',
+  'totalCreditSales',
+  'totalPaymentsReceived',
+  'outstandingAmount',
+  'balance',
+  'arBalance',
+  'accountingTotals',
+  'lifetimeValue',
+  'lastPaymentRef',
+  'lastSaleRef',
 ]);
 
 const PROTECTED_SUPPLIER_FIN_FIELDS = new Set([
@@ -4222,6 +4238,87 @@ const PROTECTED_SUPPLIER_FIN_FIELDS = new Set([
   'supplierTransactionRefs',
   'balance',
   'apBalance',
+  'creditBalance',
+  'totalPayments',
+  'totalReturns',
+  'totalDebitNotes',
+  'accountingTotals',
+]);
+
+const PROTECTED_CREDIT_ACCOUNT_FIELDS = new Set([
+  'outstandingBalance',
+  'totalCreditSales',
+  'totalPaymentsReceived',
+  'creditLimit',
+  'lastPaymentDate',
+  'lastPaymentAmount',
+  'lastSaleDate',
+  'creditBalance',
+]);
+
+const IMMUTABLE_LEDGER_COLLECTIONS = new Set([
+  'sales',
+  'returns',
+  'returnVouchers',
+  'customerCreditTxs',
+  'interBranchSettlements',
+]);
+
+const PROTECTED_SALE_FIELDS = new Set([
+  'status',
+  'isVoided',
+  'voidedAt',
+  'grandTotal',
+  'subtotal',
+  'taxTotal',
+  'discountTotal',
+  'payments',
+  'items',
+  'customerId',
+  'locationId',
+  'costOfGoodsSold',
+  'cogsTotal',
+  'journalEntryId',
+  'invoiceNumber',
+  'balanceGiven',
+  'returnStatus',
+]);
+
+const PROTECTED_TRANSFER_IMMUTABLE_FIELDS = new Set([
+  'status',
+  'items',
+  'fromLocationId',
+  'toLocationId',
+  'sourceLocationId',
+  'destinationLocationId',
+  'inTransitDispatched',
+  'inTransitDispatchedAt',
+  'inTransitTotalCost',
+  'receiptConfirmedAt',
+  'destinationManagerConfirmed',
+]);
+
+const PROTECTED_GRN_IMMUTABLE_FIELDS = new Set([
+  'items',
+  'totalCost',
+  'totalShortageMeters',
+  'supplierId',
+  'purchaseOrderId',
+  'locationId',
+  'journalEntryId',
+  'grnNumber',
+]);
+
+const PROTECTED_TX_AMOUNT_FIELDS = new Set([
+  'amount',
+  'type',
+  'locationId',
+  'customerId',
+  'supplierId',
+  'referenceId',
+  'referenceNumber',
+  'journalEntryId',
+  'balanceAfter',
 ]);
 
 function assertOperationalPermission(
@@ -4391,12 +4488,37 @@ function assertOperationalPermission(
     if (!MANAGER_OR_ADMIN_ROLES.has(session.role) && session.role !== 'accountant') {
       throw new Error(`RBAC_FORBIDDEN: Role "${session.role}" cannot mutate customerCreditAccounts directly.`);
     }
-    if (item.data?.creditLimit !== undefined) {
-      const isInitZero = Number(item.data?.outstandingBalance || 0) === 0 && !item.merge;
-      if (!isInitZero && !rolePermitsAction(session.role, 'credit_limit_change')) {
-        throw new Error('RBAC_FORBIDDEN: Changing customer credit limit requires Manager/Accountant role.');
+    if (item.op === 'delete') {
+      throw new Error(
+        'MUTATION_VIA_ATOMIC_ERP_ONLY: Authoritative customerCreditAccounts cannot be deleted via /api/erp/operational/commit.'
+      );
+    }
+    if (item.op === 'set') {
+      const touchedProtected = Object.keys(item.data || {}).find((k) =>
+        PROTECTED_CREDIT_ACCOUNT_FIELDS.has(k)
+      );
+      if (touchedProtected) {
+        const isZeroInit =
+          !item.merge &&
+          Number(item.data?.outstandingBalance || 0) === 0 &&
+          Number(item.data?.totalCreditSales || 0) === 0 &&
+          Number(item.data?.totalPaymentsReceived || 0) === 0 &&
+          (item.data?.creditLimit === undefined ||
+            Number(item.data.creditLimit) === 0 ||
+            rolePermitsAction(session.role, 'credit_limit_change'));
+        if (!isZeroInit) {
+          throw new Error(
+            `MUTATION_VIA_ATOMIC_ERP_ONLY: Authoritative credit account field "${touchedProtected}" cannot be overwritten via /api/erp/operational/commit.`
+          );
+        }
       }
     }
+  }
+
+  if (item.op === 'delete' && IMMUTABLE_LEDGER_COLLECTIONS.has(item.collection)) {
+    throw new Error(
+      `MUTATION_VIA_ATOMIC_ERP_ONLY: Authoritative ledger record "${item.collection}/${item.docId}" cannot be deleted via /api/erp/operational/commit.`
+    );
   }
 }
 
@@ -4452,6 +4574,82 @@ export async function executeFirestoreOperationalBatch(params: {
           throw new Error(
             `RBAC_FORBIDDEN: Cannot modify another cashier's shift "${item.docId}".`
           );
+        }
+
+        // SEC V16: Block stale overwrites / resurrection on already-committed authoritative ERP records
+        if (item.op === 'set' && item.data) {
+          if (item.collection === 'customerCreditAccounts') {
+            const changedFin = Object.keys(item.data).find((k) => {
+              if (!PROTECTED_CREDIT_ACCOUNT_FIELDS.has(k)) return false;
+              return JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null);
+            });
+            if (changedFin) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot overwrite existing credit account field "${changedFin}" via /api/erp/operational/commit.`
+              );
+            }
+          }
+          if (item.collection === 'sales') {
+            const statusUpper = String(existingData.status || '').toUpperCase();
+            const isVoided = statusUpper === 'VOIDED' || Boolean(existingData.isVoided);
+            const changedSaleField = Object.keys(item.data).find((k) => {
+              if (!PROTECTED_SALE_FIELDS.has(k)) return false;
+              return JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null);
+            });
+            if (isVoided && changedSaleField) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot mutate or resurrect voided sale "${item.docId}" (field "${changedSaleField}").`
+              );
+            }
+            if (changedSaleField) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot overwrite committed sale field "${changedSaleField}" via /api/erp/operational/commit.`
+              );
+            }
+          }
+          if (
+            (item.collection === 'stockTransfers' || item.collection === 'stockTransferNotes') &&
+            (existingData.status === 'received' ||
+              existingData.status === 'confirmed_received' ||
+              Boolean(existingData.receiptConfirmedAt))
+          ) {
+            const changedTransferField = Object.keys(item.data).find((k) => {
+              if (!PROTECTED_TRANSFER_IMMUTABLE_FIELDS.has(k)) return false;
+              return JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null);
+            });
+            if (changedTransferField) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot alter received transfer "${item.docId}" (field "${changedTransferField}").`
+              );
+            }
+          }
+          if (item.collection === 'goodsReceivedNotes') {
+            const changedGrnField = Object.keys(item.data).find((k) => {
+              if (!PROTECTED_GRN_IMMUTABLE_FIELDS.has(k)) return false;
+              return JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null);
+            });
+            if (changedGrnField) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot overwrite committed GRN "${item.docId}" (field "${changedGrnField}").`
+              );
+            }
+          }
+          if (
+            item.collection === 'cashTransactions' ||
+            item.collection === 'supplierTransactions' ||
+            item.collection === 'customerCreditTxs' ||
+            item.collection === 'returns'
+          ) {
+            const changedTxField = Object.keys(item.data).find((k) => {
+              if (!PROTECTED_TX_AMOUNT_FIELDS.has(k)) return false;
+              return JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null);
+            });
+            if (changedTxField) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot overwrite committed ledger field "${changedTxField}" on "${item.collection}/${item.docId}".`
+              );
+            }
+          }
         }
       }
     }

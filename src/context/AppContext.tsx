@@ -6175,11 +6175,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const clearAllSupplierTransactions = () => {
+    const prevTxs = supplierTransactions;
+    const prevSuppliers = suppliers;
+    const prevCash = cashTransactionsRef.current;
     setSupplierTransactions([]);
     localStorage.removeItem('textile_supplier_transactions');
-    clearAllSupplierTransactionsFromFirestore().catch((e) => console.warn('Firestore clear supplier txs:', e));
+    clearAllSupplierTransactionsFromFirestore(operationalLocationId)
+      .then((ok) => {
+        if (!ok) {
+          setSupplierTransactions(prevTxs);
+          setSuppliers(prevSuppliers);
+          setCashTransactions(prevCash);
+          cashTransactionsRef.current = prevCash;
+        }
+      })
+      .catch((e) => console.warn('ERP clear supplier txs:', e));
 
-    // Also remove cash_transactions linked to supplier_payment so Cash Flow reflects cleared disbursements
+    // Optimistic local state alignment (server atomically clears linked supplier_payment cash entries & resets AP)
     const linkedSupplierCashIds = cashTransactionsRef.current
       .filter((c) => c.category === 'supplier_payment')
       .map((c) => c.id);
@@ -6190,29 +6202,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeLocalStorageSet('textile_cash_tx', JSON.stringify(next));
         return next;
       });
-      linkedSupplierCashIds.forEach((cid) => {
-        ensureRemoteWrite('clearSupplierTxs.deleteCashTx', deleteCashTransactionFromFirestore(cid));
-      });
     }
 
-    // Reset suppliers balances in state and Firestore
     setSuppliers((prev) =>
-      prev.map((s) => {
-        const resetSup: Supplier = {
-          ...s,
-          totalPurchases: 0,
-          paidAmount: 0,
-          outstandingPayable: 0,
-        };
-        ensureRemoteWrite('clearSupplierTxs.resetSupplier', saveSupplierToFirestore(resetSup));
-        return resetSup;
-      })
+      prev.map((s) => ({
+        ...s,
+        totalPurchases: 0,
+        paidAmount: 0,
+        outstandingPayable: 0,
+      }))
     );
 
     addActivityLog({
       actionType: 'supplier_deleted',
       summary: 'All purchases and vendor bills cleared by operator',
-      details: 'Supplier ledger reset to clean slate in local and cloud database',
+      details: 'Supplier ledger reset via server-authoritative transaction',
       isDeletedAction: true,
     });
   };
@@ -11488,6 +11492,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const clearAllCashTransactions = async (): Promise<void> => {
+    const prevCash = cashTransactionsRef.current;
+    const prevShifts = shifts;
+
+    // Server determines authorized records, deletes them atomically, zeroes shift cash counters, and logs audit event
+    const ok = await clearAllCashTransactionsFromFirestore(operationalLocationId);
+    if (!ok) {
+      setCashTransactions(prevCash);
+      setShifts(prevShifts);
+      return;
+    }
+
     setCashTransactions([]);
     cashTransactionsRef.current = [];
     localStorage.setItem('textile_cash_tx', JSON.stringify([]));
@@ -11496,29 +11511,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       console.warn('IDB clear textile_cash_tx warning:', err);
     });
 
-    // Zero openingFloat and cash accumulators across shifts so Cash Register Balance resets strictly to 0.00
     setShifts((prev) =>
-      prev.map((s) => {
-        const zeroed: PosShift = {
-          ...s,
-          openingFloat: 0,
-          cashSales: 0,
-          cashRefunds: 0,
-          cashExpenses: 0,
-          expectedCashAtClose: 0,
-          ...({ nonSaleCashIn: 0 } as any),
-        };
-        ensureRemoteWrite('clearCashTx.saveShift', saveShiftToFirestore(zeroed));
-        return zeroed;
-      })
+      prev.map((s) => ({
+        ...s,
+        openingFloat: 0,
+        cashSales: 0,
+        cashRefunds: 0,
+        cashExpenses: 0,
+        expectedCashAtClose: 0,
+        ...({ nonSaleCashIn: 0 } as any),
+      }))
     );
-
-    await clearAllCashTransactionsFromFirestore();
 
     addActivityLog({
       actionType: 'petty_cash_expense',
       summary: 'Cash Flow register cleared & drawer balances zeroed',
-      details: 'All cash ledger entries purged and open shift float carryovers reset to 0.00',
+      details: 'All authorized cash ledger entries purged and open shift float carryovers reset via server transaction',
       isDeletedAction: true,
     });
   };
@@ -12170,7 +12178,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: txRes.error || 'Stock transfer dispatch failed.' };
     }
 
-    const skipRemoteSync = txRes.mode === 'firestore' || txRes.mode === 'mysql';
+    const skipRemoteSync = txRes.mode !== 'local';
     if (txRes.delta) {
       commitErpDelta(txRes.delta, { skipRemoteSync });
     }
@@ -12264,7 +12272,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: recRes.error || 'Stock transfer receipt failed.' };
     }
 
-    const skipRemoteSync = recRes.mode === 'firestore' || recRes.mode === 'mysql';
+    const skipRemoteSync = recRes.mode !== 'local';
     if (recRes.delta) {
       commitErpDelta(recRes.delta, { skipRemoteSync });
     }
