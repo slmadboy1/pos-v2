@@ -1687,13 +1687,58 @@ app.post('/api/db/mysql/fetch-table', apiRateLimiter, async (req, res) => {
           'auditor',
           'wholesale_manager',
         ].includes(resolvedAuth.role);
+        const restrictBranchStock =
+          callerBranch && callerBranch !== 'all' && !isGlobalReader;
+        const projectStockMap = (stockObj: any): Record<string, number> => {
+          if (!stockObj || typeof stockObj !== 'object') return {};
+          if (!restrictBranchStock) return { ...stockObj };
+          return stockObj[callerBranch] !== undefined
+            ? { [callerBranch]: Number(stockObj[callerBranch]) }
+            : {};
+        };
+        if (copy.stockByLocation && typeof copy.stockByLocation === 'object') {
+          copy.stockByLocation = projectStockMap(copy.stockByLocation);
+        }
+        const scrubVariant = (v: any) => {
+          if (!v || typeof v !== 'object') return v;
+          const vCopy = { ...v };
+          if (vCopy.stockByLocation) vCopy.stockByLocation = projectStockMap(vCopy.stockByLocation);
+          if (!canSeeCostAndSupplier) {
+            delete vCopy.costPrice;
+            delete vCopy.purchaseCost;
+            delete vCopy.wholesalePrice;
+            delete vCopy.supplierId;
+            delete vCopy.supplierName;
+            delete vCopy.purchaseBillRef;
+            delete vCopy.marginPercent;
+          }
+          return vCopy;
+        };
+        if (Array.isArray(copy.variants)) copy.variants = copy.variants.map(scrubVariant);
+        if (Array.isArray(copy.barcodePriceVariants)) {
+          copy.barcodePriceVariants = copy.barcodePriceVariants.map(scrubVariant);
+        }
         if (!canSeeCostAndSupplier) {
           delete copy.costPrice;
           delete copy.avgUnitCost;
+          delete copy.purchaseCost;
+          delete copy.purchasePrice;
+          delete copy.lastPurchasePrice;
+          delete copy.landedCost;
+          delete copy.unitCost;
           delete copy.wholesalePrice;
           delete copy.minWholesaleQty;
           delete copy.supplierId;
           delete copy.supplier;
+          delete copy.supplierName;
+          delete copy.vendorCode;
+          delete copy.millContact;
+          delete copy.purchaseBillRef;
+          delete copy.sourcingNotes;
+          delete copy.sourcingInfo;
+          delete copy.marginPercent;
+          delete copy.totalValuation;
+          delete copy.valuation;
         }
       }
       return copy;

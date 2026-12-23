@@ -131,11 +131,17 @@ service cloud.firestore {
       ];
     }
 
+    function isCashReader() {
+      return isAuthenticated() && getTerminalRole() in [
+        'super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor', 'cashier'
+      ];
+    }
+
     // =========================================================================
     // 0. TERMINAL SESSIONS (Server-Minted Cryptographic Session Registry)
     // =========================================================================
     match /terminalSessions/{authUid} {
-      allow read: if isAuthenticated() && (request.auth.uid == authUid || isManager());
+      allow read: if isAuthenticated() && (request.auth.uid == authUid || isSuperAdmin() || (isManager() && hasBranchAccess(resource.data.assignedLocationId)));
       allow create, update, delete: if false;
     }
 
@@ -183,7 +189,7 @@ service cloud.firestore {
     // 4. SALES INVOICES (Server-Only Authoritative ERP Writes)
     // =========================================================================
     match /sales/{saleId} {
-      allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
+      allow read: if isFinanceRole() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
@@ -207,7 +213,7 @@ service cloud.firestore {
     // Opening float, expected/closing cash, discrepancy, cashier identity,
     // branch ownership, status, and timestamps are strictly server-authoritative.
     match /posShifts/{shiftId} {
-      allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
+      allow read: if isCashReader() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
@@ -215,7 +221,7 @@ service cloud.firestore {
     // 7. CASH REGISTER MOVEMENTS & OVERHEADS (Server-Only Writes)
     // =========================================================================
     match /cashTransactions/{txId} {
-      allow read: if isStaff() && hasBranchAccess(resource.data.locationId);
+      allow read: if isCashReader() && hasBranchAccess(resource.data.locationId);
       allow create, update, delete: if false;
     }
 
@@ -342,7 +348,7 @@ service cloud.firestore {
     // 15. OPERATIONAL ERP MODULES & TRANSACTION LEDGERS (Server-Only Writes)
     // =========================================================================
     match /cheques/{id} {
-      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow read: if isFinanceRole() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
@@ -357,7 +363,7 @@ service cloud.firestore {
     }
 
     match /purchaseOrders/{id} {
-      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow read: if isSupplierReader() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
@@ -378,12 +384,12 @@ service cloud.firestore {
     }
 
     match /inwardPurchaseOrders/{id} {
-      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow read: if isSupplierReader() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 
     match /goodsReceivedNotes/{id} {
-      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow read: if isSupplierReader() && hasBranchAccessIfPresent(resource.data);
       allow create, update, delete: if false;
     }
 

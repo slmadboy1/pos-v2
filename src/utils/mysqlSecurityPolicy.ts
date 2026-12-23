@@ -680,6 +680,22 @@ export function authorizeMySqlOperation(params: {
           };
         }
       }
+      if (role === 'auditor') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Auditor role is read-only and cannot modify inventory.',
+        };
+      }
+      if (operation === 'INSERT' && !managerAllowed && role !== 'inventory_manager') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Manager or Inventory Manager authority required to create fabric records.',
+        };
+      }
       if (
         (operation === 'INSERT' || data.name !== undefined) &&
         (typeof data.name !== 'string' ||
@@ -829,7 +845,7 @@ export function authorizeMySqlOperation(params: {
     case 'customers':
     case 'suppliers': {
       if (!staffAllowed) {
-        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: `Staff session required for ${normalizedTable}.` };
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: `Operational staff session required for ${normalizedTable}.` };
       }
       if (normalizedTable === 'suppliers' && !managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
         return {
@@ -879,6 +895,9 @@ export function authorizeMySqlOperation(params: {
             reason: `Branch ownership (locationId) on "${normalizedTable}" cannot be reassigned via generic CRUD.`,
           };
         }
+      }
+      if (role === 'auditor') {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: `Auditor role is read-only and cannot modify ${normalizedTable}.` };
       }
       if (
         (operation === 'INSERT' || data.name !== undefined) &&
@@ -1320,13 +1339,55 @@ export function authorizeMySqlOperation(params: {
       return { allowed: true, statusCode: 200, code: 'OK' };
     }
 
+    case 'locations': {
+      if (!superAdminAllowed) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Super Admin authority required to modify branch locations.',
+        };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'storefront_orders': {
+      if (!staffAllowed || role === 'auditor') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'RBAC_FORBIDDEN',
+          reason: 'Operational staff session required to update storefront orders.',
+        };
+      }
+      if (operation !== 'UPDATE') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
+          reason: 'Storefront orders cannot be created or deleted via generic CRUD.',
+        };
+      }
+      const allowedOrderKeys = new Set(['id', 'status', 'notes', 'updatedAt']);
+      const disallowedKey = Object.keys(data).find((k) => !allowedOrderKeys.has(k));
+      if (disallowedKey) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
+          reason: `Authoritative storefront order field "${disallowedKey}" cannot be modified via generic CRUD.`,
+        };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
     default: {
-      if (!staffAllowed) {
+      if (!superAdminAllowed) {
         return {
           allowed: false,
           statusCode: auth.authenticated ? 403 : 401,
           code: 'RBAC_FORBIDDEN',
-          reason: `Verified staff session required to write to "${normalizedTable}".`,
+          reason: `Super Admin authority required to write to unclassified table "${normalizedTable}".`,
         };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };

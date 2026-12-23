@@ -1328,9 +1328,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     const accountKey = String(staffIdOrUsername).trim().toLowerCase();
     const actionKey = String(action).trim();
     const branchKey = String(branchId || '').trim();
-    const requesterId =
-      extractErpSessionFromRequest(req, signingSecret)?.staffId ||
-      (req.body?.requestedByStaffId ? String(req.body.requestedByStaffId) : undefined);
+    const requesterSession = extractErpSessionFromRequest(req, signingSecret);
+    const bodyRequestedBy = req.body?.requestedByStaffId
+      ? String(req.body.requestedByStaffId).trim()
+      : '';
+    if (requesterSession?.staffId && bodyRequestedBy && bodyRequestedBy !== requesterSession.staffId) {
+      return res.status(403).json({
+        success: false,
+        code: 'OVERRIDE_SESSION_MISMATCH',
+        error: 'Override requestedByStaffId does not match the authenticated operator session.',
+      });
+    }
+    const requesterId = requesterSession?.staffId || bodyRequestedBy || undefined;
     const clientIp = resolveTrustedClientIp(req);
     const deviceFingerprint = resolveDeviceFingerprint(req);
 
@@ -1439,6 +1448,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               error: `Approver "${resAuth.user.name}" lacks authority for branch "${branchId}".`,
             });
           }
+          if (requesterId && resAuth.user.id === requesterId) {
+            return res.status(403).json({
+              success: false,
+              code: 'SELF_APPROVAL_FORBIDDEN',
+              error: 'Self-approval is forbidden. A different authorized approver must sign off.',
+            });
+          }
           await authThrottleGuard.recordSuccessAsync({
             scope: 'override',
             account: accountKey,
@@ -1451,7 +1467,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             branchId || '',
             signingSecret,
             {
-              ...(req.body?.requestedByStaffId ? { requestedByStaffId: String(req.body.requestedByStaffId) } : {}),
+              ...(requesterId ? { requestedByStaffId: requesterId } : {}),
               ...(req.body?.targetId ? { targetId: String(req.body.targetId) } : {}),
               ...(req.body?.maxAmount !== undefined ? { maxAmount: Number(req.body.maxAmount) } : {}),
             }
@@ -1546,6 +1562,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           error: `Approver "${resAuth.user.name}" lacks authority for branch "${branchId}".`,
         });
       }
+      if (requesterId && resAuth.user.id === requesterId) {
+        return res.status(403).json({
+          success: false,
+          code: 'SELF_APPROVAL_FORBIDDEN',
+          error: 'Self-approval is forbidden. A different authorized approver must sign off.',
+        });
+      }
       await authThrottleGuard.recordSuccessAsync({
         scope: 'override',
         account: accountKey,
@@ -1558,7 +1581,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         branchId || '',
         signingSecret,
         {
-          ...(req.body?.requestedByStaffId ? { requestedByStaffId: String(req.body.requestedByStaffId) } : {}),
+          ...(requesterId ? { requestedByStaffId: requesterId } : {}),
           ...(req.body?.targetId ? { targetId: String(req.body.targetId) } : {}),
           ...(req.body?.maxAmount !== undefined ? { maxAmount: Number(req.body.maxAmount) } : {}),
         }
@@ -8539,7 +8562,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     ];
     await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
       if ('error' in scope) return {};
-      const hideCosts = liveUser.role === 'cashier' || liveUser.role === 'staff';
+      const hideCosts = ['cashier', 'staff', 'cutting_master', 'tailor_master'].includes(liveUser.role);
       let balPage: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
       let movPage: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
 

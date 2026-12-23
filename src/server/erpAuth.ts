@@ -460,6 +460,12 @@ export function verifyOverrideTokenClaims(
   if (!rolePermitsAction(claims.approverRole, expectedAction)) {
     return { valid: false, reason: `Approver role "${claims.approverRole}" cannot authorize "${expectedAction}".` };
   }
+  if (context?.requestingStaffId && claims.approverId === context.requestingStaffId) {
+    return {
+      valid: false,
+      reason: 'Self-approval override tokens are forbidden.',
+    };
+  }
   if (
     claims.requestedByStaffId &&
     context?.requestingStaffId &&
