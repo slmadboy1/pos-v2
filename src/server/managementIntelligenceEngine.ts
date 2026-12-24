@@ -220,7 +220,8 @@ export interface IntelligenceAlertItem {
 function round2(n: number): number {
   const num = Number(n);
   if (!Number.isFinite(num)) return 0;
-  return Math.round((num + Number.EPSILON) * 100) / 100;
+  const res = (num < 0 ? -1 : 1) * Math.round((Math.abs(num) + Number.EPSILON) * 100) / 100;
+  return res === 0 ? 0 : res;
 }
 
 function round4(n: number): number {
@@ -387,8 +388,8 @@ function finalizeChannelRow(channel: SaleChannel | 'TOTAL', acc: ReturnType<type
   const grossSales = round2(acc.grossSales);
   const discounts = round2(acc.discounts);
   const returns = round2(acc.returns);
-  const netSales = round2(Math.max(0, grossSales - discounts - returns));
-  const netCogs = round2(Math.max(0, acc.soldCogs - acc.returnedCogs));
+  const netSales = round2(grossSales - discounts - returns);
+  const netCogs = round2(acc.soldCogs - acc.returnedCogs);
   const grossProfit = round2(netSales - netCogs);
   const marginPercent = netSales > 0 ? round2((grossProfit / netSales) * 100) : 0;
   const averageSale = acc.transactions > 0 ? round2(netSales / acc.transactions) : 0;
@@ -697,9 +698,15 @@ export function computeManagementIntelligence(params: {
     }
   }
 
-  // Process ALL sales in both current and previous period
+  // Process ALL sales in both current and previous period (deduplicated by id)
+  const seenSaleIds = new Set<string>();
   for (const sale of dataset.sales || []) {
     if (!sale || isSaleVoided(sale)) continue;
+    const saleIdKey = sale.id ? String(sale.id) : '';
+    if (saleIdKey) {
+      if (seenSaleIds.has(saleIdKey)) continue;
+      seenSaleIds.add(saleIdKey);
+    }
     const saleLoc = String(sale.locationId || '').trim();
     if (!matchesBranch(saleLoc)) continue;
     const dateKey = extractDateKey(sale.date);
@@ -807,7 +814,7 @@ export function computeManagementIntelligence(params: {
 
         // Textile Color × Size breakdown
         const vId = String(it?.selectedVariantId || '').trim();
-        const fabVariants = Array.isArray(fab?.variants) ? fab.variants : [];
+        const fabVariants = safeJsonArray(fab?.variants);
         const matchedVariant = vId ? fabVariants.find((v: any) => String(v?.id) === vId) : undefined;
         const vColor =
           String(it?.selectedVariantColor || it?.color || matchedVariant?.color || fab?.color || it?.fabric?.color || 'Standard').trim() ||
@@ -984,9 +991,15 @@ export function computeManagementIntelligence(params: {
     }
   }
 
-  // Process standalone returns (inheriting channel from persisted field or original sale)
+  // Process standalone returns (inheriting channel from persisted field or original sale; deduplicated by id)
+  const seenReturnIds = new Set<string>();
   for (const ret of dataset.returns || []) {
     if (!ret) continue;
+    const retIdKey = ret.id ? String(ret.id) : '';
+    if (retIdKey) {
+      if (seenReturnIds.has(retIdKey)) continue;
+      seenReturnIds.add(retIdKey);
+    }
     const retLoc = String(ret.locationId || '').trim();
     if (!matchesBranch(retLoc)) continue;
     const dateKey = extractDateKey(ret.date);
@@ -1044,7 +1057,7 @@ export function computeManagementIntelligence(params: {
         const br = ensureBranch(retLoc);
         br.returns = round2(br.returns + refundTotal);
         br.netSales = round2(br.netSales - refundTotal);
-        br.cogs = round2(Math.max(0, br.cogs - authoritativeRetCogs));
+        br.cogs = round2(br.cogs - authoritativeRetCogs);
       }
     } else if (inPrev) {
       prevChannels[ch].returns = round2(prevChannels[ch].returns + refundTotal);
@@ -1401,12 +1414,18 @@ export function computeManagementIntelligence(params: {
     const idStr = String(je.id);
     entryChannelById.set(idStr, ch);
     const pd = extractDateKey(je.postingDate || je.createdAt);
-    const inPeriod = !pd || (pd >= fromDate && pd <= toDate);
+    const inPeriod = Boolean(pd) && pd >= fromDate && pd <= toDate;
     entryInPeriodById.set(idStr, inPeriod);
     if (inPeriod && !matchesChannel(ch)) continue;
     validGlIds.add(idStr);
   }
+  const seenJournalLineIds = new Set<string>();
   for (const jl of dataset.journalLines || []) {
+    const jlId = jl?.id ? String(jl.id) : '';
+    if (jlId) {
+      if (seenJournalLineIds.has(jlId)) continue;
+      seenJournalLineIds.add(jlId);
+    }
     const jId = String(jl?.journalEntryId || '');
     if (!validGlIds.has(jId)) continue;
     const code = String(jl.accountCode || '');

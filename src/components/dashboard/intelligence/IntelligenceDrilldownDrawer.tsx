@@ -403,7 +403,7 @@ export const IntelligenceDrilldownDrawer: React.FC<IntelligenceDrilldownDrawerPr
         <div className="flex-1 overflow-auto px-5 py-4 space-y-3">
           {data && data.isComplete === false && (
             <div className="px-3 py-2 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 rounded-lg text-[11px] text-amber-900 dark:text-amber-200">
-              Incomplete drill-down: server scan limit reached. Narrow the date range or branch filter for complete totals.
+              Data incomplete — results exceed the maximum safe processing range. Narrow the date range or branch filter for complete totals.
             </div>
           )}
           {data?.summary && Object.keys(data.summary).length > 0 && !loading && !error && (

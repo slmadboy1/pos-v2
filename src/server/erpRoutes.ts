@@ -8422,13 +8422,21 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   ): Promise<Record<string, any>[]> {
     const unique = Array.from(new Set(ids.filter(Boolean)));
     if (unique.length === 0) return [];
-    const placeholders = unique.map(() => '?').join(', ');
+    const results: Record<string, any>[] = [];
+    const CHUNK_SIZE = 500;
     try {
-      const [rows]: any = await conn.query(
-        `SELECT * FROM \`${table}\` WHERE \`${idColumn}\` IN (${placeholders})`,
-        unique
-      );
-      return Array.isArray(rows) ? rows.map(parseRowJsonFields) : [];
+      for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+        const chunk = unique.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const [rows]: any = await conn.query(
+          `SELECT * FROM \`${table}\` WHERE \`${idColumn}\` IN (${placeholders})`,
+          chunk
+        );
+        if (Array.isArray(rows)) {
+          for (const r of rows) results.push(parseRowJsonFields(r));
+        }
+      }
+      return results;
     } catch (err: any) {
       if (err?.code === 'ER_NO_SUCH_TABLE') {
         throw new RedTeamSecurityError(
@@ -9224,12 +9232,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
       // Check if at least one more row exists beyond safety ceiling
       const [probe]: any = await conn.query(
-        `SELECT 1 AS moreFlag FROM \`${table}\` ${where} LIMIT 1 OFFSET ?`,
+        `SELECT 1 AS moreFlag FROM \`${table}\` ${where} ${order} LIMIT 1 OFFSET ?`,
         [...(opts.params || []), offset]
       );
       return { rows: all, truncated: Array.isArray(probe) && probe.length > 0 };
     } catch (err: any) {
-      if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') {
+      if (err?.code === 'ER_NO_SUCH_TABLE') {
         return { rows: [], truncated: false };
       }
       throw err;
@@ -9436,9 +9444,53 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           );
         }
 
+        const periodSales = track('sales', salesR);
+        const periodReturns = track('returns', returnsR);
+        // Ensure MySQL returns whose parent sale occurred BEFORE prevFrom still resolve authoritative saleChannel (parity with Firestore)
+        if (periodReturns.length > 0) {
+          const haveSaleIds = new Set(periodSales.map((s) => String(s?.id || '')));
+          const haveInvoices = new Set(
+            periodSales.map((s) => String(s?.invoiceNumber || '').trim().toUpperCase()).filter(Boolean)
+          );
+          const missingSaleIds = Array.from(
+            new Set(
+              periodReturns
+                .map((r) => String(r?.originalSaleId || '').trim())
+                .filter((id) => id && !haveSaleIds.has(id))
+            )
+          );
+          const missingInvoices = Array.from(
+            new Set(
+              periodReturns
+                .map((r) => String(r?.originalInvoiceNumber || '').trim().toUpperCase())
+                .filter((inv) => inv && !haveInvoices.has(inv))
+            )
+          );
+          const extraParentsById = new Map<string, Record<string, any>>();
+          if (missingSaleIds.length > 0) {
+            const byId = await queryMysqlByIds(conn, 'sales', 'id', missingSaleIds);
+            for (const ps of byId) {
+              if (ps?.id && (!effectiveBranch || String(ps.locationId || '') === effectiveBranch)) {
+                extraParentsById.set(String(ps.id), ps);
+              }
+            }
+          }
+          if (missingInvoices.length > 0) {
+            const byInv = await queryMysqlByIds(conn, 'sales', 'invoiceNumber', missingInvoices);
+            for (const ps of byInv) {
+              if (ps?.id && !haveSaleIds.has(String(ps.id)) && (!effectiveBranch || String(ps.locationId || '') === effectiveBranch)) {
+                extraParentsById.set(String(ps.id), ps);
+              }
+            }
+          }
+          if (extraParentsById.size > 0) {
+            periodSales.push(...extraParentsById.values());
+          }
+        }
+
         dataset = {
-          sales: track('sales', salesR),
-          returns: track('returns', returnsR),
+          sales: periodSales,
+          returns: periodReturns,
           fabrics: track('fabrics', fabricsR),
           locations: track('locations', locationsR),
           customers: track('customers', customersR),
@@ -9768,6 +9820,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           if (s?.invoiceNumber) salesByInvoice.set(String(s.invoiceNumber).trim().toUpperCase(), s);
         }
         const filtered = retRes.rows.filter((r) => {
+          if (effectiveBranch && String(r.locationId || '') !== effectiveBranch) return false;
           const dk = String(r.date || '').slice(0, 10);
           if (!dk || dk < fromDate || dk > toDate) return false;
           const ch = resolveReturnChannel(r, salesById, salesByInvoice);
@@ -9937,8 +9990,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             ...(perms.canViewInventoryValuation
               ? { costPrice: Number(f.costPrice || 0), stockValue: roundMoney(qty * Math.max(0, Number(f.costPrice || 0))) }
               : {}),
-            variants: variants.map((v: any) => {
-              const vs = v?.stockByLocation || {};
+            variants: variants.filter(Boolean).map((v: any) => {
+              let vs: Record<string, any> = {};
+              try {
+                vs = typeof v?.stockByLocation === 'string'
+                  ? JSON.parse(v.stockByLocation || '{}')
+                  : (v?.stockByLocation && typeof v.stockByLocation === 'object' ? v.stockByLocation : {});
+              } catch {
+                vs = {};
+              }
               const vq = effectiveBranch
                 ? Math.max(0, Number(vs[effectiveBranch] ?? 0))
                 : Object.values(vs).reduce<number>((a, b) => a + Math.max(0, Number(b || 0)), 0);
@@ -9976,8 +10036,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           ? await queryAllFirestoreDocsPaged(fsDb, 'cashTransactions', branchFilter)
           : { rows: [], truncated: false };
         const filtered = cashRes.rows.filter((c) => {
+          if (effectiveBranch && String(c.locationId || '') !== effectiveBranch) return false;
           const dk = String(c.date || c.timestamp || '').slice(0, 10);
-          return !dk || (dk >= fromDate && dk <= toDate);
+          return Boolean(dk) && dk >= fromDate && dk <= toDate;
         });
         const totalIn = filtered
           .filter((c) => String(c.type || '').toLowerCase() === 'cash_in')

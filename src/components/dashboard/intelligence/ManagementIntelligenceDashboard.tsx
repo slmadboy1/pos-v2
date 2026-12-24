@@ -416,8 +416,8 @@ export const ManagementIntelligenceDashboard: React.FC<ManagementIntelligenceDas
         <div className="px-4 py-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 rounded-lg flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
           <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <span>
-            <strong className="font-semibold">Incomplete dataset warning:</strong> Totals below exceeded the server safety scan ceiling on{' '}
-            <span className="font-mono">{data.meta.completeness.truncatedCollections.join(', ')}</span> and are NOT complete financial totals. Narrow the date range or filter by branch.
+            <strong className="font-semibold">Data incomplete — results exceed the maximum safe processing range.</strong>{' '}
+            Affected datasets: <span className="font-mono">{data.meta.completeness.truncatedCollections.join(', ')}</span>. Narrow the date range or filter by branch before relying on totals.
           </span>
         </div>
       )}
