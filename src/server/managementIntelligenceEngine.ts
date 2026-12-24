@@ -321,7 +321,7 @@ function getBucketKey(dateKey: string, rawTimestamp: unknown, granularity: Analy
   return { key: dateKey, label: dateKey.slice(5) || dateKey };
 }
 
-function isSaleVoided(sale: Record<string, any>): boolean {
+export function isSaleVoided(sale: Record<string, any>): boolean {
   const s = String(sale.status || '').toUpperCase();
   const ps = String(sale.paymentStatus || '').toUpperCase();
   return s === 'VOIDED' || s === 'CANCELLED' || ps === 'VOIDED' || Boolean(sale.isVoided);
@@ -335,6 +335,8 @@ function resolveAuthoritativeItemCost(
   if (Number.isFinite(costAtSale) && costAtSale > 0) return costAtSale;
   const lineCost = Number(item?.unitCostAtSale);
   if (Number.isFinite(lineCost) && lineCost > 0) return lineCost;
+  const unitCost = Number(item?.unitCost);
+  if (Number.isFinite(unitCost) && unitCost > 0) return unitCost;
   const fabCost = Number(fabric?.costPrice ?? 0);
   if (Number.isFinite(fabCost) && fabCost > 0) return fabCost;
   return 0;
@@ -352,14 +354,20 @@ function resolveItemChannel(sale: Record<string, any>): SaleChannel {
   return normalizeStoredSaleChannel(sale.saleChannel);
 }
 
-function resolveReturnChannel(ret: Record<string, any>, salesById: Map<string, Record<string, any>>): SaleChannel {
-  const direct = normalizeStoredSaleChannel(ret.saleChannel);
-  if (direct !== 'UNKNOWN') return direct;
+export function resolveReturnChannel(
+  ret: Record<string, any>,
+  salesById: Map<string, Record<string, any>>,
+  salesByInvoice?: Map<string, Record<string, any>>
+): SaleChannel {
   if (ret.originalSaleId) {
     const orig = salesById.get(String(ret.originalSaleId));
     if (orig) return normalizeStoredSaleChannel(orig.saleChannel);
   }
-  return 'UNKNOWN';
+  if (ret.originalInvoiceNumber && salesByInvoice) {
+    const origByInv = salesByInvoice.get(String(ret.originalInvoiceNumber).trim().toUpperCase());
+    if (origByInv) return normalizeStoredSaleChannel(origByInv.saleChannel);
+  }
+  return normalizeStoredSaleChannel(ret.saleChannel);
 }
 
 function makeEmptyChannelAccum() {
@@ -414,14 +422,32 @@ function pickGranularity(requested: AnalyticsGranularity | undefined, spanDays: 
   return 'yearly';
 }
 
+export interface IntelligenceCompleteness {
+  isComplete: boolean;
+  truncatedCollections: string[];
+  counts: Record<string, number>;
+}
+
 export function computeManagementIntelligence(params: {
   dataset: IntelligenceDatasetInput;
   filters: IntelligenceFilterInput;
   role: string;
   authorizedBranchId: string; // '' if user can access all branches
   nowIso?: string;
+  completeness?: IntelligenceCompleteness;
 }): Record<string, any> {
   const { dataset, filters, role, authorizedBranchId } = params;
+  const completeness: IntelligenceCompleteness = params.completeness || {
+    isComplete: true,
+    truncatedCollections: [],
+    counts: {
+      sales: (dataset.sales || []).length,
+      returns: (dataset.returns || []).length,
+      fabrics: (dataset.fabrics || []).length,
+      journalEntries: (dataset.journalEntries || []).length,
+      journalLines: (dataset.journalLines || []).length,
+    },
+  };
   const perms = resolveIntelligencePermissions(role);
   const nowDate = params.nowIso ? new Date(params.nowIso) : new Date();
   const todayKey = nowDate.toISOString().slice(0, 10);
@@ -467,8 +493,10 @@ export function computeManagementIntelligence(params: {
     if (loc?.id) locationNames.set(String(loc.id), String(loc.name || loc.code || loc.id));
   }
   const allSalesById = new Map<string, Record<string, any>>();
+  const allSalesByInvoice = new Map<string, Record<string, any>>();
   for (const sale of dataset.sales || []) {
     if (sale?.id) allSalesById.set(String(sale.id), sale);
+    if (sale?.invoiceNumber) allSalesByInvoice.set(String(sale.invoiceNumber).trim().toUpperCase(), sale);
   }
 
   // Filter options strictly scoped to authorized data
@@ -653,8 +681,6 @@ export function computeManagementIntelligence(params: {
   }>();
 
   const lastSaleDateByFabric = new Map<string, string>();
-  let historicalUnknownCount = 0;
-  let historicalUnknownSales = 0;
   let currentPeriodSalesCount = 0;
   let currentPeriodTotalUnits = 0;
 
@@ -696,10 +722,6 @@ export function computeManagementIntelligence(params: {
     if (customerFilter && String(sale.customerId || '') !== customerFilter) continue;
 
     const ch = resolveItemChannel(sale);
-    if (inCurrent && ch === 'UNKNOWN') {
-      historicalUnknownCount += 1;
-      historicalUnknownSales = round2(historicalUnknownSales + Number(sale.grandTotal || 0));
-    }
 
     // Track line-level matched revenue/cost/units
     let matchedGross = 0;
@@ -973,7 +995,7 @@ export function computeManagementIntelligence(params: {
     const inPrev = dateKey >= prevFrom && dateKey <= prevTo;
     if (!inCurrent && !inPrev) continue;
 
-    const ch = resolveReturnChannel(ret, allSalesById);
+    const ch = resolveReturnChannel(ret, allSalesById, allSalesByInvoice);
     const retItems = safeJsonArray(ret.returnedItems);
     let matchedRef = 0;
     let matchedRetCogs = 0;
@@ -1003,25 +1025,33 @@ export function computeManagementIntelligence(params: {
     }
 
     if (hasLineLevelFilter && !anyMatched) continue;
+    // Match GL sales_return (account 4xxx): netReturnExTax = totalRefundValue - taxReversedTotal
+    const taxRev = Math.max(0, Number(ret.taxReversedTotal || 0));
+    const rawRefundHeader = round2(Math.max(0, Number(ret.totalRefundValue || matchedRef)));
     const refundTotal = hasLineLevelFilter
-      ? matchedRef
-      : round2(Math.max(0, Number(ret.totalRefundValue || matchedRef)));
+      ? round2(Math.max(0, matchedRef))
+      : round2(Math.max(0, rawRefundHeader - taxRev));
+    // Prefer server-computed restockedCostTotal when present on the return record
+    const authoritativeRetCogs =
+      !hasLineLevelFilter && Number.isFinite(Number(ret.restockedCostTotal)) && Number(ret.restockedCostTotal) > 0
+        ? round2(Number(ret.restockedCostTotal))
+        : matchedRetCogs;
 
     if (inCurrent) {
       curChannels[ch].returns = round2(curChannels[ch].returns + refundTotal);
-      curChannels[ch].returnedCogs = round2(curChannels[ch].returnedCogs + matchedRetCogs);
+      curChannels[ch].returnedCogs = round2(curChannels[ch].returnedCogs + authoritativeRetCogs);
       if (matchesChannel(ch)) {
         const br = ensureBranch(retLoc);
         br.returns = round2(br.returns + refundTotal);
-        br.netSales = round2(Math.max(0, br.netSales - refundTotal));
-        br.cogs = round2(Math.max(0, br.cogs - matchedRetCogs));
+        br.netSales = round2(br.netSales - refundTotal);
+        br.cogs = round2(Math.max(0, br.cogs - authoritativeRetCogs));
       }
     } else if (inPrev) {
       prevChannels[ch].returns = round2(prevChannels[ch].returns + refundTotal);
-      prevChannels[ch].returnedCogs = round2(prevChannels[ch].returnedCogs + matchedRetCogs);
+      prevChannels[ch].returnedCogs = round2(prevChannels[ch].returnedCogs + authoritativeRetCogs);
       if (matchesChannel(ch)) {
         const br = ensureBranch(retLoc);
-        br.prevNetSales = round2(Math.max(0, br.prevNetSales - refundTotal));
+        br.prevNetSales = round2(br.prevNetSales - refundTotal);
       }
     }
   }
@@ -1064,7 +1094,7 @@ export function computeManagementIntelligence(params: {
   let lowStockCount = 0;
   let outOfStockCount = 0;
   const stockByCategory = new Map<string, { category: string; units: number; value: number }>();
-  const stockAgeing = { d0_30: 0, d31_60: 0, d61_90: 0, d90_plus: 0 };
+  const stockAgeing = { d0_30: 0, d31_60: 0, d61_90: 0, d90plus: 0 };
   const fastMovingProducts: Array<Record<string, any>> = [];
   const slowMovingProducts: Array<Record<string, any>> = [];
   const deadStockProducts: Array<Record<string, any>> = [];
@@ -1118,7 +1148,7 @@ export function computeManagementIntelligence(params: {
       if (daysSince <= 30) stockAgeing.d0_30 = round2(stockAgeing.d0_30 + (perms.canViewInventoryValuation ? val : qtyForScope));
       else if (daysSince <= 60) stockAgeing.d31_60 = round2(stockAgeing.d31_60 + (perms.canViewInventoryValuation ? val : qtyForScope));
       else if (daysSince <= 90) stockAgeing.d61_90 = round2(stockAgeing.d61_90 + (perms.canViewInventoryValuation ? val : qtyForScope));
-      else stockAgeing.d90_plus = round2(stockAgeing.d90_plus + (perms.canViewInventoryValuation ? val : qtyForScope));
+      else stockAgeing.d90plus = round2(stockAgeing.d90plus + (perms.canViewInventoryValuation ? val : qtyForScope));
     }
 
     const pStat = productStats.get(fId);
@@ -1693,6 +1723,31 @@ export function computeManagementIntelligence(params: {
         .slice(0, 10)
     : [];
 
+  const finalizedRetail = finalizeChannelRow('RETAIL', curChannels.RETAIL, perms.canViewProfitAndCost);
+  const finalizedWholesale = finalizeChannelRow('WHOLESALE', curChannels.WHOLESALE, perms.canViewProfitAndCost);
+  const finalizedUnknown = finalizeChannelRow('UNKNOWN', curChannels.UNKNOWN, perms.canViewProfitAndCost);
+  const allChannelsRow = finalizeChannelRow(
+    'TOTAL',
+    {
+      grossSales: curChannels.RETAIL.grossSales + curChannels.WHOLESALE.grossSales + curChannels.UNKNOWN.grossSales,
+      discounts: curChannels.RETAIL.discounts + curChannels.WHOLESALE.discounts + curChannels.UNKNOWN.discounts,
+      returns: curChannels.RETAIL.returns + curChannels.WHOLESALE.returns + curChannels.UNKNOWN.returns,
+      tax: curChannels.RETAIL.tax + curChannels.WHOLESALE.tax + curChannels.UNKNOWN.tax,
+      soldCogs: curChannels.RETAIL.soldCogs + curChannels.WHOLESALE.soldCogs + curChannels.UNKNOWN.soldCogs,
+      returnedCogs: curChannels.RETAIL.returnedCogs + curChannels.WHOLESALE.returnedCogs + curChannels.UNKNOWN.returnedCogs,
+      transactions: curChannels.RETAIL.transactions + curChannels.WHOLESALE.transactions + curChannels.UNKNOWN.transactions,
+      unitsSold: curChannels.RETAIL.unitsSold + curChannels.WHOLESALE.unitsSold + curChannels.UNKNOWN.unitsSold,
+    },
+    perms.canViewProfitAndCost
+  );
+
+  const hasGlActivity = glRevenue !== 0 || glCogs !== 0;
+  const channelSumGross = round2(finalizedRetail.grossSales + finalizedWholesale.grossSales + finalizedUnknown.grossSales);
+  const channelSumNet = round2(finalizedRetail.netSales + finalizedWholesale.netSales + finalizedUnknown.netSales);
+  const channelSumProfit = perms.canViewProfitAndCost
+    ? round2((finalizedRetail.grossProfit || 0) + (finalizedWholesale.grossProfit || 0) + (finalizedUnknown.grossProfit || 0))
+    : null;
+
   return {
     meta: {
       fromDate,
@@ -1707,9 +1762,33 @@ export function computeManagementIntelligence(params: {
       role,
       generatedAt: nowDate.toISOString(),
       thresholds,
-      historicalUnknownCount,
-      historicalUnknownSales: perms.canViewSales ? historicalUnknownSales : null,
+      completeness,
+      historicalUnknownCount: finalizedUnknown.transactions,
+      historicalUnknownSales: perms.canViewSales ? finalizedUnknown.grossSales : null,
+      historicalUnknownNetSales: perms.canViewSales ? finalizedUnknown.netSales : null,
     },
+    reconciliation: perms.canViewChannelBreakdown
+      ? {
+          isComplete: completeness.isComplete,
+          allEqualsChannelSum:
+            Math.abs(allChannelsRow.grossSales - channelSumGross) <= 0.01 &&
+            Math.abs(allChannelsRow.netSales - channelSumNet) <= 0.01 &&
+            (!perms.canViewProfitAndCost || Math.abs((allChannelsRow.grossProfit || 0) - (channelSumProfit || 0)) <= 0.02),
+          channelSumGross,
+          channelSumNet,
+          channelSumProfit,
+          ...(perms.canViewAccounting
+            ? {
+                glSource: hasGlActivity ? 'gl_ledger' : 'subledger_transactions',
+                glDeltaRevenue: hasGlActivity ? round2(glRevenue - curSummary.netSales) : 0,
+                glDeltaCogs: hasGlActivity ? round2(glCogs - (curSummary.cogs || 0)) : 0,
+                glDeltaGrossProfit: hasGlActivity
+                  ? round2((glRevenue - glCogs) - (curSummary.grossProfit || 0))
+                  : 0,
+              }
+            : {}),
+        }
+      : null,
     permissions: perms,
     filterOptions: {
       categories: Array.from(catSet).sort(),
@@ -1721,23 +1800,10 @@ export function computeManagementIntelligence(params: {
     kpis,
     retailVsWholesale: perms.canViewChannelBreakdown
       ? {
-          retail: finalizeChannelRow('RETAIL', curChannels.RETAIL, perms.canViewProfitAndCost),
-          wholesale: finalizeChannelRow('WHOLESALE', curChannels.WHOLESALE, perms.canViewProfitAndCost),
-          unknown: finalizeChannelRow('UNKNOWN', curChannels.UNKNOWN, perms.canViewProfitAndCost),
-          total: finalizeChannelRow(
-            'TOTAL',
-            {
-              grossSales: curChannels.RETAIL.grossSales + curChannels.WHOLESALE.grossSales + curChannels.UNKNOWN.grossSales,
-              discounts: curChannels.RETAIL.discounts + curChannels.WHOLESALE.discounts + curChannels.UNKNOWN.discounts,
-              returns: curChannels.RETAIL.returns + curChannels.WHOLESALE.returns + curChannels.UNKNOWN.returns,
-              tax: curChannels.RETAIL.tax + curChannels.WHOLESALE.tax + curChannels.UNKNOWN.tax,
-              soldCogs: curChannels.RETAIL.soldCogs + curChannels.WHOLESALE.soldCogs + curChannels.UNKNOWN.soldCogs,
-              returnedCogs: curChannels.RETAIL.returnedCogs + curChannels.WHOLESALE.returnedCogs + curChannels.UNKNOWN.returnedCogs,
-              transactions: curChannels.RETAIL.transactions + curChannels.WHOLESALE.transactions + curChannels.UNKNOWN.transactions,
-              unitsSold: curChannels.RETAIL.unitsSold + curChannels.WHOLESALE.unitsSold + curChannels.UNKNOWN.unitsSold,
-            },
-            perms.canViewProfitAndCost
-          ),
+          retail: finalizedRetail,
+          wholesale: finalizedWholesale,
+          unknown: finalizedUnknown,
+          total: allChannelsRow,
         }
       : null,
     salesTrend: Array.from(trendMap.values()).sort((a, b) => a.key.localeCompare(b.key)),

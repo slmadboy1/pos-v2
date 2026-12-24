@@ -66,9 +66,26 @@ export interface ManagementIntelligencePayload {
     role: string;
     generatedAt: string;
     thresholds: IntelligenceAlertThresholds;
+    completeness?: {
+      isComplete: boolean;
+      truncatedCollections: string[];
+      counts: Record<string, number>;
+    };
     historicalUnknownCount: number;
     historicalUnknownSales: number | null;
+    historicalUnknownNetSales?: number | null;
   };
+  reconciliation?: {
+    isComplete: boolean;
+    allEqualsChannelSum: boolean;
+    channelSumGross: number;
+    channelSumNet: number;
+    channelSumProfit: number | null;
+    glSource?: 'gl_ledger' | 'subledger_transactions';
+    glDeltaRevenue?: number;
+    glDeltaCogs?: number;
+    glDeltaGrossProfit?: number;
+  } | null;
   permissions: IntelligencePermissions;
   filterOptions: {
     categories: string[];
@@ -265,6 +282,8 @@ export interface IntelligenceDrilldownResponse {
   limit: number;
   offset: number;
   hasMore: boolean;
+  isComplete?: boolean;
+  summary?: Record<string, number>;
 }
 
 function buildHeaders(): Record<string, string> {

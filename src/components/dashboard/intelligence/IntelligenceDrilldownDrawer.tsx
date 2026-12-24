@@ -400,7 +400,30 @@ export const IntelligenceDrilldownDrawer: React.FC<IntelligenceDrilldownDrawerPr
           </div>
         </div>
 
-        <div className="flex-1 overflow-auto px-5 py-4">
+        <div className="flex-1 overflow-auto px-5 py-4 space-y-3">
+          {data && data.isComplete === false && (
+            <div className="px-3 py-2 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 rounded-lg text-[11px] text-amber-900 dark:text-amber-200">
+              Incomplete drill-down: server scan limit reached. Narrow the date range or branch filter for complete totals.
+            </div>
+          )}
+          {data?.summary && Object.keys(data.summary).length > 0 && !loading && !error && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px]">
+              {Object.entries(data.summary).map(([k, v]) => (
+                <div key={k}>
+                  <div className="text-slate-500 dark:text-slate-400 capitalize">
+                    {k.replace(/([A-Z])/g, ' $1').trim()}
+                  </div>
+                  <div className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                    {k.toLowerCase().includes('percent')
+                      ? `${Number(v).toFixed(1)}%`
+                      : k.toLowerCase().includes('units')
+                      ? Number(v).toLocaleString()
+                      : fmtMoney(v)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           {loading ? (
             <div className="space-y-3 py-4">
               {Array.from({ length: 6 }).map((_, idx) => (

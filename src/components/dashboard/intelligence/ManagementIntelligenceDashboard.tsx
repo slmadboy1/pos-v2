@@ -411,6 +411,17 @@ export const ManagementIntelligenceDashboard: React.FC<ManagementIntelligenceDas
         </div>
       </div>
 
+      {/* Incomplete Aggregation Safety Warning */}
+      {data && data.meta.completeness && !data.meta.completeness.isComplete && (
+        <div className="px-4 py-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 rounded-lg flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            <strong className="font-semibold">Incomplete dataset warning:</strong> Totals below exceeded the server safety scan ceiling on{' '}
+            <span className="font-mono">{data.meta.completeness.truncatedCollections.join(', ')}</span> and are NOT complete financial totals. Narrow the date range or filter by branch.
+          </span>
+        </div>
+      )}
+
       {/* Historical Unknown Notice */}
       {data && data.meta.historicalUnknownCount > 0 && (
         <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">

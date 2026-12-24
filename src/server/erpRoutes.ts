@@ -116,7 +116,9 @@ import {
   AnalyticsProductSort,
   AnalyticsTrendMetric,
   computeManagementIntelligence,
+  isSaleVoided,
   resolveIntelligencePermissions,
+  resolveReturnChannel,
 } from './managementIntelligenceEngine';
 import {
   createCustomerCreditTxSql,
@@ -3155,7 +3157,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           differenceAmount: Number(safeReturn.differenceAmount || 0),
           settlementMethod: safeReturn.settlementMethod || 'cash',
           returnedItems: safeReturn.returnedItems || [],
-          saleChannel: origSale?.saleChannel ? String(origSale.saleChannel).toUpperCase() : 'UNKNOWN',
+          saleChannel: normalizeStoredSaleChannel(origSale?.saleChannel),
         });
 
         if (origSale?.id) {
@@ -9190,37 +9192,109 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
   const ANALYTICS_CHANNELS = new Set<string>(['ALL', 'RETAIL', 'WHOLESALE', 'UNKNOWN']);
 
-  const safeQueryMysqlAll = async (
+  const ANALYTICS_MAX_SAFETY_ROWS = 250000;
+  const ANALYTICS_MYSQL_PAGE_SIZE = 2000;
+  const ANALYTICS_FIRESTORE_PAGE_SIZE = 1000;
+
+  const queryAllMysqlRowsPaged = async (
     conn: mysql.Connection,
     table: string,
-    opts: { whereSql?: string; params?: any[]; orderBySql?: string; maxRows?: number } = {}
-  ): Promise<Record<string, any>[]> => {
+    opts: { whereSql?: string; params?: any[]; orderBySql?: string; pageSize?: number; maxSafetyRows?: number } = {}
+  ): Promise<{ rows: Record<string, any>[]; truncated: boolean }> => {
+    const pageSize = Math.min(Math.max(100, Number(opts.pageSize || ANALYTICS_MYSQL_PAGE_SIZE)), 5000);
+    const maxSafety = Math.max(pageSize, Number(opts.maxSafetyRows || ANALYTICS_MAX_SAFETY_ROWS));
+    const where = opts.whereSql ? `WHERE ${opts.whereSql}` : '';
+    const order = opts.orderBySql ? `ORDER BY ${opts.orderBySql}` : 'ORDER BY `id` ASC';
+    const all: Record<string, any>[] = [];
+    let offset = 0;
     try {
-      const cap = Math.min(Math.max(1, Number(opts.maxRows || 2500)), 5000);
-      const where = opts.whereSql ? `WHERE ${opts.whereSql}` : '';
-      const order = opts.orderBySql ? `ORDER BY ${opts.orderBySql}` : '';
-      const [rows]: any = await conn.query(
-        `SELECT * FROM \`${table}\` ${where} ${order} LIMIT ${cap}`,
-        opts.params || []
+      while (all.length < maxSafety) {
+        const remaining = maxSafety - all.length;
+        const take = Math.min(pageSize, remaining);
+        const [rows]: any = await conn.query(
+          `SELECT * FROM \`${table}\` ${where} ${order} LIMIT ? OFFSET ?`,
+          [...(opts.params || []), take, offset]
+        );
+        const batch = Array.isArray(rows) ? rows : [];
+        all.push(...batch);
+        if (batch.length < take) {
+          return { rows: all, truncated: false };
+        }
+        offset += batch.length;
+      }
+      // Check if at least one more row exists beyond safety ceiling
+      const [probe]: any = await conn.query(
+        `SELECT 1 AS moreFlag FROM \`${table}\` ${where} LIMIT 1 OFFSET ?`,
+        [...(opts.params || []), offset]
       );
-      return Array.isArray(rows) ? rows : [];
+      return { rows: all, truncated: Array.isArray(probe) && probe.length > 0 };
     } catch (err: any) {
-      if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') return [];
+      if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') {
+        return { rows: [], truncated: false };
+      }
       throw err;
     }
   };
 
-  const safeQueryFirestoreAll = async (
+  const queryAllFirestoreDocsPaged = async (
     fsDb: FirestoreAdminLike,
     collection: string,
     filters: Array<{ field: string; op: string; value: any }>,
-    maxDocs = 2500
-  ): Promise<Record<string, any>[]> => {
+    opts: { pageSize?: number; maxSafetyDocs?: number } = {}
+  ): Promise<{ rows: Record<string, any>[]; truncated: boolean }> => {
+    const pageSize = Math.min(Math.max(50, Number(opts.pageSize || ANALYTICS_FIRESTORE_PAGE_SIZE)), 1000);
+    const maxSafety = Math.max(pageSize, Number(opts.maxSafetyDocs || ANALYTICS_MAX_SAFETY_ROWS));
+    const all: Record<string, any>[] = [];
+    let cursorDoc: any = undefined;
     try {
-      return await queryFirestoreFiltered(fsDb, collection, filters, { maxDocs });
+      while (all.length < maxSafety) {
+        const batch = await queryFirestoreNextBatch(fsDb, collection, filters, pageSize, cursorDoc);
+        all.push(...batch.docs);
+        if (!batch.hasMore || !batch.rawLastDoc) {
+          return { rows: all, truncated: false };
+        }
+        cursorDoc = batch.rawLastDoc;
+      }
+      // Probe for one more doc beyond safety cap so we never silently report incomplete totals
+      const probe = await queryFirestoreNextBatch(fsDb, collection, filters, 1, cursorDoc);
+      return { rows: all, truncated: probe.docs.length > 0 };
     } catch {
-      return [];
+      return { rows: all, truncated: true };
     }
+  };
+
+  const fetchAllFirestoreJournalLinesPaged = async (
+    fsDb: FirestoreAdminLike,
+    entryIds: string[]
+  ): Promise<{ rows: Record<string, any>[]; truncated: boolean }> => {
+    const idSet = new Set(entryIds);
+    const chunks: string[][] = [];
+    for (let i = 0; i < entryIds.length; i += 30) {
+      chunks.push(entryIds.slice(i, i + 30));
+    }
+    const allLines: Record<string, any>[] = [];
+    let truncated = false;
+    // Process ALL chunks in bounded concurrency waves of 10 (never dropping entries past 1,200!)
+    for (let w = 0; w < chunks.length; w += 10) {
+      const wave = chunks.slice(w, w + 10);
+      const results = await Promise.all(
+        wave.map((chunk) =>
+          queryAllFirestoreDocsPaged(
+            fsDb,
+            'journalLines',
+            [{ field: 'journalEntryId', op: 'in', value: chunk }],
+            { pageSize: 500, maxSafetyDocs: 20000 }
+          )
+        )
+      );
+      for (const r of results) {
+        if (r.truncated) truncated = true;
+        for (const l of r.rows) {
+          if (idSet.has(String(l.journalEntryId))) allLines.push(l);
+        }
+      }
+    }
+    return { rows: allLines, truncated };
   };
 
   const parseIntelligenceFilterDates = (body: any): { fromDate: string; toDate: string; prevFrom: string } => {
@@ -9285,6 +9359,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         cheques: [],
         storeSettings: null,
       };
+      const truncatedCollections: string[] = [];
+      const track = (name: string, r: { rows: Record<string, any>[]; truncated: boolean }) => {
+        if (r.truncated) truncatedCollections.push(name);
+        return r.rows;
+      };
+      const emptyRes = { rows: [] as Record<string, any>[], truncated: false };
 
       if (conn) {
         const locWhere = effectiveBranch ? '`locationId` = ?' : '';
@@ -9296,55 +9376,56 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           saleParams.push(effectiveBranch);
         }
         const [
-          sales,
-          returns,
-          fabrics,
-          locations,
-          customers,
-          creditAccounts,
-          suppliers,
-          supplierInvoices,
-          bankAccounts,
-          cashTransactions,
-          posShifts,
-          journalEntries,
-          settingsRows,
+          salesR,
+          returnsR,
+          fabricsR,
+          locationsR,
+          customersR,
+          creditAccountsR,
+          suppliersR,
+          supplierInvoicesR,
+          bankAccountsR,
+          cashTransactionsR,
+          posShiftsR,
+          journalEntriesR,
+          settingsR,
         ] = await Promise.all([
           perms.canViewSales || perms.canViewInventory
-            ? safeQueryMysqlAll(conn, 'sales', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC', maxRows: 5000 })
-            : Promise.resolve([]),
+            ? queryAllMysqlRowsPaged(conn, 'sales', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC, `id` ASC' })
+            : Promise.resolve(emptyRes),
           perms.canViewSales
-            ? safeQueryMysqlAll(conn, 'returns', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC', maxRows: 2500 })
-            : Promise.resolve([]),
-          safeQueryMysqlAll(conn, 'fabrics', { maxRows: 3000 }),
-          safeQueryMysqlAll(conn, 'locations', { maxRows: 200 }),
+            ? queryAllMysqlRowsPaged(conn, 'returns', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC, `id` ASC' })
+            : Promise.resolve(emptyRes),
+          queryAllMysqlRowsPaged(conn, 'fabrics', { orderBySql: '`id` ASC' }),
+          queryAllMysqlRowsPaged(conn, 'locations', { orderBySql: '`id` ASC', pageSize: 200 }),
           perms.canViewCustomerPii || perms.canViewWholesaleCredit
-            ? safeQueryMysqlAll(conn, 'customers', { maxRows: 2000 })
-            : Promise.resolve([]),
+            ? queryAllMysqlRowsPaged(conn, 'customers', { orderBySql: '`id` ASC' })
+            : Promise.resolve(emptyRes),
           perms.canViewWholesaleCredit
-            ? safeQueryMysqlAll(conn, 'customer_credit_accounts', { maxRows: 2000 })
-            : Promise.resolve([]),
+            ? queryAllMysqlRowsPaged(conn, 'customer_credit_accounts', { orderBySql: '`customerId` ASC' })
+            : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
-            ? safeQueryMysqlAll(conn, 'suppliers', { whereSql: locWhere || undefined, params: locParams, maxRows: 1000 })
-            : Promise.resolve([]),
+            ? queryAllMysqlRowsPaged(conn, 'suppliers', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` ASC' })
+            : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
-            ? safeQueryMysqlAll(conn, 'supplier_invoices', { whereSql: locWhere || undefined, params: locParams, maxRows: 1500 })
-            : Promise.resolve([]),
+            ? queryAllMysqlRowsPaged(conn, 'supplier_invoices', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` ASC' })
+            : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
-            ? safeQueryMysqlAll(conn, 'bank_accounts', { whereSql: locWhere || undefined, params: locParams, maxRows: 200 })
-            : Promise.resolve([]),
+            ? queryAllMysqlRowsPaged(conn, 'bank_accounts', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` ASC', pageSize: 200 })
+            : Promise.resolve(emptyRes),
           perms.canViewCashPos
-            ? safeQueryMysqlAll(conn, 'cash_transactions', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC', maxRows: 3000 })
-            : Promise.resolve([]),
+            ? queryAllMysqlRowsPaged(conn, 'cash_transactions', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC, `id` ASC' })
+            : Promise.resolve(emptyRes),
           perms.canViewCashPos
-            ? safeQueryMysqlAll(conn, 'pos_shifts', { whereSql: locWhere || undefined, params: locParams, maxRows: 500 })
-            : Promise.resolve([]),
+            ? queryAllMysqlRowsPaged(conn, 'pos_shifts', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` ASC' })
+            : Promise.resolve(emptyRes),
           perms.canViewAccounting
-            ? safeQueryMysqlAll(conn, 'journal_entries', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`postingDate` DESC', maxRows: 2500 })
-            : Promise.resolve([]),
-          safeQueryMysqlAll(conn, 'store_settings', { whereSql: '`id` = ?', params: ['global_config'], maxRows: 1 }),
+            ? queryAllMysqlRowsPaged(conn, 'journal_entries', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`postingDate` DESC, `id` ASC' })
+            : Promise.resolve(emptyRes),
+          queryAllMysqlRowsPaged(conn, 'store_settings', { whereSql: '`id` = ?', params: ['global_config'], pageSize: 10, maxSafetyRows: 10 }),
         ]);
 
+        const journalEntries = track('journalEntries', journalEntriesR);
         let journalLines: Record<string, any>[] = [];
         if (perms.canViewAccounting && journalEntries.length > 0) {
           journalLines = await queryMysqlByIds(
@@ -9356,105 +9437,114 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
 
         dataset = {
-          sales,
-          returns,
-          fabrics,
-          locations,
-          customers,
-          customerCreditAccounts: creditAccounts,
-          suppliers,
-          supplierInvoices,
-          bankAccounts,
-          cashTransactions,
-          posShifts,
+          sales: track('sales', salesR),
+          returns: track('returns', returnsR),
+          fabrics: track('fabrics', fabricsR),
+          locations: track('locations', locationsR),
+          customers: track('customers', customersR),
+          customerCreditAccounts: track('customerCreditAccounts', creditAccountsR),
+          suppliers: track('suppliers', suppliersR),
+          supplierInvoices: track('supplierInvoices', supplierInvoicesR),
+          bankAccounts: track('bankAccounts', bankAccountsR),
+          cashTransactions: track('cashTransactions', cashTransactionsR),
+          posShifts: track('posShifts', posShiftsR),
           journalEntries,
           journalLines,
-          storeSettings: settingsRows[0] || null,
+          storeSettings: settingsR.rows[0] || null,
         };
       } else if (fsDb) {
         const branchFilter = effectiveBranch ? [{ field: 'locationId', op: '==', value: effectiveBranch }] : [];
         const [
-          sales,
-          returns,
-          fabrics,
-          locations,
-          customers,
-          creditAccounts,
-          suppliers,
-          supplierInvoices,
-          bankAccounts,
-          cashTransactions,
-          posShifts,
-          journalEntries,
-          settingsRows,
+          salesR,
+          returnsR,
+          fabricsR,
+          locationsR,
+          customersR,
+          creditAccountsR,
+          suppliersR,
+          supplierInvoicesR,
+          bankAccountsR,
+          cashTransactionsR,
+          posShiftsR,
+          journalEntriesR,
+          settingsR,
         ] = await Promise.all([
           perms.canViewSales || perms.canViewInventory
-            ? safeQueryFirestoreAll(fsDb, 'sales', branchFilter, 5000)
-            : Promise.resolve([]),
+            ? queryAllFirestoreDocsPaged(fsDb, 'sales', branchFilter)
+            : Promise.resolve(emptyRes),
           perms.canViewSales
-            ? safeQueryFirestoreAll(fsDb, 'returns', branchFilter, 2500)
-            : Promise.resolve([]),
-          safeQueryFirestoreAll(fsDb, 'fabrics', [], 3000),
-          safeQueryFirestoreAll(fsDb, 'locations', [], 200),
+            ? queryAllFirestoreDocsPaged(fsDb, 'returns', branchFilter)
+            : Promise.resolve(emptyRes),
+          queryAllFirestoreDocsPaged(fsDb, 'fabrics', []),
+          queryAllFirestoreDocsPaged(fsDb, 'locations', [], { pageSize: 200 }),
           perms.canViewCustomerPii || perms.canViewWholesaleCredit
-            ? safeQueryFirestoreAll(fsDb, 'customers', [], 2000)
-            : Promise.resolve([]),
+            ? queryAllFirestoreDocsPaged(fsDb, 'customers', [])
+            : Promise.resolve(emptyRes),
           perms.canViewWholesaleCredit
-            ? safeQueryFirestoreAll(fsDb, 'customerCreditAccounts', [], 2000)
-            : Promise.resolve([]),
+            ? queryAllFirestoreDocsPaged(fsDb, 'customerCreditAccounts', [])
+            : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
-            ? safeQueryFirestoreAll(fsDb, 'suppliers', branchFilter, 1000)
-            : Promise.resolve([]),
+            ? queryAllFirestoreDocsPaged(fsDb, 'suppliers', branchFilter)
+            : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
-            ? safeQueryFirestoreAll(fsDb, 'supplierInvoices', branchFilter, 1500)
-            : Promise.resolve([]),
+            ? queryAllFirestoreDocsPaged(fsDb, 'supplierInvoices', branchFilter)
+            : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
-            ? safeQueryFirestoreAll(fsDb, 'bankAccounts', branchFilter, 200)
-            : Promise.resolve([]),
+            ? queryAllFirestoreDocsPaged(fsDb, 'bankAccounts', branchFilter, { pageSize: 200 })
+            : Promise.resolve(emptyRes),
           perms.canViewCashPos
-            ? safeQueryFirestoreAll(fsDb, 'cashTransactions', branchFilter, 3000)
-            : Promise.resolve([]),
+            ? queryAllFirestoreDocsPaged(fsDb, 'cashTransactions', branchFilter)
+            : Promise.resolve(emptyRes),
           perms.canViewCashPos
-            ? safeQueryFirestoreAll(fsDb, 'posShifts', branchFilter, 500)
-            : Promise.resolve([]),
+            ? queryAllFirestoreDocsPaged(fsDb, 'posShifts', branchFilter)
+            : Promise.resolve(emptyRes),
           perms.canViewAccounting
-            ? safeQueryFirestoreAll(fsDb, 'journalEntries', branchFilter, 2500)
-            : Promise.resolve([]),
-          safeQueryFirestoreAll(fsDb, 'storeSettings', [], 5),
+            ? queryAllFirestoreDocsPaged(fsDb, 'journalEntries', branchFilter)
+            : Promise.resolve(emptyRes),
+          queryAllFirestoreDocsPaged(fsDb, 'storeSettings', [], { pageSize: 50, maxSafetyDocs: 50 }),
         ]);
 
+        const journalEntries = track('journalEntries', journalEntriesR);
         let journalLines: Record<string, any>[] = [];
         if (perms.canViewAccounting && journalEntries.length > 0) {
-          const entryIds = journalEntries.map((e) => String(e.id)).filter(Boolean);
-          const idSet = new Set(entryIds);
-          const chunks: string[][] = [];
-          for (let i = 0; i < entryIds.length; i += 30) chunks.push(entryIds.slice(i, i + 30));
-          const batches = await Promise.all(
-            chunks.slice(0, 40).map((chunk) =>
-              safeQueryFirestoreAll(fsDb, 'journalLines', [{ field: 'journalEntryId', op: 'in', value: chunk }], 500)
-            )
+          const jlRes = await fetchAllFirestoreJournalLinesPaged(
+            fsDb,
+            journalEntries.map((e) => String(e.id)).filter(Boolean)
           );
-          journalLines = batches.flat().filter((l) => idSet.has(String(l.journalEntryId)));
+          if (jlRes.truncated) truncatedCollections.push('journalLines');
+          journalLines = jlRes.rows;
         }
 
-        const globalSettings = settingsRows.find((s) => s.id === 'global_config') || settingsRows[0] || null;
+        const globalSettings = settingsR.rows.find((s) => s.id === 'global_config') || settingsR.rows[0] || null;
         dataset = {
-          sales,
-          returns,
-          fabrics,
-          locations,
-          customers,
-          customerCreditAccounts: creditAccounts,
-          suppliers,
-          supplierInvoices,
-          bankAccounts,
-          cashTransactions,
-          posShifts,
+          sales: track('sales', salesR),
+          returns: track('returns', returnsR),
+          fabrics: track('fabrics', fabricsR),
+          locations: track('locations', locationsR),
+          customers: track('customers', customersR),
+          customerCreditAccounts: track('customerCreditAccounts', creditAccountsR),
+          suppliers: track('suppliers', suppliersR),
+          supplierInvoices: track('supplierInvoices', supplierInvoicesR),
+          bankAccounts: track('bankAccounts', bankAccountsR),
+          cashTransactions: track('cashTransactions', cashTransactionsR),
+          posShifts: track('posShifts', posShiftsR),
           journalEntries,
           journalLines,
           storeSettings: globalSettings,
         };
       }
+
+      const completeness = {
+        isComplete: truncatedCollections.length === 0,
+        truncatedCollections,
+        counts: {
+          sales: (dataset.sales || []).length,
+          returns: (dataset.returns || []).length,
+          fabrics: (dataset.fabrics || []).length,
+          journalEntries: (dataset.journalEntries || []).length,
+          journalLines: (dataset.journalLines || []).length,
+        },
+      };
 
       // Compute intelligence using the SINGLE pure shared engine (zero backend divergence)
       const result = computeManagementIntelligence({
@@ -9480,6 +9570,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         },
         role: liveUser.role,
         authorizedBranchId,
+        completeness,
       });
 
       return result;
@@ -9538,29 +9629,36 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const branchFilter = effectiveBranch ? [{ field: 'locationId', op: '==', value: effectiveBranch }] : [];
 
       if (type === 'sales') {
-        const raw = conn
-          ? await safeQueryMysqlAll(conn, 'sales', {
+        const salesRes = conn
+          ? await queryAllMysqlRowsPaged(conn, 'sales', {
               whereSql: [
                 'LEFT(`date`, 10) >= ?',
                 'LEFT(`date`, 10) <= ?',
                 ...(effectiveBranch ? ['`locationId` = ?'] : []),
               ].join(' AND '),
               params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
-              orderBySql: '`date` DESC',
-              maxRows: 1000,
+              orderBySql: '`date` DESC, `id` ASC',
             })
           : fsDb
-          ? await safeQueryFirestoreAll(fsDb, 'sales', branchFilter, 1000)
-          : [];
+          ? await queryAllFirestoreDocsPaged(fsDb, 'sales', branchFilter)
+          : { rows: [], truncated: false };
+        const customerIdFilter = typeof body.customerId === 'string' ? body.customerId.trim() : '';
 
-        const filtered = raw.filter((s) => {
+        const filtered = salesRes.rows.filter((s) => {
+          if (!s || isSaleVoided(s)) return false;
           const dk = String(s.date || '').slice(0, 10);
-          if (dk && (dk < fromDate || dk > toDate)) return false;
+          if (!dk || dk < fromDate || dk > toDate) return false;
           if (effectiveBranch && String(s.locationId || '') !== effectiveBranch) return false;
+          if (customerIdFilter && String(s.customerId || '') !== customerIdFilter) return false;
           const ch = normalizeStoredSaleChannel(s.saleChannel);
           if (channel !== 'ALL' && ch !== channel) return false;
           if (productId) {
-            const items = Array.isArray(s.items) ? s.items : typeof s.items === 'string' ? JSON.parse(s.items || '[]') : [];
+            let items: any[] = [];
+            try {
+              items = Array.isArray(s.items) ? s.items : typeof s.items === 'string' ? JSON.parse(s.items || '[]') : [];
+            } catch {
+              items = [];
+            }
             const matched = items.some((it: any) => {
               const fMatch = String(it?.fabricId || it?.fabric?.id || '') === productId;
               if (!fMatch) return false;
@@ -9572,7 +9670,24 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           return true;
         });
 
+        let sumGross = 0;
+        let sumDiscounts = 0;
+        let sumCogs = 0;
+        for (const s of filtered) {
+          const gross = Number(s.subtotal || s.grandTotal || 0);
+          const disc = Number(s.discountTotal || 0) + Number(s.loyaltyDiscount || 0);
+          const cogs = Number(s.costOfGoodsSold || 0);
+          sumGross = roundMoney(sumGross + gross);
+          sumDiscounts = roundMoney(sumDiscounts + disc);
+          sumCogs = roundMoney(sumCogs + cogs);
+        }
+        const sumNet = roundMoney(Math.max(0, sumGross - sumDiscounts));
+        const sumProfit = roundMoney(sumNet - sumCogs);
+
         const paged = filtered.slice(offset, offset + limit).map((s) => {
+          const gross = Number(s.subtotal || s.grandTotal || 0);
+          const disc = Number(s.discountTotal || 0) + Number(s.loyaltyDiscount || 0);
+          const net = roundMoney(Math.max(0, gross - disc));
           const grand = Number(s.grandTotal || 0);
           const cogs = Number(s.costOfGoodsSold || 0);
           const ch = normalizeStoredSaleChannel(s.saleChannel);
@@ -9583,69 +9698,127 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             locationId: s.locationId,
             customerName: perms.canViewCustomerPii ? s.customerName : 'Walk-in',
             saleChannel: ch,
+            subtotal: gross,
             grandTotal: grand,
-            discountTotal: Number(s.discountTotal || 0),
+            netSales: net,
+            discountTotal: disc,
             paymentStatus: s.paymentStatus,
             status: s.status || 'completed',
             cashierName: s.cashierName || '',
             ...(perms.canViewProfitAndCost
               ? {
                   costOfGoodsSold: cogs,
-                  grossProfit: Math.round((grand - cogs) * 100) / 100,
+                  grossProfit: roundMoney(net - cogs),
                 }
               : {}),
           };
         });
-        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+        return {
+          type,
+          rows: paged,
+          total: filtered.length,
+          limit,
+          offset,
+          hasMore: offset + limit < filtered.length,
+          isComplete: !salesRes.truncated,
+          summary: {
+            grossSales: sumGross,
+            discounts: sumDiscounts,
+            netSales: sumNet,
+            ...(perms.canViewProfitAndCost
+              ? {
+                  cogs: sumCogs,
+                  grossProfit: sumProfit,
+                  marginPercent: sumNet > 0 ? Math.round(((sumProfit / sumNet) * 100) * 100) / 100 : 0,
+                }
+              : {}),
+          },
+        };
       }
 
       if (type === 'returns') {
-        const raw = conn
-          ? await safeQueryMysqlAll(conn, 'returns', {
-              whereSql: [
-                'LEFT(`date`, 10) >= ?',
-                'LEFT(`date`, 10) <= ?',
-                ...(effectiveBranch ? ['`locationId` = ?'] : []),
-              ].join(' AND '),
-              params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
-              orderBySql: '`date` DESC',
-              maxRows: 500,
-            })
-          : fsDb
-          ? await safeQueryFirestoreAll(fsDb, 'returns', branchFilter, 500)
-          : [];
-        const filtered = raw.filter((r) => {
+        const [retRes, salesRes] = await Promise.all([
+          conn
+            ? queryAllMysqlRowsPaged(conn, 'returns', {
+                whereSql: [
+                  'LEFT(`date`, 10) >= ?',
+                  'LEFT(`date`, 10) <= ?',
+                  ...(effectiveBranch ? ['`locationId` = ?'] : []),
+                ].join(' AND '),
+                params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
+                orderBySql: '`date` DESC, `id` ASC',
+              })
+            : fsDb
+            ? queryAllFirestoreDocsPaged(fsDb, 'returns', branchFilter)
+            : Promise.resolve({ rows: [], truncated: false }),
+          conn
+            ? queryAllMysqlRowsPaged(conn, 'sales', {
+                whereSql: effectiveBranch ? '`locationId` = ?' : undefined,
+                params: effectiveBranch ? [effectiveBranch] : [],
+                orderBySql: '`id` ASC',
+              })
+            : fsDb
+            ? queryAllFirestoreDocsPaged(fsDb, 'sales', branchFilter)
+            : Promise.resolve({ rows: [], truncated: false }),
+        ]);
+        const salesById = new Map<string, Record<string, any>>();
+        const salesByInvoice = new Map<string, Record<string, any>>();
+        for (const s of salesRes.rows) {
+          if (s?.id) salesById.set(String(s.id), s);
+          if (s?.invoiceNumber) salesByInvoice.set(String(s.invoiceNumber).trim().toUpperCase(), s);
+        }
+        const filtered = retRes.rows.filter((r) => {
           const dk = String(r.date || '').slice(0, 10);
-          if (dk && (dk < fromDate || dk > toDate)) return false;
-          const ch = normalizeStoredSaleChannel(r.saleChannel);
+          if (!dk || dk < fromDate || dk > toDate) return false;
+          const ch = resolveReturnChannel(r, salesById, salesByInvoice);
           if (channel !== 'ALL' && ch !== channel) return false;
           return true;
         });
+        const totalRefund = filtered.reduce((acc, r) => acc + Math.max(0, Number(r.totalRefundValue || 0)), 0);
+        const totalRefundExTax = filtered.reduce(
+          (acc, r) => acc + Math.max(0, Number(r.totalRefundValue || 0) - Math.max(0, Number(r.taxReversedTotal || 0))),
+          0
+        );
         const paged = filtered.slice(offset, offset + limit).map((r) => ({
           id: r.id,
           returnNumber: r.returnNumber,
           originalInvoiceNumber: r.originalInvoiceNumber,
           date: r.date,
           locationId: r.locationId,
-          saleChannel: normalizeStoredSaleChannel(r.saleChannel),
+          saleChannel: resolveReturnChannel(r, salesById, salesByInvoice),
           totalRefundValue: Number(r.totalRefundValue || 0),
+          taxReversedTotal: Number(r.taxReversedTotal || 0),
+          netRefundExTax: roundMoney(Math.max(0, Number(r.totalRefundValue || 0) - Math.max(0, Number(r.taxReversedTotal || 0)))),
           settlementMethod: r.settlementMethod,
           type: r.type,
         }));
-        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+        return {
+          type,
+          rows: paged,
+          total: filtered.length,
+          limit,
+          offset,
+          hasMore: offset + limit < filtered.length,
+          isComplete: !retRes.truncated && !salesRes.truncated,
+          summary: {
+            totalRefundValue: roundMoney(totalRefund),
+            totalRefundExTax: roundMoney(totalRefundExTax),
+          },
+        };
       }
 
       if (type === 'suppliers') {
-        const raw = conn
-          ? await safeQueryMysqlAll(conn, 'suppliers', {
+        const supRes = conn
+          ? await queryAllMysqlRowsPaged(conn, 'suppliers', {
               whereSql: effectiveBranch ? '`locationId` = ?' : undefined,
               params: effectiveBranch ? [effectiveBranch] : [],
-              maxRows: 500,
+              orderBySql: '`id` ASC',
             })
           : fsDb
-          ? await safeQueryFirestoreAll(fsDb, 'suppliers', branchFilter, 500)
-          : [];
-        const paged = raw.slice(offset, offset + limit).map((s) => ({
+          ? await queryAllFirestoreDocsPaged(fsDb, 'suppliers', branchFilter)
+          : { rows: [], truncated: false };
+        const totalPayable = supRes.rows.reduce((acc, s) => acc + Number(s.outstandingPayable || 0), 0);
+        const paged = supRes.rows.slice(offset, offset + limit).map((s) => ({
           id: s.id,
           name: s.name,
           companyName: s.companyName,
@@ -9654,30 +9827,40 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           paidAmount: Number(s.paidAmount || 0),
           outstandingPayable: Number(s.outstandingPayable || 0),
         }));
-        return { type, rows: paged, total: raw.length, limit, offset, hasMore: offset + limit < raw.length };
+        return {
+          type,
+          rows: paged,
+          total: supRes.rows.length,
+          limit,
+          offset,
+          hasMore: offset + limit < supRes.rows.length,
+          isComplete: !supRes.truncated,
+          summary: { totalOutstandingPayable: roundMoney(totalPayable) },
+        };
       }
 
       if (type === 'journal') {
-        const raw = conn
-          ? await safeQueryMysqlAll(conn, 'journal_entries', {
+        const jeRes = conn
+          ? await queryAllMysqlRowsPaged(conn, 'journal_entries', {
               whereSql: [
                 '`postingDate` >= ?',
                 '`postingDate` <= ?',
                 ...(effectiveBranch ? ['`locationId` = ?'] : []),
               ].join(' AND '),
               params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
-              orderBySql: '`postingDate` DESC',
-              maxRows: 500,
+              orderBySql: '`postingDate` DESC, `id` ASC',
             })
           : fsDb
-          ? await safeQueryFirestoreAll(fsDb, 'journalEntries', branchFilter, 500)
-          : [];
-        const filtered = raw.filter((je) => {
+          ? await queryAllFirestoreDocsPaged(fsDb, 'journalEntries', branchFilter)
+          : { rows: [], truncated: false };
+        const filtered = jeRes.rows.filter((je) => {
           const pd = String(je.postingDate || '').slice(0, 10);
-          if (pd && (pd < fromDate || pd > toDate)) return false;
+          if (!pd || pd < fromDate || pd > toDate) return false;
           if (channel !== 'ALL' && normalizeStoredSaleChannel(je.saleChannel) !== channel) return false;
           return true;
         });
+        const totalDebit = filtered.reduce((acc, je) => acc + Number(je.totalDebit || 0), 0);
+        const totalCredit = filtered.reduce((acc, je) => acc + Number(je.totalCredit || 0), 0);
         const paged = filtered.slice(offset, offset + limit).map((je) => ({
           id: je.id,
           entryNumber: je.entryNumber,
@@ -9691,68 +9874,117 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           totalCredit: Number(je.totalCredit || 0),
           status: je.status,
         }));
-        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+        return {
+          type,
+          rows: paged,
+          total: filtered.length,
+          limit,
+          offset,
+          hasMore: offset + limit < filtered.length,
+          isComplete: !jeRes.truncated,
+          summary: {
+            totalDebit: roundMoney(totalDebit),
+            totalCredit: roundMoney(totalCredit),
+          },
+        };
       }
 
       if (type === 'inventory') {
-        const raw = conn
-          ? await safeQueryMysqlAll(conn, 'fabrics', { maxRows: 1000 })
+        const fabRes = conn
+          ? await queryAllMysqlRowsPaged(conn, 'fabrics', { orderBySql: '`id` ASC' })
           : fsDb
-          ? await safeQueryFirestoreAll(fsDb, 'fabrics', [], 1000)
-          : [];
-        const rows = raw
-          .filter((f) => !productId || String(f.id) === productId)
-          .slice(offset, offset + limit)
-          .map((f) => {
-            const stockObj = typeof f.stockByLocation === 'string'
-              ? JSON.parse(f.stockByLocation || '{}')
-              : (f.stockByLocation || {});
-            const qty = effectiveBranch
-              ? Number(stockObj[effectiveBranch] ?? 0)
-              : Object.values(stockObj).reduce<number>((a, b) => a + Number(b || 0), 0);
-            return {
-              id: f.id,
-              name: f.name,
-              code: f.code,
-              category: f.category,
-              stockQty: qty,
-              retailPrice: Number(f.retailPrice || 0),
-              ...(perms.canViewInventoryValuation
-                ? { costPrice: Number(f.costPrice || 0), stockValue: Math.round(qty * Number(f.costPrice || 0) * 100) / 100 }
-                : {}),
-              variants: Array.isArray(f.variants)
-                ? f.variants.map((v: any) => {
-                    const vs = v?.stockByLocation || {};
-                    const vq = effectiveBranch
-                      ? Number(vs[effectiveBranch] ?? 0)
-                      : Object.values(vs).reduce<number>((a, b) => a + Number(b || 0), 0);
-                    return { id: v.id, color: v.color, size: v.size, sku: v.sku, stockQty: vq };
-                  })
-                : [],
-            };
-          });
-        return { type, rows, total: raw.length, limit, offset, hasMore: offset + limit < raw.length };
+          ? await queryAllFirestoreDocsPaged(fsDb, 'fabrics', [])
+          : { rows: [], truncated: false };
+        const filtered = fabRes.rows.filter((f) => !productId || String(f.id) === productId);
+        let totalQty = 0;
+        let totalVal = 0;
+        for (const f of filtered) {
+          let stockObj: Record<string, any> = {};
+          try {
+            stockObj = typeof f.stockByLocation === 'string' ? JSON.parse(f.stockByLocation || '{}') : (f.stockByLocation || {});
+          } catch {
+            stockObj = {};
+          }
+          const qty = effectiveBranch
+            ? Math.max(0, Number(stockObj[effectiveBranch] ?? 0))
+            : Object.values(stockObj).reduce<number>((a, b) => a + Math.max(0, Number(b || 0)), 0);
+          totalQty += qty;
+          totalVal = roundMoney(totalVal + qty * Math.max(0, Number(f.costPrice || 0)));
+        }
+        const rows = filtered.slice(offset, offset + limit).map((f) => {
+          let stockObj: Record<string, any> = {};
+          let variants: any[] = [];
+          try {
+            stockObj = typeof f.stockByLocation === 'string' ? JSON.parse(f.stockByLocation || '{}') : (f.stockByLocation || {});
+          } catch {
+            stockObj = {};
+          }
+          try {
+            variants = Array.isArray(f.variants) ? f.variants : typeof f.variants === 'string' ? JSON.parse(f.variants || '[]') : [];
+          } catch {
+            variants = [];
+          }
+          const qty = effectiveBranch
+            ? Math.max(0, Number(stockObj[effectiveBranch] ?? 0))
+            : Object.values(stockObj).reduce<number>((a, b) => a + Math.max(0, Number(b || 0)), 0);
+          return {
+            id: f.id,
+            name: f.name,
+            code: f.code,
+            category: f.category,
+            stockQty: qty,
+            retailPrice: Number(f.retailPrice || 0),
+            ...(perms.canViewInventoryValuation
+              ? { costPrice: Number(f.costPrice || 0), stockValue: roundMoney(qty * Math.max(0, Number(f.costPrice || 0))) }
+              : {}),
+            variants: variants.map((v: any) => {
+              const vs = v?.stockByLocation || {};
+              const vq = effectiveBranch
+                ? Math.max(0, Number(vs[effectiveBranch] ?? 0))
+                : Object.values(vs).reduce<number>((a, b) => a + Math.max(0, Number(b || 0)), 0);
+              return { id: v.id, color: v.color, size: v.size, sku: v.sku, stockQty: vq };
+            }),
+          };
+        });
+        return {
+          type,
+          rows,
+          total: filtered.length,
+          limit,
+          offset,
+          hasMore: offset + limit < filtered.length,
+          isComplete: !fabRes.truncated,
+          summary: {
+            totalUnits: Math.round(totalQty * 10000) / 10000,
+            ...(perms.canViewInventoryValuation ? { totalStockValue: totalVal } : {}),
+          },
+        };
       }
 
       if (type === 'cash') {
-        const raw = conn
-          ? await safeQueryMysqlAll(conn, 'cash_transactions', {
+        const cashRes = conn
+          ? await queryAllMysqlRowsPaged(conn, 'cash_transactions', {
               whereSql: [
                 'LEFT(`date`, 10) >= ?',
                 'LEFT(`date`, 10) <= ?',
                 ...(effectiveBranch ? ['`locationId` = ?'] : []),
               ].join(' AND '),
               params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
-              orderBySql: '`date` DESC',
-              maxRows: 500,
+              orderBySql: '`date` DESC, `id` ASC',
             })
           : fsDb
-          ? await safeQueryFirestoreAll(fsDb, 'cashTransactions', branchFilter, 500)
-          : [];
-        const filtered = raw.filter((c) => {
+          ? await queryAllFirestoreDocsPaged(fsDb, 'cashTransactions', branchFilter)
+          : { rows: [], truncated: false };
+        const filtered = cashRes.rows.filter((c) => {
           const dk = String(c.date || c.timestamp || '').slice(0, 10);
           return !dk || (dk >= fromDate && dk <= toDate);
         });
+        const totalIn = filtered
+          .filter((c) => String(c.type || '').toLowerCase() === 'cash_in')
+          .reduce((acc, c) => acc + Math.max(0, Number(c.amount || 0)), 0);
+        const totalOut = filtered
+          .filter((c) => String(c.type || '').toLowerCase() === 'cash_out')
+          .reduce((acc, c) => acc + Math.max(0, Number(c.amount || 0)), 0);
         const paged = filtered.slice(offset, offset + limit).map((c) => ({
           id: c.id,
           date: c.date || c.timestamp,
@@ -9763,31 +9995,52 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           description: c.description,
           performedBy: c.performedBy || c.handledBy || '',
         }));
-        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+        return {
+          type,
+          rows: paged,
+          total: filtered.length,
+          limit,
+          offset,
+          hasMore: offset + limit < filtered.length,
+          isComplete: !cashRes.truncated,
+          summary: {
+            totalCashIn: roundMoney(totalIn),
+            totalCashOut: roundMoney(totalOut),
+            netCashFlow: roundMoney(totalIn - totalOut),
+          },
+        };
       }
 
       if (type === 'customers') {
-        const raw = conn
-          ? await safeQueryMysqlAll(conn, 'customers', { maxRows: 1000 })
-          : fsDb
-          ? await safeQueryFirestoreAll(fsDb, 'customers', [], 1000)
-          : [];
-        const rawCredits = perms.canViewWholesaleCredit
-          ? conn
-            ? await safeQueryMysqlAll(conn, 'customer_credit_accounts', { maxRows: 1000 })
+        const [custRes, creditRes] = await Promise.all([
+          conn
+            ? queryAllMysqlRowsPaged(conn, 'customers', { orderBySql: '`id` ASC' })
             : fsDb
-            ? await safeQueryFirestoreAll(fsDb, 'customerCreditAccounts', [], 1000)
-            : []
-          : [];
+            ? queryAllFirestoreDocsPaged(fsDb, 'customers', [])
+            : Promise.resolve({ rows: [], truncated: false }),
+          perms.canViewWholesaleCredit
+            ? conn
+              ? queryAllMysqlRowsPaged(conn, 'customer_credit_accounts', { orderBySql: '`customerId` ASC' })
+              : fsDb
+              ? queryAllFirestoreDocsPaged(fsDb, 'customerCreditAccounts', [])
+              : Promise.resolve({ rows: [], truncated: false })
+            : Promise.resolve({ rows: [], truncated: false }),
+        ]);
         const creditByCustomer = new Map<string, Record<string, any>>();
-        for (const acc of rawCredits) {
+        for (const acc of creditRes.rows) {
           if (acc?.customerId) creditByCustomer.set(String(acc.customerId), acc);
         }
-        const filtered = raw.filter((c) => {
+        const filtered = custRes.rows.filter((c) => {
           if (!effectiveBranch) return true;
           const loc = String(c.locationId || c.homeLocationId || '');
           return !loc || loc === effectiveBranch;
         });
+        const totalOutstanding = perms.canViewWholesaleCredit
+          ? filtered.reduce((acc, c) => {
+              const cr = creditByCustomer.get(String(c.id));
+              return acc + Math.max(0, Number(cr?.currentBalance ?? cr?.outstandingBalance ?? c.outstandingBalance ?? 0));
+            }, 0)
+          : 0;
         const paged = filtered.slice(offset, offset + limit).map((c) => {
           const credit = creditByCustomer.get(String(c.id));
           return {
@@ -9806,10 +10059,19 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               : {}),
           };
         });
-        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+        return {
+          type,
+          rows: paged,
+          total: filtered.length,
+          limit,
+          offset,
+          hasMore: offset + limit < filtered.length,
+          isComplete: !custRes.truncated && !creditRes.truncated,
+          summary: perms.canViewWholesaleCredit ? { totalOutstanding: roundMoney(totalOutstanding) } : {},
+        };
       }
 
-      return { type, rows: [], total: 0, limit, offset, hasMore: false };
+      return { type, rows: [], total: 0, limit, offset, hasMore: false, isComplete: true };
     });
   });
 }

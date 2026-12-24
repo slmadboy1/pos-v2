@@ -4335,6 +4335,21 @@ const PROTECTED_SALE_FIELDS = new Set([
   'saleChannel',
 ]);
 
+const PROTECTED_RETURN_FIELDS = new Set([
+  'saleChannel',
+  'totalRefundValue',
+  'taxReversedTotal',
+  'returnedItems',
+  'originalSaleId',
+  'originalInvoiceNumber',
+  'locationId',
+  'settlementMethod',
+  'type',
+  'customerId',
+  'date',
+  'restockedCostTotal',
+]);
+
 const PROTECTED_TRANSFER_IMMUTABLE_FIELDS = new Set([
   'status',
   'items',
@@ -4656,6 +4671,17 @@ export async function executeFirestoreOperationalBatch(params: {
             if (changedSaleField) {
               throw new Error(
                 `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot overwrite committed sale field "${changedSaleField}" via /api/erp/operational/commit.`
+              );
+            }
+          }
+          if (item.collection === 'returns') {
+            const changedRetField = Object.keys(item.data).find((k) => {
+              if (!PROTECTED_RETURN_FIELDS.has(k)) return false;
+              return JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null);
+            });
+            if (changedRetField) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot overwrite committed return field "${changedRetField}" via /api/erp/operational/commit.`
               );
             }
           }
