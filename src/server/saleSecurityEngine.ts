@@ -14,11 +14,13 @@
  */
 
 import {
+  AuthoritativeSaleChannel,
   CashTransaction,
   CustomerCreditTransaction,
   FabricItem,
   PricingRule,
   ReturnVoucher,
+  SaleChannel,
   SaleTransaction,
 } from '../types';
 
@@ -81,7 +83,8 @@ export interface SaleSecurityError {
     | 'PAYMENT_INVALID'
     | 'VOUCHER_INVALID'
     | 'VOUCHER_INSUFFICIENT_BALANCE'
-    | 'COST_TAMPERING_BLOCKED';
+    | 'COST_TAMPERING_BLOCKED'
+    | 'INVALID_SALE_CHANNEL';
   message: string;
   statusCode: number;
 }
@@ -104,6 +107,59 @@ function getFinitePositive(val: unknown): number | null {
 function getFiniteNonNeg(val: unknown): number | null {
   const num = Number(val);
   return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+/**
+ * Normalizes a persisted DB saleChannel value for reporting.
+ * Never fabricates 'RETAIL' for historical rows that lack channel data.
+ */
+export function normalizeStoredSaleChannel(raw: unknown): SaleChannel {
+  if (typeof raw !== 'string') return 'UNKNOWN';
+  const upper = raw.trim().toUpperCase();
+  if (upper === 'RETAIL' || upper === 'WHOLESALE') return upper;
+  return 'UNKNOWN';
+}
+
+/**
+ * Resolves the server-authoritative saleChannel for a NEW sale transaction.
+ * Rejects malformed/invalid client-supplied channel values outright.
+ */
+export function resolveAuthoritativeSaleChannel(
+  rawSale: Record<string, any>,
+  reconciledItems: Array<Record<string, any>>
+): AuthoritativeSaleChannel {
+  const rawChannel = rawSale?.saleChannel;
+  if (rawChannel !== undefined && rawChannel !== null && rawChannel !== '') {
+    if (typeof rawChannel !== 'string') {
+      throw new SaleValidationSecurityError(
+        'INVALID_SALE_CHANNEL',
+        'saleChannel must be "RETAIL" or "WHOLESALE".',
+        400
+      );
+    }
+    const upper = rawChannel.trim().toUpperCase();
+    if (upper === 'RETAIL' || upper === 'WHOLESALE') {
+      return upper;
+    }
+    throw new SaleValidationSecurityError(
+      'INVALID_SALE_CHANNEL',
+      `Invalid saleChannel "${rawChannel}". Allowed values: RETAIL, WHOLESALE.`,
+      400
+    );
+  }
+
+  // Infer ONLY for brand-new sales that carry an explicit server-verified wholesale signal.
+  const saleType = String(rawSale?.saleType || '').trim().toLowerCase();
+  if (saleType === 'wholesale' || saleType === 'bulk') {
+    return 'WHOLESALE';
+  }
+  const hasWholesaleTierItem = reconciledItems.some(
+    (it) => String(it?.pricingTierApplied || it?.priceType || '').trim().toLowerCase() === 'wholesale'
+  );
+  if (hasWholesaleTierItem) {
+    return 'WHOLESALE';
+  }
+  return 'RETAIL';
 }
 
 /**
@@ -528,16 +584,19 @@ export function reconcileSaleAgainstServerAuthority(
   }
 
   // Strip untrusted client accounting fields and stamp authoritative server-computed totals
+  const authoritativeChannel = resolveAuthoritativeSaleChannel(rawSale, reconciledItems);
   const {
     costOfGoodsSold: _untrustedCogs,
     journalEntryId: _untrustedJe,
     cashierName: _untrustedCashier,
+    saleChannel: _untrustedChannel,
     ...safeSaleBase
   } = rawSale;
 
   const authoritativeSale: SaleTransaction = {
     ...(safeSaleBase as SaleTransaction),
     locationId: ctx.branchId,
+    saleChannel: authoritativeChannel,
     items: reconciledItems,
     subtotal: serverSubtotal,
     discountTotal: effectiveDiscountTotal,

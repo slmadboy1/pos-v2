@@ -300,33 +300,66 @@ export async function insertSaleStrictSql(
     items: any[];
     taxBreakdown: any[];
     payments: Record<string, any>;
+    saleChannel?: string | null;
   }
 ): Promise<void> {
   // Uses strict INSERT (never REPLACE INTO) so existing invoices can never be silently overwritten
-  await conn.query(
-    'INSERT INTO `sales` (`id`, `invoiceNumber`, `locationId`, `customerId`, `customerName`, `customerPhone`, `date`, `subtotal`, `discountTotal`, `taxTotal`, `grandTotal`, `costOfGoodsSold`, `paymentStatus`, `journalEntryId`, `idempotencyKey`, `cashierName`, `items`, `taxBreakdown`, `payments`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    [
-      params.id,
-      params.invoiceNumber,
-      params.locationId,
-      params.customerId,
-      params.customerName,
-      params.customerPhone,
-      params.date,
-      roundMoney(params.subtotal),
-      roundMoney(params.discountTotal),
-      roundMoney(params.taxTotal),
-      roundMoney(params.grandTotal),
-      roundMoney(params.costOfGoodsSold),
-      params.paymentStatus,
-      params.journalEntryId,
-      params.idempotencyKey,
-      params.cashierName,
-      JSON.stringify(params.items || []),
-      JSON.stringify(params.taxBreakdown || []),
-      JSON.stringify(params.payments || {}),
-    ]
-  );
+  try {
+    await conn.query(
+      'INSERT INTO `sales` (`id`, `invoiceNumber`, `locationId`, `customerId`, `customerName`, `customerPhone`, `date`, `subtotal`, `discountTotal`, `taxTotal`, `grandTotal`, `costOfGoodsSold`, `paymentStatus`, `saleChannel`, `journalEntryId`, `idempotencyKey`, `cashierName`, `items`, `taxBreakdown`, `payments`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        params.id,
+        params.invoiceNumber,
+        params.locationId,
+        params.customerId,
+        params.customerName,
+        params.customerPhone,
+        params.date,
+        roundMoney(params.subtotal),
+        roundMoney(params.discountTotal),
+        roundMoney(params.taxTotal),
+        roundMoney(params.grandTotal),
+        roundMoney(params.costOfGoodsSold),
+        params.paymentStatus,
+        params.saleChannel || null,
+        params.journalEntryId,
+        params.idempotencyKey,
+        params.cashierName,
+        JSON.stringify(params.items || []),
+        JSON.stringify(params.taxBreakdown || []),
+        JSON.stringify(params.payments || {}),
+      ]
+    );
+  } catch (err: any) {
+    if (err?.code === 'ER_BAD_FIELD_ERROR') {
+      await conn.query(
+        'INSERT INTO `sales` (`id`, `invoiceNumber`, `locationId`, `customerId`, `customerName`, `customerPhone`, `date`, `subtotal`, `discountTotal`, `taxTotal`, `grandTotal`, `costOfGoodsSold`, `paymentStatus`, `journalEntryId`, `idempotencyKey`, `cashierName`, `items`, `taxBreakdown`, `payments`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          params.id,
+          params.invoiceNumber,
+          params.locationId,
+          params.customerId,
+          params.customerName,
+          params.customerPhone,
+          params.date,
+          roundMoney(params.subtotal),
+          roundMoney(params.discountTotal),
+          roundMoney(params.taxTotal),
+          roundMoney(params.grandTotal),
+          roundMoney(params.costOfGoodsSold),
+          params.paymentStatus,
+          params.journalEntryId,
+          params.idempotencyKey,
+          params.cashierName,
+          JSON.stringify(params.items || []),
+          JSON.stringify(params.taxBreakdown || []),
+          JSON.stringify(params.payments || {}),
+        ]
+      );
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function insertActivityLogAppendOnlySql(
@@ -417,11 +450,12 @@ export async function insertReturnStrictSql(
     differenceAmount: number;
     settlementMethod: string;
     returnedItems: any[];
+    saleChannel?: string | null;
   }
 ): Promise<void> {
   try {
     await conn.query(
-      'INSERT INTO `returns` (`id`, `returnNumber`, `originalSaleId`, `originalInvoiceNumber`, `locationId`, `date`, `type`, `taxReversedTotal`, `totalRefundValue`, `differenceAmount`, `settlementMethod`, `returnedItems`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO `returns` (`id`, `returnNumber`, `originalSaleId`, `originalInvoiceNumber`, `locationId`, `date`, `type`, `taxReversedTotal`, `totalRefundValue`, `differenceAmount`, `settlementMethod`, `saleChannel`, `returnedItems`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         params.id,
         params.returnNumber,
@@ -434,6 +468,7 @@ export async function insertReturnStrictSql(
         roundMoney(params.totalRefundValue),
         roundMoney(params.differenceAmount),
         params.settlementMethod,
+        params.saleChannel || null,
         JSON.stringify(params.returnedItems || []),
       ]
     );

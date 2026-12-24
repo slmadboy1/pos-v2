@@ -408,6 +408,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [newPin, setNewPin] = useState('');
   const [showPasswordText, setShowPasswordText] = useState(false);
+  const [passwordModalError, setPasswordModalError] = useState<string | null>(null);
 
   // User form state for Add/Edit
   const [userFormData, setUserFormData] = useState<Omit<StaffUser, 'id' | 'createdAt'>>({
@@ -432,23 +433,35 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
     setNewPassword('');
     setNewPin('');
     setShowPasswordText(false);
+    setPasswordModalError(null);
   };
 
   const handleSavePasswordModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!passwordModalUser) return;
-    if (newPin && newPin.length !== 4) {
-      triggerSuccess('Security PIN must be exactly 4 digits.');
+    setPasswordModalError(null);
+    if (!newPassword && !newPin) {
+      setPasswordModalError('Enter a new password or a 4-digit PIN.');
+      return;
+    }
+    if (newPin && !/^\d{4}$/.test(newPin)) {
+      setPasswordModalError('Security PIN must be exactly 4 digits.');
       return;
     }
 
-    await updateStaffCredentials(passwordModalUser.id, {
+    const result = await updateStaffCredentials(passwordModalUser.id, {
       ...(newPassword ? { password: newPassword } : {}),
       ...(newPin ? { pin: newPin } : {}),
     });
 
+    if (!result.success) {
+      setPasswordModalError(result.error || 'Failed to update credentials on the server.');
+      return;
+    }
+
     triggerSuccess(`Successfully updated credentials for ${passwordModalUser.name}.`);
     setPasswordModalUser(null);
+    setPasswordModalError(null);
   };
 
   const handleGeneratePassword = () => {
@@ -2527,6 +2540,11 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
               <div className="bg-amber-50/70 border border-amber-200 p-3 rounded-lg text-amber-900 text-[11px] leading-relaxed">
                 As a Super Admin, you can directly override the login password and 4-digit POS lockscreen PIN for this account without knowing their existing credentials.
               </div>
+              {passwordModalError && (
+                <div className="bg-rose-50 border border-rose-200 p-3 rounded-lg text-rose-800 text-[11px] font-medium leading-relaxed">
+                  {passwordModalError}
+                </div>
+              )}
 
               {/* Password Field */}
               <div>

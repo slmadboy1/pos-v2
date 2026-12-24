@@ -42,11 +42,32 @@ STEP 1: PREPARE YOUR FIREBASE PROJECT (FIREBASE CONSOLE)
 
    (You can validate the rules locally anytime with: `npx eslint firestore.rules`)
 
-6. Ensure Backend Admin SDK IAM Access:
-   Your runtime environment (Cloud Run service account or `GOOGLE_APPLICATION_CREDENTIALS`
-   / `GOOGLE_CLOUD_PROJECT`) needs Cloud Datastore / Firestore access
-   (`roles/datastore.user`) so `server.ts` and `firestoreErpEngine.ts` can read
-   `staffCredentialsPrivate` and run atomic Admin SDK transactions.
+6. Ensure Backend Admin SDK IAM Access (Google Cloud Console):
+   Server-side writes (`/api/auth/staff-upsert`, `/api/erp/*`,
+   `/api/erp/operational/commit`, `/api/db/firestore/push-migration`) run through
+   `firebase-admin` using the runtime service account.
+
+   - If this is a Google-hosted (Starter Tier) project with no Cloud Billing,
+     IAM cannot be edited directly. Upgrade it first at
+     https://console.cloud.google.com/welcome (see
+     https://docs.cloud.google.com/docs/starter-tier).
+   - If you own the project:
+     a. Open https://console.cloud.google.com/ and select your project
+        (matching `projectId` in `firebase-applet-config.json`, e.g. `royalos-de538`).
+     b. Go to IAM & Admin -> IAM -> + Grant access.
+     c. Paste your runtime service account email into "New principals"
+        (current preview runtime:
+        `ais-sandbox@ais-asia-southeast1-dc73cfa724.iam.gserviceaccount.com`).
+     d. Select ONLY the role: Cloud Datastore User (`roles/datastore.user`).
+        Do NOT grant Owner, Editor, or Firebase Auth Admin (`verifyIdToken()`
+        needs no IAM role).
+     e. Click Save and wait 1–2 minutes for IAM propagation.
+
+   Notes:
+   - The preview service account is shared across all your AI Studio preview
+     apps and covers all Firestore databases in the project.
+   - A published app may run under a different service account — re-check IAM
+     after publishing. You can revoke the grant anytime in IAM.
 
 --------------------------------------------------------------------------------
 STEP 2: CONFIGURE FIREBASE IN THE APP (`firebase-applet-config.json`)
@@ -134,9 +155,19 @@ permanently sealed.
    example passwords or PINs from documentation.
 
    What this creates atomically in Firestore:
-   - `/staffUsers/usr_superadmin` (public directory profile — zero passwords/PINs)
-   - `/staffCredentialsPrivate/usr_superadmin` (per-user salt + scrypt hashes)
+   - `/staffUsers/usr_superadmin` (public directory profile — zero passwords/PINs;
+     do NOT expect a `password` or `pin` field on `staffUsers` documents)
+   - `/staffCredentialsPrivate/usr_superadmin` (server-only per-user
+     `credentialSalt` + `scrypt` `passwordHash` / `pinHash`, blocked from all
+     direct client SDK access in `firestore.rules`)
    - `/systemSecurity/bootstrapState` (`completed: true` — permanently seals bootstrap)
+
+   Legacy Migration Note:
+   - If you ever imported an older `staffUsers` document containing plaintext
+     `password` or `pin` fields, migrate those values into
+     `staffCredentialsPrivate/{staffId}` as `scrypt` hashes, delete the
+     plaintext fields from `staffUsers`, bump `sessionVersion`, and seal
+     `systemSecurity/bootstrapState`.
 
 3. IMMEDIATELY disable bootstrap in `.env` and restart the server:
 
@@ -160,13 +191,22 @@ STEP 4: FIRST LOGIN & POST-SETUP CHECKLIST
    Step 3.
    - The server verifies your `scrypt` hash in `/staffCredentialsPrivate`, mints
      an `HttpOnly` signed session cookie, and syncs `/terminalSessions/{uid}`.
+   - On login, the app updates only `{ id, lastLogin }` on the signed-in user's
+     `staffUsers/{id}` doc via `/api/erp/operational/commit` (protected fields
+     like `role`, `assignedLocationId`, `customPermissions`, `active`, and
+     credentials are strictly blocked on that route).
+   - Operational audit entries are written append-only via
+     `POST /api/erp/activity-logs/save`, which server-stamps `actorId`,
+     `operatorId`, `actorRole`, `operatorName`, and branch `locationId`.
 3. Configure Company Profile & Branch Outlets:
    - Go to Settings -> Company Profile / Branch Outlets -> Save (`storeSettings/global_config`).
 4. Create Staff Accounts Safely:
    - Go to Settings -> Access Control (Staff & Users) -> Add/Edit users.
    - Only `super_admin` can create or reset staff passwords/PINs (`/api/auth/staff-upsert`),
-     which automatically increments `sessionVersion` to revoke older sessions.
+     which automatically increments `sessionVersion` to revoke older sessions
+     (if you change your own password, sign back in afterwards).
    - Ensure `isDummyAdmin` stays strictly `false` on real Super Admin accounts.
+   - Never leave a temporary or weak password on `usr_superadmin`.
 
 --------------------------------------------------------------------------------
 REFERENCE: ALLOWED RBAC ROLES IN `firestore.rules`
@@ -183,11 +223,14 @@ session validation:
 TROUBLESHOOTING FIRST-TIME FIRESTORE SETUP
 --------------------------------------------------------------------------------
 1. Error: `FIRESTORE_ADMIN_IAM_REQUIRED` / `Missing or insufficient permissions`
-   - Ensure the server runtime has IAM permission `roles/datastore.user` for the
-     project matching `firebase-applet-config.json`.
+   - Confirm your project is user-owned (or upgraded from Starter Tier) and that
+     the runtime service account has **Cloud Datastore User**
+     (`roles/datastore.user`) on the exact `projectId` in
+     `firebase-applet-config.json` (wait 1–2 minutes after saving IAM).
    - Confirm Anonymous Auth is enabled in Firebase Console -> Authentication.
    - Confirm `/firestore.rules` was published to the same database ID set in
      `firestoreDatabaseId` (usually `(default)`).
+   - Never loosen `firestore.rules` to bypass server-side `PERMISSION_DENIED`.
 
 2. Error: `BOOTSTRAP_SEALED` or `BOOTSTRAP_FORBIDDEN`
    - `ERP_BOOTSTRAP_ENABLED=true` and `ERP_BOOTSTRAP_SECRET` must match on the
@@ -199,7 +242,22 @@ TROUBLESHOOTING FIRST-TIME FIRESTORE SETUP
    - Check `GET /api/system/capabilities` to verify `effectiveAuthoritativeBackend`
      matches `"firestore"` and `firebaseConfigured` is `true`.
 
-4. Switching Later from Firestore to Self-Hosted MySQL
+4. Why is there no `password` field on `staffUsers` in Firestore?
+   - Intentional security design: plaintext `password` and `pin` fields are
+     stripped from `staffUsers` and stored only as `scrypt` hashes
+     (`passwordHash`, `pinHash`, `credentialSalt`) inside the server-only
+     `staffCredentialsPrivate/{staffId}` collection. Direct client reads/writes
+     to `staffCredentialsPrivate` are always blocked (`allow read, write: if false;`).
+
+5. Error: `saveStaffLastLogin` or `saveActivityLog` permission error
+   - `saveStaffLastLogin` must send only `{ id, lastLogin }` for the signed-in
+     user to `/api/erp/operational/commit`.
+   - `saveActivityLog` routes through `POST /api/erp/activity-logs/save`
+     (append-only, server-stamped) instead of direct browser Firestore writes.
+   - Always restart the server after backend route updates so port 3000 picks
+     up the new endpoints, and never loosen `firestore.rules`.
+
+6. Switching Later from Firestore to Self-Hosted MySQL
    - Switching engines is a controlled Super Admin cutover (export/migrate data
      first, then use Setup Wizard or Settings -> Database Migration with
      `ERP_SELF_HOSTED_DB_CONFIG=true` + `ERP_CREDENTIAL_ENCRYPTION_KEY`, or

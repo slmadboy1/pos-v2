@@ -495,8 +495,9 @@ Raw browser-supplied migration SQL is **blocked** in favor of idempotent server 
 ### 8.3 Zero-Trust Firestore Rules (`firestore.rules`)
 
 `firestore.rules` contains **51 `match /` blocks** and **30 explicit `if false;` locks**:
-- **Zero Client Access (`allow read, write: if false;`)**: `staffCredentialsPrivate` (plus default catch-all `/{document=**}`).
+- **Zero Client Access (`allow read, write: if false;`)**: `staffCredentialsPrivate` (stores per-user `passwordHash`, `pinHash`, and `credentialSalt` separately from `staffUsers`, which never keeps plaintext passwords/PINs) plus default catch-all `/{document=**}`.
 - **Server-Minted Sessions**: `terminalSessions/{authUid}` — readable only by owner UID or manager; `allow create, update, delete: if false`.
+- **Append-Only Operational Activity Stream**: `activityLogs` — `allow update, delete: if false` and direct client creates require strict `actorId`/`actorRole`/branch checks; the app writes through `POST /api/erp/activity-logs/save` so actor identity, role, and branch scope are server-stamped.
 - **Admin-Only Authoritative ERP Collections** (staff read where appropriate; **zero client create/update/delete**): `staffUsers`, `sales`, `returns`, `returnVouchers`, `customerCreditAccounts`, `customerCreditTxs`, `cashTransactions`, `cheques`, `handExchanges`, `inwardPurchaseOrders`, `goodsReceivedNotes`, `stockTransferNotes`, `stockTransfers`, `interBranchSettlements`, `supplierTransactions`, `supplierInvoices`, `paymentAllocations`, `chartOfAccounts`, `fiscalPeriods`, `journalEntries`, `journalLines`, `stockBalances`, `stockMovements`, `inventoryCostSnapshots`, `auditEvents`, `syncIdempotencyKeys`, `storefrontOrders` (read/write restricted appropriately).
 - **Validated Catalog & Operational Collections**: `storeSettings` (public read, `isSuperAdmin()` write), `fabrics` (public read, `isStaff()` validated write, `isManager() || inventory_manager` delete), `branchChats`, `storefrontSessions`, `systemAlerts` (strict schema checks & immutable fields), `returnVouchers` (immutable `voucherNumber`, `originLocationId`, `totalCreditAmount`).
 
@@ -606,7 +607,8 @@ All **45 HTTP routes** across `server.ts`, `src/server/systemProvisioningRoutes.
 | `POST` | `/api/erp/accounting/journal` | Manual balanced double-entry GL journal posting (`|DR - CR| <= 0.01`) |
 | `POST` | `/api/erp/accounting/close-period` | Close fiscal period & transfer net profit/loss into `3100 Retained Earnings` (`409 FISCAL_PERIOD_ALREADY_CLOSED` on replay) |
 | `POST` | `/api/erp/audit/event` | Append immutable audit event record |
-| `POST` | `/api/erp/operational/commit` | Batched idempotent offline queue commit |
+| `POST` | `/api/erp/activity-logs/save` | Append-only operational activity log (server-stamps `actorId`, `operatorId`, `actorRole`, `operatorName`, and branch `locationId`; blocks overwrites & forged fields) |
+| `POST` | `/api/erp/operational/commit` | Batched idempotent offline queue commit (`staffUsers` allows self-only `{ id, lastLogin }` updates; protected fields require `/api/auth/staff-upsert`) |
 | `POST` | `/api/erp/integrity-check` | Live execution of all 12 ERP invariants (`inv_01`–`inv_12`) |
 
 </details>
@@ -699,18 +701,56 @@ Replaces blocked broad table dumps (`403 BROAD_TABLE_READ_DISABLED`) with role-c
 ### 3 Supported First-Time Setup Paths
 
 - **Path A — Cloud Firestore (Recommended initial deploy, zero MySQL secrets needed)**
-  Follow [`FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt`](./FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt): enable Firestore & Anonymous Auth, publish `firestore.rules`, upload/paste Firebase Web JSON in the Setup Wizard (saves `firebase-applet-config.json`), then bootstrap & seal `usr_superadmin` via `POST /api/auth/staff-upsert`.
+  See the complete standalone checklist in [`FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt`](./FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt). High-level sequence:
+  1. **Prepare Firebase Console** — create a Firestore database in **Production mode** (default DB ID `(default)`), enable **Authentication → Sign-in method → Anonymous**, add your deployed domain under **Authentication → Settings → Authorized domains**, and publish `/firestore.rules` (lint locally with `npx eslint firestore.rules`).
+  2. **Grant Server-Side Admin SDK IAM Access** — required for `/api/auth/staff-upsert`, `/api/erp/*`, `/api/erp/operational/commit`, and `/api/db/firestore/push-migration` (see exact Google Cloud Console steps immediately below; without this grant, writes fail with `503 FIRESTORE_ADMIN_IAM_REQUIRED` / `7 PERMISSION_DENIED`).
+  3. **Connect `firebase-applet-config.json`** — either upload/paste your Firebase Web App JSON inside the in-app **Database Setup Wizard** (writes `firebase-applet-config.json` and locks `authoritativeBackend: "firestore"` in `data/erp-authority.json`) or copy `firebase-applet-config.example.json` to `firebase-applet-config.json` and restart.
+  4. **Bootstrap & Permanently Seal `usr_superadmin`** — temporarily set `ERP_BOOTSTRAP_ENABLED=true` and a strong `ERP_BOOTSTRAP_SECRET` (plus `SESSION_SECRET` `>= 32` chars in production), restart, call `POST /api/auth/staff-upsert` with header `X-Erp-Bootstrap-Secret` (creates `/staffUsers/usr_superadmin` with **zero** password/PIN fields, stores `scrypt` `passwordHash`/`pinHash`/`credentialSalt` in server-only `/staffCredentialsPrivate/usr_superadmin`, and seals `/systemSecurity/bootstrapState`), then **immediately** set `ERP_BOOTSTRAP_ENABLED=false`, clear `ERP_BOOTSTRAP_SECRET`, and restart.
+  5. **First Login & Initial Configuration** — sign in at `/login` (login updates only `{ id, lastLogin }` via `/api/erp/operational/commit`, and activity logs append via server-stamped `POST /api/erp/activity-logs/save`), save company profile & branches under **Settings → Global Organization / Branch Settings**, then create staff accounts under **Settings → Admin Controls & Roles** (password/PIN updates bump `sessionVersion`; changing your own password requires signing back in).
 - **Path B — Server-Env MySQL 8.x / Cloud SQL**
-  Configure `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, and `SESSION_SECRET`. Activate MySQL in the Setup Wizard, run versioned migrations via `POST /api/db/mysql/migrate-now`, and bootstrap `usr_superadmin`.
+  Configure `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, and `SESSION_SECRET`. Activate MySQL in the Setup Wizard, run versioned migrations via `POST /api/db/mysql/migrate-now`, and bootstrap `usr_superadmin` using the same one-time `ERP_BOOTSTRAP_ENABLED=true` / `ERP_BOOTSTRAP_SECRET` flow (`config.activeProvider: "mysql"`), then immediately disable bootstrap.
 - **Path C — Self-Hosted In-App MySQL Provisioning**
   Set `ERP_SELF_HOSTED_DB_CONFIG=true` and provide a separate master key (`ERP_CREDENTIAL_ENCRYPTION_KEY` or `ERP_CREDENTIAL_KEY_FILE`). Submit credentials in the Setup Wizard → server validates `SELECT 1` → encrypts credentials to `data/erp-mysql-credentials.enc.json` (`0o600`) → clears browser inputs → locks `authoritativeBackend: "mysql"` in `data/erp-authority.json`. Subsequent restarts resolve credentials automatically without `MYSQL_*` env vars.
+
+### Firebase Admin SDK IAM Setup (Google Cloud Console)
+
+Because `server.ts` performs authoritative Firestore reads/writes and credential verification through `firebase-admin`, the **server runtime's service account** must have Firestore IAM access on your Firebase project.
+
+> **Check project type first:**
+> - **Google-hosted (Starter Tier) project** (no Cloud Billing account): IAM cannot be edited directly. To use server-side Admin SDK Firestore writes, open **[Google Cloud Console](https://console.cloud.google.com/welcome)**, select your project, and click **Upgrade** to attach Cloud Billing (pay-as-you-go applies; see the [Starter Tier documentation](https://docs.cloud.google.com/docs/starter-tier)).
+> - **User-owned Google Cloud / Firebase project**: follow the exact steps below.
+
+1. Open **[Google Cloud Console](https://console.cloud.google.com/)**.
+2. In the top project selector, choose the Firebase project matching `projectId` in `firebase-applet-config.json` (for this deployment: **`royalos-de538`**).
+3. Go to **IAM & Admin** → **IAM**.
+4. Click **+ Grant access**.
+5. In **New principals**, enter the runtime service account email:
+   - **Current preview runtime service account** (verify via metadata server in your own runtime if deployed elsewhere):
+     ```text
+     ais-sandbox@ais-asia-southeast1-dc73cfa724.iam.gserviceaccount.com
+     ```
+   - To check the active service account email inside a Cloud Run / GCE preview shell (never expose this in app routes or logs):
+     ```bash
+     curl -s -H 'Metadata-Flavor: Google' \
+       http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email
+     ```
+6. Under **Select a role**, choose **Cloud Datastore User** (`roles/datastore.user`).  
+   *(Grant **only** `roles/datastore.user` — do **not** grant Owner, Editor, or Firebase Auth Admin. This app's backend only calls `verifyIdToken(token)`, which requires no IAM role.)*
+7. Click **Save**, wait **1–2 minutes** for IAM propagation, and retry login/password update or ERP saves.
+
+**Important IAM security notes:**
+- The preview service account is **shared across all of your AI Studio preview apps**, so any preview app (including other or remixed apps) can use roles granted to it.
+- A project-level `roles/datastore.user` grant covers **every Firestore database** in that project (not only `(default)`).
+- The grant covers the **preview runtime only** — a published/production Cloud Run service may run under a different service account, so verify IAM again after publishing.
+- You can **revoke** this role binding in IAM anytime you no longer need it.
+- Never loosen `firestore.rules` to work around `PERMISSION_DENIED`; keep server-side auth, `sessionVersion`, and RBAC checks enforced because Admin SDK calls bypass `firestore.rules`.
 
 ### Commands
 ```bash
 npm install                  # Install dependencies
 cp .env.example .env         # Configure runtime secrets
 npm run dev                  # Start Express + Vite full-stack server on http://localhost:3000
-npm test                     # Run all 42 Vitest suites (302 core pass; 7 live-MySQL skipped if unset)
+npm test                     # Run all Vitest suites (56 suites, 423 pass; 15 live-MySQL skipped if unset)
 npm run lint                 # TypeScript strict type-check (tsc --noEmit)
 npx eslint firestore.rules   # Static security lint on Firestore rules (@firebase/eslint-plugin-security-rules)
 npm run build                # Build optimized client bundle to dist/

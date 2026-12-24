@@ -1058,6 +1058,50 @@ export function authorizeMySqlOperation(params: {
           reason: 'Manager privileges required to create tailoring orders directly.',
         };
       }
+      if (data.status !== undefined) {
+        const VALID_TAILORING_STATUSES = new Set([
+          'pending',
+          'cutting',
+          'tailoring',
+          'stitching',
+          'qc',
+          'ready',
+          'collected',
+          'completed',
+          'cancelled',
+        ]);
+        if (typeof data.status !== 'string' || !VALID_TAILORING_STATUSES.has(data.status)) {
+          return {
+            allowed: false,
+            statusCode: 400,
+            code: 'INVALID_TAILORING_STATUS',
+            reason: `Invalid tailoring order status "${String(data.status)}".`,
+          };
+        }
+        const FINAL_TAILORING_STATUSES = new Set(['collected', 'completed', 'cancelled']);
+        if (!isBootstrap && existingData && FINAL_TAILORING_STATUSES.has(String(existingData.status || '')) && data.status !== existingData.status) {
+          return {
+            allowed: false,
+            statusCode: 409,
+            code: 'INVALID_TAILORING_TRANSITION',
+            reason: `Cannot transition finalized tailoring order from "${existingData.status}" to "${data.status}".`,
+          };
+        }
+        if (
+          !isBootstrap &&
+          (data.status === 'completed' || data.status === 'collected' || data.status === 'cancelled') &&
+          !managerAllowed &&
+          role !== 'tailor_master' &&
+          role !== 'cutting_master'
+        ) {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'RBAC_FORBIDDEN',
+            reason: `Role "${role}" cannot set tailoring order status to "${data.status}".`,
+          };
+        }
+      }
       if (
         (data.id !== undefined && !isValidDocId(data.id)) ||
         (data.customerName !== undefined && (typeof data.customerName !== 'string' || data.customerName.trim().length === 0 || data.customerName.length > 150)) ||
@@ -1299,6 +1343,34 @@ export function authorizeMySqlOperation(params: {
     case 'fiscal_periods': {
       if (!auth.authenticated || (!isBootstrap && role !== 'super_admin' && role !== 'accountant' && role !== 'branch_admin')) {
         return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Accountant or Admin authority required for Chart of Accounts / Fiscal Periods.' };
+      }
+      if (normalizedTable === 'fiscal_periods' && !isBootstrap) {
+        const prevStatus = String(existingData?.status || '').toLowerCase();
+        const nextStatus = data.status !== undefined ? String(data.status).toLowerCase() : prevStatus;
+        if (prevStatus === 'closed' && nextStatus !== 'closed') {
+          return {
+            allowed: false,
+            statusCode: 409,
+            code: 'FISCAL_PERIOD_REOPEN_FORBIDDEN',
+            reason: 'Closed fiscal periods cannot be reopened via generic CRUD.',
+          };
+        }
+        if (data.status !== undefined && nextStatus !== 'open' && nextStatus !== 'closed') {
+          return {
+            allowed: false,
+            statusCode: 400,
+            code: 'INVALID_FISCAL_PERIOD_STATUS',
+            reason: `Invalid fiscal period status "${String(data.status)}".`,
+          };
+        }
+        if (nextStatus === 'closed' && prevStatus !== 'closed') {
+          return {
+            allowed: false,
+            statusCode: 403,
+            code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
+            reason: 'Fiscal periods must be closed via /api/erp/accounting/close-period.',
+          };
+        }
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }

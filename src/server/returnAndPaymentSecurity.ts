@@ -185,7 +185,8 @@ export function validateAndBuildAuthoritativeReturn(params: {
         409
       );
     }
-    if (origSale.returnStatus === 'full_return') {
+    const origReturnStatus = String(origSale.returnStatus || '').toLowerCase();
+    if (origReturnStatus === 'full_return' || origReturnStatus === 'fully_returned') {
       throw new RedTeamSecurityError(
         'SALE_ALREADY_FULLY_RETURNED',
         `Original sale "${origSale.id}" has already been fully returned.`,
@@ -361,8 +362,18 @@ export function validateAndBuildAuthoritativeReturn(params: {
 
   const now = new Date().toISOString();
   const returnDate = String(rawReturn.date || now);
+  const rawOrigChannel =
+    origSale && typeof origSale.saleChannel === 'string'
+      ? origSale.saleChannel.trim().toUpperCase()
+      : '';
+  const inheritedChannel: 'RETAIL' | 'WHOLESALE' | 'UNKNOWN' =
+    rawOrigChannel === 'RETAIL' || rawOrigChannel === 'WHOLESALE'
+      ? rawOrigChannel
+      : 'UNKNOWN';
+  const { saleChannel: _untrustedRetChannel, ...safeRawReturn } = rawReturn as Record<string, any>;
+
   const sanitizedReturn: ReturnExchangeRecord = {
-    ...(rawReturn as ReturnExchangeRecord),
+    ...(safeRawReturn as ReturnExchangeRecord),
     locationId: returnBranchId,
     customerId: origSale?.customerId || rawReturn.customerId,
     date: returnDate,
@@ -370,6 +381,7 @@ export function validateAndBuildAuthoritativeReturn(params: {
     totalRefundValue: serverTotalRefundValue,
     taxReversedTotal: serverTaxReversedTotal,
     processedBy: actorName,
+    saleChannel: inheritedChannel,
   } as ReturnExchangeRecord;
 
   const isVoucherSettlement =
@@ -723,6 +735,13 @@ export function validateGrnAgainstAuthoritativePo(params: {
     throw new RedTeamSecurityError(
       'PO_CANCELLED',
       `PO "${po.poNumber || po.id}" is cancelled and cannot receive stock.`,
+      409
+    );
+  }
+  if (po.status === 'fully_received') {
+    throw new RedTeamSecurityError(
+      'PO_ALREADY_RECEIVED',
+      `PO "${po.poNumber || po.id}" is already fully received and cannot receive additional stock.`,
       409
     );
   }

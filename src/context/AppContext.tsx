@@ -62,6 +62,7 @@ import {
   seedFabricsToFirestore,
   fetchStaffUsersFromFirestore,
   saveStaffUserToFirestore,
+  saveStaffLastLoginToFirestore,
   deleteStaffUserFromFirestore,
   seedStaffUsersToFirestore,
   sanitizeStaffForCloud,
@@ -741,7 +742,7 @@ interface AppContextType {
   ) => Promise<{ upsertedCount: number; totalCount: number; cloudSavedCount?: number; permissionDenied?: boolean }>;
 
   // Superadmin Account & Password Management
-  updateStaffCredentials: (staffId: string, updates: { username?: string; password?: string; pin?: string; role?: UserRole }) => Promise<void>;
+  updateStaffCredentials: (staffId: string, updates: { username?: string; password?: string; pin?: string; role?: UserRole }) => Promise<{ success: boolean; error?: string }>;
 
   // Editable Petty Cash & Vendor Categories
   pettyCashCategories: string[];
@@ -4110,7 +4111,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setDummyStagedUsers((prev) => prev.map((u) => (u.id === user.id ? updatedUser : u)));
     } else {
       setStaffUsers((prev) => prev.map((u) => (u.id === user.id ? updatedUser : u)));
-      ensureRemoteWrite('saveStaffLastLogin', saveStaffUserToFirestore(updatedUser));
+      ensureRemoteWrite('saveStaffLastLogin', saveStaffLastLoginToFirestore(user.id, nowStr));
     }
 
     if (typeof window !== 'undefined') {
@@ -4154,7 +4155,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setDummyStagedUsers((prev) => prev.map((u) => (u.id === cleanUser.id ? updatedUser : u)));
     } else {
       setStaffUsers((prev) => prev.map((u) => (u.id === cleanUser.id ? updatedUser : u)));
-      ensureRemoteWrite('saveStaffLastLogin', saveStaffUserToFirestore(updatedUser));
+      ensureRemoteWrite('saveStaffLastLogin', saveStaffLastLoginToFirestore(cleanUser.id, nowStr));
     }
 
     if (typeof window !== 'undefined') {
@@ -4393,7 +4394,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       void persistStaffCredentialUpdate({
         user: { ...baseUser, ...publicUpdates },
         updates: { username: publicUpdates.username, password: pwd, pin: nextPin, role: publicUpdates.role },
-      });
+      })
+        .then((res) => {
+          if (!res.success) {
+            reportRemoteSyncFailure('staff.updateStaffUser', res.error || 'Failed to persist staff update on server.');
+          }
+        })
+        .catch((err) => reportRemoteSyncFailure('staff.updateStaffUser', err));
     }
   };
 
@@ -9356,9 +9363,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const updateStaffCredentials = async (
     staffId: string,
     updates: { username?: string; password?: string; pin?: string; role?: UserRole }
-  ): Promise<void> => {
+  ): Promise<{ success: boolean; error?: string }> => {
     const targetUser = effectiveStaffUsers.find((u) => u.id === staffId);
-    if (!targetUser) return;
+    if (!targetUser) return { success: false, error: 'Target staff user not found.' };
 
     if (isSandboxSession) {
       const publicPatch: Partial<StaffUser> = {
@@ -9366,7 +9373,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...(updates.role ? { role: updates.role } : {}),
       };
       if (updates.password || updates.pin) {
-        await persistStaffCredentialUpdate({ user: targetUser, updates });
+        const res = await persistStaffCredentialUpdate({ user: targetUser, updates });
+        if (!res.success) {
+          return { success: false, error: res.error || 'Failed to update credentials on server.' };
+        }
       }
       if (targetUser.isStaged) {
         setDummyStagedUsers((prev) =>
@@ -9381,10 +9391,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           payload: publicPatch,
         });
       }
-      return;
+      return { success: true };
     }
 
     const res = await persistStaffCredentialUpdate({ user: targetUser, updates });
+    if (!res.success) {
+      return { success: false, error: res.error || 'Failed to persist credential update to server.' };
+    }
     setStaffUsers((prev) => prev.map((u) => (u.id === staffId ? res.sanitizedUser : u)));
 
     addActivityLog({
@@ -9393,6 +9406,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       details: `Updated attributes: ${Object.keys(updates).join(', ')}`,
       referenceId: staffId,
     });
+    return { success: true };
   };
 
   // Editable Petty Cash & Vendor Categories

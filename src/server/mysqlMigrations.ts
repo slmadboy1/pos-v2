@@ -277,6 +277,18 @@ export const SERVER_MYSQL_MIGRATIONS: readonly ServerMigrationStep[] = [
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
     ],
   },
+  {
+    version: 'migration_005',
+    description: 'V19 Management Intelligence: nullable saleChannel dimension and analytics indexes (existing rows stay NULL -> UNKNOWN)',
+    statements: [
+      'ALTER TABLE `sales` ADD COLUMN `saleChannel` VARCHAR(24) NULL',
+      'CREATE INDEX `idx_sales_channel_date` ON `sales` (`saleChannel`, `date`)',
+      'ALTER TABLE `returns` ADD COLUMN `saleChannel` VARCHAR(24) NULL',
+      'CREATE INDEX `idx_returns_loc_date` ON `returns` (`locationId`, `date`)',
+      'ALTER TABLE `journal_entries` ADD COLUMN `saleChannel` VARCHAR(24) NULL',
+      'CREATE INDEX `idx_je_channel_date` ON `journal_entries` (`saleChannel`, `postingDate`)',
+    ],
+  },
 ];
 
 export const MIGRATION_VERSION_MAP = new Map<string, ServerMigrationStep>(

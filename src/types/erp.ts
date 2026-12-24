@@ -115,6 +115,7 @@ export interface JournalEntry {
   totalDebit: number;
   totalCredit: number;
   linesCount: number;
+  saleChannel?: 'RETAIL' | 'WHOLESALE' | 'UNKNOWN';
 }
 
 export interface TrialBalanceRow {

@@ -168,7 +168,9 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       totalDebit DECIMAL(14,2) NOT NULL,
       totalCredit DECIMAL(14,2) NOT NULL,
       linesCount INT NOT NULL,
+      saleChannel VARCHAR(24) NULL,
       INDEX idx_je_date (postingDate),
+      INDEX idx_je_channel_date (saleChannel, postingDate),
       CONSTRAINT chk_je_balanced CHECK (ABS(totalDebit - totalCredit) <= 0.01),
       CONSTRAINT fk_je_period FOREIGN KEY (fiscalPeriodId) REFERENCES fiscal_periods(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -497,6 +499,7 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       status VARCHAR(32) DEFAULT 'completed',
       paymentStatus VARCHAR(32) NOT NULL,
       returnStatus VARCHAR(32) DEFAULT 'none',
+      saleChannel VARCHAR(24) NULL,
       voidReason TEXT,
       authorizedBy VARCHAR(128),
       voidedAt VARCHAR(64),
@@ -507,6 +510,7 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       taxBreakdown JSON,
       payments JSON,
       INDEX idx_sales_loc_date (locationId, date),
+      INDEX idx_sales_channel_date (saleChannel, date),
       INDEX idx_sales_cust (customerId),
       CONSTRAINT chk_sales_nonneg CHECK (grandTotal >= 0 AND subtotal >= 0 AND discountTotal >= 0 AND taxTotal >= 0)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -525,7 +529,9 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       totalRefundValue DECIMAL(14,2) NOT NULL,
       differenceAmount DECIMAL(14,2) DEFAULT 0,
       settlementMethod VARCHAR(32),
-      returnedItems JSON
+      saleChannel VARCHAR(24) NULL,
+      returnedItems JSON,
+      INDEX idx_returns_loc_date (locationId, date)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
   {

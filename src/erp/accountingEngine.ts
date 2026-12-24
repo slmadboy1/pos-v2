@@ -164,6 +164,7 @@ export interface CreatePostedJournalInput {
   idempotencyKey: string;
   createdBy: string;
   lines: JournalDraftLine[];
+  saleChannel?: 'RETAIL' | 'WHOLESALE' | 'UNKNOWN';
 }
 
 export interface PostedJournalBundle {
@@ -255,6 +256,7 @@ export function postBalancedJournalEntry(params: {
     totalDebit,
     totalCredit,
     linesCount: resolvedLines.length,
+    ...(input.saleChannel ? { saleChannel: input.saleChannel } : {}),
   };
 
   return { entry, lines: resolvedLines };
@@ -384,6 +386,7 @@ export function buildPosSaleJournalInput(
     idempotencyKey: sale.idempotencyKey || `je_sale_${sale.id}`,
     createdBy,
     lines,
+    ...(sale.saleChannel ? { saleChannel: sale.saleChannel } : {}),
   };
 }
 
@@ -531,6 +534,7 @@ export function buildSaleVoidJournalInput(
     idempotencyKey: `je_void_${sale.id}`,
     createdBy,
     lines,
+    ...(sale.saleChannel ? { saleChannel: sale.saleChannel } : {}),
   };
 }
 
@@ -920,6 +924,7 @@ export function buildReturnJournalInput(params: {
     idempotencyKey: `je_return_${ret.id}`,
     createdBy,
     lines,
+    ...(ret.saleChannel ? { saleChannel: ret.saleChannel } : {}),
   };
 }
 

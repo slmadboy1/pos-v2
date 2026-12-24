@@ -1,6 +1,8 @@
 export * from './types/erp';
 export type UnitOfMeasure = 'meters' | 'yards' | 'rolls' | 'pieces';
 export type ProductType = 'yards' | 'ready_made';
+export type AuthoritativeSaleChannel = 'RETAIL' | 'WHOLESALE';
+export type SaleChannel = AuthoritativeSaleChannel | 'UNKNOWN';
 
 export type ActiveTab =
   | 'dashboard'
@@ -128,6 +130,7 @@ export interface FabricItem {
   barcode: string;
   name: string;
   category: 'Silk' | 'Cotton' | 'Linen' | 'Wool' | 'Brocade' | 'Chiffon' | 'Georgette' | 'Denim' | 'Velvet' | string;
+  brand?: string;
   weave: 'Plain' | 'Satin' | 'Twill' | 'Jacquard' | 'Handloom' | 'Embroidery' | string;
   color: string;
   colorHex: string;
@@ -363,6 +366,8 @@ export interface SaleTransaction {
   voidReason?: string;
   voidedAt?: string;
   authorizedBy?: string;
+  /** Server-authoritative channel dimension; historical rows without it are reported as UNKNOWN */
+  saleChannel?: SaleChannel;
 }
 
 export interface ReturnExchangeRecord {
@@ -404,6 +409,8 @@ export interface ReturnExchangeRecord {
   restockedLocationName?: string;
   interBranchSettlementStatus?: 'pending' | 'settled';
   isManualReturn?: boolean;
+  /** Inherited strictly from the authoritative original sale; UNKNOWN for unlinked historical returns */
+  saleChannel?: SaleChannel;
 }
 
 export interface PosTerminal {

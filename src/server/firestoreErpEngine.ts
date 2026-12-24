@@ -965,8 +965,13 @@ export async function executeAdminFirestoreSaleVoid(params: {
       );
     }
     // Round 4 P0: Prevent voiding a sale that has any partial/full return or exchange
-    const retStatus = String(liveSale.returnStatus || '');
-    if (retStatus === 'partial_return' || retStatus === 'full_return' || retStatus === 'exchanged') {
+    const retStatus = String(liveSale.returnStatus || '').toLowerCase();
+    if (
+      retStatus === 'partial_return' ||
+      retStatus === 'full_return' ||
+      retStatus === 'fully_returned' ||
+      retStatus === 'exchanged'
+    ) {
       throw new RedTeamSecurityError(
         'SALE_HAS_RETURNS',
         `Cannot void sale ${liveSale.invoiceNumber || saleId} because it has status "${retStatus}".`,
@@ -2127,6 +2132,14 @@ export async function executeAdminFirestoreTransferDispatch(params: {
 
     const existingStnData = stnSnap.exists ? (stnSnap.data() as StockTransferNote) : undefined;
     if (existingStnData) {
+      const authOrigin = String(existingStnData.fromLocationId || existingStnData.sourceLocationId || '');
+      if (authOrigin && authOrigin !== String(fromLoc)) {
+        throw new RedTeamSecurityError(
+          'TRANSFER_ORIGIN_MISMATCH',
+          `Spoofed origin branch "${fromLoc}" does not match authoritative transfer origin "${authOrigin}".`,
+          403
+        );
+      }
       if (existingStnData.inTransitDispatched) {
         throw new Error(
           `ALREADY_DISPATCHED: Transfer ${stn.stnNumber || stn.id} has already been dispatched.`
@@ -2148,13 +2161,25 @@ export async function executeAdminFirestoreTransferDispatch(params: {
           (rolePermitsAction(session.role, 'stock_adjustment') || Boolean(ovrInfo.claims)))
     );
 
+    const toLoc = stn.toLocationId || stn.destinationLocationId || '';
     const liveStn: StockTransferNote = existingStnData
       ? {
           ...existingStnData,
-          ...stn,
           inTransitDispatched: Boolean(existingStnData.inTransitDispatched),
         }
-      : stn;
+      : {
+          id: stn.id,
+          stnNumber: stn.stnNumber || stn.id,
+          fromLocationId: fromLoc,
+          sourceLocationId: fromLoc,
+          toLocationId: toLoc,
+          destinationLocationId: toLoc,
+          date: stn.date || new Date().toISOString().slice(0, 10),
+          items: stn.items,
+          totalMeters: (stn.items || []).reduce((s, it) => s + Number(it.metersToTransfer ?? it.metersTransferred ?? 0), 0),
+          status: 'packed',
+          inTransitDispatched: false,
+        };
 
     const liveSnapshot: ErpLedgerContextSnapshot = {
       ...baseSnapshot,
@@ -2307,6 +2332,13 @@ export async function executeAdminFirestoreTransferReceipt(params: {
       if (existingStn.status === 'cancelled') {
         throw new Error(`ALREADY_CLOSED: Transfer ${stn.stnNumber || stn.id} was cancelled.`);
       }
+      if (String(existingStn.status || '') === 'pending' && !existingStn.inTransitDispatched) {
+        throw new RedTeamSecurityError(
+          'TRANSFER_NOT_DISPATCHED',
+          `Transfer ${stn.stnNumber || stn.id} has not been dispatched yet and cannot be received.`,
+          409
+        );
+      }
     }
 
     const liveStn: StockTransferNote = existingStn ? { ...existingStn } : stn;
@@ -2328,7 +2360,6 @@ export async function executeAdminFirestoreTransferReceipt(params: {
 
     const delta = orchestrateTransferReceiptErpEffects(liveSnapshot, liveStn, verifiedItems);
     const mergedStn: StockTransferNote = {
-      ...stn,
       ...delta.updatedStn,
     };
 
@@ -2493,6 +2524,7 @@ export async function executeAdminFirestoreGrn(params: {
     );
     const persistedGrn: GoodsReceivedNote = {
       ...serverGrn,
+      status: 'verified_stocked',
       totalAcceptedAmount: computedAcceptedAmount,
     };
 
@@ -2679,14 +2711,25 @@ export async function executeAdminFirestoreSupplierInvoice(params: {
       grn: liveGrn ? (liveGrn as unknown as Record<string, any>) : null,
     });
 
+    const invDate = String(rawInv.invoiceDate || rawInv.date || new Date().toISOString().slice(0, 10));
     const sanitizedInvInput = {
-      ...rawInv,
+      supplierBillNumber: String(rawInv.supplierBillNumber || rawInv.invoiceNumber || ''),
+      supplierId: String(rawInv.supplierId || livePo?.supplierId || liveGrn?.supplierId || ''),
+      supplierName: String(rawInv.supplierName || livePo?.supplierName || liveGrn?.supplierName || 'Supplier'),
+      purchaseOrderId: rawInv.purchaseOrderId || undefined,
+      poNumber: rawInv.poNumber || livePo?.poNumber || undefined,
+      grnId: rawInv.grnId || undefined,
+      grnNumber: rawInv.grnNumber || liveGrn?.grnNumber || undefined,
+      locationId: String(rawInv.locationId || ''),
+      invoiceDate: invDate,
+      dueDate: String(rawInv.dueDate || invDate),
+      lines: Array.isArray(rawInv.lines) ? rawInv.lines : [],
       subtotal: serverComputed.subtotal,
       taxTotal: serverComputed.taxTotal,
       grandTotal: serverComputed.grandTotal,
-      balanceDue: serverComputed.balanceDue,
-      createdBy: session.name || session.username,
-      createdAt: new Date().toISOString(),
+      paidAmount: 0,
+      balanceDue: serverComputed.grandTotal,
+      status: 'draft' as const,
     };
 
     const delta = orchestrateSupplierInvoiceErpEffects(liveSnapshot, {
@@ -3454,15 +3497,16 @@ export async function executeAdminFirestoreChequeStatus(params: {
   overrideToken?: string;
 }): Promise<AdminErpTxResult> {
   const { db, session, signingSecret, body, overrideToken } = params;
-  const { cheque, newStatus, bankAccountId, idempotencyKey, snapshot } = body;
+  const { cheque, newStatus: rawNewStatus, bankAccountId, idempotencyKey, snapshot } = body;
   const chqId = String(cheque?.id || body.chequeId || '').trim();
   const allowedStatuses = new Set(['cleared', 'bounced', 'deposited', 'cancelled']);
-  if (!chqId || !isValidFirestoreDocId(chqId) || !newStatus) {
-    throw new Error('cheque id and newStatus are required.');
+  if (!chqId || !isValidFirestoreDocId(chqId) || typeof rawNewStatus !== 'string' || !rawNewStatus) {
+    throw new Error('cheque id and valid string newStatus are required.');
   }
-  if (!allowedStatuses.has(String(newStatus))) {
-    throw new RedTeamSecurityError('INVALID_CHEQUE_STATUS', `Unsupported cheque status "${newStatus}".`, 400);
+  if (!allowedStatuses.has(rawNewStatus)) {
+    throw new RedTeamSecurityError('INVALID_CHEQUE_STATUS', `Unsupported cheque status "${rawNewStatus}".`, 400);
   }
+  const newStatus = rawNewStatus as ChequeRecord['status'];
 
   const idemKey = String(idempotencyKey || `cheque_${chqId}_${newStatus}`);
   const requestHash = computeCanonicalPayloadHash({
@@ -3534,7 +3578,7 @@ export async function executeAdminFirestoreChequeStatus(params: {
       deposited: new Set(['cleared', 'bounced']),
     };
     const permittedChqSet = allowedNextChq[currentChqStatus];
-    if (permittedChqSet && !permittedChqSet.has(String(newStatus))) {
+    if (!permittedChqSet || !permittedChqSet.has(newStatus)) {
       throw new RedTeamSecurityError(
         'INVALID_CHEQUE_TRANSITION',
         `Cannot transition cheque #${liveChq.chequeNumber} from "${currentChqStatus}" to "${newStatus}".`,
@@ -3771,7 +3815,13 @@ export async function executeAdminFirestoreManualJournal(params: {
     };
 
     const posted = postGlBundleOrThrow(liveSnapshot, {
-      ...entryInput,
+      postingDate: entryInput.postingDate,
+      locationId: headerBranch,
+      sourceModule: 'manual_journal',
+      sourceDocumentId: entryInput.sourceDocumentId,
+      sourceReference: entryInput.sourceReference,
+      description: entryInput.description,
+      lines: entryInput.lines,
       createdBy: session.name || session.username,
       idempotencyKey: idemKey,
     });
@@ -4282,6 +4332,7 @@ const PROTECTED_SALE_FIELDS = new Set([
   'invoiceNumber',
   'balanceGiven',
   'returnStatus',
+  'saleChannel',
 ]);
 
 const PROTECTED_TRANSFER_IMMUTABLE_FIELDS = new Set([
@@ -4299,6 +4350,7 @@ const PROTECTED_TRANSFER_IMMUTABLE_FIELDS = new Set([
 ]);
 
 const PROTECTED_GRN_IMMUTABLE_FIELDS = new Set([
+  'status',
   'items',
   'totalCost',
   'totalShortageMeters',
@@ -4607,19 +4659,57 @@ export async function executeFirestoreOperationalBatch(params: {
               );
             }
           }
-          if (
-            (item.collection === 'stockTransfers' || item.collection === 'stockTransferNotes') &&
-            (existingData.status === 'received' ||
-              existingData.status === 'confirmed_received' ||
-              Boolean(existingData.receiptConfirmedAt))
-          ) {
+          if (item.collection === 'fiscalPeriods') {
+            const prevStatus = String(existingData.status || '').toLowerCase();
+            const nextStatus = item.data.status !== undefined ? String(item.data.status).toLowerCase() : prevStatus;
+            if (prevStatus === 'closed' && nextStatus !== 'closed') {
+              throw new Error(
+                `FISCAL_PERIOD_REOPEN_FORBIDDEN: Closed fiscal period "${item.docId}" cannot be reopened via /api/erp/operational/commit.`
+              );
+            }
+            if (nextStatus === 'closed' && prevStatus !== 'closed') {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Fiscal period "${item.docId}" must be closed via /api/erp/accounting/close-period.`
+              );
+            }
+            if (item.data.status !== undefined && nextStatus !== 'open' && nextStatus !== 'closed') {
+              throw new Error(`INVALID_FISCAL_PERIOD_STATUS: Invalid status "${String(item.data.status)}".`);
+            }
+          }
+          if (item.collection === 'cheques') {
+            const protectedChequeFields = ['status', 'amount', 'type', 'locationId', 'partyId', 'chequeNumber'];
+            const changedChqField = protectedChequeFields.find(
+              (k) =>
+                item.data![k] !== undefined &&
+                JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null)
+            );
+            if (changedChqField) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cheque field "${changedChqField}" cannot be mutated via /api/erp/operational/commit. Use /api/erp/cheques/status.`
+              );
+            }
+          }
+          if (item.collection === 'inwardPurchaseOrders') {
+            const nextPoStatus = item.data.status !== undefined ? String(item.data.status) : undefined;
+            const prevPoStatus = String(existingData.status || '');
+            if (
+              nextPoStatus !== undefined &&
+              nextPoStatus !== prevPoStatus &&
+              (nextPoStatus === 'fully_received' || nextPoStatus === 'partially_received' || prevPoStatus === 'cancelled' || prevPoStatus === 'fully_received')
+            ) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: PO status transition "${prevPoStatus}" -> "${nextPoStatus}" must go through /api/erp/purchasing/grn.`
+              );
+            }
+          }
+          if (item.collection === 'stockTransfers' || item.collection === 'stockTransferNotes') {
             const changedTransferField = Object.keys(item.data).find((k) => {
               if (!PROTECTED_TRANSFER_IMMUTABLE_FIELDS.has(k)) return false;
               return JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null);
             });
             if (changedTransferField) {
               throw new Error(
-                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot alter received transfer "${item.docId}" (field "${changedTransferField}").`
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Transfer field "${changedTransferField}" on "${item.docId}" cannot be mutated via /api/erp/operational/commit. Use /api/erp/transfers/*.`
               );
             }
           }

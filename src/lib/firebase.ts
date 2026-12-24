@@ -650,6 +650,28 @@ export async function saveStaffUserToFirestore(user: StaffUser): Promise<boolean
 }
 
 /**
+ * Update only the signed-in staff user's lastLogin timestamp via `/api/erp/operational/commit`
+ */
+export async function saveStaffLastLoginToFirestore(
+  staffId: string,
+  lastLogin: string
+): Promise<boolean> {
+  if (!staffId || !lastLogin) return false;
+  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    operations: [
+      {
+        op: 'set',
+        collection: STAFF_COLLECTION,
+        docId: staffId,
+        data: { id: staffId, lastLogin },
+        merge: true,
+      },
+    ],
+  });
+  return res.ok;
+}
+
+/**
  * Delete a staff user via server `/api/erp/operational/commit`
  */
 export async function deleteStaffUserFromFirestore(id: string): Promise<boolean> {
@@ -2977,9 +2999,19 @@ export async function fetchActivityLogsFromFirestore(): Promise<ActivityLog[] | 
 }
 
 export async function saveActivityLogToFirestore(log: ActivityLog): Promise<boolean> {
+  if (!log?.id) return false;
   try {
-    const docRef = doc(db, ACTIVITY_LOGS_COLLECTION, log.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(log), { merge: true }), 3500);
+    const res = await callFirestoreServerEndpoint(
+      '/api/erp/activity-logs/save',
+      { log: sanitizeFirestorePayload(log) },
+      5000
+    );
+    if (!res.ok) {
+      if (res.status !== 401) {
+        console.warn('[Firestore DB] saveActivityLog rejected:', res.error);
+      }
+      return false;
+    }
     return true;
   } catch (err) {
     console.warn('[Firestore DB] saveActivityLog error:', err);

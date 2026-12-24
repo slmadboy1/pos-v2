@@ -106,9 +106,18 @@ import {
 import {
   buildServerSaleCashTx,
   buildServerSaleCreditTx,
+  normalizeStoredSaleChannel,
   reconcileSaleAgainstServerAuthority,
   SaleValidationSecurityError,
 } from './saleSecurityEngine';
+import {
+  AnalyticsChannelFilter,
+  AnalyticsGranularity,
+  AnalyticsProductSort,
+  AnalyticsTrendMetric,
+  computeManagementIntelligence,
+  resolveIntelligencePermissions,
+} from './managementIntelligenceEngine';
 import {
   createCustomerCreditTxSql,
   insertChequeStrictSql,
@@ -371,29 +380,59 @@ async function insertJournalAndLinesSql(
     totalDebit: check.totalDebit,
     totalCredit: check.totalCredit,
     linesCount: nonZeroLines.length,
+    ...(input.saleChannel ? { saleChannel: input.saleChannel } : {}),
   };
 
-  await conn.query(
-    'INSERT INTO `journal_entries` (`id`, `entryNumber`, `postingDate`, `fiscalPeriodId`, `locationId`, `sourceModule`, `sourceDocumentId`, `sourceReference`, `description`, `status`, `idempotencyKey`, `createdBy`, `createdAt`, `totalDebit`, `totalCredit`, `linesCount`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    [
-      entry.id,
-      entry.entryNumber,
-      entry.postingDate,
-      entry.fiscalPeriodId,
-      entry.locationId,
-      entry.sourceModule,
-      entry.sourceDocumentId,
-      entry.sourceReference || null,
-      entry.description,
-      entry.status,
-      entry.idempotencyKey,
-      entry.createdBy,
-      entry.createdAt,
-      entry.totalDebit,
-      entry.totalCredit,
-      entry.linesCount,
-    ]
-  );
+  try {
+    await conn.query(
+      'INSERT INTO `journal_entries` (`id`, `entryNumber`, `postingDate`, `fiscalPeriodId`, `locationId`, `sourceModule`, `sourceDocumentId`, `sourceReference`, `description`, `status`, `idempotencyKey`, `createdBy`, `createdAt`, `totalDebit`, `totalCredit`, `linesCount`, `saleChannel`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        entry.id,
+        entry.entryNumber,
+        entry.postingDate,
+        entry.fiscalPeriodId,
+        entry.locationId,
+        entry.sourceModule,
+        entry.sourceDocumentId,
+        entry.sourceReference || null,
+        entry.description,
+        entry.status,
+        entry.idempotencyKey,
+        entry.createdBy,
+        entry.createdAt,
+        entry.totalDebit,
+        entry.totalCredit,
+        entry.linesCount,
+        entry.saleChannel || null,
+      ]
+    );
+  } catch (err: any) {
+    if (err?.code === 'ER_BAD_FIELD_ERROR') {
+      await conn.query(
+        'INSERT INTO `journal_entries` (`id`, `entryNumber`, `postingDate`, `fiscalPeriodId`, `locationId`, `sourceModule`, `sourceDocumentId`, `sourceReference`, `description`, `status`, `idempotencyKey`, `createdBy`, `createdAt`, `totalDebit`, `totalCredit`, `linesCount`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          entry.id,
+          entry.entryNumber,
+          entry.postingDate,
+          entry.fiscalPeriodId,
+          entry.locationId,
+          entry.sourceModule,
+          entry.sourceDocumentId,
+          entry.sourceReference || null,
+          entry.description,
+          entry.status,
+          entry.idempotencyKey,
+          entry.createdBy,
+          entry.createdAt,
+          entry.totalDebit,
+          entry.totalCredit,
+          entry.linesCount,
+        ]
+      );
+    } else {
+      throw err;
+    }
+  }
 
   const builtLines: JournalLine[] = [];
   for (let i = 0; i < nonZeroLines.length; i += 1) {
@@ -2443,6 +2482,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           items: stampedSale.items || [],
           taxBreakdown: stampedSale.taxBreakdown || [],
           payments: stampedSale.payments || {},
+          saleChannel: stampedSale.saleChannel || 'RETAIL',
         });
 
         // Authoritative customer & AR credit ledger updates (never trusts client balance/limit/tx)
@@ -2746,7 +2786,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
         // Reject voiding a sale that already has partial/full returns or exchanges
         const retStatusLower = String(parsedSale.returnStatus || '').toLowerCase();
-        if (retStatusLower === 'partial_return' || retStatusLower === 'full_return' || retStatusLower === 'exchanged') {
+        if (
+          retStatusLower === 'partial_return' ||
+          retStatusLower === 'full_return' ||
+          retStatusLower === 'fully_returned' ||
+          retStatusLower === 'exchanged'
+        ) {
           throw new RedTeamSecurityError(
             'SALE_HAS_RETURNS',
             `Sale "${parsedSale.invoiceNumber || saleId}" has status "${parsedSale.returnStatus}" and cannot be voided.`,
@@ -3110,6 +3155,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           differenceAmount: Number(safeReturn.differenceAmount || 0),
           settlementMethod: safeReturn.settlementMethod || 'cash',
           returnedItems: safeReturn.returnedItems || [],
+          saleChannel: origSale?.saleChannel ? String(origSale.saleChannel).toUpperCase() : 'UNKNOWN',
         });
 
         if (origSale?.id) {
@@ -4367,11 +4413,28 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot modify customer "${raw.id}" in branch "${liveBranch}".`, 403);
       }
       const clean = sanitizePlainForDb(raw);
+      // Never allow mass-assignment of identity/RBAC/approval fields
+      delete clean.role;
+      delete clean.approvedById;
+      delete clean.approvedByName;
+      delete clean.createdBy;
+      delete clean.approvalStatus;
+      if (!rolePermitsAction(session.role, 'credit_limit_change')) {
+        delete clean.isBlocked;
+        delete clean.creditApproved;
+        delete clean.creditStatus;
+        delete clean.accountStatus;
+      }
       if (isUpdate) {
         for (const fk of PROTECTED_CUSTOMER_FIN_KEYS) {
           delete clean[fk];
         }
         if (existing?.locationId) clean.locationId = existing.locationId;
+        if (!['super_admin', 'branch_admin', 'store_manager'].includes(session.role)) {
+          delete clean.status;
+        } else if (clean.status !== undefined && !['active', 'inactive', 'blocked'].includes(String(clean.status))) {
+          throw new RedTeamSecurityError('INVALID_CUSTOMER_STATUS', `Invalid customer status "${String(clean.status)}".`, 400);
+        }
         return { payload: clean, isUpdate: true, liveBranch };
       }
       // On create: financial balances always start at 0; only credit_limit_change roles may set initial creditLimit > 0
@@ -4719,11 +4782,22 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cannot modify supplier "${raw.id}" in branch "${liveBranch}".`, 403);
       }
       const clean = sanitizePlainForDb(raw);
+      delete clean.role;
+      delete clean.approvedById;
+      delete clean.approvedByName;
+      delete clean.createdBy;
+      delete clean.approvalStatus;
+      if (clean.status !== undefined && !['active', 'inactive', 'blocked'].includes(String(clean.status))) {
+        throw new RedTeamSecurityError('INVALID_SUPPLIER_STATUS', `Invalid supplier status "${String(clean.status)}".`, 400);
+      }
       if (isUpdate) {
         for (const fk of PROTECTED_SUPPLIER_FIN_KEYS) {
           delete clean[fk];
         }
         if (existing?.locationId) clean.locationId = existing.locationId;
+        if (!['super_admin', 'branch_admin', 'store_manager'].includes(session.role)) {
+          delete clean.status;
+        }
         return { payload: clean, isUpdate: true, liveBranch };
       }
       clean.totalPurchases = 0;
@@ -4929,11 +5003,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       async (conn, session, overrideClaims) => {
         try {
           const [stnRows]: any = await conn.query(
-            'SELECT status, inTransitDispatched FROM `stock_transfer_notes` WHERE id = ? LIMIT 1 FOR UPDATE',
+            'SELECT status, inTransitDispatched, sourceLocationId FROM `stock_transfer_notes` WHERE id = ? LIMIT 1 FOR UPDATE',
             [transferId]
           );
           const existingStn = stnRows?.[0];
           if (existingStn) {
+            if (existingStn.sourceLocationId && String(existingStn.sourceLocationId) !== String(fromBranchId)) {
+              throw new RedTeamSecurityError(
+                'TRANSFER_ORIGIN_MISMATCH',
+                `Spoofed origin branch "${fromBranchId}" does not match authoritative transfer origin "${existingStn.sourceLocationId}".`,
+                403
+              );
+            }
             if (existingStn.inTransitDispatched === 1 || existingStn.inTransitDispatched === true) {
               throw new Error(
                 `ALREADY_DISPATCHED: Transfer ${stnNumber} has already been dispatched.`
@@ -5016,7 +5097,6 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         const now = new Date().toISOString();
         const updatedStn = {
-          ...(stn || {}),
           id: transferId,
           stnNumber,
           fromLocationId: fromBranchId,
@@ -5118,7 +5198,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         let resolvedFromBranch = fromBranchId;
         try {
           const [stnRows]: any = await conn.query(
-            'SELECT status, items, sourceLocationId FROM `stock_transfer_notes` WHERE id = ? LIMIT 1 FOR UPDATE',
+            'SELECT status, items, sourceLocationId, destinationLocationId, inTransitDispatched FROM `stock_transfer_notes` WHERE id = ? LIMIT 1 FOR UPDATE',
             [transferId]
           );
           const row = stnRows?.[0];
@@ -5131,8 +5211,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             if (row.status === 'cancelled') {
               throw new Error(`ALREADY_CLOSED: Transfer ${stnNumber} was cancelled.`);
             }
-            if (!resolvedFromBranch && row.sourceLocationId) {
-              resolvedFromBranch = row.sourceLocationId;
+            if (
+              String(row.status || '') === 'pending' &&
+              !(row.inTransitDispatched === 1 || row.inTransitDispatched === true)
+            ) {
+              throw new RedTeamSecurityError(
+                'TRANSFER_NOT_DISPATCHED',
+                `Transfer ${stnNumber} has not been dispatched yet and cannot be received.`,
+                409
+              );
+            }
+            if (row.sourceLocationId) {
+              resolvedFromBranch = String(row.sourceLocationId);
             }
             const parsedItems =
               typeof row.items === 'string' ? JSON.parse(row.items) : row.items;
@@ -5258,12 +5348,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         const now = new Date().toISOString();
         const updatedStn = {
-          ...(stn || {}),
           id: transferId,
           stnNumber,
+          fromLocationId: resolvedFromBranch || fromBranchId,
+          toLocationId: toBranchId,
           status: 'confirmed_received',
           receivedDate: now,
           receiptConfirmedAt: now,
+          items: existingStnItems,
         };
 
         try {
@@ -5450,7 +5542,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             grn.locationId,
             grn.date || grn.receivedDate || new Date().toISOString().slice(0, 10),
             effectiveAmount,
-            grn.status || 'completed',
+            'completed',
             JSON.stringify(grn.items || []),
           ]
         );
@@ -5643,13 +5735,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           approveOverride && (rolePermitsAction(session.role, 'supplier_payment') || overrideClaims)
         );
         const finalMatchStatus = hasOverrideApproval ? 'approved_override' : matchRes.status;
-        const finalInvStatus =
-          finalMatchStatus === 'variance_hold' ? 'draft' : rawInv.status || 'posted';
+        // Never trust client-supplied invoice status or paidAmount — derive strictly on server
+        const finalInvStatus = finalMatchStatus === 'variance_hold' ? 'draft' : 'posted';
 
+        const invDate = String(rawInv.invoiceDate || rawInv.date || new Date().toISOString().slice(0, 10));
         const finalInvoice: any = {
-          ...rawInv,
           id: invId,
           invoiceNumber: invNum,
+          supplierBillNumber: String(rawInv.supplierBillNumber || invNum),
+          supplierId: String(rawInv.supplierId || poDoc?.supplierId || grnDoc?.supplierId || ''),
+          supplierName: String(rawInv.supplierName || poDoc?.supplierName || grnDoc?.supplierName || 'Supplier'),
+          locationId: String(rawInv.locationId || ''),
+          purchaseOrderId: rawInv.purchaseOrderId || undefined,
+          poNumber: rawInv.poNumber || poDoc?.poNumber || undefined,
+          grnId: rawInv.grnId || undefined,
+          grnNumber: rawInv.grnNumber || grnDoc?.grnNumber || undefined,
+          invoiceDate: invDate,
+          date: invDate,
+          dueDate: String(rawInv.dueDate || invDate),
+          notes: typeof rawInv.notes === 'string' ? rawInv.notes : undefined,
+          lines: Array.isArray(rawInv.lines) ? rawInv.lines : [],
           subtotal: verifiedTotals.subtotal,
           taxTotal: verifiedTotals.taxTotal,
           grandTotal: verifiedTotals.grandTotal,
@@ -5657,8 +5762,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           matchVarianceAmount: matchRes.varianceAmount,
           matchNotes: matchRes.issues.join(' | '),
           status: finalInvStatus,
-          paidAmount: Number(rawInv.paidAmount || 0),
-          balanceDue: verifiedTotals.balanceDue,
+          paidAmount: 0,
+          balanceDue: verifiedTotals.grandTotal,
           createdBy: session.name || session.username,
           createdAt: new Date().toISOString(),
         };
@@ -7099,8 +7204,11 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || `chq_${resolvedChequeId}_${newStatus}`,
       'cheque_clearing',
       async (conn, session) => {
-        if (newStatus !== 'cleared' && newStatus !== 'bounced' && newStatus !== 'deposited') {
-          throw new RedTeamSecurityError('INVALID_CHEQUE_STATUS', `Unsupported cheque status "${newStatus}".`, 400);
+        if (
+          typeof newStatus !== 'string' ||
+          (newStatus !== 'cleared' && newStatus !== 'bounced' && newStatus !== 'deposited' && newStatus !== 'cancelled')
+        ) {
+          throw new RedTeamSecurityError('INVALID_CHEQUE_STATUS', `Unsupported cheque status "${String(newStatus)}".`, 400);
         }
 
         const [chqRows]: any = await conn.query(
@@ -7129,11 +7237,11 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           );
         }
         const allowedNext: Record<string, Set<string>> = {
-          pending: new Set(['deposited', 'cleared', 'bounced']),
+          pending: new Set(['deposited', 'cleared', 'bounced', 'cancelled']),
           deposited: new Set(['cleared', 'bounced']),
         };
         const permittedSet = allowedNext[currentStatus];
-        if (permittedSet && !permittedSet.has(String(newStatus))) {
+        if (!permittedSet || !permittedSet.has(newStatus)) {
           throw new RedTeamSecurityError(
             'INVALID_CHEQUE_TRANSITION',
             `Cannot transition cheque #${liveChq.chequeNumber} from "${currentStatus}" to "${newStatus}".`,
@@ -7368,7 +7476,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
         const delta = createEmptyDelta();
         const je = await insertJournalAndLinesSql(conn, {
-          ...entry,
+          postingDate: entry.postingDate,
+          locationId: headerBranch,
+          sourceModule: 'manual_journal',
+          sourceDocumentId: entry.sourceDocumentId,
+          sourceReference: entry.sourceReference,
+          description: entry.description,
+          lines: entry.lines,
           createdBy: session.name || session.username,
           idempotencyKey:
             idempotencyKey || entry.idempotencyKey || `man_je_${Date.now()}`,
@@ -7473,7 +7587,11 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
 
         const closedPeriod = {
-          ...fiscalPeriod,
+          id: String(fiscalPeriod.id),
+          code: String(fiscalPeriod.code || fiscalPeriod.id),
+          name: String(fiscalPeriod.name || fiscalPeriod.id),
+          startDate: String(fiscalPeriod.startDate || ''),
+          endDate: String(fiscalPeriod.endDate || ''),
           status: 'closed',
           closedAt: nowIso,
           closedBy,
@@ -7708,6 +7826,172 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return res.status(codeStatus).json({
         success: false,
         error: sanitizeServerErrorMessage(err, 'Operational commit failed.'),
+      });
+    }
+  });
+
+  // POST /api/erp/activity-logs/save (Authenticated Append-Only Operational Activity Stream)
+  app.post('/api/erp/activity-logs/save', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider !== 'firestore') {
+      return res.status(409).json({
+        success: false,
+        code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+        error: 'Firestore activity log endpoint is blocked while MySQL is the active authoritative backend.',
+      });
+    }
+    const session = extractErpSessionFromRequest(req, signingSecret);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        code: 'UNAUTHORIZED',
+        error: 'Verified ERP terminal session required.',
+      });
+    }
+    try {
+      const rawLog = req.body?.log;
+      if (!rawLog || typeof rawLog !== 'object' || Array.isArray(rawLog)) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_ACTIVITY_LOG',
+          error: 'Activity log payload object is required.',
+        });
+      }
+      const docId = String(rawLog.id || '').trim();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(docId)) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_DOC_ID',
+          error: 'Invalid activity log document ID.',
+        });
+      }
+
+      const fsDb = getFirestoreDb();
+      const liveStaff = await resolveFirestoreLiveStaff(fsDb, session.staffId);
+      if (!liveStaff) {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: 'Staff account deactivated or missing.',
+        });
+      }
+      if (Number(session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
+        return res.status(401).json({
+          success: false,
+          code: 'SESSION_REVOKED',
+          error: 'Session has been invalidated. Please sign in again.',
+        });
+      }
+      const liveSession: ErpSessionUser = {
+        ...session,
+        staffId: liveStaff.id,
+        username: liveStaff.username,
+        name: liveStaff.name,
+        role: liveStaff.role,
+        assignedLocationId: liveStaff.assignedLocationId,
+        sessionVersion: liveStaff.sessionVersion,
+      };
+
+      const requestedBranch = String(rawLog.locationId || '').trim();
+      let stampedBranch = liveStaff.assignedLocationId || 'all';
+      if (liveStaff.role === 'super_admin' || liveStaff.assignedLocationId === 'all') {
+        stampedBranch = (requestedBranch || 'all').slice(0, 50);
+      } else if (requestedBranch && requestedBranch !== 'all') {
+        if (!userHasBranchAccess(liveSession, requestedBranch)) {
+          return res.status(403).json({
+            success: false,
+            code: 'BRANCH_SCOPE_DENIED',
+            error: `Cannot write activity log for branch "${requestedBranch}".`,
+          });
+        }
+        stampedBranch = requestedBranch;
+      }
+
+      const FORBIDDEN_ACTIVITY_KEYS = new Set([
+        'approvedById',
+        'approvedByName',
+        'overrideTokenId',
+        'overrideClaims',
+        'previousValue',
+        'newValue',
+      ]);
+      const sanitizeMeta = (meta: unknown): Record<string, any> | undefined => {
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
+        const clean: Record<string, any> = {};
+        let count = 0;
+        for (const [k, v] of Object.entries(meta as Record<string, any>)) {
+          if (count >= 40) break;
+          if (FORBIDDEN_ACTIVITY_KEYS.has(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          if (v === undefined) continue;
+          if (typeof v === 'string') clean[k] = v.slice(0, 500);
+          else if (typeof v === 'number' || typeof v === 'boolean' || v === null) clean[k] = v;
+          count += 1;
+        }
+        return Object.keys(clean).length > 0 ? clean : undefined;
+      };
+
+      const safeMetadata = sanitizeMeta(rawLog.metadata);
+      const serverCreatedAt = new Date().toISOString();
+      const record: Record<string, any> = {
+        id: docId,
+        timestamp: String(rawLog.timestamp || serverCreatedAt).slice(0, 64),
+        actorId: liveStaff.id,
+        operatorId: liveStaff.id,
+        actorRole: liveStaff.role,
+        operatorName: String(liveStaff.name || liveStaff.username || 'Staff').slice(0, 120),
+        locationId: stampedBranch,
+        actionType: String(rawLog.actionType || 'system').slice(0, 100),
+        summary: String(rawLog.summary || '').slice(0, 200),
+        isDeletedAction: Boolean(rawLog.isDeletedAction),
+        isEditedAction: Boolean(rawLog.isEditedAction),
+        createdAt: serverCreatedAt,
+      };
+      if (typeof rawLog.details === 'string' && rawLog.details.length > 0) {
+        record.details = rawLog.details.slice(0, 4000);
+      }
+      if (typeof rawLog.referenceId === 'string' && rawLog.referenceId.length > 0) {
+        record.referenceId = rawLog.referenceId.slice(0, 128);
+      }
+      if (typeof rawLog.severity === 'string' && rawLog.severity.length > 0) {
+        record.severity = rawLog.severity.slice(0, 32);
+      }
+      if (typeof rawLog.alertCategory === 'string' && rawLog.alertCategory.length > 0) {
+        record.alertCategory = rawLog.alertCategory.slice(0, 64);
+      }
+      if (safeMetadata) {
+        record.metadata = safeMetadata;
+      }
+
+      const docRef = fsDb.collection('activityLogs').doc(docId);
+      await fsDb.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        if (snap.exists) {
+          throw new Error('IMMUTABLE_ACTIVITY_LOG: Activity log entry already exists.');
+        }
+        tx.set(docRef, record);
+      });
+
+      return res.json({ success: true, id: docId });
+    } catch (err: any) {
+      if (isFirestoreAdminPermissionError(err)) {
+        return res.status(503).json({
+          success: false,
+          code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+          error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
+        });
+      }
+      const msg = String(err?.message || 'Activity log save failed.');
+      if (msg.startsWith('IMMUTABLE_ACTIVITY_LOG')) {
+        return res.status(409).json({
+          success: false,
+          code: 'IMMUTABLE_ACTIVITY_LOG',
+          error: msg,
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        error: sanitizeServerErrorMessage(err, 'Activity log save failed.'),
       });
     }
   });
@@ -8006,6 +8290,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           });
         }
         const payload = await handler({ conn: null, fsDb, liveUser: liveStaff, scope });
+        if (res.statusCode >= 400) return res.json(payload);
         return res.json({ success: true, ...payload });
       } catch (err: any) {
         return res.status(500).json({
@@ -8057,6 +8342,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const payload = await handler({ conn, fsDb: null, liveUser: liveCheck.user, scope });
       await conn.end();
       conn = null;
+      if (res.statusCode >= 400) return res.json(payload);
       return res.json({ success: true, ...payload });
     } catch (err: any) {
       if (conn) try { await conn.end(); } catch {}
@@ -8883,6 +9169,647 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
 
       return { settings: publicSafeFields, projection: 'pos_operational' };
+    });
+  });
+
+  // ============================================================================
+  // V19 MANAGEMENT INTELLIGENCE & RETAIL/WHOLESALE ANALYTICS (MYSQL + FIRESTORE PARITY)
+  // ============================================================================
+  const ANALYTICS_ALLOWED_ROLES = [
+    'super_admin',
+    'branch_admin',
+    'store_manager',
+    'accountant',
+    'auditor',
+    'wholesale_manager',
+    'inventory_manager',
+    'cashier',
+    'cutting_master',
+    'tailor_master',
+  ] as const;
+
+  const ANALYTICS_CHANNELS = new Set<string>(['ALL', 'RETAIL', 'WHOLESALE', 'UNKNOWN']);
+
+  const safeQueryMysqlAll = async (
+    conn: mysql.Connection,
+    table: string,
+    opts: { whereSql?: string; params?: any[]; orderBySql?: string; maxRows?: number } = {}
+  ): Promise<Record<string, any>[]> => {
+    try {
+      const cap = Math.min(Math.max(1, Number(opts.maxRows || 2500)), 5000);
+      const where = opts.whereSql ? `WHERE ${opts.whereSql}` : '';
+      const order = opts.orderBySql ? `ORDER BY ${opts.orderBySql}` : '';
+      const [rows]: any = await conn.query(
+        `SELECT * FROM \`${table}\` ${where} ${order} LIMIT ${cap}`,
+        opts.params || []
+      );
+      return Array.isArray(rows) ? rows : [];
+    } catch (err: any) {
+      if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') return [];
+      throw err;
+    }
+  };
+
+  const safeQueryFirestoreAll = async (
+    fsDb: FirestoreAdminLike,
+    collection: string,
+    filters: Array<{ field: string; op: string; value: any }>,
+    maxDocs = 2500
+  ): Promise<Record<string, any>[]> => {
+    try {
+      return await queryFirestoreFiltered(fsDb, collection, filters, { maxDocs });
+    } catch {
+      return [];
+    }
+  };
+
+  const parseIntelligenceFilterDates = (body: any): { fromDate: string; toDate: string; prevFrom: string } => {
+    const today = new Date().toISOString().slice(0, 10);
+    const defaultFrom = `${today.slice(0, 7)}-01`;
+    const rawFrom = String(body?.fromDate || defaultFrom).trim().slice(0, 10);
+    const rawTo = String(body?.toDate || today).trim().slice(0, 10);
+    const fromDate = /^\d{4}-\d{2}-\d{2}$/.test(rawFrom) ? rawFrom : defaultFrom;
+    const toDate = /^\d{4}-\d{2}-\d{2}$/.test(rawTo) ? rawTo : today;
+    const fMs = new Date(`${fromDate}T00:00:00Z`).getTime();
+    const tMs = new Date(`${toDate}T00:00:00Z`).getTime();
+    const orderedFrom = fMs <= tMs ? fromDate : toDate;
+    const orderedTo = fMs <= tMs ? toDate : fromDate;
+    const spanDays = Math.max(
+      1,
+      Math.floor((new Date(`${orderedTo}T00:00:00Z`).getTime() - new Date(`${orderedFrom}T00:00:00Z`).getTime()) / 86400000) + 1
+    );
+    const prevFrom = new Date(new Date(`${orderedFrom}T00:00:00Z`).getTime() - spanDays * 86400000)
+      .toISOString()
+      .slice(0, 10);
+    return { fromDate: orderedFrom, toDate: orderedTo, prevFrom };
+  };
+
+  app.post('/api/erp/analytics/intelligence', apiRateLimiter, async (req, res) => {
+    await runScopedErpQuery(req, res, ANALYTICS_ALLOWED_ROLES, async ({ conn, fsDb, liveUser, scope }) => {
+      if ('error' in scope) return {};
+      const body = req.body || {};
+      const rawChannel = String(body.channel || 'ALL').trim().toUpperCase();
+      if (!ANALYTICS_CHANNELS.has(rawChannel)) {
+        res.status(400);
+        return {
+          success: false,
+          code: 'INVALID_ANALYTICS_CHANNEL',
+          error: `Invalid channel "${rawChannel}". Allowed values: ALL, RETAIL, WHOLESALE, UNKNOWN.`,
+        };
+      }
+      const channel = rawChannel as AnalyticsChannelFilter;
+      const { fromDate, toDate, prevFrom } = parseIntelligenceFilterDates(body);
+      const perms = resolveIntelligencePermissions(liveUser.role);
+      const authorizedBranchId =
+        liveUser.role === 'super_admin' ||
+        (['accountant', 'auditor', 'wholesale_manager', 'inventory_manager'].includes(liveUser.role) &&
+          liveUser.assignedLocationId === 'all')
+          ? ''
+          : String(liveUser.assignedLocationId || '').trim();
+      const effectiveBranch = authorizedBranchId || scope.effectiveBranch || '';
+
+      let dataset: Record<string, any> = {
+        sales: [],
+        returns: [],
+        fabrics: [],
+        customers: [],
+        customerCreditAccounts: [],
+        suppliers: [],
+        supplierInvoices: [],
+        bankAccounts: [],
+        cashTransactions: [],
+        posShifts: [],
+        locations: [],
+        journalEntries: [],
+        journalLines: [],
+        cheques: [],
+        storeSettings: null,
+      };
+
+      if (conn) {
+        const locWhere = effectiveBranch ? '`locationId` = ?' : '';
+        const locParams = effectiveBranch ? [effectiveBranch] : [];
+        const saleWhereParts: string[] = ['LEFT(`date`, 10) >= ?', 'LEFT(`date`, 10) <= ?'];
+        const saleParams: any[] = [prevFrom, toDate];
+        if (effectiveBranch) {
+          saleWhereParts.push('`locationId` = ?');
+          saleParams.push(effectiveBranch);
+        }
+        const [
+          sales,
+          returns,
+          fabrics,
+          locations,
+          customers,
+          creditAccounts,
+          suppliers,
+          supplierInvoices,
+          bankAccounts,
+          cashTransactions,
+          posShifts,
+          journalEntries,
+          settingsRows,
+        ] = await Promise.all([
+          perms.canViewSales || perms.canViewInventory
+            ? safeQueryMysqlAll(conn, 'sales', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC', maxRows: 5000 })
+            : Promise.resolve([]),
+          perms.canViewSales
+            ? safeQueryMysqlAll(conn, 'returns', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC', maxRows: 2500 })
+            : Promise.resolve([]),
+          safeQueryMysqlAll(conn, 'fabrics', { maxRows: 3000 }),
+          safeQueryMysqlAll(conn, 'locations', { maxRows: 200 }),
+          perms.canViewCustomerPii || perms.canViewWholesaleCredit
+            ? safeQueryMysqlAll(conn, 'customers', { maxRows: 2000 })
+            : Promise.resolve([]),
+          perms.canViewWholesaleCredit
+            ? safeQueryMysqlAll(conn, 'customer_credit_accounts', { maxRows: 2000 })
+            : Promise.resolve([]),
+          perms.canViewTreasuryAndSuppliers
+            ? safeQueryMysqlAll(conn, 'suppliers', { whereSql: locWhere || undefined, params: locParams, maxRows: 1000 })
+            : Promise.resolve([]),
+          perms.canViewTreasuryAndSuppliers
+            ? safeQueryMysqlAll(conn, 'supplier_invoices', { whereSql: locWhere || undefined, params: locParams, maxRows: 1500 })
+            : Promise.resolve([]),
+          perms.canViewTreasuryAndSuppliers
+            ? safeQueryMysqlAll(conn, 'bank_accounts', { whereSql: locWhere || undefined, params: locParams, maxRows: 200 })
+            : Promise.resolve([]),
+          perms.canViewCashPos
+            ? safeQueryMysqlAll(conn, 'cash_transactions', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC', maxRows: 3000 })
+            : Promise.resolve([]),
+          perms.canViewCashPos
+            ? safeQueryMysqlAll(conn, 'pos_shifts', { whereSql: locWhere || undefined, params: locParams, maxRows: 500 })
+            : Promise.resolve([]),
+          perms.canViewAccounting
+            ? safeQueryMysqlAll(conn, 'journal_entries', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`postingDate` DESC', maxRows: 2500 })
+            : Promise.resolve([]),
+          safeQueryMysqlAll(conn, 'store_settings', { whereSql: '`id` = ?', params: ['global_config'], maxRows: 1 }),
+        ]);
+
+        let journalLines: Record<string, any>[] = [];
+        if (perms.canViewAccounting && journalEntries.length > 0) {
+          journalLines = await queryMysqlByIds(
+            conn,
+            'journal_lines',
+            'journalEntryId',
+            journalEntries.map((je) => String(je.id))
+          );
+        }
+
+        dataset = {
+          sales,
+          returns,
+          fabrics,
+          locations,
+          customers,
+          customerCreditAccounts: creditAccounts,
+          suppliers,
+          supplierInvoices,
+          bankAccounts,
+          cashTransactions,
+          posShifts,
+          journalEntries,
+          journalLines,
+          storeSettings: settingsRows[0] || null,
+        };
+      } else if (fsDb) {
+        const branchFilter = effectiveBranch ? [{ field: 'locationId', op: '==', value: effectiveBranch }] : [];
+        const [
+          sales,
+          returns,
+          fabrics,
+          locations,
+          customers,
+          creditAccounts,
+          suppliers,
+          supplierInvoices,
+          bankAccounts,
+          cashTransactions,
+          posShifts,
+          journalEntries,
+          settingsRows,
+        ] = await Promise.all([
+          perms.canViewSales || perms.canViewInventory
+            ? safeQueryFirestoreAll(fsDb, 'sales', branchFilter, 5000)
+            : Promise.resolve([]),
+          perms.canViewSales
+            ? safeQueryFirestoreAll(fsDb, 'returns', branchFilter, 2500)
+            : Promise.resolve([]),
+          safeQueryFirestoreAll(fsDb, 'fabrics', [], 3000),
+          safeQueryFirestoreAll(fsDb, 'locations', [], 200),
+          perms.canViewCustomerPii || perms.canViewWholesaleCredit
+            ? safeQueryFirestoreAll(fsDb, 'customers', [], 2000)
+            : Promise.resolve([]),
+          perms.canViewWholesaleCredit
+            ? safeQueryFirestoreAll(fsDb, 'customerCreditAccounts', [], 2000)
+            : Promise.resolve([]),
+          perms.canViewTreasuryAndSuppliers
+            ? safeQueryFirestoreAll(fsDb, 'suppliers', branchFilter, 1000)
+            : Promise.resolve([]),
+          perms.canViewTreasuryAndSuppliers
+            ? safeQueryFirestoreAll(fsDb, 'supplierInvoices', branchFilter, 1500)
+            : Promise.resolve([]),
+          perms.canViewTreasuryAndSuppliers
+            ? safeQueryFirestoreAll(fsDb, 'bankAccounts', branchFilter, 200)
+            : Promise.resolve([]),
+          perms.canViewCashPos
+            ? safeQueryFirestoreAll(fsDb, 'cashTransactions', branchFilter, 3000)
+            : Promise.resolve([]),
+          perms.canViewCashPos
+            ? safeQueryFirestoreAll(fsDb, 'posShifts', branchFilter, 500)
+            : Promise.resolve([]),
+          perms.canViewAccounting
+            ? safeQueryFirestoreAll(fsDb, 'journalEntries', branchFilter, 2500)
+            : Promise.resolve([]),
+          safeQueryFirestoreAll(fsDb, 'storeSettings', [], 5),
+        ]);
+
+        let journalLines: Record<string, any>[] = [];
+        if (perms.canViewAccounting && journalEntries.length > 0) {
+          const entryIds = journalEntries.map((e) => String(e.id)).filter(Boolean);
+          const idSet = new Set(entryIds);
+          const chunks: string[][] = [];
+          for (let i = 0; i < entryIds.length; i += 30) chunks.push(entryIds.slice(i, i + 30));
+          const batches = await Promise.all(
+            chunks.slice(0, 40).map((chunk) =>
+              safeQueryFirestoreAll(fsDb, 'journalLines', [{ field: 'journalEntryId', op: 'in', value: chunk }], 500)
+            )
+          );
+          journalLines = batches.flat().filter((l) => idSet.has(String(l.journalEntryId)));
+        }
+
+        const globalSettings = settingsRows.find((s) => s.id === 'global_config') || settingsRows[0] || null;
+        dataset = {
+          sales,
+          returns,
+          fabrics,
+          locations,
+          customers,
+          customerCreditAccounts: creditAccounts,
+          suppliers,
+          supplierInvoices,
+          bankAccounts,
+          cashTransactions,
+          posShifts,
+          journalEntries,
+          journalLines,
+          storeSettings: globalSettings,
+        };
+      }
+
+      // Compute intelligence using the SINGLE pure shared engine (zero backend divergence)
+      const result = computeManagementIntelligence({
+        dataset: dataset as any,
+        filters: {
+          fromDate,
+          toDate,
+          branchId: effectiveBranch,
+          channel,
+          category: typeof body.category === 'string' ? body.category.trim().slice(0, 80) : '',
+          brand: typeof body.brand === 'string' ? body.brand.trim().slice(0, 80) : '',
+          customerId: typeof body.customerId === 'string' ? body.customerId.trim().slice(0, 80) : '',
+          productId: typeof body.productId === 'string' ? body.productId.trim().slice(0, 80) : '',
+          granularity: ['hourly', 'daily', 'weekly', 'monthly', 'yearly'].includes(body.granularity)
+            ? (body.granularity as AnalyticsGranularity)
+            : undefined,
+          metric: ['sales', 'netSales', 'profit', 'units', 'transactions'].includes(body.metric)
+            ? (body.metric as AnalyticsTrendMetric)
+            : 'netSales',
+          sortBy: ['sales', 'quantity', 'grossProfit', 'marginPercent'].includes(body.sortBy)
+            ? (body.sortBy as AnalyticsProductSort)
+            : 'sales',
+        },
+        role: liveUser.role,
+        authorizedBranchId,
+      });
+
+      return result;
+    });
+  });
+
+  app.post('/api/erp/analytics/drilldown', apiRateLimiter, async (req, res) => {
+    await runScopedErpQuery(req, res, ANALYTICS_ALLOWED_ROLES, async ({ conn, fsDb, liveUser, scope }) => {
+      if ('error' in scope) return {};
+      const body = req.body || {};
+      const type = String(body.type || 'sales').trim().toLowerCase();
+      const perms = resolveIntelligencePermissions(liveUser.role);
+      const rawChannel = String(body.channel || 'ALL').trim().toUpperCase();
+      if (!ANALYTICS_CHANNELS.has(rawChannel)) {
+        res.status(400);
+        return { success: false, code: 'INVALID_ANALYTICS_CHANNEL', error: 'Invalid channel filter.' };
+      }
+      const channel = rawChannel as AnalyticsChannelFilter;
+      const limit = Math.min(Math.max(1, Number(body.limit || 25)), 100);
+      const offset = Math.max(0, Number(body.offset || 0));
+      const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+      const variantId = typeof body.variantId === 'string' ? body.variantId.trim() : '';
+      const { fromDate, toDate } = parseIntelligenceFilterDates(body);
+      const effectiveBranch = scope.effectiveBranch || '';
+
+      // Enforce per-drilldown RBAC
+      if (type === 'sales' && !perms.canViewSales) {
+        res.status(403);
+        return { success: false, code: 'RBAC_FORBIDDEN', error: 'Role cannot drill into sales.' };
+      }
+      if (type === 'returns' && !perms.canViewSales) {
+        res.status(403);
+        return { success: false, code: 'RBAC_FORBIDDEN', error: 'Role cannot drill into returns.' };
+      }
+      if (type === 'suppliers' && !perms.canViewTreasuryAndSuppliers) {
+        res.status(403);
+        return { success: false, code: 'RBAC_FORBIDDEN', error: 'Role cannot view supplier financials.' };
+      }
+      if (type === 'journal' && !perms.canViewAccounting) {
+        res.status(403);
+        return { success: false, code: 'RBAC_FORBIDDEN', error: 'Role cannot view GL journal entries.' };
+      }
+      if (type === 'customers' && !perms.canViewCustomerPii) {
+        res.status(403);
+        return { success: false, code: 'RBAC_FORBIDDEN', error: 'Role cannot view customer details.' };
+      }
+      if (type === 'cash' && !perms.canViewCashPos) {
+        res.status(403);
+        return { success: false, code: 'RBAC_FORBIDDEN', error: 'Role cannot view cash transactions.' };
+      }
+      if (type === 'inventory' && !perms.canViewInventory) {
+        res.status(403);
+        return { success: false, code: 'RBAC_FORBIDDEN', error: 'Role cannot view inventory drill-down.' };
+      }
+
+      const branchFilter = effectiveBranch ? [{ field: 'locationId', op: '==', value: effectiveBranch }] : [];
+
+      if (type === 'sales') {
+        const raw = conn
+          ? await safeQueryMysqlAll(conn, 'sales', {
+              whereSql: [
+                'LEFT(`date`, 10) >= ?',
+                'LEFT(`date`, 10) <= ?',
+                ...(effectiveBranch ? ['`locationId` = ?'] : []),
+              ].join(' AND '),
+              params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
+              orderBySql: '`date` DESC',
+              maxRows: 1000,
+            })
+          : fsDb
+          ? await safeQueryFirestoreAll(fsDb, 'sales', branchFilter, 1000)
+          : [];
+
+        const filtered = raw.filter((s) => {
+          const dk = String(s.date || '').slice(0, 10);
+          if (dk && (dk < fromDate || dk > toDate)) return false;
+          if (effectiveBranch && String(s.locationId || '') !== effectiveBranch) return false;
+          const ch = normalizeStoredSaleChannel(s.saleChannel);
+          if (channel !== 'ALL' && ch !== channel) return false;
+          if (productId) {
+            const items = Array.isArray(s.items) ? s.items : typeof s.items === 'string' ? JSON.parse(s.items || '[]') : [];
+            const matched = items.some((it: any) => {
+              const fMatch = String(it?.fabricId || it?.fabric?.id || '') === productId;
+              if (!fMatch) return false;
+              if (variantId && String(it?.selectedVariantId || '') !== variantId) return false;
+              return true;
+            });
+            if (!matched) return false;
+          }
+          return true;
+        });
+
+        const paged = filtered.slice(offset, offset + limit).map((s) => {
+          const grand = Number(s.grandTotal || 0);
+          const cogs = Number(s.costOfGoodsSold || 0);
+          const ch = normalizeStoredSaleChannel(s.saleChannel);
+          return {
+            id: s.id,
+            invoiceNumber: s.invoiceNumber,
+            date: s.date,
+            locationId: s.locationId,
+            customerName: perms.canViewCustomerPii ? s.customerName : 'Walk-in',
+            saleChannel: ch,
+            grandTotal: grand,
+            discountTotal: Number(s.discountTotal || 0),
+            paymentStatus: s.paymentStatus,
+            status: s.status || 'completed',
+            cashierName: s.cashierName || '',
+            ...(perms.canViewProfitAndCost
+              ? {
+                  costOfGoodsSold: cogs,
+                  grossProfit: Math.round((grand - cogs) * 100) / 100,
+                }
+              : {}),
+          };
+        });
+        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+      }
+
+      if (type === 'returns') {
+        const raw = conn
+          ? await safeQueryMysqlAll(conn, 'returns', {
+              whereSql: [
+                'LEFT(`date`, 10) >= ?',
+                'LEFT(`date`, 10) <= ?',
+                ...(effectiveBranch ? ['`locationId` = ?'] : []),
+              ].join(' AND '),
+              params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
+              orderBySql: '`date` DESC',
+              maxRows: 500,
+            })
+          : fsDb
+          ? await safeQueryFirestoreAll(fsDb, 'returns', branchFilter, 500)
+          : [];
+        const filtered = raw.filter((r) => {
+          const dk = String(r.date || '').slice(0, 10);
+          if (dk && (dk < fromDate || dk > toDate)) return false;
+          const ch = normalizeStoredSaleChannel(r.saleChannel);
+          if (channel !== 'ALL' && ch !== channel) return false;
+          return true;
+        });
+        const paged = filtered.slice(offset, offset + limit).map((r) => ({
+          id: r.id,
+          returnNumber: r.returnNumber,
+          originalInvoiceNumber: r.originalInvoiceNumber,
+          date: r.date,
+          locationId: r.locationId,
+          saleChannel: normalizeStoredSaleChannel(r.saleChannel),
+          totalRefundValue: Number(r.totalRefundValue || 0),
+          settlementMethod: r.settlementMethod,
+          type: r.type,
+        }));
+        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+      }
+
+      if (type === 'suppliers') {
+        const raw = conn
+          ? await safeQueryMysqlAll(conn, 'suppliers', {
+              whereSql: effectiveBranch ? '`locationId` = ?' : undefined,
+              params: effectiveBranch ? [effectiveBranch] : [],
+              maxRows: 500,
+            })
+          : fsDb
+          ? await safeQueryFirestoreAll(fsDb, 'suppliers', branchFilter, 500)
+          : [];
+        const paged = raw.slice(offset, offset + limit).map((s) => ({
+          id: s.id,
+          name: s.name,
+          companyName: s.companyName,
+          locationId: s.locationId,
+          totalPurchases: Number(s.totalPurchases || 0),
+          paidAmount: Number(s.paidAmount || 0),
+          outstandingPayable: Number(s.outstandingPayable || 0),
+        }));
+        return { type, rows: paged, total: raw.length, limit, offset, hasMore: offset + limit < raw.length };
+      }
+
+      if (type === 'journal') {
+        const raw = conn
+          ? await safeQueryMysqlAll(conn, 'journal_entries', {
+              whereSql: [
+                '`postingDate` >= ?',
+                '`postingDate` <= ?',
+                ...(effectiveBranch ? ['`locationId` = ?'] : []),
+              ].join(' AND '),
+              params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
+              orderBySql: '`postingDate` DESC',
+              maxRows: 500,
+            })
+          : fsDb
+          ? await safeQueryFirestoreAll(fsDb, 'journalEntries', branchFilter, 500)
+          : [];
+        const filtered = raw.filter((je) => {
+          const pd = String(je.postingDate || '').slice(0, 10);
+          if (pd && (pd < fromDate || pd > toDate)) return false;
+          if (channel !== 'ALL' && normalizeStoredSaleChannel(je.saleChannel) !== channel) return false;
+          return true;
+        });
+        const paged = filtered.slice(offset, offset + limit).map((je) => ({
+          id: je.id,
+          entryNumber: je.entryNumber,
+          postingDate: je.postingDate,
+          locationId: je.locationId,
+          sourceModule: je.sourceModule,
+          sourceReference: je.sourceReference,
+          saleChannel: normalizeStoredSaleChannel(je.saleChannel),
+          description: je.description,
+          totalDebit: Number(je.totalDebit || 0),
+          totalCredit: Number(je.totalCredit || 0),
+          status: je.status,
+        }));
+        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+      }
+
+      if (type === 'inventory') {
+        const raw = conn
+          ? await safeQueryMysqlAll(conn, 'fabrics', { maxRows: 1000 })
+          : fsDb
+          ? await safeQueryFirestoreAll(fsDb, 'fabrics', [], 1000)
+          : [];
+        const rows = raw
+          .filter((f) => !productId || String(f.id) === productId)
+          .slice(offset, offset + limit)
+          .map((f) => {
+            const stockObj = typeof f.stockByLocation === 'string'
+              ? JSON.parse(f.stockByLocation || '{}')
+              : (f.stockByLocation || {});
+            const qty = effectiveBranch
+              ? Number(stockObj[effectiveBranch] ?? 0)
+              : Object.values(stockObj).reduce<number>((a, b) => a + Number(b || 0), 0);
+            return {
+              id: f.id,
+              name: f.name,
+              code: f.code,
+              category: f.category,
+              stockQty: qty,
+              retailPrice: Number(f.retailPrice || 0),
+              ...(perms.canViewInventoryValuation
+                ? { costPrice: Number(f.costPrice || 0), stockValue: Math.round(qty * Number(f.costPrice || 0) * 100) / 100 }
+                : {}),
+              variants: Array.isArray(f.variants)
+                ? f.variants.map((v: any) => {
+                    const vs = v?.stockByLocation || {};
+                    const vq = effectiveBranch
+                      ? Number(vs[effectiveBranch] ?? 0)
+                      : Object.values(vs).reduce<number>((a, b) => a + Number(b || 0), 0);
+                    return { id: v.id, color: v.color, size: v.size, sku: v.sku, stockQty: vq };
+                  })
+                : [],
+            };
+          });
+        return { type, rows, total: raw.length, limit, offset, hasMore: offset + limit < raw.length };
+      }
+
+      if (type === 'cash') {
+        const raw = conn
+          ? await safeQueryMysqlAll(conn, 'cash_transactions', {
+              whereSql: [
+                'LEFT(`date`, 10) >= ?',
+                'LEFT(`date`, 10) <= ?',
+                ...(effectiveBranch ? ['`locationId` = ?'] : []),
+              ].join(' AND '),
+              params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
+              orderBySql: '`date` DESC',
+              maxRows: 500,
+            })
+          : fsDb
+          ? await safeQueryFirestoreAll(fsDb, 'cashTransactions', branchFilter, 500)
+          : [];
+        const filtered = raw.filter((c) => {
+          const dk = String(c.date || c.timestamp || '').slice(0, 10);
+          return !dk || (dk >= fromDate && dk <= toDate);
+        });
+        const paged = filtered.slice(offset, offset + limit).map((c) => ({
+          id: c.id,
+          date: c.date || c.timestamp,
+          locationId: c.locationId,
+          type: c.type,
+          category: c.category,
+          amount: Number(c.amount || 0),
+          description: c.description,
+          performedBy: c.performedBy || c.handledBy || '',
+        }));
+        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+      }
+
+      if (type === 'customers') {
+        const raw = conn
+          ? await safeQueryMysqlAll(conn, 'customers', { maxRows: 1000 })
+          : fsDb
+          ? await safeQueryFirestoreAll(fsDb, 'customers', [], 1000)
+          : [];
+        const rawCredits = perms.canViewWholesaleCredit
+          ? conn
+            ? await safeQueryMysqlAll(conn, 'customer_credit_accounts', { maxRows: 1000 })
+            : fsDb
+            ? await safeQueryFirestoreAll(fsDb, 'customerCreditAccounts', [], 1000)
+            : []
+          : [];
+        const creditByCustomer = new Map<string, Record<string, any>>();
+        for (const acc of rawCredits) {
+          if (acc?.customerId) creditByCustomer.set(String(acc.customerId), acc);
+        }
+        const filtered = raw.filter((c) => {
+          if (!effectiveBranch) return true;
+          const loc = String(c.locationId || c.homeLocationId || '');
+          return !loc || loc === effectiveBranch;
+        });
+        const paged = filtered.slice(offset, offset + limit).map((c) => {
+          const credit = creditByCustomer.get(String(c.id));
+          return {
+            id: c.id,
+            name: c.name,
+            phone: perms.canViewCustomerPii ? c.phone || '' : '',
+            type: c.type || c.customerType || 'RETAIL',
+            totalSpent: Number(c.totalSpent || 0),
+            visitCount: Number(c.visitCount || 0),
+            ...(perms.canViewWholesaleCredit && credit
+              ? {
+                  creditLimit: Number(credit.creditLimit || 0),
+                  outstandingBalance: Number(credit.currentBalance ?? credit.outstandingBalance ?? 0),
+                  overdueBalance: Number(credit.overdueBalance || 0),
+                }
+              : {}),
+          };
+        });
+        return { type, rows: paged, total: filtered.length, limit, offset, hasMore: offset + limit < filtered.length };
+      }
+
+      return { type, rows: [], total: 0, limit, offset, hasMore: false };
     });
   });
 }

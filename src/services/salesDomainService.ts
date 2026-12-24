@@ -33,6 +33,7 @@ import {
 } from '../utils/returnPriceUtils';
 
 export interface SaleCheckoutDraftInput {
+  saleChannel?: 'RETAIL' | 'WHOLESALE' | 'UNKNOWN';
   customerId?: string;
   customerName: string;
   customerPhone: string;
@@ -289,10 +290,21 @@ export function buildPosSaleArtifacts(params: {
     : 0;
 
   const saleId = `sale_${now.getTime()}`;
+  const hasWholesaleItem = Array.isArray(saleData.items)
+    ? saleData.items.some((it: any) => {
+        const tier = String(it?.pricingTierApplied || it?.priceType || '').trim().toLowerCase();
+        return tier === 'wholesale';
+      })
+    : false;
+  const draftChannelRaw = String(saleData.saleChannel || '').trim().toUpperCase();
+  const initialSaleChannel =
+    draftChannelRaw === 'WHOLESALE' || hasWholesaleItem ? 'WHOLESALE' : 'RETAIL';
+
   const newSale: SaleTransaction = {
     id: saleId,
     invoiceNumber,
     locationId: operationalLocationId,
+    saleChannel: initialSaleChannel,
     customerId: saleData.customerId,
     customerName: saleData.customerName,
     customerPhone: saleData.customerPhone,

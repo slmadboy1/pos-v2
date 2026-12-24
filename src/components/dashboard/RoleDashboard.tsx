@@ -6,6 +6,7 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { computePnlMetrics } from '../../utils/profitCalculation';
 import { ActivityLogsModal } from '../activity/ActivityLogsModal';
 import { WebsiteAnalyticsSection } from './WebsiteAnalyticsSection';
+import { ManagementIntelligenceDashboard } from './intelligence/ManagementIntelligenceDashboard';
 import {
   Store,
   Layers,
@@ -134,6 +135,21 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
   const [resolvingAlertId, setResolvingAlertId] = React.useState<string | null>(null);
   const [resolutionNotes, setResolutionNotes] = React.useState<string>('');
   const [showAuditModal, setShowAuditModal] = React.useState<boolean>(false);
+
+  const canViewExecutiveIntelligence = [
+    'super_admin',
+    'branch_admin',
+    'store_manager',
+    'accountant',
+    'auditor',
+    'wholesale_manager',
+    'inventory_manager',
+  ].includes(userRole);
+  const [dashboardView, setDashboardView] = React.useState<'executive' | 'operations'>(() =>
+    ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor', 'wholesale_manager', 'inventory_manager'].includes(userRole)
+      ? 'executive'
+      : 'operations'
+  );
 
   // Dashboard RBAC Controls (granular per role / per feature matrix)
   const canViewSalesKpi = checkModuleFeature('dashboard', 'view_sales_kpi');
@@ -559,6 +575,52 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
 
   return (
     <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6 animate-fadeIn">
+      {canViewExecutiveIntelligence && (
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+          <div className="inline-flex border border-slate-200 dark:border-slate-700 rounded-lg p-0.5 bg-slate-50 dark:bg-slate-800/70">
+            <button
+              type="button"
+              onClick={() => setDashboardView('executive')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                dashboardView === 'executive'
+                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              Executive Intelligence
+            </button>
+            <button
+              type="button"
+              onClick={() => setDashboardView('operations')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                dashboardView === 'operations'
+                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              Operations & Alerts
+            </button>
+          </div>
+          {dashboardView === 'executive' && (
+            <button
+              type="button"
+              onClick={() => setDashboardView('operations')}
+              className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+            >
+              Quick actions & security stations →
+            </button>
+          )}
+        </div>
+      )}
+
+      {canViewExecutiveIntelligence && dashboardView === 'executive' ? (
+        <ManagementIntelligenceDashboard
+          currency={currency}
+          defaultBranchId={isGlobalLocation ? 'all' : currentLocation?.id || activeUser.assignedLocationId || 'all'}
+          onNavigate={onNavigate}
+        />
+      ) : (
+      <>
       {/* Denied Tab Access Notification */}
       {deniedBanner && (
         <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-900 rounded-xl text-xs font-semibold flex items-center justify-between shadow-xs animate-fadeIn">
@@ -2038,6 +2100,9 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
           })}
         </div>
       </div>
+
+      </>
+      )}
 
       {/* Direct Audit Logs Modal (Accessible from Auditor Compliance Station) */}
       <ActivityLogsModal isOpen={showAuditModal} onClose={() => setShowAuditModal(false)} />
