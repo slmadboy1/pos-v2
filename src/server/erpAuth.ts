@@ -28,6 +28,8 @@ export interface ErpSessionUser {
   role: string;
   assignedLocationId: string;
   sessionVersion?: number;
+  rememberMe?: boolean;
+  lastActivityAt?: number;
   iat: number;
   exp: number;
 }
@@ -47,7 +49,9 @@ export interface ErpOverrideClaims {
 }
 
 const SESSION_COOKIE_NAME = 'razt_erp_session';
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+export const SESSION_IDLE_TTL_MS = 5 * 60 * 60 * 1000; // 5 hours inactivity timeout
+export const SESSION_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days remember-me TTL
+export const SESSION_REFRESH_INTERVAL_MS = 5 * 60 * 1000; // slide server token at most every 5m
 const OVERRIDE_TTL_MS = 2 * 60 * 1000;
 
 // Negative optimization cache ONLY (bounded to last 5000 entries).
@@ -219,7 +223,12 @@ export function parseCookies(cookieHeader?: string): Record<string, string> {
   return out;
 }
 
-export function setSessionCookie(res: express.Response, token: string): void {
+export function setSessionCookie(
+  res: express.Response,
+  token: string,
+  opts?: { rememberMe?: boolean }
+): void {
+  const ttlMs = opts?.rememberMe ? SESSION_REMEMBER_TTL_MS : SESSION_IDLE_TTL_MS;
   const cookieParts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
@@ -227,7 +236,7 @@ export function setSessionCookie(res: express.Response, token: string): void {
     'SameSite=None',
     'Secure',
     'Partitioned',
-    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+    `Max-Age=${Math.floor(ttlMs / 1000)}`,
   ];
   res.setHeader('Set-Cookie', cookieParts.join('; '));
 }
@@ -255,6 +264,11 @@ export function extractErpSessionFromRequest(
   const decoded = verifyErpToken<ErpSessionUser>(candidate, signingSecret);
   if (!decoded || !decoded.staffId || !decoded.role) return null;
   if (!VALID_STAFF_ROLES.includes(decoded.role as any)) return null;
+  if (!decoded.rememberMe && decoded.lastActivityAt) {
+    if (Date.now() - Number(decoded.lastActivityAt) > SESSION_IDLE_TTL_MS) {
+      return null;
+    }
+  }
   return decoded;
 }
 
@@ -381,9 +395,16 @@ export function issueSessionTokenForUser(
     assignedLocationId?: string;
     sessionVersion?: number;
   },
-  signingSecret: string
+  signingSecret: string,
+  opts?: { rememberMe?: boolean; expOverride?: number }
 ): string {
   const now = Date.now();
+  const rememberMe = opts?.rememberMe === true;
+  const ttlMs = rememberMe ? SESSION_REMEMBER_TTL_MS : SESSION_IDLE_TTL_MS;
+  const exp =
+    opts?.expOverride && Number.isFinite(opts.expOverride) && opts.expOverride > now
+      ? Math.floor(opts.expOverride)
+      : now + ttlMs;
   return signErpToken(
     {
       staffId: user.id,
@@ -392,8 +413,10 @@ export function issueSessionTokenForUser(
       role: user.role,
       assignedLocationId: normalizeAssignedBranch(user.role, user.assignedLocationId),
       sessionVersion: Number(user.sessionVersion ?? 1) || 1,
+      rememberMe,
+      lastActivityAt: now,
       iat: now,
-      exp: now + SESSION_TTL_MS,
+      exp,
     },
     signingSecret
   );

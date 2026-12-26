@@ -31,6 +31,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(() => {
+    try {
+      const msg = sessionStorage.getItem('textile_session_expired_notice');
+      if (msg) {
+        sessionStorage.removeItem('textile_session_expired_notice');
+        return msg;
+      }
+    } catch {}
+    return null;
+  });
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [lockoutSeconds, setLockoutSeconds] = useState(0);
@@ -66,9 +77,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
 
     setIsLoading(true);
     setErrorMessage(null);
+    setSessionNotice(null);
 
     try {
-      const result = await loginWithServerVerification(username, password);
+      const result = await loginWithServerVerification(username, password, rememberMe);
       setIsLoading(false);
       if (!result.success) {
         const failedLock = recordFailedLogin(username);
@@ -153,6 +165,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
             </div>
           </div>
 
+          {sessionNotice && !errorMessage && (
+            <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
+              <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <strong className="font-semibold block">Session Expired</strong>
+                <span>{sessionNotice}</span>
+              </div>
+            </div>
+          )}
+
           {errorMessage && (
             <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2 animate-fadeIn">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
@@ -210,6 +232,26 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToWebsite, onLog
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+            </div>
+
+            {/* Remember Me (30 days vs 5-hour idle expiry) */}
+            <div className="flex items-start justify-between gap-2 pt-0.5">
+              <label className="inline-flex items-start gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                />
+                <span className="text-xs leading-tight">
+                  <span className="font-semibold text-slate-800 block">Remember me for 30 days</span>
+                  <span className="text-[11px] text-slate-500">
+                    {rememberMe
+                      ? 'Stay signed in for 30 days on this device.'
+                      : 'Session expires after 5 hours of inactivity.'}
+                  </span>
+                </span>
+              </label>
             </div>
 
             {/* Primary Submit Button */}

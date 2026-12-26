@@ -440,12 +440,16 @@ export async function loginWithMySqlServer(params: {
   password?: string;
   pin?: string;
   firebaseIdToken?: string;
+  rememberMe?: boolean;
   userConfig?: Partial<DatabaseConfig>;
 }): Promise<{
   success: boolean;
   token?: string;
   user?: any;
   terminalSessionSynced?: boolean;
+  rememberMe?: boolean;
+  expiresAt?: number;
+  idleTimeoutMs?: number | null;
   error?: string;
   statusCode?: number;
 }> {
@@ -463,6 +467,7 @@ export async function loginWithMySqlServer(params: {
         password: params.password,
         pin: params.pin,
         firebaseIdToken: params.firebaseIdToken,
+        rememberMe: params.rememberMe === true,
         config,
       }),
       signal: AbortSignal.timeout(6000),
@@ -475,6 +480,12 @@ export async function loginWithMySqlServer(params: {
         token: data.token,
         user: data.user,
         terminalSessionSynced: Boolean(data.terminalSessionSynced),
+        rememberMe: data.rememberMe === true,
+        expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
+        idleTimeoutMs:
+          data.idleTimeoutMs === null || typeof data.idleTimeoutMs === 'number'
+            ? data.idleTimeoutMs
+            : undefined,
         statusCode: res.status,
       };
     }
@@ -493,6 +504,44 @@ export async function loginWithMySqlServer(params: {
 }
 
 export const loginWithServerAuth = loginWithMySqlServer;
+
+export async function refreshErpSession(userConfig?: Partial<DatabaseConfig>): Promise<{
+  success: boolean;
+  statusCode?: number;
+  rememberMe?: boolean;
+  expiresAt?: number;
+  idleTimeoutMs?: number | null;
+}> {
+  const config = getSafeClientDbConfig(userConfig);
+  try {
+    const res = await fetch('/api/auth/session/refresh', {
+      method: 'POST',
+      headers: buildAuthorizedHeaders(),
+      credentials: 'include',
+      body: JSON.stringify({ config }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await safeParseResponse(res);
+    if (res.ok && data.success) {
+      if (typeof data.token === 'string' && data.token) {
+        inMemorySessionToken = data.token;
+      }
+      return {
+        success: true,
+        statusCode: res.status,
+        rememberMe: data.rememberMe === true,
+        expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
+        idleTimeoutMs:
+          data.idleTimeoutMs === null || typeof data.idleTimeoutMs === 'number'
+            ? data.idleTimeoutMs
+            : undefined,
+      };
+    }
+    return { success: false, statusCode: res.status };
+  } catch {
+    return { success: false, statusCode: 0 };
+  }
+}
 
 export async function requestMySqlOverrideToken(params: {
   staffIdOrUsername: string;

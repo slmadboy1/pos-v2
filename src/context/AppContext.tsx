@@ -186,6 +186,7 @@ import {
   queryErpScopeFromServer,
   syncMySqlTerminalSession,
   clearMySqlTerminalSession,
+  refreshErpSession,
   executeDirectMySqlMigration,
   wipeMySqlOperationalTables,
   loginWithMySqlServer,
@@ -1055,7 +1056,7 @@ interface AppContextType {
   pricingRules: PricingRule[];
   storefrontOrders: StorefrontOrder[];
   unifiedPurchaseOrders: InwardPurchaseOrder[];
-  loginWithServerVerification: (username: string, password?: string) => Promise<{ success: boolean; error?: string }>;
+  loginWithServerVerification: (username: string, password?: string, rememberMe?: boolean) => Promise<{ success: boolean; error?: string }>;
   verifyManagerOverride: (params: {
     usernameOrPin: string;
     action: string;
@@ -1287,8 +1288,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const saved = localStorage.getItem('textile_auth_status');
       const savedUserId = localStorage.getItem('textile_current_user_id');
-      // Only authenticated if explicitly marked 'true' and a user ID was persisted
-      return saved === 'true' && Boolean(savedUserId);
+      if (saved !== 'true' || !savedUserId) return false;
+      const now = Date.now();
+      const rememberMe = localStorage.getItem('textile_session_remember_me') === 'true';
+      const expiresAtRaw = Number(localStorage.getItem('textile_session_expires_at') || 0);
+      const lastActivityRaw = Number(
+        localStorage.getItem('textile_session_last_activity') ||
+          localStorage.getItem('textile_session_timestamp') ||
+          0
+      );
+      const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+      const expiredByAbsolute = expiresAtRaw > 0 && now > expiresAtRaw;
+      const expiredByIdle = !rememberMe && lastActivityRaw > 0 && now - lastActivityRaw > FIVE_HOURS_MS;
+      if (expiredByAbsolute || expiredByIdle) {
+        localStorage.setItem('textile_auth_status', 'false');
+        localStorage.removeItem('textile_current_user_id');
+        localStorage.removeItem('textile_session_timestamp');
+        localStorage.removeItem('textile_session_last_activity');
+        localStorage.removeItem('textile_session_expires_at');
+        localStorage.removeItem('textile_session_remember_me');
+        try {
+          sessionStorage.setItem(
+            'textile_session_expired_notice',
+            expiredByIdle
+              ? 'Your session expired after 5 hours of inactivity. Please sign in again.'
+              : 'Your 30-day session has expired. Please sign in again.'
+          );
+        } catch {}
+        return false;
+      }
+      return true;
     } catch {
       return false;
     }
@@ -4125,15 +4154,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
-  const applyAuthenticatedStaffSession = (user: StaffUser) => {
+  const applyAuthenticatedStaffSession = (
+    user: StaffUser,
+    opts?: { rememberMe?: boolean; expiresAt?: number }
+  ) => {
     const cleanUser = sanitizeStaffForCloud(user);
+    const rememberMe = opts?.rememberMe === true;
+    const now = Date.now();
+    const defaultTtl = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 5 * 60 * 60 * 1000;
+    const expiresAt =
+      typeof opts?.expiresAt === 'number' && opts.expiresAt > now ? opts.expiresAt : now + defaultTtl;
     setCurrentUserId(cleanUser.id);
     setIsAuthenticated(true);
     try {
       localStorage.setItem('textile_auth_status', 'true');
       localStorage.setItem('textile_current_user_id', cleanUser.id);
       localStorage.setItem('textile_current_view', 'pos');
-      localStorage.setItem('textile_session_timestamp', Date.now().toString());
+      localStorage.setItem('textile_session_timestamp', now.toString());
+      localStorage.setItem('textile_session_last_activity', now.toString());
+      localStorage.setItem('textile_session_remember_me', rememberMe ? 'true' : 'false');
+      localStorage.setItem('textile_session_expires_at', expiresAt.toString());
+      sessionStorage.removeItem('textile_session_expired_notice');
     } catch {}
 
     const roleDefaultTab: ActiveTab =
@@ -4173,7 +4214,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    */
   const loginWithServerVerification = async (
     username: string,
-    password?: string
+    password?: string,
+    rememberMe?: boolean
   ): Promise<{ success: boolean; error?: string }> => {
     const candidates: StaffUser[] = [
       ...staffUsers,
@@ -4182,6 +4224,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const authRes = await authenticateStaffMember({
       username,
       password,
+      rememberMe: rememberMe === true,
       candidates,
       dbConfig: storeSettings.databaseConfig,
     });
@@ -4189,11 +4232,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: authRes.error || 'Invalid username, password, or PIN.' };
     }
     purgeCachedCloudCredentials();
-    applyAuthenticatedStaffSession(authRes.user);
+    applyAuthenticatedStaffSession(authRes.user, {
+      rememberMe: authRes.rememberMe === true,
+      expiresAt: authRes.expiresAt,
+    });
     return { success: true };
   };
 
-  const logout = () => {
+  const logout = (expiredNotice?: string) => {
     setIsAuthenticated(false);
     clearMySqlTerminalSession();
     try {
@@ -4201,7 +4247,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('textile_current_view', 'website');
       localStorage.removeItem('textile_current_user_id');
       localStorage.removeItem('textile_session_timestamp');
+      localStorage.removeItem('textile_session_last_activity');
+      localStorage.removeItem('textile_session_remember_me');
+      localStorage.removeItem('textile_session_expires_at');
       localStorage.removeItem('textile_active_tab');
+      if (expiredNotice) {
+        sessionStorage.setItem('textile_session_expired_notice', expiredNotice);
+      }
       if (typeof window !== 'undefined') {
         try {
           if (window.location.pathname === '/login') {
@@ -4212,6 +4264,92 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     } catch {}
   };
+
+  // Enforce 5-hour idle expiry (when Remember Me is unchecked) and 30-day max lifetime (when checked)
+  useEffect(() => {
+    if (!isAuthenticated || typeof window === 'undefined') return;
+    const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+    const ACTIVITY_THROTTLE_MS = 30 * 1000;
+    const CHECK_INTERVAL_MS = 60 * 1000;
+    const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+
+    let lastActivityWrite = Date.now();
+    let lastActivitySeen = (() => {
+      try {
+        const stored = Number(
+          localStorage.getItem('textile_session_last_activity') ||
+            localStorage.getItem('textile_session_timestamp') ||
+            0
+        );
+        return stored > 0 ? stored : Date.now();
+      } catch {
+        return Date.now();
+      }
+    })();
+    let lastServerRefresh = Date.now();
+    let hasActivitySinceRefresh = false;
+
+    const recordActivity = () => {
+      const now = Date.now();
+      lastActivitySeen = now;
+      hasActivitySinceRefresh = true;
+      if (now - lastActivityWrite >= ACTIVITY_THROTTLE_MS) {
+        lastActivityWrite = now;
+        try {
+          localStorage.setItem('textile_session_last_activity', now.toString());
+        } catch {}
+      }
+    };
+
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'scroll', 'touchstart', 'mousemove'];
+    events.forEach((evt) => window.addEventListener(evt, recordActivity, { passive: true }));
+
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      let rememberMe = false;
+      let expiresAt = 0;
+      let storedLastActivity = lastActivitySeen;
+      try {
+        rememberMe = localStorage.getItem('textile_session_remember_me') === 'true';
+        expiresAt = Number(localStorage.getItem('textile_session_expires_at') || 0);
+        const rawStored = Number(localStorage.getItem('textile_session_last_activity') || 0);
+        if (rawStored > storedLastActivity) storedLastActivity = rawStored;
+      } catch {}
+
+      if (expiresAt > 0 && now > expiresAt) {
+        logout(
+          rememberMe
+            ? 'Your 30-day session has expired. Please sign in again.'
+            : 'Your session expired after 5 hours of inactivity. Please sign in again.'
+        );
+        return;
+      }
+
+      if (!rememberMe && now - storedLastActivity > FIVE_HOURS_MS) {
+        logout('Your session expired after 5 hours of inactivity. Please sign in again.');
+        return;
+      }
+
+      if (!rememberMe && hasActivitySinceRefresh && now - lastServerRefresh >= REFRESH_INTERVAL_MS) {
+        lastServerRefresh = now;
+        hasActivitySinceRefresh = false;
+        void refreshErpSession(storeSettings.databaseConfig).then((res) => {
+          if (res.success && typeof res.expiresAt === 'number') {
+            try {
+              localStorage.setItem('textile_session_expires_at', res.expiresAt.toString());
+            } catch {}
+          } else if (res.statusCode === 401 || res.statusCode === 403) {
+            logout('Your session expired or was revoked. Please sign in again.');
+          }
+        });
+      }
+    }, CHECK_INTERVAL_MS);
+
+    return () => {
+      events.forEach((evt) => window.removeEventListener(evt, recordActivity));
+      window.clearInterval(timer);
+    };
+  }, [isAuthenticated, storeSettings.databaseConfig]);
 
   const switchUser = async (userId: string, pin?: string): Promise<boolean> => {
     const target = effectiveStaffUsers.find((u) => u.id === userId);

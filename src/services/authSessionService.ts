@@ -200,9 +200,17 @@ export async function persistStaffCredentialUpdate(params: {
 export async function authenticateStaffMember(params: {
   username: string;
   password?: string;
+  rememberMe?: boolean;
   candidates: StaffUser[];
   dbConfig?: DatabaseConfig;
-}): Promise<{ success: boolean; user?: StaffUser; error?: string }> {
+}): Promise<{
+  success: boolean;
+  user?: StaffUser;
+  rememberMe?: boolean;
+  expiresAt?: number;
+  idleTimeoutMs?: number | null;
+  error?: string;
+}> {
   const trimmed = (params.username || '').trim().toLowerCase();
   const lockout = checkLoginLockout(trimmed);
   if (lockout.isLocked) {
@@ -254,6 +262,7 @@ export async function authenticateStaffMember(params: {
       password: params.password,
       pin: params.password,
       firebaseIdToken,
+      rememberMe: params.rememberMe === true,
       userConfig: params.dbConfig || {
         activeProvider: isMySqlActive() ? 'mysql' : 'firestore',
       } as Partial<DatabaseConfig>,
@@ -313,7 +322,13 @@ export async function authenticateStaffMember(params: {
     }
 
     recordSuccessfulLogin(trimmed);
-    return { success: true, user: authoritativeUser };
+    return {
+      success: true,
+      user: authoritativeUser,
+      rememberMe: serverAuth.rememberMe === true,
+      expiresAt: serverAuth.expiresAt,
+      idleTimeoutMs: serverAuth.idleTimeoutMs,
+    };
   }
 
   if (isProductionEnvironment()) {

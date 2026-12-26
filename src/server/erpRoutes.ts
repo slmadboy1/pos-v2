@@ -13,6 +13,9 @@ import {
   revokeMySqlStaffSessions,
   rolePermitsAction,
   SensitiveActionType,
+  SESSION_IDLE_TTL_MS,
+  SESSION_REFRESH_INTERVAL_MS,
+  SESSION_REMEMBER_TTL_MS,
   setSessionCookie,
   userHasBranchAccess,
   verifyErpToken,
@@ -1189,7 +1192,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   // 1. Server-Verified Credential Login & Single-Use Override Tokens
   // -------------------------------------------------------------
   app.post('/api/auth/login', apiRateLimiter, async (req, res) => {
-    const { username, password, pin, firebaseIdToken, config: userConfig } = req.body || {};
+    const { username, password, pin, firebaseIdToken, rememberMe: rawRememberMe, config: userConfig } = req.body || {};
+    const rememberMe = rawRememberMe === true;
     if (!username || (!password && !pin)) {
       return res
         .status(400)
@@ -1272,9 +1276,17 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             ip: clientIp,
             deviceFingerprint,
           });
-          const token = issueSessionTokenForUser(result.user, signingSecret);
-          setSessionCookie(res, token);
-          return res.json({ success: true, token, user: result.user });
+          const expiresAt = Date.now() + (rememberMe ? SESSION_REMEMBER_TTL_MS : SESSION_IDLE_TTL_MS);
+          const token = issueSessionTokenForUser(result.user, signingSecret, { rememberMe, expOverride: expiresAt });
+          setSessionCookie(res, token, { rememberMe });
+          return res.json({
+            success: true,
+            token,
+            user: result.user,
+            rememberMe,
+            expiresAt,
+            idleTimeoutMs: rememberMe ? null : SESSION_IDLE_TTL_MS,
+          });
         } catch (err: any) {
           if (conn) try { await conn.end(); } catch {}
           if (err instanceof AuthThrottleStoreUnavailableError) {
@@ -1334,9 +1346,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         });
         terminalSessionSynced = syncRes.synced;
       }
-      const token = issueSessionTokenForUser(result.user, signingSecret);
-      setSessionCookie(res, token);
-      return res.json({ success: true, token, user: result.user, terminalSessionSynced });
+      const expiresAt = Date.now() + (rememberMe ? SESSION_REMEMBER_TTL_MS : SESSION_IDLE_TTL_MS);
+      const token = issueSessionTokenForUser(result.user, signingSecret, { rememberMe, expOverride: expiresAt });
+      setSessionCookie(res, token, { rememberMe });
+      return res.json({
+        success: true,
+        token,
+        user: result.user,
+        terminalSessionSynced,
+        rememberMe,
+        expiresAt,
+        idleTimeoutMs: rememberMe ? null : SESSION_IDLE_TTL_MS,
+      });
     } catch (err: any) {
       if (err instanceof AuthThrottleStoreUnavailableError) {
         return res.status(503).json({ success: false, code: err.code, error: err.message });
@@ -1713,13 +1734,38 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         if (Number(session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
           return res.status(401).json({ authenticated: false, code: 'SESSION_REVOKED' });
         }
+        const now = Date.now();
+        const isRemembered = session.rememberMe === true;
+        let refreshedToken: string | undefined;
+        let nextExpiresAt = session.exp;
+        if (!isRemembered && now - Number(session.lastActivityAt || session.iat || 0) >= SESSION_REFRESH_INTERVAL_MS) {
+          nextExpiresAt = now + SESSION_IDLE_TTL_MS;
+          refreshedToken = issueSessionTokenForUser(
+            {
+              id: session.staffId,
+              username: session.username,
+              name: session.name,
+              role: liveStaff.role,
+              assignedLocationId: liveStaff.assignedLocationId,
+              sessionVersion: liveStaff.sessionVersion,
+            },
+            signingSecret,
+            { rememberMe: false, expOverride: nextExpiresAt }
+          );
+          setSessionCookie(res, refreshedToken, { rememberMe: false });
+        }
         return res.json({
           authenticated: true,
+          rememberMe: isRemembered,
+          expiresAt: nextExpiresAt,
+          idleTimeoutMs: isRemembered ? null : SESSION_IDLE_TTL_MS,
+          ...(refreshedToken ? { token: refreshedToken } : {}),
           session: {
             ...session,
             role: liveStaff.role,
             assignedLocationId: liveStaff.assignedLocationId,
             sessionVersion: liveStaff.sessionVersion,
+            exp: nextExpiresAt,
           },
         });
       } catch (err: any) {
@@ -1745,13 +1791,38 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             code: liveCheck.code || 'SESSION_REVOKED',
           });
         }
+        const now = Date.now();
+        const isRemembered = session.rememberMe === true;
+        let refreshedToken: string | undefined;
+        let nextExpiresAt = session.exp;
+        if (!isRemembered && now - Number(session.lastActivityAt || session.iat || 0) >= SESSION_REFRESH_INTERVAL_MS) {
+          nextExpiresAt = now + SESSION_IDLE_TTL_MS;
+          refreshedToken = issueSessionTokenForUser(
+            {
+              id: session.staffId,
+              username: session.username,
+              name: session.name,
+              role: liveCheck.user.role,
+              assignedLocationId: liveCheck.user.assignedLocationId,
+              sessionVersion: liveCheck.user.sessionVersion,
+            },
+            signingSecret,
+            { rememberMe: false, expOverride: nextExpiresAt }
+          );
+          setSessionCookie(res, refreshedToken, { rememberMe: false });
+        }
         return res.json({
           authenticated: true,
+          rememberMe: isRemembered,
+          expiresAt: nextExpiresAt,
+          idleTimeoutMs: isRemembered ? null : SESSION_IDLE_TTL_MS,
+          ...(refreshedToken ? { token: refreshedToken } : {}),
           session: {
             ...session,
             role: liveCheck.user.role,
             assignedLocationId: liveCheck.user.assignedLocationId,
             sessionVersion: liveCheck.user.sessionVersion,
+            exp: nextExpiresAt,
           },
         });
       } catch (err: any) {
@@ -1767,6 +1838,112 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       authenticated: false,
       code: 'AUTH_DB_UNAVAILABLE',
       error: 'MySQL session verification requires an accessible server-configured MySQL database.',
+    });
+  });
+
+  app.post('/api/auth/session/refresh', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    const session = extractErpSessionFromRequest(req, signingSecret);
+    if (!session) {
+      clearSessionCookie(res);
+      return res.status(401).json({
+        success: false,
+        authenticated: false,
+        code: 'SESSION_EXPIRED',
+        error: 'Session has expired due to inactivity. Please sign in again.',
+      });
+    }
+
+    const isRemembered = session.rememberMe === true;
+    const now = Date.now();
+    const issueRefreshed = (liveUser: { role: string; assignedLocationId: string; sessionVersion: number }) => {
+      // Remember-me (30-day) sessions verify liveness without silently extending past the original 30-day exp.
+      const nextExpiresAt = isRemembered ? session.exp : now + SESSION_IDLE_TTL_MS;
+      const refreshedToken = isRemembered
+        ? undefined
+        : issueSessionTokenForUser(
+            {
+              id: session.staffId,
+              username: session.username,
+              name: session.name,
+              role: liveUser.role,
+              assignedLocationId: liveUser.assignedLocationId,
+              sessionVersion: liveUser.sessionVersion,
+            },
+            signingSecret,
+            { rememberMe: false, expOverride: nextExpiresAt }
+          );
+      if (refreshedToken) {
+        setSessionCookie(res, refreshedToken, { rememberMe: false });
+      }
+      return res.json({
+        success: true,
+        authenticated: true,
+        rememberMe: isRemembered,
+        expiresAt: nextExpiresAt,
+        idleTimeoutMs: isRemembered ? null : SESSION_IDLE_TTL_MS,
+        ...(refreshedToken ? { token: refreshedToken } : {}),
+      });
+    };
+
+    if (provider === 'firestore') {
+      try {
+        const fsDb = getFirestoreDb();
+        const liveStaff = await resolveFirestoreLiveStaff(fsDb, session.staffId);
+        if (!liveStaff) {
+          clearSessionCookie(res);
+          return res.status(403).json({ success: false, authenticated: false, code: 'ACCOUNT_INVALID_OR_DEACTIVATED' });
+        }
+        if (Number(session.sessionVersion ?? 1) !== liveStaff.sessionVersion) {
+          clearSessionCookie(res);
+          return res.status(401).json({ success: false, authenticated: false, code: 'SESSION_REVOKED' });
+        }
+        return issueRefreshed(liveStaff);
+      } catch (err: any) {
+        return res.status(503).json({
+          success: false,
+          authenticated: false,
+          code: isFirestoreAdminPermissionError(err) ? 'FIRESTORE_ADMIN_IAM_REQUIRED' : 'AUTH_DB_UNAVAILABLE',
+          error: sanitizeServerErrorMessage(err, 'Unable to refresh session with Firestore.'),
+        });
+      }
+    }
+
+    const cfg = resolveEffectiveMysqlConfig(req, res, session.role);
+    if (!cfg) return;
+    if (cfg?.host && (!isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306)) || createConnection)) {
+      let conn: mysql.Connection | null = null;
+      try {
+        conn = await openMySqlConnection(cfg);
+        const liveCheck = await resolveMySqlLiveStaff(conn, session.staffId, session);
+        await conn.end();
+        conn = null;
+        if (!liveCheck.ok || !liveCheck.user) {
+          clearSessionCookie(res);
+          return res.status(liveCheck.statusCode || 401).json({
+            success: false,
+            authenticated: false,
+            code: liveCheck.code || 'SESSION_REVOKED',
+          });
+        }
+        return issueRefreshed(liveCheck.user);
+      } catch (err: any) {
+        if (conn) try { await conn.end(); } catch {}
+        return res.status(503).json({
+          success: false,
+          authenticated: false,
+          code: 'AUTH_DB_UNAVAILABLE',
+          error: formatMySqlError(err, cfg),
+        });
+      }
+    }
+    return res.status(503).json({
+      success: false,
+      authenticated: false,
+      code: 'AUTH_DB_UNAVAILABLE',
+      error: 'MySQL session refresh requires an accessible server-configured MySQL database.',
     });
   });
 

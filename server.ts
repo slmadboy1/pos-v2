@@ -586,6 +586,7 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
           terminalSessionSynced = syncRes.synced;
         }
 
+        const rememberMe = reqSession?.rememberMe === true;
         const token = issueSessionTokenForUser(
           {
             id: authStaffId,
@@ -595,9 +596,10 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
             assignedLocationId: authLocation,
             sessionVersion: authSessionVersion,
           },
-          SESSION_SIGNING_SECRET
+          SESSION_SIGNING_SECRET,
+          { rememberMe, ...(rememberMe && reqSession?.exp ? { expOverride: reqSession.exp } : {}) }
         );
-        setSessionCookie(res, token);
+        setSessionCookie(res, token, { rememberMe });
 
         return res.json({
           success: true,
@@ -748,6 +750,7 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
       });
     }
 
+    const rememberMe = reqSession?.rememberMe === true;
     const token = issueSessionTokenForUser(
       {
         id: authoritativeStaffId,
@@ -757,9 +760,10 @@ app.post('/api/auth/terminal-session', apiRateLimiter, async (req, res) => {
         assignedLocationId: authoritativeLocation,
         sessionVersion: authoritativeSessionVersion,
       },
-      SESSION_SIGNING_SECRET
+      SESSION_SIGNING_SECRET,
+      { rememberMe, ...(rememberMe && reqSession?.exp ? { expOverride: reqSession.exp } : {}) }
     );
-    setSessionCookie(res, token);
+    setSessionCookie(res, token, { rememberMe });
 
     return res.json({
       success: true,
