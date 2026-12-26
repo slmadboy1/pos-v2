@@ -243,15 +243,9 @@ export function initializeFirebaseFromServer(forceRefresh = false): Promise<bool
             }
             return ok;
           }
-          const stored = getStoredClientFirebaseConfig();
-          if (stored && isValidFirebaseClientConfig(stored)) {
-            const ok = reinitializeFirebaseFromConfig(stored);
-            if (ok && isFirestoreActive()) {
-              void ensureAuthReady();
-              void testConnection();
-            }
-            return ok;
-          }
+          // Server explicitly confirmed no Firebase configuration is present:
+          // clear any stale browser-cached project config instead of silently reconnecting.
+          clearStoredClientFirebaseConfig();
           resetFirebaseClientState();
           return false;
         } catch {

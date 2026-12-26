@@ -14,6 +14,7 @@ import { AuthThrottleGuard, isStrongSecurityPin, validateStrongAdminPassword } f
 import { upsertFirestoreStaffWithCredentials } from '../server/firestoreAuth';
 import { registerErpServerRoutes } from '../server/erpRoutes';
 import { registerSystemProvisioningRoutes } from '../server/systemProvisioningRoutes';
+import { activateServerBackend, fetchSystemCapabilities } from '../lib/mysqlAdapter';
 
 const TEST_SESSION_SECRET = 'fresh-install-session-secret-0123456789abcdef-key';
 const STRONG_PASSWORD = 'Razt!Textile#Master2026$Vault';
@@ -525,6 +526,112 @@ describe('RAZT Fresh Installation & First Super Admin Setup (E2E)', () => {
       const corruptJson = await corruptRes.json();
       expect(corruptJson.status).toBe('config_error');
     } finally {
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('guarantees fresh-install detection and atomic rollback when NO database is recognized at all', async () => {
+    const dir = makeTempDir();
+    const firebaseConfigPath = path.join(dir, 'firebase-applet-config.json');
+    const authorityFilePath = path.join(dir, 'erp-authority.json');
+    const env: Record<string, string | undefined> = {
+      NODE_ENV: 'production',
+      ERP_SELF_HOSTED_DB_CONFIG: 'false',
+    };
+    process.env.NODE_ENV = 'production';
+
+    const mockFs = createInMemoryFirestore();
+    mockFs.state.throwOnRead = new Error('Simulated unreachable Firestore during candidate validation');
+
+    const candidateFirebaseConfig = {
+      apiKey: 'AIzaSyCandidateFreshNoDbKey1234567',
+      authDomain: 'razt-nodb-fresh.firebaseapp.com',
+      projectId: 'razt-nodb-fresh',
+      storageBucket: 'razt-nodb-fresh.firebasestorage.app',
+      messagingSenderId: '555666777',
+      appId: '1:555666777:web:abc123def456',
+      firestoreDatabaseId: '(default)',
+    };
+
+    const srv = await startServer(buildApp({ dir, db: mockFs.db, env, firebaseConfigPath, authorityFilePath }));
+    const origFetch = globalThis.fetch;
+    try {
+      // 1. Completely blank deployment -> setupRequired: true, no backend, no conflict
+      const caps = await (await origFetch(`${srv.url}/api/system/capabilities`)).json();
+      expect(caps.setupRequired).toBe(true);
+      expect(caps.effectiveAuthoritativeBackend).toBeNull();
+      expect(caps.firebaseConfigured).toBe(false);
+      expect(caps.mysqlServerConfigured).toBe(false);
+      expect(caps.conflict).toBe(false);
+
+      const setupRes = await (await origFetch(`${srv.url}/api/system/setup-status`)).json();
+      expect(setupRes.status).toBe('setup_required');
+      expect(setupRes.provider).toBeNull();
+      expect(setupRes.readiness.authoritativeBackendSelected).toBe(false);
+
+      const fbWeb = await (await origFetch(`${srv.url}/api/system/firebase-web-config`)).json();
+      expect(fbWeb).toEqual({ configured: false, config: null });
+
+      // 2. Failed candidate firebaseConfig activation MUST roll back disk file & authority
+      const failAct = await origFetch(`${srv.url}/api/system/activate-backend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'firestore',
+          firebaseConfig: candidateFirebaseConfig,
+        }),
+      });
+      expect(failAct.status).toBe(503);
+      expect(fs.existsSync(firebaseConfigPath)).toBe(false);
+      expect(readPersistedBackendAuthority(authorityFilePath)).toBeNull();
+
+      const capsAfterFail = await (await origFetch(`${srv.url}/api/system/capabilities`)).json();
+      expect(capsAfterFail.setupRequired).toBe(true);
+      expect(capsAfterFail.firebaseConfigured).toBe(false);
+
+      // 3. Working connectivity -> saves firebase-applet-config.json AND erp-authority.json atomically
+      mockFs.state.throwOnRead = null;
+      const okAct = await origFetch(`${srv.url}/api/system/activate-backend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'firestore',
+          firebaseConfig: candidateFirebaseConfig,
+        }),
+      });
+      expect(okAct.status).toBe(200);
+      expect(fs.existsSync(firebaseConfigPath)).toBe(true);
+      expect(readPersistedBackendAuthority(authorityFilePath)?.authoritativeBackend).toBe('firestore');
+
+      const readyStatus = await (await origFetch(`${srv.url}/api/system/setup-status`)).json();
+      expect(readyStatus.status).toBe('fresh_install');
+      expect(readyStatus.readiness.databaseReachable).toBe(true);
+      expect(readyStatus.readiness.authoritativeBackendSelected).toBe(true);
+
+      // 4. Static 404/405/HTML fallback MUST always return setupRequired: true and NEVER fake activation
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/system/capabilities')) {
+          return new Response('Method Not Allowed', { status: 405 });
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch;
+
+      const staticCaps = await fetchSystemCapabilities(true);
+      expect(staticCaps?.setupRequired).toBe(true);
+      expect(staticCaps?.effectiveAuthoritativeBackend).toBeNull();
+      expect(staticCaps?.firebaseConfigured).toBe(false);
+      expect(staticCaps?.isStaticClientDeployment).toBe(true);
+
+      const staticActivate = await activateServerBackend({
+        provider: 'firestore',
+        firebaseConfig: candidateFirebaseConfig,
+      });
+      expect(staticActivate.success).toBe(false);
+      expect(staticActivate.code).toBe('AUTH_BACKEND_UNAVAILABLE');
+    } finally {
+      globalThis.fetch = origFetch;
       await srv.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -567,20 +567,96 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
       }
 
       if (targetProvider === 'firestore') {
-        if (!proj.configured) {
+        const candidateFirebaseConfig = req.body?.firebaseConfig;
+        let wroteCandidateConfig = false;
+        let hadPreviousFirebaseFile = false;
+        let previousFirebaseFileRaw = '';
+
+        const rollbackFirebaseCandidate = () => {
+          if (!wroteCandidateConfig) return;
+          try {
+            if (hadPreviousFirebaseFile) {
+              const restoreTmp = `${firebaseConfigPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+              fs.writeFileSync(restoreTmp, previousFirebaseFileRaw, { encoding: 'utf8', mode: 0o600 });
+              fs.renameSync(restoreTmp, firebaseConfigPath);
+              try { fs.chmodSync(firebaseConfigPath, 0o600); } catch {}
+            } else if (fs.existsSync(firebaseConfigPath)) {
+              fs.unlinkSync(firebaseConfigPath);
+            }
+          } catch {}
+          resetFirebaseAdminCache();
+        };
+
+        if (candidateFirebaseConfig !== undefined && candidateFirebaseConfig !== null) {
+          const alreadyConfiguredFb =
+            currentState.firebaseConfigured ||
+            currentState.mysqlServerConfigured ||
+            Boolean(currentState.persistedAuthoritativeBackend);
+          if (isProdActivate && alreadyConfiguredFb && !isAuthorizedActivate) {
+            return res.status(403).json({
+              success: false,
+              code: 'SETUP_ALREADY_CONFIGURED',
+              error:
+                'Database configuration is already initialized. Super Admin authentication or valid bootstrap secret is required to replace Firebase configuration in production.',
+            });
+          }
+
+          const validation = validateFirebaseConfigPayload(candidateFirebaseConfig);
+          if (!validation.valid || !validation.config) {
+            return res.status(400).json({
+              success: false,
+              code: 'INVALID_FIREBASE_CONFIG',
+              error: validation.error || 'Invalid Firebase configuration JSON.',
+            });
+          }
+
+          try {
+            hadPreviousFirebaseFile = fs.existsSync(firebaseConfigPath);
+            if (hadPreviousFirebaseFile) {
+              previousFirebaseFileRaw = fs.readFileSync(firebaseConfigPath, 'utf8');
+            }
+            const dir = path.dirname(firebaseConfigPath);
+            if (!fs.existsSync(dir)) {
+              fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            }
+            const tmpPath = `${firebaseConfigPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+            try {
+              fs.writeFileSync(tmpPath, JSON.stringify(validation.config, null, 2), { encoding: 'utf8', mode: 0o600 });
+              fs.renameSync(tmpPath, firebaseConfigPath);
+              try { fs.chmodSync(firebaseConfigPath, 0o600); } catch {}
+            } catch (writeErr) {
+              try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+              throw writeErr;
+            }
+            wroteCandidateConfig = true;
+            resetFirebaseAdminCache();
+          } catch (writeErr: any) {
+            rollbackFirebaseCandidate();
+            return res.status(500).json({
+              success: false,
+              code: 'FIREBASE_CONFIG_WRITE_FAILED',
+              error: sanitizeServerErrorMessage(writeErr, 'Failed to stage Firebase configuration.', env),
+            });
+          }
+        }
+
+        const effectiveProj = getFirebaseProjectConfig(firebaseConfigPath, env);
+        if (!effectiveProj.configured) {
+          rollbackFirebaseCandidate();
           return res.status(400).json({
             success: false,
             code: 'FIREBASE_NOT_CONFIGURED',
             error:
-              proj.reason ||
+              effectiveProj.reason ||
               'Firebase project configuration is not valid. Upload or configure valid Firebase credentials first.',
           });
         }
 
-        // Verify real server-side Admin SDK / ADC Firestore connectivity BEFORE saving authority
+        // Verify real server-side Admin SDK / ADC Firestore connectivity BEFORE keeping config or saving authority
         if (deps.verifyFirestoreConnection) {
           const check = await deps.verifyFirestoreConnection();
           if (!check.ok) {
+            rollbackFirebaseCandidate();
             return res.status(503).json({
               success: false,
               code: check.code || 'AUTH_DATABASE_UNAVAILABLE',
@@ -596,6 +672,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
               : (getAdminFirestore() as unknown as FirestoreAdminLike);
             await fsDb.collection('systemSecurity').doc('bootstrapState').get();
           } catch (fsErr: any) {
+            rollbackFirebaseCandidate();
             const isPerm = isFirestoreAdminPermissionError(fsErr);
             return res.status(503).json({
               success: false,
@@ -605,6 +682,10 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
                 : 'Backend could not connect to Cloud Firestore. Verify your Firebase project ID, database ID, and server credentials.',
             });
           }
+        }
+
+        if (wroteCandidateConfig) {
+          deps.onFirebaseConfigured?.();
         }
 
         writePersistedBackendAuthority(

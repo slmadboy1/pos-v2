@@ -477,6 +477,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
 
     // Selected provider: Firestore
     const hasUserProvidedJson = Boolean(firebaseJsonText.trim());
+    let candidateFirebaseCfg: ValidatedFirebaseJson | undefined;
     if (hasUserProvidedJson || !capabilities?.firebaseConfigured) {
       const parsedCheck = parseAndValidateFirebaseJson(firebaseJsonText);
       if (!parsedCheck.valid || !parsedCheck.config) {
@@ -487,71 +488,59 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
         });
         return;
       }
+      candidateFirebaseCfg = parsedCheck.config;
+    }
 
-      let serverSyncError: string | null = null;
-      try {
-        const res = await fetch('/api/system/configure-firebase', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-            ...(bootstrapSecret.trim()
-              ? { 'X-Erp-Bootstrap-Secret': bootstrapSecret.trim() }
-              : {}),
-          },
-          credentials: 'include',
-          body: JSON.stringify({ config: parsedCheck.config, forceReplace: true }),
-        });
-        if (!res.ok) {
-          const data = await res.json().catch(() => null);
-          if (data && data.error && !capabilities?.isStaticClientDeployment) {
-            serverSyncError = data.error;
-          }
-        }
-      } catch {
-        // Backend absent on static hosting
-      }
-
-      if (serverSyncError && !capabilities?.isStaticClientDeployment) {
-        setTesting(false);
-        setTestResult({
-          success: false,
-          message: serverSyncError,
-        });
-        return;
-      }
-
-      setStoredClientFirebaseConfig(parsedCheck.config);
-      const initOk = reinitializeFirebaseFromConfig(parsedCheck.config);
-      if (!initOk) {
-        setTesting(false);
-        setTestResult({
-          success: false,
-          message: 'Failed to initialize Firebase SDK from the provided configuration.',
-        });
-        return;
-      }
+    if (capabilities?.isStaticClientDeployment) {
+      setTesting(false);
+      setTestResult({
+        success: false,
+        message:
+          'Backend server is not reachable. Connect your Node/Express server (or set API_ORIGIN on Cloudflare Pages) before activating Cloud Firestore and creating a Super Admin.',
+      });
+      return;
     }
 
     const activateFs = await activateServerBackend({
       provider: 'firestore',
+      ...(candidateFirebaseCfg ? { firebaseConfig: candidateFirebaseCfg } : {}),
+      ...(bootstrapSecret.trim() ? { bootstrapSecret: bootstrapSecret.trim() } : {}),
       confirmCutover: allowCutover,
     });
     setTesting(false);
 
-    if (!activateFs.success && !capabilities?.isStaticClientDeployment) {
+    if (!activateFs.success) {
       setTestResult({
         success: false,
-        message: activateFs.error || 'Failed to activate Firestore authoritative backend.',
+        message:
+          activateFs.error ||
+          'Failed to validate and activate Cloud Firestore. No configuration changes were saved.',
       });
       return;
+    }
+
+    if (activateFs.capabilities) {
+      setCapabilities(activateFs.capabilities);
+    }
+
+    if (candidateFirebaseCfg) {
+      setStoredClientFirebaseConfig(candidateFirebaseCfg);
+      const initOk = reinitializeFirebaseFromConfig(candidateFirebaseCfg);
+      if (!initOk) {
+        setTestResult({
+          success: false,
+          message:
+            'Server verified Firestore, but the browser could not initialize the Firebase SDK. Please refresh and retry.',
+        });
+        return;
+      }
     }
 
     setTestResult({
       success: true,
       message: 'Cloud Firestore connected and verified.',
     });
-    if (mode === 'backend_only' || capabilities?.isStaticClientDeployment) {
+    if (mode === 'backend_only') {
       setTimeout(() => {
         onComplete({ activeProvider: 'firestore' });
       }, 600);

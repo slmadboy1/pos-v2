@@ -15,10 +15,6 @@ import {
   setActiveDatabaseProvider,
 } from './databaseRouter';
 import { isAtomicErpOnlyTable } from '../utils/mysqlSecurityPolicy';
-import {
-  getStoredClientFirebaseConfig,
-  isValidFirebaseClientConfig,
-} from './firebase';
 
 export interface MySqlConnectionStatus {
   isConnected: boolean;
@@ -159,18 +155,16 @@ export async function fetchSystemCapabilities(forceRefresh = false): Promise<Sys
               continue;
             }
             if (res.status === 404 || res.status === 405) {
-              const storedClientFb = getStoredClientFirebaseConfig();
-              const hasValidStored = storedClientFb && isValidFirebaseClientConfig(storedClientFb);
               cachedCapabilities = {
                 environment: 'production',
                 selfHostedDbConfigEnabled: false,
                 authoritativeBackendLock: null,
-                persistedAuthoritativeBackend: hasValidStored ? 'firestore' : null,
-                effectiveAuthoritativeBackend: hasValidStored ? 'firestore' : null,
+                persistedAuthoritativeBackend: null,
+                effectiveAuthoritativeBackend: null,
                 mysqlServerConfigured: false,
-                firebaseConfigured: Boolean(hasValidStored),
+                firebaseConfigured: false,
                 bootstrapEnabled: false,
-                setupRequired: !hasValidStored,
+                setupRequired: true,
                 conflict: false,
                 isStaticClientDeployment: true,
               };
@@ -183,18 +177,16 @@ export async function fetchSystemCapabilities(forceRefresh = false): Promise<Sys
 
           const contentType = res.headers.get('content-type') || '';
           if (contentType && !contentType.toLowerCase().includes('json')) {
-            const storedClientFb = getStoredClientFirebaseConfig();
-            const hasValidStored = storedClientFb && isValidFirebaseClientConfig(storedClientFb);
             cachedCapabilities = {
               environment: 'production',
               selfHostedDbConfigEnabled: false,
               authoritativeBackendLock: null,
-              persistedAuthoritativeBackend: hasValidStored ? 'firestore' : null,
-              effectiveAuthoritativeBackend: hasValidStored ? 'firestore' : null,
+              persistedAuthoritativeBackend: null,
+              effectiveAuthoritativeBackend: null,
               mysqlServerConfigured: false,
-              firebaseConfigured: Boolean(hasValidStored),
+              firebaseConfigured: false,
               bootstrapEnabled: false,
-              setupRequired: !hasValidStored,
+              setupRequired: true,
               conflict: false,
               isStaticClientDeployment: true,
             };
@@ -362,6 +354,7 @@ export async function setupFirstSuperAdmin(params: {
 export async function activateServerBackend(params: {
   provider: 'mysql' | 'firestore';
   config?: Partial<DatabaseConfig>;
+  firebaseConfig?: Record<string, any>;
   bootstrapSecret?: string;
   confirmCutover?: boolean;
 }): Promise<{
@@ -399,9 +392,12 @@ export async function activateServerBackend(params: {
       body: JSON.stringify({
         provider: params.provider,
         config: safeConfig,
+        ...(params.provider === 'firestore' && params.firebaseConfig
+          ? { firebaseConfig: params.firebaseConfig }
+          : {}),
         confirmCutover: Boolean(params.confirmCutover),
       }),
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(15000),
     });
     const data = await safeParseResponse(res);
     if (res.ok && data.success) {
@@ -418,59 +414,22 @@ export async function activateServerBackend(params: {
         capabilities: data.capabilities,
       };
     }
-    if (!res.ok && (res.status === 404 || caps?.isStaticClientDeployment)) {
-      if (params.provider === 'firestore') {
-        setActiveDatabaseProvider('firestore');
-        cachedCapabilities = {
-          environment: 'production',
-          selfHostedDbConfigEnabled: false,
-          authoritativeBackendLock: null,
-          persistedAuthoritativeBackend: 'firestore',
-          effectiveAuthoritativeBackend: 'firestore',
-          mysqlServerConfigured: false,
-          firebaseConfigured: true,
-          bootstrapEnabled: false,
-          setupRequired: false,
-          conflict: false,
-          isStaticClientDeployment: true,
-        };
-        return {
-          success: true,
-          authoritativeBackend: 'firestore',
-          capabilities: cachedCapabilities,
-        };
-      }
-    }
     return {
       success: false,
-      code: data.code,
-      error: data.error || 'Failed to validate and activate authoritative backend.',
+      code: data.code || (res.status === 404 || res.status === 405 ? 'AUTH_BACKEND_UNAVAILABLE' : undefined),
+      error:
+        data.error ||
+        (res.status === 404 || res.status === 405
+          ? 'Backend server is not reachable. Connect your Node/Express server (or set API_ORIGIN on Cloudflare Pages) before activating a database.'
+          : 'Failed to validate and activate authoritative backend.'),
     };
   } catch (err: any) {
-    if (caps?.isStaticClientDeployment && params.provider === 'firestore') {
-      setActiveDatabaseProvider('firestore');
-      cachedCapabilities = {
-        environment: 'production',
-        selfHostedDbConfigEnabled: false,
-        authoritativeBackendLock: null,
-        persistedAuthoritativeBackend: 'firestore',
-        effectiveAuthoritativeBackend: 'firestore',
-        mysqlServerConfigured: false,
-        firebaseConfigured: true,
-        bootstrapEnabled: false,
-        setupRequired: false,
-        conflict: false,
-        isStaticClientDeployment: true,
-      };
-      return {
-        success: true,
-        authoritativeBackend: 'firestore',
-        capabilities: cachedCapabilities,
-      };
-    }
     return {
       success: false,
-      error: err?.message || 'Backend activation endpoint unreachable.',
+      code: 'AUTH_BACKEND_UNAVAILABLE',
+      error:
+        err?.message ||
+        'Backend server is not reachable. No configuration changes were saved.',
     };
   }
 }

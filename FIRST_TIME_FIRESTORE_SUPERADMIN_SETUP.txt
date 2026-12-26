@@ -107,9 +107,12 @@ secret manager (never in `VITE_*` client vars):
      REDIS_URL=rediss://...           # Leave unset only for single-instance dev
      RATE_LIMIT_REQUIRE_REDIS=true    # Fails closed if Redis is unreachable
 
-4. One-Time Initial Super Admin Bootstrap Gate (temporary — disable after Step 4):
+4. One-Time Manual/Automation Bootstrap Gate (OPTIONAL — NOT needed for UI
+   fresh-install setup):
      ERP_BOOTSTRAP_ENABLED=true
      ERP_BOOTSTRAP_SECRET=<32+ random high-entropy chars>
+   Only set these if you choose Step 3 Option B (headless `curl` / automation).
+   For the normal browser Setup Wizard (Step 3 Option A), leave them unset.
 
 5. Backend-Specific Variables:
    - If using **Firestore** (recommended for AI Studio / Cloud Run):
@@ -176,31 +179,29 @@ STEP 2A: FIRST-TIME FIRESTORE SETUP (SKIP IF USING MYSQL)
    - Starter Tier projects without Cloud Billing cannot edit IAM directly —
      upgrade first at https://console.cloud.google.com/welcome.
    - In Google Cloud Console -> IAM & Admin -> IAM -> + Grant access:
-     a. Select the exact project matching `projectId` (e.g. `YOUR_FIREBASE_PROJECT_ID`).
+     a. Select the exact project matching `projectId` in your Firebase config.
      b. Paste your runtime service account email into "New principals"
-        (AI Studio preview runtime example:
-        `ais-sandbox@ais-asia-southeast1-dc73cfa724.iam.gserviceaccount.com`;
-        check your own Cloud Run / host service account for production).
+        (check your Cloud Run / host / AI Studio sandbox runtime service account).
      c. Grant ONLY: **Cloud Datastore User** (`roles/datastore.user`).
         Do NOT grant Owner, Editor, or Firebase Auth Admin.
      d. Save and wait 1–2 minutes for IAM propagation.
 
-7. Configure Firebase Web App Config in RAZT:
-   - Option 1 — In-App Database Setup Wizard:
-     Start server -> Setup Wizard opens automatically if unlocked -> Select
-     "Google Firestore" -> Upload/paste your Firebase Web App JSON -> Click
-     "Validate & Activate Authoritative Engine".
-     Writes `/firebase-applet-config.json` and locks
-     `authoritativeBackend: "firestore"` in `data/erp-authority.json`.
-   - Option 2 — Root File (`firebase-applet-config.json`):
+7. Configure Firebase Web App Config in RAZT (pick ONE method):
+   - Option 1 — In-App Database Setup Wizard (Recommended):
+     Start the server -> open the app in a fresh/Incognito browser -> Setup
+     Wizard opens automatically -> Select "Google Firestore" -> Upload/paste
+     your Firebase Web App JSON -> Click "Validate & Activate Authoritative
+     Engine". The server verifies real Admin SDK Firestore connectivity BEFORE
+     saving `firebase-applet-config.json` and locking `data/erp-authority.json`.
+   - Option 2 — Manual Root File (`firebase-applet-config.json`):
      Copy `firebase-applet-config.example.json` to `/firebase-applet-config.json`
      and fill values from Firebase Console -> Project Settings -> General ->
-     Your apps -> Web (`</>`).
-   - Option 3 — Stateless Container Env Var:
-     Set `FIREBASE_APPLET_CONFIG_JSON` to the validated JSON string (same fields:
-     `apiKey`, `authDomain`, `projectId`, `storageBucket`, `messagingSenderId`,
-     `appId`, `measurementId`, `firestoreDatabaseId`) AND set
-     `ERP_AUTHORITATIVE_BACKEND=firestore`.
+     Your apps -> Web (`</>`). Restart the Node server afterward.
+   - Option 3 — Manual Stateless Container Env Var:
+     Set `FIREBASE_APPLET_CONFIG_JSON` to the validated single-line JSON string
+     (same fields: `apiKey`, `authDomain`, `projectId`, `storageBucket`,
+     `messagingSenderId`, `appId`, `measurementId`, `firestoreDatabaseId`) AND
+     set `ERP_AUTHORITATIVE_BACKEND=firestore`. Restart/redeploy the server.
 
    Example payload:
      {
@@ -243,62 +244,108 @@ STEP 2B: FIRST-TIME MYSQL 8.x / INNODB SETUP (SKIP IF USING FIRESTORE)
      node scripts/runRealMysqlReleaseSuite.mjs
 
 --------------------------------------------------------------------------------
-STEP 3: BOOTSTRAP & SEAL THE FIRST SUPER ADMIN (`usr_superadmin`)
+STEP 3: CREATE & SEAL THE FIRST SUPER ADMIN
 --------------------------------------------------------------------------------
-Because `/staffUsers` and `/staffCredentialsPrivate` (and MySQL staff tables)
-are locked against direct client writes, create the first Super Admin through
-the server's secret-gated one-time bootstrap endpoint, which immediately seals
-bootstrap state.
+You have two supported ways to initialize the first Super Admin against a
+truly empty Firestore or MySQL database. Do NOT manually create documents,
+tables, or password hashes in the database console.
 
-1. Confirm these are set on the running server:
+OPTION A — GUIDED UI SETUP (RECOMMENDED FOR FRESH INSTALLS)
+1. Ensure your backend server is running and connected to an EMPTY database.
+2. Open the app in a fresh or Incognito browser window (if you previously used
+   this URL, clear browser `localStorage` first so stale keys do not bypass
+   setup).
+3. Complete **Step 1 of 2 (Database Setup)** if prompted — or, if the backend
+   is already configured, RAZT skips directly to **Step 2 of 2: Create Your
+   Super Admin** once `GET /api/system/setup-status` detects `fresh_install`.
+4. Confirm all **System Readiness** checks show green:
+   - Backend server reachable
+   - Database connected & ready
+   - Security & sign-in service ready
+   - Session service ready
+   ("Create Super Admin" stays disabled until every check passes.)
+5. Fill in the form:
+   - Full Name
+   - Username (3–64 chars: letters, numbers, `.`, `_`, `-`)
+   - Email (optional)
+   - Password & Confirm Password (minimum 16 chars; no common/placeholder words)
+   - Security PIN & Confirm PIN (minimum 6 digits; no repeated digits like
+     `111111` or sequential digits like `123456` / `654321`)
+   (Role: `Super Admin`, Location: `All Branches`, Active: `Yes` are pre-set.)
+6. Click **Create Super Admin**. The server atomically:
+   - creates `staffUsers/usr_superadmin` (profile only — NO password/PIN/salt),
+   - creates `staffCredentialsPrivate/usr_superadmin` (per-user salt + `scrypt`
+     hashes only),
+   - seals `systemSecurity/bootstrapState` (`completed: true`),
+   - (on MySQL: creates `staff_users`, `staff_credentials_private`, and
+     `erp_bootstrap_state` inside InnoDB and seals bootstrap).
+7. On success:
+   - If auto-login succeeds: click **Enter RAZT** to go straight to Dashboard.
+   - If creation succeeded but cookie/session init failed: click **Go to Login**
+     and sign in with the credentials you just created.
+   - If the database write failed: NO changes are committed; retry after
+     fixing the reported database error.
+
+OPTION B — MANUAL / AUTOMATION SETUP (`POST /api/auth/staff-upsert`)
+Use this only for headless deployments, CI/CD, or emergency recovery on an
+unsealed empty database.
+
+1. Temporarily set on the running backend server and restart:
      SESSION_SECRET=<32+ random chars>
      ERP_BOOTSTRAP_ENABLED=true
      ERP_BOOTSTRAP_SECRET=<32+ random chars>
 
-2. Call `POST /api/auth/staff-upsert` against your **backend server** (or via
-   Cloudflare Pages once `API_ORIGIN` is live). Replace `activeProvider` with
-   `"firestore"` or `"mysql"` to match your single authoritative backend:
+2. Confirm the server reports a clean, empty installation:
+     GET https://YOUR_HOST/api/system/capabilities
+     GET https://YOUR_HOST/api/system/setup-status
+   Expect `status: "fresh_install"` (and NO `configError`).
 
-   curl -X POST https://YOUR_HOST/api/auth/staff-upsert \
-     -H "Content-Type: application/json" \
-     -H "X-Requested-With: XMLHttpRequest" \
-     -H "X-Erp-Bootstrap-Secret: YOUR_BOOTSTRAP_SECRET" \
-     -d '{
-       "config": { "activeProvider": "firestore" },
-       "staffUser": {
-         "id": "usr_superadmin",
-         "name": "Primary Super Admin",
-         "username": "superadmin",
-         "role": "super_admin",
-         "assignedLocationId": "all",
-         "email": "owner@yourstore.com",
-         "phone": "+10000000000",
-         "active": true,
-         "isDummyAdmin": false
-       },
-       "password": "<UNIQUE_16_PLUS_CHAR_PASSWORD>",
-       "pin": "<UNIQUE_6_PLUS_DIGIT_NON_SEQUENTIAL_PIN>"
-     }'
+3. Run `POST /api/auth/staff-upsert` (replace `activeProvider` with
+   `"firestore"` or `"mysql"` to match your single authoritative backend):
 
-   What this creates atomically:
-   - Firestore:
-     * `/staffUsers/usr_superadmin` (directory profile only — NO password/PIN)
-     * `/staffCredentialsPrivate/usr_superadmin` (server-only per-user salt +
-       `scrypt` `passwordHash` / `pinHash`; blocked to all clients)
-     * `/systemSecurity/bootstrapState` (`completed: true` — seals bootstrap)
-   - MySQL:
-     * `staff_users`, hashed credentials, and sealed `erp_bootstrap_state`.
+   macOS / Linux (Bash):
+     curl -X POST https://YOUR_HOST/api/auth/staff-upsert \
+       -H "Content-Type: application/json" \
+       -H "X-Requested-With: XMLHttpRequest" \
+       -H "X-Erp-Bootstrap-Secret: YOUR_BOOTSTRAP_SECRET" \
+       -d '{
+         "config": { "activeProvider": "firestore" },
+         "staffUser": {
+           "id": "usr_superadmin",
+           "name": "Primary Super Admin",
+           "username": "superadmin",
+           "role": "super_admin",
+           "assignedLocationId": "all",
+           "email": "owner@yourstore.com",
+           "phone": "+10000000000",
+           "active": true,
+           "isDummyAdmin": false
+         },
+         "password": "<UNIQUE_16_PLUS_CHAR_PASSWORD>",
+         "pin": "<UNIQUE_6_PLUS_DIGIT_NON_SEQUENTIAL_PIN>"
+       }'
 
-   Legacy Migration Note:
-   - Any imported legacy `staffUsers` doc with plaintext `password` or `pin`
-     must be migrated to `scrypt` hashes inside `staffCredentialsPrivate`,
-     stripped of plaintext fields, and bumped in `sessionVersion`.
+   Windows Command Prompt (cmd.exe):
+     curl.exe -X POST https://YOUR_HOST/api/auth/staff-upsert ^
+       -H "Content-Type: application/json" ^
+       -H "X-Requested-With: XMLHttpRequest" ^
+       -H "X-Erp-Bootstrap-Secret: YOUR_BOOTSTRAP_SECRET" ^
+       -d "{\"config\":{\"activeProvider\":\"firestore\"},\"staffUser\":{\"id\":\"usr_superadmin\",\"name\":\"Primary Super Admin\",\"username\":\"superadmin\",\"role\":\"super_admin\",\"assignedLocationId\":\"all\",\"email\":\"owner@yourstore.com\",\"phone\":\"+10000000000\",\"active\":true,\"isDummyAdmin\":false},\"password\":\"<UNIQUE_16_PLUS_CHAR_PASSWORD>\",\"pin\":\"<UNIQUE_6_PLUS_DIGIT_NON_SEQUENTIAL_PIN>\"}"
 
-3. IMMEDIATELY disable bootstrap and restart the server:
+4. Verify HTTP `200`/`201` JSON confirms creation, and verify
+   `GET https://YOUR_HOST/api/system/setup-status` now returns:
+     `"status": "initialized"` and `"bootstrapCompleted": true`.
+
+5. IMMEDIATELY remove bootstrap secrets and restart the server:
      ERP_BOOTSTRAP_ENABLED=false
      ERP_BOOTSTRAP_SECRET=
 
-   Once sealed, bootstrap cannot be re-triggered even if staff rows change.
+   Once sealed, neither Option A nor Option B can run again on that database.
+
+Legacy Migration Note:
+  Any imported legacy `staffUsers` doc with plaintext `password` or `pin` must
+  be migrated to `scrypt` hashes inside `staffCredentialsPrivate`, stripped of
+  plaintext fields, and bumped in `sessionVersion`.
 
 Development Note (`NODE_ENV !== production` only):
   In non-production dev with an unsealed empty Firestore DB, a local shortcut
@@ -308,16 +355,19 @@ Development Note (`NODE_ENV !== production` only):
 --------------------------------------------------------------------------------
 STEP 4: FIRST LOGIN, SESSION POLICY & POST-SETUP CHECKLIST
 --------------------------------------------------------------------------------
-1. Confirm backend readiness first:
+1. Confirm backend and installation readiness:
      GET https://YOUR_HOST/api/system/capabilities
+     GET https://YOUR_HOST/api/system/setup-status
    Check:
    - `effectiveAuthoritativeBackend` is `"firestore"` OR `"mysql"`
    - `setupRequired` is `false`
    - `conflict` is `false`
+   - `status` is `"initialized"` and `bootstrapCompleted` is `true`
    - No `configError` / `configErrorCode` field is present.
 
-2. Open `/login` (or click "Staff Login" on the storefront) and sign in with
-   the Super Admin `username` and `password` (or PIN) from Step 3.
+2. If you already completed Option A auto-login, you are already inside the
+   Dashboard. Otherwise, open `/login` (or click "Staff Login" on the
+   storefront) and sign in with your Super Admin `username` and `password`.
 
    Session Policy:
    - Checkbox **"Remember me for 30 days"** UNCHECKED (default):
@@ -436,10 +486,26 @@ passwords, keys, tokens, DB hosts, or connection strings:
    and inspect server logs (no secrets are logged).
 
 6. Other Common Setup Errors:
+   - **Fresh copy still opens the Login page instead of Setup Wizard**:
+     * Clear browser `localStorage` (`textile_client_firebase_config`,
+       `textile_current_view`) or test in an Incognito/Private window.
+     * Check hosting env vars (`FIREBASE_APPLET_CONFIG_JSON`, `MYSQL_*`,
+       `ERP_AUTHORITATIVE_BACKEND`) — deleting `.env*` files does not clear
+       dashboard/shell environment variables.
+     * Confirm the Node server was restarted from the scrubbed copy and is not
+       connected to an already-populated database.
+     * Check `GET /api/system/capabilities` and `GET /api/system/setup-status`.
+   - `PARTIALLY_INITIALIZED` (HTTP `409`): Some records exist without a
+     complete Super Admin profile + protected credentials pair (e.g.
+     `staffUsers` without `staffCredentialsPrivate`, or `sales`/`storeSettings`
+     without staff). Fresh setup blocks intentionally to protect data — inspect
+     and recover the database rather than re-running fresh setup.
    - `BOOTSTRAP_SEALED` / `BOOTSTRAP_FORBIDDEN`: `ERP_BOOTSTRAP_ENABLED=true`
-     and matching `ERP_BOOTSTRAP_SECRET` are required ONLY while bootstrap state
-     and `staffUsers` are unsealed. Once sealed, manage users inside Settings as
-     `super_admin`.
+     and matching `ERP_BOOTSTRAP_SECRET` are required ONLY for manual Option B
+     while bootstrap state and `staffUsers` are unsealed. Once sealed, manage
+     users inside Settings -> Admin Controls & Roles as `super_admin` (password
+     and profile saves now wait for authoritative server commit before showing
+     success).
    - `No password field on staffUsers in Firestore`: Intentional — hashes live
      only in server-only `staffCredentialsPrivate/{staffId}` (`allow read,
      write: if false;`).
