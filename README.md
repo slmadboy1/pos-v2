@@ -721,7 +721,7 @@ Because `server.ts` performs authoritative Firestore reads/writes and credential
 > - **User-owned Google Cloud / Firebase project**: follow the exact steps below.
 
 1. Open **[Google Cloud Console](https://console.cloud.google.com/)**.
-2. In the top project selector, choose the Firebase project matching `projectId` in `firebase-applet-config.json` (for this deployment: **`royalos-de538`**).
+2. In the top project selector, choose the Firebase project matching `projectId` in `firebase-applet-config.json` (for this deployment: **`YOUR_FIREBASE_PROJECT_ID`**).
 3. Go to **IAM & Admin** → **IAM**.
 4. Click **+ Grant access**.
 5. In **New principals**, enter the runtime service account email:
