@@ -47,8 +47,9 @@ describe('Self-Hosted MySQL Credential Store & Restart Authority Lifecycle', () 
 
       expect(state.mysqlServerConfigured).toBe(false);
       expect(state.effectiveAuthoritativeBackend).toBeNull();
-      expect(state.persistedAuthoritativeBackend).toBeNull();
-      expect(state.setupRequired).toBe(true);
+      expect(state.persistedAuthoritativeBackend).toBe('mysql');
+      expect(state.setupRequired).toBe(false);
+      expect(state.configErrorCode).toBe('MYSQL_CONFIG_MISSING');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -355,7 +356,7 @@ describe('Self-Hosted MySQL Credential Store & Restart Authority Lifecycle', () 
           source: 'self_hosted_encrypted_store',
         });
 
-        // 4. Verify wrong key / corrupted key fails closed and forces re-setup
+        // 4. Verify wrong key / corrupted key fails closed without losing the locked backend
         const wrongKeyState = resolveSystemDatabaseState({
           env: {
             NODE_ENV: 'production',
@@ -366,8 +367,11 @@ describe('Self-Hosted MySQL Credential Store & Restart Authority Lifecycle', () 
           authorityFilePath,
           credentialStorePath,
         });
-        expect(wrongKeyState.setupRequired).toBe(true);
         expect(wrongKeyState.effectiveAuthoritativeBackend).toBeNull();
+        expect(wrongKeyState.persistedAuthoritativeBackend).toBe('mysql');
+        expect(wrongKeyState.setupRequired).toBe(false);
+        expect(wrongKeyState.configError).toBeTruthy();
+        expect(wrongKeyState.configErrorCode).toBe('CREDENTIAL_STORE_DECRYPT_FAILED');
       } finally {
         await new Promise<void>((r) => srv2.close(() => r()));
       }

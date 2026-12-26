@@ -451,6 +451,8 @@ export async function loginWithMySqlServer(params: {
   expiresAt?: number;
   idleTimeoutMs?: number | null;
   error?: string;
+  code?: string;
+  diagnosticCode?: string;
   statusCode?: number;
 }> {
   const config = getSafeClientDbConfig(params.userConfig);
@@ -489,15 +491,24 @@ export async function loginWithMySqlServer(params: {
         statusCode: res.status,
       };
     }
+    const inferredDiagnostic =
+      typeof data.diagnosticCode === 'string' && data.diagnosticCode.trim()
+        ? data.diagnosticCode.trim()
+        : res.status === 404 || res.status === 405 || res.status === 502 || res.status === 504
+          ? 'AUTH_BACKEND_UNAVAILABLE'
+          : undefined;
     return {
       success: false,
       error: data.error || 'Server login failed.',
+      ...(typeof data.code === 'string' ? { code: data.code } : {}),
+      ...(inferredDiagnostic ? { diagnosticCode: inferredDiagnostic } : {}),
       statusCode: data.statusCode || res.status,
     };
   } catch (err: any) {
     return {
       success: false,
       error: err?.message || 'Login endpoint unreachable',
+      diagnosticCode: 'AUTH_BACKEND_UNAVAILABLE',
       statusCode: 0,
     };
   }

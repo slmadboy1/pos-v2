@@ -111,27 +111,41 @@ export function resetFirebaseAdminCache(): void {
 }
 
 export function readFirebaseAppletConfig(
-  configPath: string = path.join(process.cwd(), 'firebase-applet-config.json')
+  configPath: string = path.join(process.cwd(), 'firebase-applet-config.json'),
+  env: Record<string, string | undefined> = process.env
 ): FirebaseAppletConfig {
   try {
-    if (!fs.existsSync(configPath)) return {};
-    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (fs.existsSync(configPath)) {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    }
   } catch {
     return {};
   }
+
+  const rawEnvConfig = String(env.FIREBASE_APPLET_CONFIG_JSON || '').trim();
+  if (rawEnvConfig) {
+    try {
+      const parsed = JSON.parse(rawEnvConfig);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  return {};
 }
 
 export function getFirebaseProjectConfig(
   configPath?: string,
-  _env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env
 ): {
   configured: boolean;
   projectId?: string;
   databaseId?: string;
   reason?: string;
 } {
-  const cfg = readFirebaseAppletConfig(configPath);
+  const cfg = readFirebaseAppletConfig(configPath, env);
   const projectId = String(cfg.projectId || '').trim();
   const apiKey = String(cfg.apiKey || '').trim();
   if (
@@ -141,13 +155,15 @@ export function getFirebaseProjectConfig(
   ) {
     return {
       configured: false,
-      reason: 'Firebase project configuration in firebase-applet-config.json is missing or invalid.',
+      reason:
+        'Firebase project configuration in firebase-applet-config.json or FIREBASE_APPLET_CONFIG_JSON is missing or invalid.',
     };
   }
   if (!apiKey || apiKey.length < 10 || isPlaceholderFirebaseValue(apiKey)) {
     return {
       configured: false,
-      reason: 'Firebase apiKey in firebase-applet-config.json is missing or a placeholder.',
+      reason:
+        'Firebase apiKey in firebase-applet-config.json or FIREBASE_APPLET_CONFIG_JSON is missing or a placeholder.',
     };
   }
   const rawDbId = String(cfg.firestoreDatabaseId || '').trim();

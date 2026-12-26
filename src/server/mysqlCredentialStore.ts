@@ -202,59 +202,79 @@ export function writeEncryptedMysqlCredentials(
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  const tmpPath = `${storePath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(envelope, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, storePath);
+  const tmpPath = `${storePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
-    fs.chmodSync(storePath, 0o600);
-  } catch {}
+    fs.writeFileSync(tmpPath, JSON.stringify(envelope, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, storePath);
+    try {
+      fs.chmodSync(storePath, 0o600);
+    } catch {}
+  } catch (err: any) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    return {
+      ok: false,
+      code: 'CREDENTIAL_STORE_WRITE_ERROR',
+      error: `Failed to atomically write encrypted MySQL credential store: ${err?.code || 'IO_ERROR'}.`,
+    };
+  }
 
   return { ok: true, storePath };
 }
 
-export function readEncryptedMysqlCredentials(opts?: {
-  env?: Record<string, string | undefined>;
-  credentialStorePath?: string;
-  credentialKeyFilePath?: string;
-}): PersistedSelfHostedMysqlCredentials | null {
-  const env = opts?.env || process.env;
-  if (!isSelfHostedDbConfigEnabled(env)) {
-    return null;
+export type EncryptedCredentialReadResult =
+  | {
+      status: 'ok';
+      creds: PersistedSelfHostedMysqlCredentials;
+      source: 'env_encrypted' | 'file';
+    }
+  | { status: 'missing' }
+  | { status: 'error'; code: string; error: string };
+
+function decryptCredentialEnvelopeRaw(
+  raw: string,
+  key: Buffer,
+  source: 'env_encrypted' | 'file'
+): EncryptedCredentialReadResult {
+  if (!raw || !raw.trim()) {
+    return {
+      status: 'error',
+      code: 'CREDENTIAL_STORE_CORRUPT',
+      error: 'Encrypted MySQL credential store is empty or unreadable.',
+    };
+  }
+  let envelope: Partial<EncryptedCredentialEnvelope>;
+  try {
+    envelope = JSON.parse(raw) as Partial<EncryptedCredentialEnvelope>;
+  } catch {
+    return {
+      status: 'error',
+      code: 'CREDENTIAL_STORE_CORRUPT',
+      error: 'Encrypted MySQL credential store envelope is malformed JSON.',
+    };
   }
 
-  const storePath = path.resolve(opts?.credentialStorePath || getDefaultCredentialStorePath(env));
-  if (!fs.existsSync(storePath)) {
-    return null;
-  }
-
-  const keyRes = resolveCredentialStoreKey({
-    env,
-    credentialStorePath: storePath,
-    credentialKeyFilePath: opts?.credentialKeyFilePath,
-  });
-  if (!keyRes.ok || !keyRes.key) {
-    return null;
+  if (
+    envelope.version !== 1 ||
+    envelope.algorithm !== 'aes-256-gcm' ||
+    typeof envelope.iv !== 'string' ||
+    typeof envelope.authTag !== 'string' ||
+    typeof envelope.ciphertext !== 'string'
+  ) {
+    return {
+      status: 'error',
+      code: 'CREDENTIAL_STORE_CORRUPT',
+      error: 'Encrypted MySQL credential store envelope failed schema verification.',
+    };
   }
 
   try {
-    const raw = fs.readFileSync(storePath, 'utf8');
-    if (!raw || !raw.trim()) return null;
-    const envelope = JSON.parse(raw) as Partial<EncryptedCredentialEnvelope>;
-    if (
-      envelope.version !== 1 ||
-      envelope.algorithm !== 'aes-256-gcm' ||
-      typeof envelope.iv !== 'string' ||
-      typeof envelope.authTag !== 'string' ||
-      typeof envelope.ciphertext !== 'string'
-    ) {
-      return null;
-    }
-
     const iv = Buffer.from(envelope.iv, 'base64');
     const authTag = Buffer.from(envelope.authTag, 'base64');
     const ciphertext = Buffer.from(envelope.ciphertext, 'base64');
 
-    const decipher = crypto.createDecipheriv('aes-256-gcm', keyRes.key, iv);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAAD(GCM_AAD);
     decipher.setAuthTag(authTag);
 
@@ -268,22 +288,132 @@ export function readEncryptedMysqlCredentials(opts?: {
     const port = Number(parsed.port || 3306);
 
     if (!host || !user || !password || !database || !Number.isInteger(port)) {
-      return null;
+      return {
+        status: 'error',
+        code: 'CREDENTIAL_STORE_CORRUPT',
+        error: 'Decrypted MySQL credential payload is incomplete or invalid.',
+      };
     }
 
     return {
-      host,
-      port,
-      user,
-      password,
-      database,
-      sslRequested: parsed.sslRequested !== false,
-      updatedAt: String(parsed.updatedAt || envelope.updatedAt || ''),
-      ...(parsed.updatedBy ? { updatedBy: String(parsed.updatedBy) } : {}),
+      status: 'ok',
+      source,
+      creds: {
+        host,
+        port,
+        user,
+        password,
+        database,
+        sslRequested: parsed.sslRequested !== false,
+        updatedAt: String(parsed.updatedAt || envelope.updatedAt || ''),
+        ...(parsed.updatedBy ? { updatedBy: String(parsed.updatedBy) } : {}),
+      },
     };
   } catch {
-    return null;
+    return {
+      status: 'error',
+      code: 'CREDENTIAL_STORE_DECRYPT_FAILED',
+      error:
+        'Failed to decrypt MySQL credential store (key mismatch or tampered ciphertext). Failing closed.',
+    };
   }
+}
+
+export function readEncryptedMysqlCredentialsDetailed(opts?: {
+  env?: Record<string, string | undefined>;
+  credentialStorePath?: string;
+  credentialKeyFilePath?: string;
+}): EncryptedCredentialReadResult {
+  const env = opts?.env || process.env;
+  if (!isSelfHostedDbConfigEnabled(env)) {
+    return { status: 'missing' };
+  }
+
+  // Stateless secret-manager persistence: base64-encoded AES-256-GCM envelope JSON
+  // (still strictly encrypted with separate ERP_CREDENTIAL_ENCRYPTION_KEY / key file).
+  const rawEnvEnvelopeB64 = String(env.ERP_ENCRYPTED_MYSQL_CREDENTIALS_B64 || '').trim();
+  const storePath = path.resolve(opts?.credentialStorePath || getDefaultCredentialStorePath(env));
+
+  if (rawEnvEnvelopeB64) {
+    const keyRes = resolveCredentialStoreKey({
+      env,
+      credentialStorePath: storePath,
+      credentialKeyFilePath: opts?.credentialKeyFilePath,
+    });
+    if (!keyRes.ok || !keyRes.key) {
+      return {
+        status: 'error',
+        code: keyRes.code || 'CREDENTIAL_ENCRYPTION_KEY_MISSING',
+        error:
+          keyRes.error ||
+          'Encryption key unavailable for ERP_ENCRYPTED_MYSQL_CREDENTIALS_B64.',
+      };
+    }
+    let decoded: string;
+    try {
+      decoded = Buffer.from(rawEnvEnvelopeB64, 'base64').toString('utf8');
+    } catch {
+      return {
+        status: 'error',
+        code: 'CREDENTIAL_STORE_CORRUPT',
+        error: 'ERP_ENCRYPTED_MYSQL_CREDENTIALS_B64 is not valid base64.',
+      };
+    }
+    return decryptCredentialEnvelopeRaw(decoded, keyRes.key, 'env_encrypted');
+  }
+
+  let fileExists = false;
+  try {
+    fs.accessSync(storePath, fs.constants.F_OK);
+    fileExists = true;
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      return { status: 'missing' };
+    }
+    return {
+      status: 'error',
+      code: 'CREDENTIAL_STORE_READ_ERROR',
+      error: `Encrypted MySQL credential store is inaccessible (${err?.code || 'IO_ERROR'}). Failing closed.`,
+    };
+  }
+  if (!fileExists) return { status: 'missing' };
+
+  const keyRes = resolveCredentialStoreKey({
+    env,
+    credentialStorePath: storePath,
+    credentialKeyFilePath: opts?.credentialKeyFilePath,
+  });
+  if (!keyRes.ok || !keyRes.key) {
+    return {
+      status: 'error',
+      code: keyRes.code || 'CREDENTIAL_ENCRYPTION_KEY_MISSING',
+      error:
+        keyRes.error ||
+        'Encryption key unavailable for existing encrypted MySQL credential store. Failing closed.',
+    };
+  }
+
+  let raw: string;
+  try {
+    raw = fs.readFileSync(storePath, 'utf8');
+  } catch (err: any) {
+    return {
+      status: 'error',
+      code: 'CREDENTIAL_STORE_READ_ERROR',
+      error: `Failed to read encrypted MySQL credential store (${err?.code || 'IO_ERROR'}). Failing closed.`,
+    };
+  }
+
+  return decryptCredentialEnvelopeRaw(raw, keyRes.key, 'file');
+}
+
+export function readEncryptedMysqlCredentials(opts?: {
+  env?: Record<string, string | undefined>;
+  credentialStorePath?: string;
+  credentialKeyFilePath?: string;
+}): PersistedSelfHostedMysqlCredentials | null {
+  const res = readEncryptedMysqlCredentialsDetailed(opts);
+  return res.status === 'ok' ? res.creds : null;
 }
 
 export function hasPersistedEncryptedMysqlCredentials(opts?: {
@@ -291,7 +421,7 @@ export function hasPersistedEncryptedMysqlCredentials(opts?: {
   credentialStorePath?: string;
   credentialKeyFilePath?: string;
 }): boolean {
-  return readEncryptedMysqlCredentials(opts) !== null;
+  return readEncryptedMysqlCredentialsDetailed(opts).status === 'ok';
 }
 
 export function clearEncryptedMysqlCredentials(opts?: {

@@ -47,6 +47,7 @@ export async function onRequest(context: PagesFunctionContext): Promise<Response
       JSON.stringify({
         success: false,
         code: 'API_ORIGIN_MISSING',
+        diagnosticCode: 'AUTH_BACKEND_UNAVAILABLE',
         error: 'Cloudflare Pages environment variable API_ORIGIN is not configured.',
       }),
       { status: 503, headers: { 'Content-Type': 'application/json' } }
@@ -64,6 +65,7 @@ export async function onRequest(context: PagesFunctionContext): Promise<Response
       JSON.stringify({
         success: false,
         code: 'API_ORIGIN_INVALID',
+        diagnosticCode: 'AUTH_BACKEND_UNAVAILABLE',
         error: 'Cloudflare Pages API_ORIGIN must be a valid http(s) origin URL.',
       }),
       { status: 503, headers: { 'Content-Type': 'application/json' } }
@@ -110,6 +112,7 @@ export async function onRequest(context: PagesFunctionContext): Promise<Response
       JSON.stringify({
         success: false,
         code: 'BACKEND_UNREACHABLE',
+        diagnosticCode: 'AUTH_BACKEND_UNAVAILABLE',
         error: 'Authoritative backend server is unreachable from Cloudflare proxy.',
       }),
       { status: 502, headers: { 'Content-Type': 'application/json' } }

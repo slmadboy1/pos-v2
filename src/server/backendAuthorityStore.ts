@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -6,7 +7,7 @@ import {
   isSelfHostedDbConfigEnabled,
   resolveAuthoritativeBackendConstraint,
 } from './runtimeConfig';
-import { hasPersistedEncryptedMysqlCredentials } from './mysqlCredentialStore';
+import { readEncryptedMysqlCredentialsDetailed } from './mysqlCredentialStore';
 
 export interface PersistedBackendAuthority {
   authoritativeBackend: AuthoritativeBackend;
@@ -14,6 +15,15 @@ export interface PersistedBackendAuthority {
   updatedBy?: string;
   source: 'setup_wizard' | 'env_lock';
 }
+
+export type PersistedAuthorityReadResult =
+  | { status: 'ok'; record: PersistedBackendAuthority }
+  | { status: 'missing' }
+  | {
+      status: 'error';
+      code: 'AUTHORITY_STORE_CORRUPT' | 'AUTHORITY_STORE_READ_ERROR';
+      error: string;
+    };
 
 export interface SystemDatabaseResolution {
   authoritativeBackendLock: AuthoritativeBackend | null;
@@ -24,33 +34,86 @@ export interface SystemDatabaseResolution {
   setupRequired: boolean;
   conflict: boolean;
   configError?: string;
+  configErrorCode?: string;
 }
 
 export function getDefaultAuthorityFilePath(): string {
   return path.join(process.cwd(), 'data', 'erp-authority.json');
 }
 
-export function readPersistedBackendAuthority(
+export function readPersistedBackendAuthorityDetailed(
   filePath: string = getDefaultAuthorityFilePath()
-): PersistedBackendAuthority | null {
+): PersistedAuthorityReadResult {
   try {
-    if (!fs.existsSync(filePath)) return null;
-    const raw = fs.readFileSync(filePath, 'utf8');
-    if (!raw || !raw.trim()) return null;
-    const parsed = JSON.parse(raw);
-    const backend = String(parsed?.authoritativeBackend || '').trim().toLowerCase();
-    if (backend !== 'mysql' && backend !== 'firestore') {
-      return null;
+    fs.accessSync(filePath, fs.constants.F_OK);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      return { status: 'missing' };
     }
     return {
+      status: 'error',
+      code: 'AUTHORITY_STORE_READ_ERROR',
+      error: `AUTHORITY_STORE_READ_ERROR: Persisted backend authority store is inaccessible (${err?.code || 'IO_ERROR'}). Failing closed.`,
+    };
+  }
+
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err: any) {
+    return {
+      status: 'error',
+      code: 'AUTHORITY_STORE_READ_ERROR',
+      error: `AUTHORITY_STORE_READ_ERROR: Failed to read persisted backend authority store (${err?.code || 'IO_ERROR'}). Failing closed.`,
+    };
+  }
+
+  if (!raw || !raw.trim()) {
+    return {
+      status: 'error',
+      code: 'AUTHORITY_STORE_CORRUPT',
+      error: 'AUTHORITY_STORE_CORRUPT: Persisted backend authority store is empty. Failing closed.',
+    };
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {
+      status: 'error',
+      code: 'AUTHORITY_STORE_CORRUPT',
+      error:
+        'AUTHORITY_STORE_CORRUPT: Persisted backend authority store contains malformed JSON. Failing closed.',
+    };
+  }
+
+  const backend = String(parsed?.authoritativeBackend || '').trim().toLowerCase();
+  if (backend !== 'mysql' && backend !== 'firestore') {
+    return {
+      status: 'error',
+      code: 'AUTHORITY_STORE_CORRUPT',
+      error:
+        'AUTHORITY_STORE_CORRUPT: Persisted backend authority value is invalid. Allowed values: "mysql" or "firestore". Failing closed.',
+    };
+  }
+
+  return {
+    status: 'ok',
+    record: {
       authoritativeBackend: backend,
       selectedAt: String(parsed?.selectedAt || new Date().toISOString()),
       ...(parsed?.updatedBy ? { updatedBy: String(parsed.updatedBy) } : {}),
       source: parsed?.source === 'env_lock' ? 'env_lock' : 'setup_wizard',
-    };
-  } catch {
-    return null;
-  }
+    },
+  };
+}
+
+export function readPersistedBackendAuthority(
+  filePath: string = getDefaultAuthorityFilePath()
+): PersistedBackendAuthority | null {
+  const res = readPersistedBackendAuthorityDetailed(filePath);
+  return res.status === 'ok' ? res.record : null;
 }
 
 export function writePersistedBackendAuthority(
@@ -69,17 +132,28 @@ export function writePersistedBackendAuthority(
   };
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  const tmpPath = `${filePath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(cleanRecord, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(cleanRecord, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {}
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
   return cleanRecord;
 }
 
 /**
  * Resolves the single authoritative backend state from server configuration and persisted selection.
- * Never returns database credentials, passwords, hosts, or secrets.
+ * Fails closed on corrupt/unreadable authority or encrypted credential stores.
+ * Never silently falls back to another database and never returns credentials or secrets.
  */
 export function resolveSystemDatabaseState(params: {
   env?: Record<string, string | undefined>;
@@ -91,17 +165,19 @@ export function resolveSystemDatabaseState(params: {
   const env = params.env || process.env;
   const firebaseConfigured = Boolean(params.firebaseConfigured);
   const mysqlEnvConfigured = isMysqlServerEnvConfigured(env);
-  const mysqlEncryptedStoreConfigured =
-    isSelfHostedDbConfigEnabled(env) &&
-    hasPersistedEncryptedMysqlCredentials({
-      env,
-      credentialStorePath: params.credentialStorePath,
-      credentialKeyFilePath: params.credentialKeyFilePath,
-    });
+  const credRead = isSelfHostedDbConfigEnabled(env)
+    ? readEncryptedMysqlCredentialsDetailed({
+        env,
+        credentialStorePath: params.credentialStorePath,
+        credentialKeyFilePath: params.credentialKeyFilePath,
+      })
+    : { status: 'missing' as const };
+  const mysqlEncryptedStoreConfigured = credRead.status === 'ok';
   const mysqlServerConfigured = mysqlEnvConfigured || mysqlEncryptedStoreConfigured;
+
   const envLock = resolveAuthoritativeBackendConstraint(env);
-  const persisted = readPersistedBackendAuthority(params.authorityFilePath);
-  const persistedBackend = persisted?.authoritativeBackend || null;
+  const authorityRead = readPersistedBackendAuthorityDetailed(params.authorityFilePath);
+  const persistedBackend = authorityRead.status === 'ok' ? authorityRead.record.authoritativeBackend : null;
 
   if (envLock.error) {
     return {
@@ -113,11 +189,25 @@ export function resolveSystemDatabaseState(params: {
       setupRequired: false,
       conflict: false,
       configError: envLock.error,
+      configErrorCode: 'INVALID_AUTHORITATIVE_BACKEND',
     };
   }
 
-  // 1. Explicit environment variable lock overrides all client/persisted choices
+  // 1. Explicit environment variable lock overrides persisted choices (stateless-safe)
   if (envLock.backend) {
+    if (envLock.backend === 'mysql' && !mysqlEnvConfigured && credRead.status === 'error') {
+      return {
+        authoritativeBackendLock: 'mysql',
+        persistedAuthoritativeBackend: persistedBackend,
+        effectiveAuthoritativeBackend: null,
+        mysqlServerConfigured: false,
+        firebaseConfigured,
+        setupRequired: false,
+        conflict: false,
+        configError: `${credRead.code}: ${credRead.error}`,
+        configErrorCode: credRead.code,
+      };
+    }
     return {
       authoritativeBackendLock: envLock.backend,
       persistedAuthoritativeBackend: persistedBackend,
@@ -129,28 +219,64 @@ export function resolveSystemDatabaseState(params: {
     };
   }
 
-  // 2. Server-persisted setup choice enforces single authority across browser refreshes & restarts
-  //    (unless its underlying configuration was subsequently removed/cleared, which requires re-setup)
-  if (persistedBackend === 'firestore' && !firebaseConfigured) {
+  // 2. Fail closed if an existing authority file is corrupt or unreadable — NEVER fall through to auto-detection
+  if (authorityRead.status === 'error') {
     return {
       authoritativeBackendLock: null,
       persistedAuthoritativeBackend: null,
       effectiveAuthoritativeBackend: null,
       mysqlServerConfigured,
-      firebaseConfigured: false,
-      setupRequired: true,
+      firebaseConfigured,
+      setupRequired: false,
       conflict: false,
+      configError: authorityRead.error,
+      configErrorCode: authorityRead.code,
+    };
+  }
+
+  // 3. Fail closed if an existing encrypted MySQL credential store cannot be read/decrypted — NEVER switch to Firestore
+  if (!mysqlEnvConfigured && credRead.status === 'error') {
+    return {
+      authoritativeBackendLock: null,
+      persistedAuthoritativeBackend: persistedBackend,
+      effectiveAuthoritativeBackend: null,
+      mysqlServerConfigured: false,
+      firebaseConfigured,
+      setupRequired: false,
+      conflict: false,
+      configError: `${credRead.code}: ${credRead.error}`,
+      configErrorCode: credRead.code,
+    };
+  }
+
+  // 4. Server-persisted setup choice enforces single authority across browser refreshes & restarts.
+  //    If its underlying configuration disappeared, keep the persisted lock and FAIL CLOSED.
+  if (persistedBackend === 'firestore' && !firebaseConfigured) {
+    return {
+      authoritativeBackendLock: null,
+      persistedAuthoritativeBackend: 'firestore',
+      effectiveAuthoritativeBackend: null,
+      mysqlServerConfigured,
+      firebaseConfigured: false,
+      setupRequired: false,
+      conflict: false,
+      configError:
+        'FIREBASE_CONFIG_MISSING: Persisted authoritative backend is locked to "firestore", but valid Firebase configuration is unavailable.',
+      configErrorCode: 'FIREBASE_CONFIG_MISSING',
     };
   }
   if (persistedBackend === 'mysql' && !mysqlServerConfigured) {
     return {
       authoritativeBackendLock: null,
-      persistedAuthoritativeBackend: null,
+      persistedAuthoritativeBackend: 'mysql',
       effectiveAuthoritativeBackend: null,
       mysqlServerConfigured: false,
       firebaseConfigured,
-      setupRequired: true,
+      setupRequired: false,
       conflict: false,
+      configError:
+        'MYSQL_CONFIG_MISSING: Persisted authoritative backend is locked to "mysql", but server MySQL configuration or encrypted credential store is unavailable.',
+      configErrorCode: 'MYSQL_CONFIG_MISSING',
     };
   }
   if (persistedBackend) {
@@ -165,7 +291,7 @@ export function resolveSystemDatabaseState(params: {
     };
   }
 
-  // 3. Auto-detection when no persisted choice exists yet:
+  // 5. Auto-detection when no persisted choice exists yet:
   if (firebaseConfigured && !mysqlServerConfigured) {
     return {
       authoritativeBackendLock: null,
@@ -190,7 +316,7 @@ export function resolveSystemDatabaseState(params: {
     };
   }
 
-  // 4. Both configured without persisted choice -> require explicit conflict resolution
+  // 6. Both configured without persisted choice -> require explicit conflict resolution
   if (firebaseConfigured && mysqlServerConfigured) {
     return {
       authoritativeBackendLock: null,
@@ -203,7 +329,7 @@ export function resolveSystemDatabaseState(params: {
     };
   }
 
-  // 5. Neither configured -> show Database Setup Wizard
+  // 7. Neither configured -> show Database Setup Wizard
   return {
     authoritativeBackendLock: null,
     persistedAuthoritativeBackend: null,

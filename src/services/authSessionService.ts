@@ -285,10 +285,20 @@ export async function authenticateStaffMember(params: {
         // SECURITY HARDENING: Never fall back to hardcoded passwords or client-side admin login in production.
         // If the authoritative backend is unavailable, fail closed with LOGIN UNAVAILABLE.
         if (isProductionEnvironment()) {
+          const allowedCodes = new Set([
+            'AUTH_CONFIG_UNAVAILABLE',
+            'AUTH_BACKEND_UNAVAILABLE',
+            'AUTH_DATABASE_UNAVAILABLE',
+            'AUTH_CREDENTIAL_LOOKUP_FAILED',
+            'AUTH_SESSION_INIT_FAILED',
+          ]);
+          const diagCode =
+            serverAuth.diagnosticCode && allowedCodes.has(serverAuth.diagnosticCode)
+              ? serverAuth.diagnosticCode
+              : 'AUTH_BACKEND_UNAVAILABLE';
           return {
             success: false,
-            error:
-              'LOGIN UNAVAILABLE: Authoritative authentication server is currently unavailable. Please try again shortly or contact your administrator.',
+            error: `LOGIN UNAVAILABLE [${diagCode}]: Authoritative authentication server is currently unavailable. Please try again shortly or contact your administrator.`,
           };
         }
       }

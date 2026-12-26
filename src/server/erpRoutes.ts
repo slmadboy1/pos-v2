@@ -29,10 +29,12 @@ import {
 } from './authThrottle';
 import { resolveTrustedClientIp } from './rateLimiter';
 import {
+  isLikelyDbConnectivityError,
   isProductionNodeEnv,
   resolveAuthoritativeBackendConstraint,
   sanitizeServerErrorMessage,
 } from './runtimeConfig';
+import { SystemDatabaseResolution } from './backendAuthorityStore';
 import {
   buildCashExpenseJournalInput,
   buildCustomerPaymentJournalInput,
@@ -165,6 +167,7 @@ export interface ErpRouteDependencies {
     opts?: { authRole?: string; isBootstrap?: boolean }
   ) => { allowed: boolean; config?: any; statusCode?: number; code?: string; error?: string };
   resolvePersistedBackend?: () => 'mysql' | 'firestore' | null;
+  resolveSystemState?: () => SystemDatabaseResolution;
   isPrivateOrRestrictedHost: (host: string, port: number) => string | null;
   validateMysqlDestination?: (
     host: string,
@@ -980,6 +983,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       res.status(503).json({
         success: false,
         code: 'PRODUCTION_CONFIG_ERROR',
+        diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
         error: 'Server SESSION_SECRET is not safely configured for production.',
       });
       return null;
@@ -997,6 +1001,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       res.status(400).json({
         success: false,
         code: 'UNSUPPORTED_AUTHORITATIVE_PROVIDER',
+        diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
         error: `Database provider "${explicit}" cannot run live authoritative ERP transactions. Select either "mysql" or "firestore" exclusively.`,
       });
       return null;
@@ -1007,6 +1012,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       res.status(503).json({
         success: false,
         code: 'PRODUCTION_CONFIG_ERROR',
+        diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
         error: lock.error,
       });
       return null;
@@ -1016,6 +1022,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         res.status(409).json({
           success: false,
           code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+          diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
           error: `Server authoritative backend is locked to "${lock.backend}". Requests targeting "${explicit}" are rejected to guarantee mutual exclusivity.`,
         });
         return null;
@@ -1023,12 +1030,79 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return lock.backend;
     }
 
-    const persistedBackend = deps.resolvePersistedBackend?.() || null;
+    if (deps.resolveSystemState) {
+      let state: SystemDatabaseResolution;
+      try {
+        state = deps.resolveSystemState();
+      } catch {
+        res.status(503).json({
+          success: false,
+          code: 'SYSTEM_STATE_RESOLUTION_FAILED',
+          diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
+          error: 'Authoritative backend configuration could not be resolved on the server.',
+        });
+        return null;
+      }
+      if (state.configError) {
+        res.status(503).json({
+          success: false,
+          code: state.configErrorCode || 'PRODUCTION_CONFIG_ERROR',
+          diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
+          error: state.configError,
+        });
+        return null;
+      }
+      if (state.conflict) {
+        res.status(503).json({
+          success: false,
+          code: 'AUTHORITATIVE_BACKEND_CONFLICT',
+          diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
+          error: 'Both MySQL and Firestore are configured without a single persisted authoritative backend.',
+        });
+        return null;
+      }
+      const enforced = state.persistedAuthoritativeBackend || state.effectiveAuthoritativeBackend;
+      if (enforced) {
+        if (explicit && explicit !== enforced) {
+          res.status(409).json({
+            success: false,
+            code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+            diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
+            error: `Server authoritative backend is set to "${enforced}". Requests targeting "${explicit}" are rejected to enforce single-database authority.`,
+          });
+          return null;
+        }
+        return enforced;
+      }
+      if (state.setupRequired) {
+        res.status(503).json({
+          success: false,
+          code: 'AUTHORITATIVE_BACKEND_NOT_CONFIGURED',
+          diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
+          error: 'No authoritative database backend is configured on the server.',
+        });
+        return null;
+      }
+    }
+
+    let persistedBackend: 'mysql' | 'firestore' | null = null;
+    try {
+      persistedBackend = deps.resolvePersistedBackend?.() || null;
+    } catch {
+      res.status(503).json({
+        success: false,
+        code: 'AUTHORITY_STORE_READ_ERROR',
+        diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
+        error: 'Failed to read persisted authoritative backend configuration.',
+      });
+      return null;
+    }
     if (persistedBackend) {
       if (explicit && explicit !== persistedBackend) {
         res.status(409).json({
           success: false,
           code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+          diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
           error: `Server authoritative backend is set to "${persistedBackend}". Requests targeting "${explicit}" are rejected to enforce single-database authority.`,
         });
         return null;
@@ -1062,6 +1136,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         res.status(resolved.statusCode || 403).json({
           success: false,
           code: resolved.code || 'CLIENT_MYSQL_CONFIG_FORBIDDEN',
+          diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
           error: resolved.error || 'MySQL configuration rejected by server security policy.',
         });
         return null;
@@ -1074,6 +1149,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       res.status(err?.statusCode || 403).json({
         success: false,
         code: err?.code || 'CLIENT_MYSQL_CONFIG_FORBIDDEN',
+        diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
         error: err?.message || 'MySQL configuration rejected by server security policy.',
       });
       return null;
@@ -1214,7 +1290,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       });
     } catch (err: any) {
       if (err instanceof AuthThrottleStoreUnavailableError) {
-        return res.status(503).json({ success: false, code: err.code, error: err.message });
+        return res.status(503).json({
+          success: false,
+          code: err.code,
+          diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
+          error: err.message,
+        });
       }
       throw err;
     }
@@ -1240,8 +1321,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         !isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306))
       ) {
         let conn: mysql.Connection | null = null;
+        let phase: 'connect' | 'lookup' | 'session' = 'connect';
         try {
           conn = await openMySqlConnection(cfg);
+          phase = 'lookup';
           const result = await verifyMySqlStaffCredential({
             conn,
             usernameOrId: String(username),
@@ -1276,8 +1359,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             ip: clientIp,
             deviceFingerprint,
           });
+          phase = 'session';
           const expiresAt = Date.now() + (rememberMe ? SESSION_REMEMBER_TTL_MS : SESSION_IDLE_TTL_MS);
-          const token = issueSessionTokenForUser(result.user, signingSecret, { rememberMe, expOverride: expiresAt });
+          const token = issueSessionTokenForUser(result.user, signingSecret, { rememberMe });
           setSessionCookie(res, token, { rememberMe });
           return res.json({
             success: true,
@@ -1290,20 +1374,50 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         } catch (err: any) {
           if (conn) try { await conn.end(); } catch {}
           if (err instanceof AuthThrottleStoreUnavailableError) {
-            return res.status(503).json({ success: false, code: err.code, error: err.message });
+            return res.status(503).json({
+              success: false,
+              code: err.code,
+              diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
+              error: err.message,
+            });
           }
-          return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
+          if (phase === 'session') {
+            return res.status(500).json({
+              success: false,
+              code: 'AUTH_SESSION_INIT_FAILED',
+              diagnosticCode: 'AUTH_SESSION_INIT_FAILED',
+              error: 'Failed to initialize authenticated session.',
+            });
+          }
+          if (phase === 'connect' || isLikelyDbConnectivityError(err)) {
+            return res.status(503).json({
+              success: false,
+              code: 'AUTH_DATABASE_UNAVAILABLE',
+              diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
+              error: formatMySqlError(err, cfg),
+            });
+          }
+          return res.status(500).json({
+            success: false,
+            code: 'AUTH_CREDENTIAL_LOOKUP_FAILED',
+            diagnosticCode: 'AUTH_CREDENTIAL_LOOKUP_FAILED',
+            error: 'Authoritative credential lookup failed.',
+          });
         }
       }
 
-      return res.status(400).json({
+      return res.status(503).json({
         success: false,
-        error: 'MySQL credential login endpoint requires valid MySQL database configuration.',
+        code: 'MYSQL_CONFIG_UNAVAILABLE',
+        diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
+        error: 'MySQL credential login endpoint requires valid server MySQL database configuration.',
       });
     }
 
+    let fsPhase: 'db_init' | 'lookup' | 'session' = 'db_init';
     try {
       const fsDb = getFirestoreDb();
+      fsPhase = 'lookup';
       const result = await verifyFirestoreStaffCredential({
         db: fsDb,
         usernameOrId: String(username),
@@ -1336,6 +1450,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         ip: clientIp,
         deviceFingerprint,
       });
+      fsPhase = 'session';
       let terminalSessionSynced = false;
       if (firebaseIdToken && typeof firebaseIdToken === 'string') {
         const syncRes = await syncFirestoreTerminalSessionDoc({
@@ -1347,7 +1462,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         terminalSessionSynced = syncRes.synced;
       }
       const expiresAt = Date.now() + (rememberMe ? SESSION_REMEMBER_TTL_MS : SESSION_IDLE_TTL_MS);
-      const token = issueSessionTokenForUser(result.user, signingSecret, { rememberMe, expOverride: expiresAt });
+      const token = issueSessionTokenForUser(result.user, signingSecret, { rememberMe });
       setSessionCookie(res, token, { rememberMe });
       return res.json({
         success: true,
@@ -1360,19 +1475,43 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       });
     } catch (err: any) {
       if (err instanceof AuthThrottleStoreUnavailableError) {
-        return res.status(503).json({ success: false, code: err.code, error: err.message });
+        return res.status(503).json({
+          success: false,
+          code: err.code,
+          diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
+          error: err.message,
+        });
       }
       if (isFirestoreAdminPermissionError(err)) {
         return res.status(503).json({
           success: false,
           code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+          diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
           error:
             'Backend Firestore access requires Cloud IAM permission (roles/datastore.user) on the runtime service account.',
         });
       }
+      if (fsPhase === 'session') {
+        return res.status(500).json({
+          success: false,
+          code: 'AUTH_SESSION_INIT_FAILED',
+          diagnosticCode: 'AUTH_SESSION_INIT_FAILED',
+          error: 'Failed to initialize authenticated session.',
+        });
+      }
+      if (fsPhase === 'db_init' || isLikelyDbConnectivityError(err)) {
+        return res.status(503).json({
+          success: false,
+          code: 'AUTH_DATABASE_UNAVAILABLE',
+          diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
+          error: sanitizeServerErrorMessage(err, 'Authoritative Firestore database is currently unavailable.'),
+        });
+      }
       return res.status(500).json({
         success: false,
-        error: sanitizeServerErrorMessage(err, 'Firestore login verification failed.'),
+        code: 'AUTH_CREDENTIAL_LOOKUP_FAILED',
+        diagnosticCode: 'AUTH_CREDENTIAL_LOOKUP_FAILED',
+        error: 'Authoritative credential lookup failed.',
       });
     }
   });

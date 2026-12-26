@@ -793,7 +793,7 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
         });
         expect(unauthSwitch.status).toBe(403);
 
-        // Clearing firebase-applet-config.json when persisted authority was firestore MUST fall back to setupRequired=true
+        // Clearing firebase-applet-config.json when persisted authority was firestore MUST fail closed without losing authority lock
         const clearedAuthFile = path.join(tmpDir, 'cleared-authority.json');
         const emptyFbFile = path.join(tmpDir, 'empty-firebase.json');
         fs.writeFileSync(emptyFbFile, '{}', 'utf8');
@@ -810,10 +810,11 @@ describe('Runtime Config, Production Fail-Closed Defaults & Backend Exclusivity'
             authorityFilePath: clearedAuthFile,
           })
         ).toMatchObject({
-          setupRequired: true,
+          setupRequired: false,
           firebaseConfigured: false,
           effectiveAuthoritativeBackend: null,
-          persistedAuthoritativeBackend: null,
+          persistedAuthoritativeBackend: 'firestore',
+          configErrorCode: 'FIREBASE_CONFIG_MISSING',
         });
       } finally {
         await new Promise<void>((r) => srv.close(() => r()));

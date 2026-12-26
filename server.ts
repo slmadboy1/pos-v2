@@ -73,9 +73,13 @@ import {
 } from './src/server/runtimeConfig';
 import {
   readPersistedBackendAuthority,
+  readPersistedBackendAuthorityDetailed,
   resolveSystemDatabaseState,
 } from './src/server/backendAuthorityStore';
-import { hasPersistedEncryptedMysqlCredentials } from './src/server/mysqlCredentialStore';
+import {
+  hasPersistedEncryptedMysqlCredentials,
+  readEncryptedMysqlCredentialsDetailed,
+} from './src/server/mysqlCredentialStore';
 import { registerSystemProvisioningRoutes } from './src/server/systemProvisioningRoutes';
 import {
   sanitizeFabricForPublicCatalog,
@@ -106,7 +110,11 @@ let SESSION_SIGNING_SECRET = '';
 try {
   SESSION_SIGNING_SECRET = resolveSessionSecret().secret;
 } catch (err: any) {
+  const authorityCheck = readPersistedBackendAuthorityDetailed();
+  const credCheck = readEncryptedMysqlCredentialsDetailed({ env: process.env });
   const isFirstRun =
+    authorityCheck.status === 'missing' &&
+    credCheck.status === 'missing' &&
     !getFirebaseProjectConfig().configured &&
     !isMysqlServerEnvConfigured(process.env) &&
     !hasPersistedEncryptedMysqlCredentials({ env: process.env });
@@ -1059,6 +1067,11 @@ registerErpServerRoutes({
   getMysqlConfig,
   resolveMysqlConfig: resolveMysqlConfigForRequest,
   resolvePersistedBackend: () => readPersistedBackendAuthority()?.authoritativeBackend || null,
+  resolveSystemState: () =>
+    resolveSystemDatabaseState({
+      env: process.env,
+      firebaseConfigured: getFirebaseProjectConfig().configured,
+    }),
   isPrivateOrRestrictedHost,
   validateMysqlDestination: resolveAndValidateMySqlDestination,
   createConnection: (cfg: ServerOwnedMysqlConfig) => openPinnedMySqlConnection(cfg),
@@ -1880,7 +1893,11 @@ async function startServer() {
     for (const errMsg of startupValidation.errors) {
       console.error('  -', errMsg);
     }
+    const authorityCheck = readPersistedBackendAuthorityDetailed();
+    const credCheck = readEncryptedMysqlCredentialsDetailed({ env: process.env });
     const isFirstRun =
+      authorityCheck.status === 'missing' &&
+      credCheck.status === 'missing' &&
       !getFirebaseProjectConfig().configured &&
       !isMysqlServerEnvConfigured(process.env) &&
       !hasPersistedEncryptedMysqlCredentials({ env: process.env });

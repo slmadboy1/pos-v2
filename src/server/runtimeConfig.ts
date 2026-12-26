@@ -2,6 +2,61 @@ import crypto from 'crypto';
 
 export type AuthoritativeBackend = 'mysql' | 'firestore';
 
+export type AuthDiagnosticCode =
+  | 'AUTH_CONFIG_UNAVAILABLE'
+  | 'AUTH_BACKEND_UNAVAILABLE'
+  | 'AUTH_DATABASE_UNAVAILABLE'
+  | 'AUTH_CREDENTIAL_LOOKUP_FAILED'
+  | 'AUTH_SESSION_INIT_FAILED';
+
+const DB_CONNECTIVITY_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'ECONNRESET',
+  'EAI_AGAIN',
+  'PROTOCOL_CONNECTION_LOST',
+  'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR',
+  'ER_ACCESS_DENIED_ERROR',
+  'ER_BAD_DB_ERROR',
+  'ER_CON_COUNT_ERROR',
+  'HANDSHAKE_SSL_ERROR',
+  'HANDSHAKE_NO_SSL_SUPPORT',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'SSRF_BLOCKED',
+  'SSRF_DNS_PRIVATE_IP',
+  'SSRF_PORT_BLOCKED',
+  'UNAVAILABLE',
+  'DEADLINE_EXCEEDED',
+  'RESOURCE_EXHAUSTED',
+]);
+
+export function isLikelyDbConnectivityError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err?.code || '').trim().toUpperCase();
+  if (DB_CONNECTIVITY_ERROR_CODES.has(code)) return true;
+  // gRPC numeric codes: 14 UNAVAILABLE, 4 DEADLINE_EXCEEDED, 7 PERMISSION_DENIED, 16 UNAUTHENTICATED
+  if (code === '14' || code === '4' || code === '7' || code === '16') return true;
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    msg.includes('econnrefused') ||
+    msg.includes('etimedout') ||
+    msg.includes('enotfound') ||
+    msg.includes('connection lost') ||
+    msg.includes('connect timeout') ||
+    msg.includes('could not load the default credentials') ||
+    msg.includes('permission_denied') ||
+    msg.includes('deadline exceeded') ||
+    msg.includes('service unavailable') ||
+    msg.includes('ssl') ||
+    msg.includes('access denied for user')
+  );
+}
+
 export interface ProductionConfigValidationResult {
   valid: boolean;
   isProduction: boolean;

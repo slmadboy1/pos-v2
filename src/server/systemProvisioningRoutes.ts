@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import mysql from 'mysql2/promise';
@@ -116,6 +117,8 @@ export function buildNonSensitiveCapabilities(params: {
     bootstrapEnabled: String(env.ERP_BOOTSTRAP_ENABLED || '').trim().toLowerCase() === 'true',
     setupRequired: state.setupRequired,
     conflict: state.conflict,
+    ...(state.configErrorCode ? { configErrorCode: state.configErrorCode } : {}),
+    ...(state.configError ? { configError: state.configError } : {}),
   };
 }
 
@@ -147,7 +150,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
     if (!proj.configured) {
       return res.json({ configured: false, config: null });
     }
-    const raw = readFirebaseAppletConfig(firebaseConfigPath);
+    const raw = readFirebaseAppletConfig(firebaseConfigPath, env);
     const validated = validateFirebaseConfigPayload(raw);
     if (!validated.valid || !validated.config) {
       return res.json({ configured: false, config: null });
@@ -230,11 +233,21 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
 
       const dir = path.dirname(firebaseConfigPath);
       if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       }
-      const tmpPath = `${firebaseConfigPath}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(validation.config, null, 2), 'utf8');
-      fs.renameSync(tmpPath, firebaseConfigPath);
+      const tmpPath = `${firebaseConfigPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, JSON.stringify(validation.config, null, 2), { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmpPath, firebaseConfigPath);
+        try {
+          fs.chmodSync(firebaseConfigPath, 0o600);
+        } catch {}
+      } catch (writeErr) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {}
+        throw writeErr;
+      }
 
       resetFirebaseAdminCache();
       deps.onFirebaseConfigured?.();
