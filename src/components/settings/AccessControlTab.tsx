@@ -360,8 +360,8 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
     currentUserId,
     currentUser,
     switchUser,
-    addStaffUser,
-    updateStaffUser,
+    addStaffUserAsync,
+    updateStaffUserAsync,
     updateStaffCredentials,
     deleteStaffUser,
     toggleStaffUserStatus,
@@ -386,6 +386,7 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
   const [revealedPins, setRevealedPins] = useState<Record<string, boolean>>({});
   const [modalSubTab, setModalSubTab] = useState<'profile' | 'modules' | 'permissions' | 'settings'>('profile');
   const [modalError, setModalError] = useState<string | null>(null);
+  const [isSavingUser, setIsSavingUser] = useState(false);
   const [userPermSearch, setUserPermSearch] = useState('');
 
   // Manager restrictions & Superadmin / RBAC Admin detection
@@ -628,8 +629,9 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
     setShowAddUserModal(true);
   };
 
-  const handleSaveUserForm = (e: React.FormEvent) => {
+  const handleSaveUserForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingUser) return;
     setModalError(null);
     const trimmedName = userFormData.name.trim();
     const trimmedUsername = userFormData.username.trim().toLowerCase();
@@ -694,26 +696,39 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
       }
     }
 
-    if (editingUser) {
-      const { pin: formPin, ...restProfile } = userFormData;
-      updateStaffUser(editingUser.id, {
-        ...restProfile,
-        ...(formPin ? { pin: formPin } : {}),
-        name: trimmedName,
-        username: trimmedUsername,
-      });
-      triggerSuccess(`Updated staff profile for ${trimmedName}`);
-    } else {
-      addStaffUser({
-        ...userFormData,
-        name: trimmedName,
-        username: trimmedUsername,
-      });
-      triggerSuccess(`Created new ${userFormData.role} account for ${trimmedName}`);
+    setIsSavingUser(true);
+    try {
+      if (editingUser) {
+        const { pin: formPin, ...restProfile } = userFormData;
+        const result = await updateStaffUserAsync(editingUser.id, {
+          ...restProfile,
+          ...(formPin ? { pin: formPin } : {}),
+          name: trimmedName,
+          username: trimmedUsername,
+        });
+        if (!result.success) {
+          setModalError(result.error || 'Could not save staff account changes. No changes were committed.');
+          return;
+        }
+        triggerSuccess(`Updated staff profile for ${trimmedName}`);
+      } else {
+        const result = await addStaffUserAsync({
+          ...userFormData,
+          name: trimmedName,
+          username: trimmedUsername,
+        });
+        if (!result.success) {
+          setModalError(result.error || 'Could not create staff account. No changes were committed.');
+          return;
+        }
+        triggerSuccess(`Created new ${userFormData.role} account for ${trimmedName}`);
+      }
+      setShowAddUserModal(false);
+      setEditingUser(null);
+      setModalError(null);
+    } finally {
+      setIsSavingUser(false);
     }
-    setShowAddUserModal(false);
-    setEditingUser(null);
-    setModalError(null);
   };
 
   const togglePinReveal = (userId: string) => {
@@ -2500,10 +2515,17 @@ export const AccessControlTab: React.FC<AccessControlTabProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                  disabled={isSavingUser}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  <span>{editingUser ? 'Update Account' : 'Save New Staff'}</span>
+                  <span>
+                    {isSavingUser
+                      ? 'Saving...'
+                      : editingUser
+                      ? 'Update Account'
+                      : 'Save New Staff'}
+                  </span>
                 </button>
               </div>
             </form>

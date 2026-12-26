@@ -119,6 +119,221 @@ export async function isFirestoreBootstrapMode(
   return true;
 }
 
+export interface FirestoreInstallationState {
+  status: 'fresh_install' | 'initialized' | 'partially_initialized';
+  bootstrapCompleted: boolean;
+  hasStaffUsers: boolean;
+  hasStaffCredentials: boolean;
+  hasStoreSettings: boolean;
+  hasSales: boolean;
+  hasAuditEvents: boolean;
+  reason?: string;
+}
+
+export async function inspectFirestoreInstallationState(
+  db: FirestoreAdminLike
+): Promise<FirestoreInstallationState> {
+  const [sealSnap, settingsSnap, staffSnap, privSnap, salesSnap, auditSnap] = await Promise.all([
+    db.collection('systemSecurity').doc('bootstrapState').get(),
+    db.collection('storeSettings').doc('global_config').get(),
+    db.collection('staffUsers').limit(1).get(),
+    db.collection('staffCredentialsPrivate').limit(1).get(),
+    db.collection('sales').limit(1).get(),
+    db.collection('auditEvents').limit(1).get(),
+  ]);
+
+  const bootstrapCompleted = Boolean(sealSnap.exists && sealSnap.data()?.completed === true);
+  const hasStaffUsers = !staffSnap.empty;
+  const hasStaffCredentials = !privSnap.empty;
+  const hasStoreSettings = settingsSnap.exists;
+  const hasSales = !salesSnap.empty;
+  const hasAuditEvents = !auditSnap.empty;
+
+  const anyData =
+    bootstrapCompleted ||
+    hasStaffUsers ||
+    hasStaffCredentials ||
+    hasStoreSettings ||
+    hasSales ||
+    hasAuditEvents;
+
+  if (!anyData) {
+    return {
+      status: 'fresh_install',
+      bootstrapCompleted,
+      hasStaffUsers,
+      hasStaffCredentials,
+      hasStoreSettings,
+      hasSales,
+      hasAuditEvents,
+    };
+  }
+
+  if (hasStaffUsers && hasStaffCredentials && (bootstrapCompleted || hasStoreSettings || hasSales)) {
+    return {
+      status: 'initialized',
+      bootstrapCompleted,
+      hasStaffUsers,
+      hasStaffCredentials,
+      hasStoreSettings,
+      hasSales,
+      hasAuditEvents,
+    };
+  }
+
+  if (hasStaffUsers && hasStaffCredentials) {
+    return {
+      status: 'initialized',
+      bootstrapCompleted,
+      hasStaffUsers,
+      hasStaffCredentials,
+      hasStoreSettings,
+      hasSales,
+      hasAuditEvents,
+    };
+  }
+
+  let reason = 'Database appears partially initialized. Manual recovery verification is required.';
+  if (hasStaffUsers && !hasStaffCredentials) {
+    reason = 'Staff profile records exist without corresponding protected credentials.';
+  } else if (hasStaffCredentials && !hasStaffUsers) {
+    reason = 'Protected credential records exist without corresponding staff profiles.';
+  } else if (bootstrapCompleted && (!hasStaffUsers || !hasStaffCredentials)) {
+    reason = 'Initial setup is marked complete, but no complete Super Admin account was found.';
+  } else if ((hasStoreSettings || hasSales || hasAuditEvents) && !hasStaffUsers) {
+    reason = 'Existing store records were found without an administrator account.';
+  }
+
+  return {
+    status: 'partially_initialized',
+    bootstrapCompleted,
+    hasStaffUsers,
+    hasStaffCredentials,
+    hasStoreSettings,
+    hasSales,
+    hasAuditEvents,
+    reason,
+  };
+}
+
+export async function createFirstSuperAdminFirestoreAtomic(params: {
+  db: FirestoreAdminLike;
+  staffId?: string;
+  fullName: string;
+  username: string;
+  email?: string;
+  phone?: string;
+  password: string;
+  pin: string;
+}): Promise<{
+  ok: boolean;
+  code?: 'BOOTSTRAP_SEALED' | 'PARTIALLY_INITIALIZED';
+  error?: string;
+  user?: Record<string, any>;
+}> {
+  const { db } = params;
+  const staffId = String(params.staffId || 'usr_superadmin').trim();
+  const fullName = String(params.fullName || '').trim();
+  const username = String(params.username || '').trim().toLowerCase();
+  const email = String(params.email || '').trim();
+  const phone = String(params.phone || '').trim();
+  const nowIso = new Date().toISOString();
+
+  // Pre-check outside transaction to catch non-empty collections cleanly
+  const preState = await inspectFirestoreInstallationState(db);
+  if (preState.status === 'initialized') {
+    return {
+      ok: false,
+      code: 'BOOTSTRAP_SEALED',
+      error: 'This system is already initialized. Please sign in normally.',
+    };
+  }
+  if (preState.status === 'partially_initialized') {
+    return {
+      ok: false,
+      code: 'PARTIALLY_INITIALIZED',
+      error: preState.reason || 'Database is partially initialized and cannot run fresh setup.',
+    };
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashSecretScrypt(params.password, salt).hash;
+  const pinHash = hashSecretScrypt(params.pin, salt).hash;
+
+  const cleanStaff: Record<string, any> = sanitizeFirestoreAdminData({
+    id: staffId,
+    name: fullName,
+    username,
+    ...(email ? { email } : {}),
+    ...(phone ? { phone } : {}),
+    role: 'super_admin',
+    assignedLocationId: 'all',
+    active: true,
+    isDummyAdmin: false,
+    sessionVersion: 1,
+    createdAt: nowIso.slice(0, 10),
+    updatedAt: nowIso,
+  });
+
+  const privDoc: Record<string, any> = sanitizeFirestoreAdminData({
+    staffId,
+    username,
+    credentialSalt: salt,
+    passwordHash,
+    pinHash,
+    updatedAt: nowIso,
+  });
+
+  let createdUser: Record<string, any> | undefined;
+  let txErrorCode: 'BOOTSTRAP_SEALED' | 'PARTIALLY_INITIALIZED' | undefined;
+  let txErrorMsg: string | undefined;
+
+  await db.runTransaction(async (tx) => {
+    const sealRef = db.collection('systemSecurity').doc('bootstrapState');
+    const settingsRef = db.collection('storeSettings').doc('global_config');
+    const staffRef = db.collection('staffUsers').doc(staffId);
+    const privRef = db.collection('staffCredentialsPrivate').doc(staffId);
+
+    const [sealSnap, settingsSnap, staffSnap, privSnap] = await Promise.all([
+      tx.get(sealRef),
+      tx.get(settingsRef),
+      tx.get(staffRef),
+      tx.get(privRef),
+    ]);
+
+    if (sealSnap.exists && sealSnap.data()?.completed === true) {
+      txErrorCode = 'BOOTSTRAP_SEALED';
+      txErrorMsg = 'This system is already initialized. Please sign in normally.';
+      return;
+    }
+    if (settingsSnap.exists || staffSnap.exists || privSnap.exists) {
+      txErrorCode = 'PARTIALLY_INITIALIZED';
+      txErrorMsg = 'Existing installation records were detected. Fresh setup aborted.';
+      return;
+    }
+
+    tx.set(staffRef, cleanStaff);
+    tx.set(privRef, privDoc);
+    tx.set(sealRef, {
+      completed: true,
+      completedAt: nowIso,
+      bootstrapAdminId: staffId,
+      source: 'ui_fresh_install',
+    });
+    createdUser = cleanStaff;
+  });
+
+  if (txErrorCode || !createdUser) {
+    return {
+      ok: false,
+      code: txErrorCode || 'BOOTSTRAP_SEALED',
+      error: txErrorMsg || 'Initial setup could not be completed.',
+    };
+  }
+
+  return { ok: true, user: createdUser };
+}
+
 export async function sealFirestoreBootstrapState(
   db: FirestoreAdminLike,
   bootstrapAdminId: string

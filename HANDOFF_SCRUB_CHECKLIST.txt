@@ -1,0 +1,122 @@
+================================================================================
+RAZT — HANDOFF SCRUB & REMOVAL CHECKLIST
+================================================================================
+Use this checklist before zipping, pushing, or transferring this project to
+another person, client, or organization. Do NOT run these deletions on a live
+production deployment you still use.
+
+--------------------------------------------------------------------------------
+1. REMOVE PROJECT-SPECIFIC & SENSITIVE FILES
+--------------------------------------------------------------------------------
+[ ] Delete your active Firebase client config:
+      rm -f firebase-applet-config.json
+    (KEEP firebase-applet-config.example.json)
+
+[ ] Remove any real environment files (do NOT share secrets):
+      rm -f .env .env.local .env.production .env.development
+    (KEEP .env.example — it only contains blank placeholders)
+
+[ ] Remove any local server runtime state (if present):
+      rm -rf data/
+    Specifically check for:
+      - data/erp-authority.json
+      - data/erp-mysql-credentials.enc.json
+      - any separate credential encryption key file (ERP_CREDENTIAL_KEY_FILE)
+
+[ ] Skip generated / local folders when zipping or copying:
+      - node_modules/
+      - dist/
+      - build/
+      - coverage/
+      - .aistudio/
+      - .git/ (unless intentionally transferring full commit history)
+      - *.log
+
+--------------------------------------------------------------------------------
+2. UPDATE .gitignore (RECOMMENDED BEFORE PUSHING TO GIT)
+--------------------------------------------------------------------------------
+[ ] Add these lines to .gitignore so runtime credentials and keys can never be
+    committed accidentally:
+      data/
+      *.enc.json
+      *.key
+      firebase-adminsdk-*.json
+
+    (Verify .gitignore already ignores .env*, firebase-applet-config.json,
+     and data/erp-authority.json — keep !.env.example.)
+
+--------------------------------------------------------------------------------
+3. SCRUB YOUR FIREBASE PROJECT ID FROM DOCS
+--------------------------------------------------------------------------------
+Replace or remove any mention of your old Firebase project ID (royalos-de538):
+[ ] README.md (line 724)
+[ ] FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt (line 179)
+
+Quick search command to confirm nothing personal remains:
+  grep -rnIE "royalos-de538|firebase-adminsdk|BEGIN PRIVATE KEY|ais-dev-|ais-pre-|@gmail\.com" \
+    . --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.git --exclude-dir=.aistudio
+
+--------------------------------------------------------------------------------
+4. DO NOT SHARE CLOUD ACCOUNTS, DATABASES, OR LIVE SECRETS
+--------------------------------------------------------------------------------
+[ ] Database: Have the recipient create their own empty Firestore database or
+    MySQL 8.x/InnoDB database. Do NOT hand over your live database.
+    (Only if intentionally resetting an empty test DB: wipe staffUsers,
+     staffCredentialsPrivate, systemSecurity/bootstrapState, terminalSessions,
+     storeSettings, sales, returns, journalEntries, fabrics, auditEvents, etc.)
+
+[ ] Hosting / Cloudflare: Do NOT transfer your existing Cloud Run/Node host,
+    Cloudflare project, or Google Cloud service accounts.
+
+[ ] Secrets the recipient must generate fresh in their own server environment:
+      - SESSION_SECRET (32+ random characters)
+      - ERP_BOOTSTRAP_SECRET (only if using secret-gated automation bootstrap)
+      - ERP_CREDENTIAL_ENCRYPTION_KEY (32+ random characters, if self-hosted MySQL)
+      - MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DATABASE
+        (if using MySQL)
+      - FIREBASE_APPLET_CONFIG_JSON (or upload in the Setup Wizard for Firestore)
+      - API_ORIGIN (if hosting frontend behind Cloudflare Pages proxy)
+
+[ ] Verify no service-account JSON key files are inside the folder or zip.
+
+--------------------------------------------------------------------------------
+5. FILES SAFE TO KEEP IN THE HANDOFF COPY
+--------------------------------------------------------------------------------
+  - src/ (application source & tests)
+  - functions/api/[[path]].ts (Cloudflare proxy)
+  - public/, scripts/, server.ts, index.html, vite.config.ts, tsconfig.json
+  - package.json, package-lock.json, bun.lock, eslint.config.mjs, metadata.json
+  - firestore.rules
+  - firebase-blueprint.json
+  - firebase-applet-config.example.json
+  - .env.example
+  - FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt (after scrubbing project ID)
+  - README.md (after scrubbing project ID)
+
+--------------------------------------------------------------------------------
+6. QUICK VERIFY AFTER SCRUBBING
+--------------------------------------------------------------------------------
+[ ] Confirm `firebase-applet-config.json` is deleted.
+[ ] Confirm no `.env` (other than `.env.example`) or `data/` folder remains.
+[ ] Run the grep command in Section 3 and confirm zero private matches.
+[ ] Give the recipient `FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt` so they can
+    connect their own backend and create their first Super Admin from the UI.
+
+--------------------------------------------------------------------------------
+7. ONE-COMMAND AUTO-SCRUB (RUN ONLY ON A COPY, NEVER YOUR LIVE PROJECT)
+--------------------------------------------------------------------------------
+Windows Command Prompt (cmd.exe) — run from the project root folder:
+
+  (if exist firebase-applet-config.json del /f /q firebase-applet-config.json) & (for %F in (.env .env.local .env.production .env.development) do @if exist "%F" del /f /q "%F") & (for %D in (data node_modules dist build coverage .aistudio) do @if exist "%D" rmdir /s /q "%D") & (if exist *.log del /f /q *.log) & powershell -NoProfile -Command "$nl=[char]13+[char]10; foreach($f in 'README.md','FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt'){if(Test-Path $f){(Get-Content $f -Raw) -replace 'royalos-de538','YOUR_FIREBASE_PROJECT_ID' | Set-Content $f -NoNewline}}; $g=if(Test-Path '.gitignore'){Get-Content '.gitignore' -Raw}else{''}; foreach($l in 'data/','*.enc.json','*.key','firebase-adminsdk-*.json'){if($g -notmatch [regex]::Escape($l)){$g=$g.TrimEnd()+$nl+$l}}; Set-Content '.gitignore' ($g+$nl) -NoNewline" & findstr /s /i /n /c:"royalos-de538" /c:"firebase-adminsdk" /c:"BEGIN PRIVATE KEY" /c:"ais-dev-" /c:"ais-pre-" *.*
+
+  NOTE: Review the `findstr` output at the end — it should show no private
+  matches (only this checklist file itself may match the example text).
+  Delete `firebase-adminsdk-*.json` manually if any appear.
+
+macOS / Linux (bash) — run from the project root folder:
+
+  rm -rf firebase-applet-config.json .env .env.local .env.production .env.development data node_modules dist build coverage .aistudio *.log && \
+  for f in README.md FIRST_TIME_FIRESTORE_SUPERADMIN_SETUP.txt; do [ -f "$f" ] && sed -i.bak 's/royalos-de538/YOUR_FIREBASE_PROJECT_ID/g' "$f" && rm -f "$f.bak"; done && \
+  for l in 'data/' '*.enc.json' '*.key' 'firebase-adminsdk-*.json'; do grep -qxF "$l" .gitignore 2>/dev/null || printf '%s\n' "$l" >> .gitignore; done && \
+  grep -rnIE "royalos-de538|firebase-adminsdk|BEGIN PRIVATE KEY|ais-dev-|ais-pre-|@gmail\.com" . --exclude="HANDOFF_SCRUB_CHECKLIST.txt" --exclude-dir=.git || echo "CLEAN: No private references found."
+================================================================================

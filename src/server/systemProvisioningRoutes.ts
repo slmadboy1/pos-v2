@@ -13,11 +13,17 @@ import {
   verifyServerBootstrapSecret,
 } from './erpAuth';
 import {
+  getAdminFirestore,
   getFirebaseProjectConfig,
+  isFirestoreAdminPermissionError,
   readFirebaseAppletConfig,
   resetFirebaseAdminCache,
   validateFirebaseConfigPayload,
 } from './firebaseAdmin';
+import {
+  FirestoreAdminLike,
+  inspectFirestoreInstallationState,
+} from './firestoreAuth';
 import {
   buildServerOwnedMysqlConfig,
   openPinnedMySqlConnection,
@@ -70,6 +76,8 @@ export interface SystemProvisioningRouteDeps {
     cfg: ServerOwnedMysqlConfig,
     opts?: { includeDatabase?: boolean; env?: Record<string, string | undefined> }
   ) => Promise<mysql.Connection>;
+  getFirestoreDb?: () => FirestoreAdminLike;
+  verifyFirestoreConnection?: () => Promise<{ ok: boolean; code?: string; error?: string }>;
   onFirebaseConfigured?: () => void;
 }
 
@@ -141,6 +149,206 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         credentialKeyFilePath,
       })
     );
+  });
+
+  app.get('/api/system/setup-status', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const env = getEnv();
+    const proj = getFirebaseProjectConfig(firebaseConfigPath, env);
+    const state = resolveSystemDatabaseState({
+      env,
+      firebaseConfigured: proj.configured,
+      authorityFilePath,
+      credentialStorePath,
+      credentialKeyFilePath,
+    });
+
+    const sessionServiceAvailable = Boolean(
+      signingSecret && (!isProductionNodeEnv(env) || signingSecret.length >= 32)
+    );
+
+    const baseReadiness = {
+      backendReachable: true,
+      authoritativeBackendSelected: Boolean(state.effectiveAuthoritativeBackend && !state.conflict && !state.configError),
+      databaseReachable: false,
+      databaseInitialized: false,
+      authServiceAvailable: false,
+      credentialWriterAvailable: false,
+      sessionServiceAvailable,
+    };
+
+    if (state.configError) {
+      return res.status(503).json({
+        status: 'config_error',
+        provider: state.persistedAuthoritativeBackend || state.authoritativeBackendLock || null,
+        bootstrapCompleted: false,
+        readiness: baseReadiness,
+        code: state.configErrorCode || 'AUTH_CONFIG_UNAVAILABLE',
+        message: state.configError,
+      });
+    }
+
+    if (state.conflict) {
+      return res.status(503).json({
+        status: 'setup_required',
+        provider: null,
+        bootstrapCompleted: false,
+        readiness: baseReadiness,
+        code: 'AUTHORITATIVE_BACKEND_CONFLICT',
+        message: 'Both Firebase and MySQL configurations were detected. Select one authoritative backend.',
+      });
+    }
+
+    if (state.setupRequired || !state.effectiveAuthoritativeBackend) {
+      return res.json({
+        status: 'setup_required',
+        provider: null,
+        bootstrapCompleted: false,
+        readiness: baseReadiness,
+      });
+    }
+
+    const provider = state.effectiveAuthoritativeBackend;
+
+    if (provider === 'firestore') {
+      try {
+        const fsDb = deps.getFirestoreDb
+          ? deps.getFirestoreDb()
+          : (getAdminFirestore() as unknown as FirestoreAdminLike);
+        const installState = await inspectFirestoreInstallationState(fsDb);
+        const ready = {
+          backendReachable: true,
+          authoritativeBackendSelected: true,
+          databaseReachable: true,
+          databaseInitialized: true,
+          authServiceAvailable: sessionServiceAvailable,
+          credentialWriterAvailable: true,
+          sessionServiceAvailable,
+        };
+        return res.json({
+          status: installState.status,
+          provider: 'firestore',
+          bootstrapCompleted: installState.bootstrapCompleted,
+          readiness: ready,
+          ...(installState.reason ? { message: installState.reason } : {}),
+        });
+      } catch (err: any) {
+        const isPerm = isFirestoreAdminPermissionError(err);
+        return res.status(503).json({
+          status: 'backend_unavailable',
+          provider: 'firestore',
+          bootstrapCompleted: false,
+          readiness: baseReadiness,
+          code: isPerm ? 'FIRESTORE_ADMIN_IAM_REQUIRED' : 'AUTH_DATABASE_UNAVAILABLE',
+          message: isPerm
+            ? 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user) on the server runtime service account.'
+            : 'Unable to reach Cloud Firestore from the server. Check connectivity and configuration.',
+        });
+      }
+    }
+
+    // Provider: MySQL
+    const cfgCheck = buildServerOwnedMysqlConfig({
+      bodyConfig: { activeProvider: 'mysql' },
+      env,
+      credentialStorePath,
+      credentialKeyFilePath,
+    });
+    if (!cfgCheck.allowed || !cfgCheck.config) {
+      return res.status(503).json({
+        status: 'config_error',
+        provider: 'mysql',
+        bootstrapCompleted: false,
+        readiness: baseReadiness,
+        code: cfgCheck.code || 'MYSQL_SERVER_NOT_CONFIGURED',
+        message: cfgCheck.error || 'Server MySQL configuration is unavailable.',
+      });
+    }
+
+    let conn: mysql.Connection | null = null;
+    try {
+      const connector = deps.createConnection || openPinnedMySqlConnection;
+      conn = await connector(cfgCheck.config, { includeDatabase: true, env });
+      await conn.query('SELECT 1');
+
+      let bootstrapCompleted = false;
+      let hasStaff = false;
+      let hasCreds = false;
+      let hasOtherData = false;
+
+      try {
+        const [sealRows]: any = await conn.query(
+          'SELECT completed FROM `erp_bootstrap_state` WHERE id = ? LIMIT 1',
+          ['singleton']
+        );
+        bootstrapCompleted = Boolean(sealRows?.[0]?.completed === 1 || sealRows?.[0]?.completed === true);
+      } catch (e: any) {
+        if (e?.code !== 'ER_NO_SUCH_TABLE') throw e;
+      }
+
+      try {
+        const [rows]: any = await conn.query('SELECT COUNT(*) AS cnt FROM `staff_users`');
+        hasStaff = Number(rows?.[0]?.cnt || 0) > 0;
+      } catch (e: any) {
+        if (e?.code !== 'ER_NO_SUCH_TABLE') throw e;
+      }
+
+      try {
+        const [rows]: any = await conn.query('SELECT COUNT(*) AS cnt FROM `staff_credentials_private`');
+        hasCreds = Number(rows?.[0]?.cnt || 0) > 0;
+      } catch (e: any) {
+        if (e?.code !== 'ER_NO_SUCH_TABLE') throw e;
+      }
+
+      for (const tbl of ['store_settings', 'sales', 'audit_events']) {
+        try {
+          const [rows]: any = await conn.query(`SELECT COUNT(*) AS cnt FROM \`${tbl}\``);
+          if (Number(rows?.[0]?.cnt || 0) > 0) hasOtherData = true;
+        } catch (e: any) {
+          if (e?.code !== 'ER_NO_SUCH_TABLE') throw e;
+        }
+      }
+
+      await conn.end();
+      conn = null;
+
+      let status: 'fresh_install' | 'initialized' | 'partially_initialized' = 'fresh_install';
+      let message: string | undefined;
+      if (!bootstrapCompleted && !hasStaff && !hasCreds && !hasOtherData) {
+        status = 'fresh_install';
+      } else if (hasStaff && hasCreds) {
+        status = 'initialized';
+      } else {
+        status = 'partially_initialized';
+        message = 'MySQL database appears partially initialized. Manual recovery verification is required.';
+      }
+
+      return res.json({
+        status,
+        provider: 'mysql',
+        bootstrapCompleted,
+        readiness: {
+          backendReachable: true,
+          authoritativeBackendSelected: true,
+          databaseReachable: true,
+          databaseInitialized: true,
+          authServiceAvailable: sessionServiceAvailable,
+          credentialWriterAvailable: true,
+          sessionServiceAvailable,
+        },
+        ...(message ? { message } : {}),
+      });
+    } catch (err: any) {
+      if (conn) try { await conn.end(); } catch {}
+      return res.status(503).json({
+        status: 'backend_unavailable',
+        provider: 'mysql',
+        bootstrapCompleted: false,
+        readiness: baseReadiness,
+        code: 'AUTH_DATABASE_UNAVAILABLE',
+        message: formatProvisioningMysqlError(err, cfgCheck.config, env),
+      });
+    }
   });
 
   app.get('/api/system/firebase-web-config', (_req, res) => {
@@ -367,6 +575,36 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
               proj.reason ||
               'Firebase project configuration is not valid. Upload or configure valid Firebase credentials first.',
           });
+        }
+
+        // Verify real server-side Admin SDK / ADC Firestore connectivity BEFORE saving authority
+        if (deps.verifyFirestoreConnection) {
+          const check = await deps.verifyFirestoreConnection();
+          if (!check.ok) {
+            return res.status(503).json({
+              success: false,
+              code: check.code || 'AUTH_DATABASE_UNAVAILABLE',
+              error:
+                check.error ||
+                'Backend could not verify Firestore connectivity using the server Admin SDK.',
+            });
+          }
+        } else {
+          try {
+            const fsDb = deps.getFirestoreDb
+              ? deps.getFirestoreDb()
+              : (getAdminFirestore() as unknown as FirestoreAdminLike);
+            await fsDb.collection('systemSecurity').doc('bootstrapState').get();
+          } catch (fsErr: any) {
+            const isPerm = isFirestoreAdminPermissionError(fsErr);
+            return res.status(503).json({
+              success: false,
+              code: isPerm ? 'FIRESTORE_ADMIN_IAM_REQUIRED' : 'AUTH_DATABASE_UNAVAILABLE',
+              error: isPerm
+                ? 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user) on the runtime service account.'
+                : 'Backend could not connect to Cloud Firestore. Verify your Firebase project ID, database ID, and server credentials.',
+            });
+          }
         }
 
         writePersistedBackendAuthority(

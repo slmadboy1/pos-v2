@@ -6,6 +6,7 @@ import {
   ErpOverrideClaims,
   ErpSessionUser,
   extractErpSessionFromRequest,
+  isMySqlBootstrapEligible,
   issueOverrideToken,
   issueSessionTokenForUser,
   markOverrideConsumedInMemory,
@@ -17,6 +18,7 @@ import {
   SESSION_REFRESH_INTERVAL_MS,
   SESSION_REMEMBER_TTL_MS,
   setSessionCookie,
+  upsertMySqlStaffWithCredentials,
   userHasBranchAccess,
   verifyErpToken,
   verifyMySqlStaffCredential,
@@ -26,6 +28,7 @@ import {
   AuthThrottleStoreUnavailableError,
   defaultAuthThrottleGuard,
   isStrongSecurityPin,
+  validateStrongAdminPassword,
 } from './authThrottle';
 import { resolveTrustedClientIp } from './rateLimiter';
 import {
@@ -80,6 +83,7 @@ import {
   isFirestoreAdminPermissionError,
 } from './firebaseAdmin';
 import {
+  createFirstSuperAdminFirestoreAtomic,
   FirebaseAdminAuthLike,
   FirestoreAdminLike,
   resolveFirestoreLiveStaff,
@@ -1814,6 +1818,282 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return res.status(500).json({
         success: false,
         error: sanitizeServerErrorMessage(err, 'Firestore override verification failed.'),
+      });
+    }
+  });
+
+  app.post('/api/auth/setup-first-admin', apiRateLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+    const fullName = String(req.body?.fullName || '').trim();
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const email = String(req.body?.email || '').trim();
+    const phone = String(req.body?.phone || '').trim();
+    const password = String(req.body?.password ?? '');
+    const confirmPassword = String(req.body?.confirmPassword ?? '');
+    const pin = String(req.body?.pin ?? '').trim();
+    const confirmPin = String(req.body?.confirmPin ?? '').trim();
+
+    if (fullName.length < 2 || fullName.length > 120) {
+      return res.status(400).json({
+        success: false,
+        committed: false,
+        code: 'INVALID_FULL_NAME',
+        error: 'Full Name must be between 2 and 120 characters.',
+      });
+    }
+    if (!/^[a-zA-Z0-9._-]{3,64}$/.test(username)) {
+      return res.status(400).json({
+        success: false,
+        committed: false,
+        code: 'INVALID_USERNAME',
+        error: 'Username must be 3–64 characters and contain only letters, numbers, dots, underscores, or hyphens.',
+      });
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({
+        success: false,
+        committed: false,
+        code: 'INVALID_EMAIL',
+        error: 'Please enter a valid email address.',
+      });
+    }
+    if (password !== confirmPassword) {
+      return res.status(400).json({
+        success: false,
+        committed: false,
+        code: 'PASSWORD_MISMATCH',
+        error: 'Password and Confirm Password do not match.',
+      });
+    }
+    const pwdCheck = validateStrongAdminPassword(password);
+    if (!pwdCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        committed: false,
+        code: 'WEAK_PASSWORD',
+        error: pwdCheck.error || 'Password does not meet security requirements.',
+      });
+    }
+    if (pin !== confirmPin) {
+      return res.status(400).json({
+        success: false,
+        committed: false,
+        code: 'PIN_MISMATCH',
+        error: 'PIN and Confirm PIN do not match.',
+      });
+    }
+    if (!isStrongSecurityPin(pin, 'super_admin')) {
+      return res.status(400).json({
+        success: false,
+        committed: false,
+        code: 'WEAK_PIN',
+        error: 'PIN must be at least 6 digits and cannot use repeated or sequential numbers.',
+      });
+    }
+
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    const finalizeCreatedAdmin = (createdUser: {
+      id: string;
+      username: string;
+      name: string;
+      role: string;
+      assignedLocationId: string;
+      sessionVersion?: number;
+      email?: string;
+      phone?: string;
+      active?: boolean;
+    }) => {
+      const safeUser = {
+        id: createdUser.id,
+        username: createdUser.username,
+        name: createdUser.name,
+        role: createdUser.role,
+        assignedLocationId: createdUser.assignedLocationId || 'all',
+        active: createdUser.active !== false,
+        sessionVersion: Number(createdUser.sessionVersion ?? 1) || 1,
+        ...(createdUser.email ? { email: createdUser.email } : {}),
+        ...(createdUser.phone ? { phone: createdUser.phone } : {}),
+      };
+      try {
+        const expiresAt = Date.now() + SESSION_IDLE_TTL_MS;
+        const token = issueSessionTokenForUser(safeUser, signingSecret, { rememberMe: false });
+        setSessionCookie(res, token, { rememberMe: false });
+        return res.status(201).json({
+          success: true,
+          committed: true,
+          autoLogin: true,
+          token,
+          user: safeUser,
+          rememberMe: false,
+          expiresAt,
+          idleTimeoutMs: SESSION_IDLE_TTL_MS,
+        });
+      } catch {
+        return res.status(201).json({
+          success: true,
+          committed: true,
+          autoLogin: false,
+          user: safeUser,
+          code: 'AUTO_LOGIN_FAILED',
+          message:
+            'Super Admin was created successfully, but automatic login could not be completed. Please log in manually.',
+        });
+      }
+    };
+
+    if (provider === 'firestore') {
+      try {
+        const fsDb = getFirestoreDb();
+        const result = await createFirstSuperAdminFirestoreAtomic({
+          db: fsDb,
+          fullName,
+          username,
+          email,
+          phone,
+          password,
+          pin,
+        });
+        if (!result.ok || !result.user) {
+          const statusCode = result.code === 'PARTIALLY_INITIALIZED' ? 409 : 403;
+          return res.status(statusCode).json({
+            success: false,
+            committed: false,
+            code: result.code || 'BOOTSTRAP_SEALED',
+            error: result.error || 'Initial setup is not available for this database.',
+          });
+        }
+        return finalizeCreatedAdmin({
+          id: String(result.user.id),
+          username: String(result.user.username),
+          name: String(result.user.name),
+          role: String(result.user.role),
+          assignedLocationId: String(result.user.assignedLocationId || 'all'),
+          sessionVersion: Number(result.user.sessionVersion ?? 1),
+          email: result.user.email ? String(result.user.email) : undefined,
+          phone: result.user.phone ? String(result.user.phone) : undefined,
+          active: true,
+        });
+      } catch (err: any) {
+        if (isFirestoreAdminPermissionError(err)) {
+          return res.status(503).json({
+            success: false,
+            committed: false,
+            code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+            diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
+            error: 'Could not create Super Admin. No changes were committed. Please retry.',
+          });
+        }
+        return res.status(503).json({
+          success: false,
+          committed: false,
+          code: 'ADMIN_CREATE_FAILED',
+          diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
+          error: 'Could not create Super Admin. No changes were committed. Please retry.',
+        });
+      }
+    }
+
+    // Provider: MySQL
+    const cfg = resolveEffectiveMysqlConfig(req, res, 'super_admin');
+    if (!cfg) return;
+    if (!cfg?.host || (isPrivateOrRestrictedHost(cfg.host, Number(cfg.port || 3306)) && !createConnection)) {
+      return res.status(503).json({
+        success: false,
+        committed: false,
+        code: 'MYSQL_CONFIG_UNAVAILABLE',
+        diagnosticCode: 'AUTH_CONFIG_UNAVAILABLE',
+        error: 'Could not create Super Admin. No changes were committed. Please retry.',
+      });
+    }
+
+    let conn: mysql.Connection | null = null;
+    try {
+      conn = await openMySqlConnection(cfg);
+      const eligibility = await isMySqlBootstrapEligible(conn);
+      if (!eligibility.eligible) {
+        await conn.end();
+        conn = null;
+        const isPartial = String(eligibility.reason || '').includes('staff_users') === false &&
+          String(eligibility.reason || '').includes('BOOTSTRAP_ALREADY_INITIALIZED');
+        return res.status(isPartial ? 409 : 403).json({
+          success: false,
+          committed: false,
+          code: isPartial ? 'PARTIALLY_INITIALIZED' : 'BOOTSTRAP_SEALED',
+          error: eligibility.reason || 'This system is already initialized. Please sign in normally.',
+        });
+      }
+
+      // Ensure core auth tables exist before transactional admin creation
+      await conn.query(
+        `CREATE TABLE IF NOT EXISTS staff_users (
+          id VARCHAR(64) PRIMARY KEY,
+          name VARCHAR(255) NOT NULL,
+          username VARCHAR(64) UNIQUE NOT NULL,
+          role VARCHAR(64) NOT NULL,
+          assignedLocationId VARCHAR(64),
+          phone VARCHAR(64),
+          email VARCHAR(128),
+          active TINYINT(1) NOT NULL DEFAULT 1,
+          sessionVersion INT NOT NULL DEFAULT 1,
+          customPermissions JSON
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+      );
+      await conn.query(
+        `CREATE TABLE IF NOT EXISTS staff_credentials_private (
+          staffId VARCHAR(64) PRIMARY KEY,
+          username VARCHAR(64) UNIQUE NOT NULL,
+          passwordHash VARCHAR(255),
+          pinHash VARCHAR(255),
+          credentialSalt VARCHAR(128) NOT NULL,
+          updatedAt VARCHAR(64) NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+      );
+
+      const staffId = 'usr_superadmin';
+      const upserted = await upsertMySqlStaffWithCredentials({
+        conn,
+        staffUser: {
+          id: staffId,
+          name: fullName,
+          username,
+          role: 'super_admin',
+          assignedLocationId: 'all',
+          ...(email ? { email } : {}),
+          ...(phone ? { phone } : {}),
+          active: true,
+          sessionVersion: 1,
+        },
+        password,
+        pin,
+        sealBootstrap: true,
+      });
+      await conn.end();
+      conn = null;
+
+      return finalizeCreatedAdmin({
+        id: staffId,
+        username,
+        name: fullName,
+        role: 'super_admin',
+        assignedLocationId: 'all',
+        sessionVersion: upserted.sessionVersion,
+        ...(email ? { email } : {}),
+        ...(phone ? { phone } : {}),
+        active: true,
+      });
+    } catch (err: any) {
+      if (conn) try { await conn.end(); } catch {}
+      return res.status(503).json({
+        success: false,
+        committed: false,
+        code: 'ADMIN_CREATE_FAILED',
+        diagnosticCode: isLikelyDbConnectivityError(err)
+          ? 'AUTH_DATABASE_UNAVAILABLE'
+          : 'AUTH_CREDENTIAL_LOOKUP_FAILED',
+        error: 'Could not create Super Admin. No changes were committed. Please retry.',
       });
     }
   });

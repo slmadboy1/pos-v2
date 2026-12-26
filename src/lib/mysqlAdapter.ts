@@ -43,7 +43,34 @@ export interface SystemCapabilities {
   bootstrapEnabled: boolean;
   setupRequired?: boolean;
   conflict?: boolean;
+  configErrorCode?: string;
+  configError?: string;
   isStaticClientDeployment?: boolean;
+}
+
+export interface SystemSetupReadiness {
+  backendReachable: boolean;
+  authoritativeBackendSelected: boolean;
+  databaseReachable: boolean;
+  databaseInitialized: boolean;
+  authServiceAvailable: boolean;
+  credentialWriterAvailable: boolean;
+  sessionServiceAvailable: boolean;
+}
+
+export interface SystemSetupStatus {
+  status:
+    | 'setup_required'
+    | 'fresh_install'
+    | 'initialized'
+    | 'partially_initialized'
+    | 'backend_unavailable'
+    | 'config_error';
+  provider: 'mysql' | 'firestore' | null;
+  bootstrapCompleted: boolean;
+  readiness: SystemSetupReadiness;
+  code?: string;
+  message?: string;
 }
 
 /**
@@ -74,6 +101,10 @@ let lastCapabilitiesError: string | null = null;
 
 export function getLastCapabilitiesError(): string | null {
   return lastCapabilitiesError;
+}
+
+export function setInMemorySessionToken(token: string | null): void {
+  inMemorySessionToken = token && token.trim() ? token.trim() : null;
 }
 
 async function fetchWithTimeout(
@@ -198,6 +229,134 @@ export async function fetchSystemCapabilities(forceRefresh = false): Promise<Sys
     }
   })();
   return capabilitiesPromise;
+}
+
+export async function fetchSystemSetupStatus(): Promise<SystemSetupStatus> {
+  const unavailableReadiness: SystemSetupReadiness = {
+    backendReachable: false,
+    authoritativeBackendSelected: false,
+    databaseReachable: false,
+    databaseInitialized: false,
+    authServiceAvailable: false,
+    credentialWriterAvailable: false,
+    sessionServiceAvailable: false,
+  };
+  if (typeof fetch !== 'function') {
+    return {
+      status: 'backend_unavailable',
+      provider: null,
+      bootstrapCompleted: false,
+      readiness: unavailableReadiness,
+      code: 'AUTH_BACKEND_UNAVAILABLE',
+      message: 'Authoritative backend is unreachable.',
+    };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      '/api/system/setup-status',
+      {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      },
+      12000
+    );
+    const data = await safeParseResponse(res);
+    if (data && typeof data.status === 'string' && data.readiness) {
+      return data as unknown as SystemSetupStatus;
+    }
+    return {
+      status: 'backend_unavailable',
+      provider: null,
+      bootstrapCompleted: false,
+      readiness: unavailableReadiness,
+      code: data?.code || 'AUTH_BACKEND_UNAVAILABLE',
+      message: data?.message || data?.error || `Server returned HTTP ${res.status} during setup status check.`,
+    };
+  } catch (err: any) {
+    return {
+      status: 'backend_unavailable',
+      provider: null,
+      bootstrapCompleted: false,
+      readiness: unavailableReadiness,
+      code: 'AUTH_BACKEND_UNAVAILABLE',
+      message: err?.message || 'Unable to verify backend setup status.',
+    };
+  }
+}
+
+export async function setupFirstSuperAdmin(params: {
+  fullName: string;
+  username: string;
+  email?: string;
+  phone?: string;
+  password: string;
+  confirmPassword: string;
+  pin: string;
+  confirmPin: string;
+}): Promise<{
+  success: boolean;
+  committed: boolean;
+  autoLogin?: boolean;
+  token?: string;
+  user?: any;
+  rememberMe?: boolean;
+  expiresAt?: number;
+  idleTimeoutMs?: number | null;
+  code?: string;
+  diagnosticCode?: string;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/setup-first-admin',
+      {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify(params),
+      },
+      20000
+    );
+    const data = await safeParseResponse(res);
+    if (res.ok && data?.success && data?.committed) {
+      if (data.autoLogin && data.token) {
+        inMemorySessionToken = String(data.token);
+      }
+      return {
+        success: true,
+        committed: true,
+        autoLogin: Boolean(data.autoLogin),
+        token: data.token,
+        user: data.user,
+        rememberMe: Boolean(data.rememberMe),
+        expiresAt: data.expiresAt,
+        idleTimeoutMs: data.idleTimeoutMs,
+        code: data.code,
+        message: data.message,
+      };
+    }
+    return {
+      success: false,
+      committed: false,
+      code: data?.code,
+      diagnosticCode: data?.diagnosticCode,
+      error: data?.error || 'Could not create Super Admin. No changes were committed. Please retry.',
+    };
+  } catch {
+    return {
+      success: false,
+      committed: false,
+      code: 'AUTH_BACKEND_UNAVAILABLE',
+      error: 'Could not create Super Admin. No changes were committed. Please retry.',
+    };
+  }
 }
 
 export async function activateServerBackend(params: {

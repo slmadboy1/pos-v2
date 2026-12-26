@@ -9,7 +9,8 @@ import { RoleDashboard } from './components/dashboard/RoleDashboard';
 import { ModuleErrorBoundary } from './components/common/ModuleErrorBoundary';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { formatDocumentTitle } from './utils/systemBrand';
-import { DatabaseSetupWizardModal } from './components/settings/DatabaseSetupWizardModal';
+import { DatabaseSetupWizardModal, AdminCreatedPayload } from './components/settings/DatabaseSetupWizardModal';
+import { fetchSystemSetupStatus, SystemSetupStatus } from './lib/mysqlAdapter';
 
 // Code-split secondary ERP modules so POS & Storefront load fast (with dynamic-import retry recovery)
 const InventoryManager = lazyWithRetry(() =>
@@ -371,6 +372,7 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
 function RootAppRouter() {
   const {
     isAuthenticated,
+    adoptAuthenticatedSession,
     storeSettings,
     updateDatabaseConfig,
     serverCapabilities,
@@ -380,6 +382,39 @@ function RootAppRouter() {
   } = useApp();
   const [currentView, setCurrentView] = useState<AppRouteView>(() => getInitialRoute());
   const [forceSetupWizard, setForceSetupWizard] = useState<boolean>(false);
+  const [setupStatus, setSetupStatus] = useState<SystemSetupStatus | null>(null);
+  const [setupStatusChecked, setSetupStatusChecked] = useState<boolean>(false);
+
+  const checkSetupStatus = useCallback(async () => {
+    const status = await fetchSystemSetupStatus();
+    setSetupStatus(status);
+    setSetupStatusChecked(true);
+    return status;
+  }, []);
+
+  useEffect(() => {
+    if (!capabilitiesChecked || !serverCapabilities) return;
+    if (
+      serverCapabilities.isStaticClientDeployment ||
+      serverCapabilities.setupRequired ||
+      serverCapabilities.conflict ||
+      serverCapabilities.configError ||
+      !serverCapabilities.effectiveAuthoritativeBackend
+    ) {
+      setSetupStatus(null);
+      setSetupStatusChecked(true);
+      return;
+    }
+    void checkSetupStatus();
+  }, [
+    capabilitiesChecked,
+    serverCapabilities?.effectiveAuthoritativeBackend,
+    serverCapabilities?.setupRequired,
+    serverCapabilities?.conflict,
+    serverCapabilities?.configError,
+    serverCapabilities?.isStaticClientDeployment,
+    checkSetupStatus,
+  ]);
 
   // Global Theme Synchronization across entire application (Light / Dark / System OS)
   useEffect(() => {
@@ -584,6 +619,52 @@ function RootAppRouter() {
     );
   }
 
+  const handleAdminCreated = async (payload: AdminCreatedPayload) => {
+    if (payload.autoLogin && payload.user) {
+      adoptAuthenticatedSession({
+        user: payload.user,
+        token: payload.token,
+        rememberMe: Boolean(payload.rememberMe),
+        expiresAt: payload.expiresAt,
+      });
+      await checkSetupStatus();
+      await refreshServerCapabilities();
+      navigateToTerminal();
+      return;
+    }
+    await checkSetupStatus();
+    await refreshServerCapabilities();
+    navigateToLogin();
+  };
+
+  if (serverCapabilities.configError) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-slate-900 border border-rose-800/60 rounded-2xl p-6 space-y-4 text-center">
+          <h1 className="text-base font-bold text-rose-200">Configuration Error</h1>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            {serverCapabilities.configError}
+          </p>
+          {serverCapabilities.configErrorCode && (
+            <p className="text-[11px] font-mono text-rose-300/80">
+              Diagnostic code: {serverCapabilities.configErrorCode}
+            </p>
+          )}
+          <p className="text-[11px] text-slate-400">
+            First-time setup is blocked to protect existing configuration. Verify the server configuration and retry.
+          </p>
+          <button
+            type="button"
+            onClick={() => void refreshServerCapabilities()}
+            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl cursor-pointer"
+          >
+            Retry Server Check
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (
     serverCapabilities.setupRequired ||
     serverCapabilities.conflict ||
@@ -598,6 +679,83 @@ function RootAppRouter() {
           onComplete={async (cfg) => {
             await refreshServerCapabilities();
             updateDatabaseConfig(cfg);
+            await checkSetupStatus();
+          }}
+          onAdminCreated={(payload) => void handleAdminCreated(payload)}
+          onGoToLogin={() => {
+            void checkSetupStatus();
+            navigateToLogin();
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (!serverCapabilities.isStaticClientDeployment && !setupStatusChecked) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center p-6">
+        <div className="flex items-center gap-3 px-5 py-3 bg-slate-900 border border-slate-800 rounded-xl shadow-lg text-xs font-semibold">
+          <span className="w-2.5 h-2.5 rounded-full bg-indigo-500 animate-pulse" />
+          <span>Verifying installation state...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (
+    setupStatus &&
+    (setupStatus.status === 'partially_initialized' ||
+      setupStatus.status === 'config_error' ||
+      setupStatus.status === 'backend_unavailable')
+  ) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-slate-900 border border-rose-800/60 rounded-2xl p-6 space-y-4 text-center">
+          <h1 className="text-base font-bold text-rose-200">
+            {setupStatus.status === 'backend_unavailable'
+              ? 'Database Temporarily Unavailable'
+              : 'Setup Recovery Required'}
+          </h1>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            {setupStatus.message ||
+              'Fresh setup cannot proceed because the database is unavailable or partially initialized.'}
+          </p>
+          {setupStatus.code && (
+            <p className="text-[11px] font-mono text-rose-300/80">
+              Diagnostic code: {setupStatus.code}
+            </p>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              void refreshServerCapabilities();
+              void checkSetupStatus();
+            }}
+            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl cursor-pointer"
+          >
+            Retry Readiness Check
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (setupStatus?.status === 'fresh_install') {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+        <DatabaseSetupWizardModal
+          isOpen={true}
+          mode="create_admin"
+          initialSetupStatus={setupStatus}
+          onComplete={async (cfg) => {
+            await refreshServerCapabilities();
+            updateDatabaseConfig(cfg);
+            await checkSetupStatus();
+          }}
+          onAdminCreated={(payload) => void handleAdminCreated(payload)}
+          onGoToLogin={() => {
+            void checkSetupStatus();
+            navigateToLogin();
           }}
         />
       </div>

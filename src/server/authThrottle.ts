@@ -84,12 +84,86 @@ function hashFingerprint(val: string): string {
   return crypto.createHash('sha256').update(val).digest('hex').slice(0, 16);
 }
 
+const COMMON_ADMIN_PASSWORDS = new Set([
+  'password',
+  'password123',
+  'password123456',
+  'password12345678',
+  '1234567890123456',
+  '1234567890abcdef',
+  'qwerty1234567890',
+  'qwertyuiopasdfgh',
+  'admin12345678901',
+  'superadmin123456',
+  'administrator123',
+  'letmein123456789',
+  'welcome123456789',
+  'changeme12345678',
+  'iloveyou12345678',
+  'abc1234567890123',
+  'passw0rd12345678',
+  'raztpassword1234',
+]);
+
+export function validateStrongAdminPassword(password: string): {
+  valid: boolean;
+  error?: string;
+} {
+  const pw = String(password || '');
+  if (pw.length < 16) {
+    return {
+      valid: false,
+      error: 'Password must be at least 16 characters long.',
+    };
+  }
+  const lower = pw.trim().toLowerCase();
+  if (
+    !lower ||
+    COMMON_ADMIN_PASSWORDS.has(lower) ||
+    lower.includes('placeholder') ||
+    lower.includes('changeme') ||
+    lower.includes('change-me') ||
+    lower === 'password'
+  ) {
+    return {
+      valid: false,
+      error: 'Password is too common or predictable. Choose a unique passphrase.',
+    };
+  }
+  if (new Set(pw.split('')).size < 6) {
+    return {
+      valid: false,
+      error: 'Password must contain a stronger mix of characters (at least 6 unique characters).',
+    };
+  }
+  return { valid: true };
+}
+
+function isSequentialDigits(pin: string): boolean {
+  if (pin.length < 4) return false;
+  let allAsc = true;
+  let allDesc = true;
+  for (let i = 1; i < pin.length; i += 1) {
+    const prev = Number(pin[i - 1]);
+    const curr = Number(pin[i]);
+    if (curr !== prev + 1) allAsc = false;
+    if (curr !== prev - 1) allDesc = false;
+  }
+  if (allAsc || allDesc) return true;
+  // Also reject wrap-around or embedded obvious runs like 123456 / 654321 / 012345 / 987654
+  const asc = '01234567890';
+  const desc = '09876543210';
+  if (pin.length >= 6 && (asc.includes(pin) || desc.includes(pin))) return true;
+  return false;
+}
+
 export function isStrongSecurityPin(pin: string, role?: string): boolean {
   const clean = String(pin || '').trim();
   if (!/^\d+$/.test(clean)) return false;
   const minLen = role && SECURITY_SENSITIVE_PIN_ROLES.has(role) ? 6 : 4;
   if (clean.length < minLen) return false;
   if (/^(\d)\1+$/.test(clean)) return false;
+  if (isSequentialDigits(clean)) return false;
   if (clean === '123456' || clean === '654321' || clean === '012345' || clean === '1234') return false;
   return true;
 }

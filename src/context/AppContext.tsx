@@ -194,6 +194,7 @@ import {
   sanitizeDatabaseConfigForStorage,
   fetchSystemCapabilities,
   getLastCapabilitiesError,
+  setInMemorySessionToken,
   SystemCapabilities,
 } from '../lib/mysqlAdapter';
 
@@ -523,13 +524,21 @@ interface AppContextType {
   // RBAC & Staff Management
   isAuthenticated: boolean;
   login: (username: string, password?: string) => { success: boolean; error?: string };
+  adoptAuthenticatedSession: (payload: {
+    user: StaffUser;
+    token?: string;
+    rememberMe?: boolean;
+    expiresAt?: number;
+  }) => void;
   logout: () => void;
   staffUsers: StaffUser[];
   currentUserId: string;
   currentUser: StaffUser;
   switchUser: (userId: string, pin?: string) => Promise<boolean>;
   addStaffUser: (user: Omit<StaffUser, 'id' | 'createdAt'>) => StaffUser;
+  addStaffUserAsync: (user: Omit<StaffUser, 'id' | 'createdAt'>) => Promise<{ success: boolean; user?: StaffUser; error?: string }>;
   updateStaffUser: (id: string, updates: Partial<StaffUser>) => void;
+  updateStaffUserAsync: (id: string, updates: Partial<StaffUser>) => Promise<{ success: boolean; error?: string }>;
   deleteStaffUser: (id: string) => void;
   toggleStaffUserStatus: (id: string) => boolean;
   updateRolePermissions: (role: UserRole, permissions: Partial<RolePermissions>) => void;
@@ -4208,6 +4217,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const adoptAuthenticatedSession = (payload: {
+    user: StaffUser;
+    token?: string;
+    rememberMe?: boolean;
+    expiresAt?: number;
+  }) => {
+    const cleanUser = sanitizeStaffForCloud(payload.user);
+    if (payload.token) {
+      setInMemorySessionToken(payload.token);
+    }
+    setStaffUsers((prev) =>
+      prev.some((u) => u.id === cleanUser.id)
+        ? prev.map((u) => (u.id === cleanUser.id ? { ...u, ...cleanUser } : u))
+        : [...prev, cleanUser]
+    );
+    applyAuthenticatedStaffSession(cleanUser, {
+      rememberMe: payload.rememberMe === true,
+      expiresAt: payload.expiresAt,
+    });
+  };
+
   /**
    * Server/hash-verified async login: verifies against MySQL or Firestore backend /api/auth/login
    * without exposing hashes or credential salts to the client.
@@ -4539,6 +4569,107 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         })
         .catch((err) => reportRemoteSyncFailure('staff.updateStaffUser', err));
+    }
+  };
+
+  const addStaffUserAsync = async (
+    userData: Omit<StaffUser, 'id' | 'createdAt'>
+  ): Promise<{ success: boolean; user?: StaffUser; error?: string }> => {
+    const rawUser: StaffUser = {
+      ...userData,
+      id: isSandboxSession ? `usr_dummy_${Date.now()}` : `usr_${Date.now()}`,
+      createdAt: new Date().toISOString().slice(0, 10),
+      ...(isSandboxSession ? { isStaged: true, stagedStatus: 'pending' as const } : {}),
+    };
+    const sanitized = sanitizeStaffForCloud(rawUser);
+
+    try {
+      const res = await persistStaffCredentialUpdate({
+        user: sanitized,
+        updates: { username: rawUser.username, password: userData.password, pin: userData.pin, role: rawUser.role },
+      });
+      if (!res.success) {
+        return { success: false, error: res.error || 'Failed to create staff account on the authoritative server.' };
+      }
+      if (isSandboxSession) {
+        setDummyStagedUsers((prev) => [...prev, sanitized]);
+        enqueueDummyApproval({
+          actionType: 'create_user',
+          title: `Create Dummy User: ${sanitized.name}`,
+          description: `Role: ${sanitized.role.replace('_', ' ')} | Username: @${sanitized.username}`,
+          targetId: sanitized.id,
+          payload: sanitized,
+        });
+      } else {
+        setStaffUsers((prev) => [...prev, sanitized]);
+      }
+      return { success: true, user: sanitized };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to create staff account on the server.' };
+    }
+  };
+
+  const updateStaffUserAsync = async (
+    id: string,
+    updates: Partial<StaffUser>
+  ): Promise<{ success: boolean; error?: string }> => {
+    const { password: pwd, pin: nextPin, ...publicUpdates } = updates;
+    const cleanPublic = sanitizeStaffForCloud({ ...publicUpdates } as StaffUser);
+
+    if (isSandboxSession) {
+      const existingStaged = dummyStagedUsers.find((u) => u.id === id);
+      if (existingStaged) {
+        if (pwd || nextPin) {
+          const res = await persistStaffCredentialUpdate({
+            user: { ...existingStaged, ...publicUpdates },
+            updates: { username: publicUpdates.username, password: pwd, pin: nextPin, role: publicUpdates.role },
+          });
+          if (!res.success) {
+            return { success: false, error: res.error || 'Failed to update staff credentials on server.' };
+          }
+        }
+        setDummyStagedUsers((prev) =>
+          prev.map((u) => (u.id === id ? sanitizeStaffForCloud({ ...u, ...cleanPublic }) : u))
+        );
+        setDummyPendingApprovals((prev) =>
+          prev.map((a) =>
+            a.status === 'pending' && a.actionType === 'create_user' && a.targetId === id
+              ? { ...a, payload: sanitizeStaffForCloud({ ...a.payload, ...cleanPublic }) }
+              : a
+          )
+        );
+        return { success: true };
+      }
+      const target = staffUsers.find((u) => u.id === id);
+      enqueueDummyApproval({
+        actionType: 'update_user',
+        title: `Update Staff User: ${target?.name || id}`,
+        description: `Modified fields: ${Object.keys(publicUpdates).join(', ')}`,
+        targetId: id,
+        payload: cleanPublic,
+      });
+      return { success: true };
+    }
+
+    const baseUser = staffUsers.find((u) => u.id === id);
+    if (!baseUser) {
+      return { success: false, error: 'Staff account not found.' };
+    }
+
+    try {
+      const res = await persistStaffCredentialUpdate({
+        user: { ...baseUser, ...publicUpdates },
+        updates: { username: publicUpdates.username, password: pwd, pin: nextPin, role: publicUpdates.role },
+      });
+      if (!res.success) {
+        return { success: false, error: res.error || 'Could not save staff changes on the authoritative server.' };
+      }
+      setStaffUsers((prev) =>
+        prev.map((u) => (u.id === id ? sanitizeStaffForCloud({ ...u, ...publicUpdates }) : u))
+      );
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Could not save staff changes on the server.' };
     }
   };
 
@@ -14565,13 +14696,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isAuthenticated,
         login,
         loginWithServerVerification,
+        adoptAuthenticatedSession,
         logout,
         staffUsers: effectiveStaffUsers,
         currentUserId,
         currentUser,
         switchUser,
         addStaffUser,
+        addStaffUserAsync,
         updateStaffUser,
+        updateStaffUserAsync,
         deleteStaffUser,
         toggleStaffUserStatus,
         updateRolePermissions,

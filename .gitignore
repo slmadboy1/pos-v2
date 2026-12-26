@@ -8,3 +8,6 @@ coverage/
 !.env.example
 firebase-applet-config.json
 data/erp-authority.json
+*.enc.json
+*.key
+firebase-adminsdk-*.json
