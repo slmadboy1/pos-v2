@@ -269,6 +269,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
   const [databaseName, setDatabaseName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [sslMode, setSslMode] = useState(true);
   const [bootstrapSecret, setBootstrapSecret] = useState('');
 
   // Firebase JSON upload / paste state
@@ -348,6 +349,11 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
 
   const isSelfHostedEnabled = Boolean(capabilities?.selfHostedDbConfigEnabled);
   const mysqlServerReady = Boolean(capabilities?.mysqlServerConfigured);
+  const isFirstRunSetup = Boolean(
+    capabilities?.setupRequired ||
+      (!capabilities?.persistedAuthoritativeBackend && !capabilities?.firebaseConfigured && !mysqlServerReady)
+  );
+  const showMysqlCredentialForm = !mysqlServerReady && (isSelfHostedEnabled || isFirstRunSetup);
   const effectiveConflict = Boolean(isConflict || capabilities?.conflict);
   const passwordStrength = evaluatePasswordStrength(adminPassword);
   const readiness = setupStatus?.readiness;
@@ -397,7 +403,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
     setTestResult(null);
 
     if (selectedProvider === 'mysql') {
-      if (!isSelfHostedEnabled && !mysqlServerReady) {
+      if (!showMysqlCredentialForm && !mysqlServerReady) {
         setTesting(false);
         setTestResult({
           success: false,
@@ -407,27 +413,37 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
         return;
       }
 
-      if (isSelfHostedEnabled && (!host.trim() || !databaseName.trim() || !username.trim() || !password)) {
+      const parsedPort = Number(port);
+      if (
+        showMysqlCredentialForm &&
+        (!host.trim() ||
+          !databaseName.trim() ||
+          !username.trim() ||
+          !password ||
+          !Number.isInteger(parsedPort) ||
+          parsedPort < 1 ||
+          parsedPort > 65535)
+      ) {
         setTesting(false);
         setTestResult({
           success: false,
-          message: 'Please provide MySQL host, database name, username, and password.',
+          message: 'Please provide MySQL host, valid port (1–65535), database name, username, and password.',
         });
         return;
       }
 
       const activationRes = await activateServerBackend({
         provider: 'mysql',
-        ...(isSelfHostedEnabled
+        ...(showMysqlCredentialForm
           ? {
               config: {
                 activeProvider: 'mysql',
                 host: host.trim(),
-                port: Number(port) || 3306,
+                port: parsedPort,
                 databaseName: databaseName.trim(),
                 username: username.trim(),
                 password,
-                sslMode: true,
+                sslMode,
               },
               bootstrapSecret: bootstrapSecret.trim() || undefined,
             }
@@ -440,7 +456,18 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
       setPassword('');
       setBootstrapSecret('');
 
+      if (activationRes.capabilities) {
+        setCapabilities(activationRes.capabilities);
+      }
+
       if (activationRes.success) {
+        if (activationRes.dbExists === false) {
+          setTestResult({
+            success: false,
+            message: `Connected to MySQL server, but database "${databaseName.trim()}" does not exist yet (or your user lacks access). Create that database in MySQL first, then retry.`,
+          });
+          return;
+        }
         setTestResult({
           success: true,
           message: 'MySQL connection verified and activated.',
@@ -1215,12 +1242,12 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
             </div>
           )}
 
-          {selectedProvider === 'mysql' && !isSelfHostedEnabled && (
+          {selectedProvider === 'mysql' && !showMysqlCredentialForm && (
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-bold text-slate-900">Server-Owned MySQL Configuration</span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-semibold">
-                  ERP_SELF_HOSTED_DB_CONFIG=false
+                  {mysqlServerReady ? 'MYSQL_* Env Ready' : 'ERP_SELF_HOSTED_DB_CONFIG=false'}
                 </span>
               </div>
               {mysqlServerReady ? (
@@ -1229,23 +1256,23 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                 </p>
               ) : (
                 <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5 leading-relaxed">
-                  Browser-supplied MySQL credentials are disabled. Configure{' '}
+                  Browser-supplied MySQL credentials are disabled on an already-configured server. Configure{' '}
                   <code className="font-mono">MYSQL_HOST</code>, <code className="font-mono">MYSQL_USER</code>,{' '}
                   <code className="font-mono">MYSQL_PASSWORD</code>, and <code className="font-mono">MYSQL_DATABASE</code>{' '}
-                  on the server (or set <code className="font-mono">ERP_SELF_HOSTED_DB_CONFIG=true</code> for self-hosted setup).
+                  on the server (or set <code className="font-mono">ERP_SELF_HOSTED_DB_CONFIG=true</code>).
                 </p>
               )}
             </div>
           )}
 
-          {selectedProvider === 'mysql' && isSelfHostedEnabled && (
+          {selectedProvider === 'mysql' && showMysqlCredentialForm && (
             <div className="space-y-4 p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="font-bold text-slate-800 uppercase tracking-wide">
-                  Self-Hosted MySQL Parameters
+                  MySQL Connection Details
                 </span>
                 <span className="text-[10px] text-indigo-700 font-medium">
-                  Server-verified only (never saved in browser)
+                  Validated &amp; encrypted on server (never saved in browser)
                 </span>
               </div>
 
@@ -1256,7 +1283,8 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                     type="text"
                     value={host}
                     onChange={(e) => setHost(e.target.value)}
-                    placeholder="e.g. db.example.com (dev only: 127.0.0.1)"
+                    placeholder="e.g. db.example.com"
+                    autoComplete="off"
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                   />
                 </div>
@@ -1264,6 +1292,8 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                   <label className="font-semibold text-slate-700 block mb-1">Port *</label>
                   <input
                     type="number"
+                    min={1}
+                    max={65535}
                     value={port}
                     onChange={(e) => setPort(Number(e.target.value))}
                     placeholder="3306"
@@ -1280,6 +1310,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                     value={databaseName}
                     onChange={(e) => setDatabaseName(e.target.value)}
                     placeholder="e.g. textile_pos_erp"
+                    autoComplete="off"
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                   />
                 </div>
@@ -1290,6 +1321,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="e.g. erp_service_user"
+                    autoComplete="off"
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                   />
                 </div>
@@ -1303,7 +1335,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Enter MySQL password"
-                    autoComplete="off"
+                    autoComplete="new-password"
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                   />
                 </div>
@@ -1315,19 +1347,38 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                     type="password"
                     value={bootstrapSecret}
                     onChange={(e) => setBootstrapSecret(e.target.value)}
-                    placeholder="Required if not signed in as Super Admin"
+                    placeholder={
+                      capabilities?.bootstrapEnabled
+                        ? 'Required (bootstrap lock enabled)'
+                        : 'Optional for first-time install'
+                    }
                     autoComplete="off"
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                   />
                 </div>
               </div>
 
-              {capabilities?.selfHostedEncryptionConfigured === false && (
+              <label className="flex items-start gap-2.5 cursor-pointer select-none pt-1">
+                <input
+                  type="checkbox"
+                  checked={sslMode}
+                  onChange={(e) => setSslMode(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span className="text-[11px] text-slate-700 leading-relaxed">
+                  <span className="font-semibold text-slate-900">Use TLS / SSL encryption</span>{' '}
+                  (recommended; production always enforces verified TLS unless overridden on the server with{' '}
+                  <code className="font-mono bg-white px-1 rounded">MYSQL_SSL=false</code>).
+                </span>
+              </label>
+
+              {(capabilities?.encryptionKeyConfigured === false ||
+                (isSelfHostedEnabled && capabilities?.selfHostedEncryptionConfigured === false)) && (
                 <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-900 leading-relaxed">
                   Server encryption key is not configured yet. Set{' '}
                   <code className="font-mono bg-white px-1 rounded">ERP_CREDENTIAL_ENCRYPTION_KEY</code>{' '}
                   (32+ chars) or <code className="font-mono bg-white px-1 rounded">ERP_CREDENTIAL_KEY_FILE</code>{' '}
-                  in the server environment before activating self-hosted MySQL.
+                  in the server environment so your MySQL credentials can be encrypted safely before saving.
                 </div>
               )}
             </div>
@@ -1361,7 +1412,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
             type="button"
             disabled={
               testing ||
-              (selectedProvider === 'mysql' && !isSelfHostedEnabled && !mysqlServerReady)
+              (selectedProvider === 'mysql' && !showMysqlCredentialForm && !mysqlServerReady)
             }
             onClick={handleTestAndSave}
             className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 shadow-xs cursor-pointer disabled:opacity-50 transition-colors"

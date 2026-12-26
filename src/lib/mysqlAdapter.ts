@@ -31,6 +31,7 @@ export interface SystemCapabilities {
   environment: 'production' | 'development';
   selfHostedDbConfigEnabled: boolean;
   selfHostedEncryptionConfigured?: boolean;
+  encryptionKeyConfigured?: boolean;
   authoritativeBackendLock: 'mysql' | 'firestore' | null;
   persistedAuthoritativeBackend?: 'mysql' | 'firestore' | null;
   effectiveAuthoritativeBackend?: 'mysql' | 'firestore' | null;
@@ -366,15 +367,15 @@ export async function activateServerBackend(params: {
   code?: string;
 }> {
   const caps = await fetchSystemCapabilities(true);
-  const allowSelfHosted = Boolean(
-    caps?.selfHostedDbConfigEnabled &&
+  const allowClientMysqlParams = Boolean(
+    (caps?.selfHostedDbConfigEnabled || caps?.setupRequired) &&
       params.provider === 'mysql' &&
       params.config &&
       (params.config.host || params.config.databaseName || params.config.username)
   );
   const safeConfig =
     params.provider === 'mysql'
-      ? allowSelfHosted
+      ? allowClientMysqlParams
         ? { ...params.config, activeProvider: 'mysql' as const }
         : { activeProvider: 'mysql' as const }
       : { activeProvider: 'firestore' as const };

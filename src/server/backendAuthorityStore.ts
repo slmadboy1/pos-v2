@@ -165,19 +165,21 @@ export function resolveSystemDatabaseState(params: {
   const env = params.env || process.env;
   const firebaseConfigured = Boolean(params.firebaseConfigured);
   const mysqlEnvConfigured = isMysqlServerEnvConfigured(env);
-  const credRead = isSelfHostedDbConfigEnabled(env)
+  const envLock = resolveAuthoritativeBackendConstraint(env);
+  const authorityRead = readPersistedBackendAuthorityDetailed(params.authorityFilePath);
+  const persistedBackend = authorityRead.status === 'ok' ? authorityRead.record.authoritativeBackend : null;
+  const allowEncryptedStoreRead =
+    isSelfHostedDbConfigEnabled(env) || persistedBackend === 'mysql' || envLock.backend === 'mysql';
+  const credRead = allowEncryptedStoreRead
     ? readEncryptedMysqlCredentialsDetailed({
         env,
         credentialStorePath: params.credentialStorePath,
         credentialKeyFilePath: params.credentialKeyFilePath,
+        allowWithoutSelfHostedFlag: true,
       })
     : { status: 'missing' as const };
   const mysqlEncryptedStoreConfigured = credRead.status === 'ok';
   const mysqlServerConfigured = mysqlEnvConfigured || mysqlEncryptedStoreConfigured;
-
-  const envLock = resolveAuthoritativeBackendConstraint(env);
-  const authorityRead = readPersistedBackendAuthorityDetailed(params.authorityFilePath);
-  const persistedBackend = authorityRead.status === 'ok' ? authorityRead.record.authoritativeBackend : null;
 
   if (envLock.error) {
     return {

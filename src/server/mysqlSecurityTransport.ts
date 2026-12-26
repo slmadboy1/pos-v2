@@ -428,6 +428,8 @@ export function buildServerOwnedMysqlConfig(params: {
   env?: Record<string, string | undefined>;
   credentialStorePath?: string;
   credentialKeyFilePath?: string;
+  allowFirstRunSetup?: boolean;
+  allowEncryptedStoreRead?: boolean;
 }): {
   allowed: boolean;
   config?: ServerOwnedMysqlConfig;
@@ -455,7 +457,8 @@ export function buildServerOwnedMysqlConfig(params: {
   // Production ALWAYS terminates inside this branch and NEVER falls through to dev defaults.
   if (isProd) {
     if (hasClientConnOverrides) {
-      if (!isSelfHostedMode) {
+      const canUseFirstRun = Boolean(params.allowFirstRunSetup);
+      if (!isSelfHostedMode && !canUseFirstRun) {
         return {
           allowed: false,
           statusCode: 403,
@@ -464,7 +467,8 @@ export function buildServerOwnedMysqlConfig(params: {
             'Security Policy: Production clients cannot supply MySQL host, port, username, password, or database overrides. Configure MySQL via server environment variables.',
         };
       }
-      const isAuthorizedAdmin = params.authRole === 'super_admin' || Boolean(params.isBootstrap);
+      const isAuthorizedAdmin =
+        params.authRole === 'super_admin' || Boolean(params.isBootstrap) || canUseFirstRun;
       if (!isAuthorizedAdmin) {
         return {
           allowed: false,
@@ -475,18 +479,18 @@ export function buildServerOwnedMysqlConfig(params: {
       }
       const host = String(body.host || env.MYSQL_HOST || '').trim();
       const port = Number(body.port || env.MYSQL_PORT || 3306);
-      const database = String(body.databaseName || body.database || env.MYSQL_DATABASE || 'textile_pos_erp').trim();
+      const database = String(body.databaseName || body.database || env.MYSQL_DATABASE || (canUseFirstRun ? '' : 'textile_pos_erp')).trim();
       const user = String(body.username || body.user || env.MYSQL_USER || '').trim();
       const password = String(body.password ?? env.MYSQL_PASSWORD ?? '');
-      if (!host || !user || !password) {
+      if (!host || !database || !user || !password || !Number.isInteger(port) || port < 1 || port > 65535) {
         return {
           allowed: false,
           statusCode: 400,
           code: 'MYSQL_SERVER_NOT_CONFIGURED',
-          error: 'Self-hosted MySQL configuration requires host, username, and password.',
+          error: 'Self-hosted MySQL configuration requires host, valid port (1–65535), database name, username, and password.',
         };
       }
-      const ssl = buildMysqlTlsConfig({ sslRequested: true, env, originalHost: host });
+      const ssl = buildMysqlTlsConfig({ sslRequested: body.sslMode !== false, env, originalHost: host });
       return {
         allowed: true,
         config: {
@@ -509,11 +513,12 @@ export function buildServerOwnedMysqlConfig(params: {
     const port = Number(env.MYSQL_PORT || 3306);
 
     if (!host || !user || !password) {
-      if (isSelfHostedMode) {
+      if (isSelfHostedMode || params.allowEncryptedStoreRead) {
         const stored = readEncryptedMysqlCredentials({
           env,
           credentialStorePath: params.credentialStorePath,
           credentialKeyFilePath: params.credentialKeyFilePath,
+          allowWithoutSelfHostedFlag: Boolean(params.allowEncryptedStoreRead),
         });
         if (stored) {
           const ssl = buildMysqlTlsConfig({
@@ -562,7 +567,8 @@ export function buildServerOwnedMysqlConfig(params: {
 
   // Non-production: still enforce ERP_SELF_HOSTED_DB_CONFIG=false so client overrides cannot bypass server policy
   if (hasClientConnOverrides) {
-    if (!isSelfHostedMode) {
+    const canUseFirstRun = Boolean(params.allowFirstRunSetup);
+    if (!isSelfHostedMode && !canUseFirstRun) {
       return {
         allowed: false,
         statusCode: 403,
@@ -571,7 +577,8 @@ export function buildServerOwnedMysqlConfig(params: {
           'Security Policy: Client-supplied MySQL host, port, username, password, or database overrides are disabled (ERP_SELF_HOSTED_DB_CONFIG=false).',
       };
     }
-    const isAuthorizedAdmin = params.authRole === 'super_admin' || Boolean(params.isBootstrap);
+    const isAuthorizedAdmin =
+      params.authRole === 'super_admin' || Boolean(params.isBootstrap) || canUseFirstRun;
     if (!isAuthorizedAdmin) {
       return {
         allowed: false,
@@ -581,12 +588,26 @@ export function buildServerOwnedMysqlConfig(params: {
       };
     }
     const devDefaults = buildDevMysqlFallbackDefaults(env);
-    const host = String(body.host || devDefaults.host).trim();
-    const port = Number(body.port || devDefaults.port);
-    const database = String(body.databaseName || body.database || devDefaults.database).trim();
-    const user = String(body.username || body.user || devDefaults.user).trim();
-    const password = String(body.password ?? devDefaults.password);
-    const ssl = buildMysqlTlsConfig({ sslRequested: Boolean(body.sslMode), env, originalHost: host });
+    const host = String(body.host || (canUseFirstRun ? '' : devDefaults.host)).trim();
+    const port = Number(body.port || devDefaults.port || 3306);
+    const database = String(
+      body.databaseName || body.database || (canUseFirstRun ? '' : devDefaults.database)
+    ).trim();
+    const user = String(body.username || body.user || (canUseFirstRun ? '' : devDefaults.user)).trim();
+    const password = String(body.password ?? (canUseFirstRun ? '' : devDefaults.password));
+    if (canUseFirstRun && (!host || !database || !user || !password || !Number.isInteger(port) || port < 1 || port > 65535)) {
+      return {
+        allowed: false,
+        statusCode: 400,
+        code: 'MYSQL_SERVER_NOT_CONFIGURED',
+        error: 'MySQL setup requires host, valid port (1–65535), database name, username, and password.',
+      };
+    }
+    const ssl = buildMysqlTlsConfig({
+      sslRequested: body.sslMode === undefined ? canUseFirstRun : Boolean(body.sslMode),
+      env,
+      originalHost: host,
+    });
 
     return {
       allowed: true,
@@ -610,11 +631,12 @@ export function buildServerOwnedMysqlConfig(params: {
       String(env.MYSQL_USER || '').trim() &&
       String(env.MYSQL_PASSWORD || '').length > 0
   );
-  if (!hasServerEnv && isSelfHostedMode) {
+  if (!hasServerEnv && (isSelfHostedMode || params.allowEncryptedStoreRead)) {
     const stored = readEncryptedMysqlCredentials({
       env,
       credentialStorePath: params.credentialStorePath,
       credentialKeyFilePath: params.credentialKeyFilePath,
+      allowWithoutSelfHostedFlag: Boolean(params.allowEncryptedStoreRead),
     });
     if (stored) {
       const ssl = buildMysqlTlsConfig({

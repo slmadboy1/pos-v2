@@ -105,18 +105,18 @@ export function buildNonSensitiveCapabilities(params: {
     credentialKeyFilePath: params.credentialKeyFilePath,
   });
   const selfHosted = isSelfHostedDbConfigEnabled(env);
-  const selfHostedEncryptionConfigured = selfHosted
-    ? resolveCredentialStoreKey({
-        env,
-        credentialStorePath: params.credentialStorePath,
-        credentialKeyFilePath: params.credentialKeyFilePath,
-      }).ok
-    : false;
+  const encryptionKeyConfigured = resolveCredentialStoreKey({
+    env,
+    credentialStorePath: params.credentialStorePath,
+    credentialKeyFilePath: params.credentialKeyFilePath,
+  }).ok;
+  const selfHostedEncryptionConfigured = selfHosted ? encryptionKeyConfigured : false;
 
   return {
     environment: isProductionNodeEnv(env) ? 'production' : 'development',
     selfHostedDbConfigEnabled: selfHosted,
     selfHostedEncryptionConfigured,
+    encryptionKeyConfigured,
     authoritativeBackendLock: state.authoritativeBackendLock,
     persistedAuthoritativeBackend: state.persistedAuthoritativeBackend,
     effectiveAuthoritativeBackend: state.effectiveAuthoritativeBackend,
@@ -253,6 +253,9 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
       env,
       credentialStorePath,
       credentialKeyFilePath,
+      allowEncryptedStoreRead:
+        state.persistedAuthoritativeBackend === 'mysql' ||
+        state.authoritativeBackendLock === 'mysql',
     });
     if (!cfgCheck.allowed || !cfgCheck.config) {
       return res.status(503).json({
@@ -713,6 +716,12 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
 
       // Target: MySQL
       const userConfig = req.body?.config;
+      const isFirstRunMysqlSetup =
+        currentState.setupRequired &&
+        !currentState.persistedAuthoritativeBackend &&
+        !currentState.firebaseConfigured &&
+        !currentState.mysqlServerConfigured &&
+        !envLock.backend;
       const cfgCheck = buildServerOwnedMysqlConfig({
         bodyConfig: userConfig,
         authRole: reqSession?.role,
@@ -720,6 +729,10 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         env,
         credentialStorePath,
         credentialKeyFilePath,
+        allowFirstRunSetup: isFirstRunMysqlSetup,
+        allowEncryptedStoreRead:
+          currentState.persistedAuthoritativeBackend === 'mysql' ||
+          envLock.backend === 'mysql',
       });
 
       if (!cfgCheck.allowed || !cfgCheck.config) {
@@ -798,6 +811,15 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         });
       }
 
+      if (isFirstRunMysqlSetup && !dbExists) {
+        return res.status(400).json({
+          success: false,
+          code: 'MYSQL_DATABASE_NOT_FOUND',
+          dbExists: false,
+          error: `Connected to MySQL server, but database "${cfg.database}" does not exist yet (or your user lacks access). Create it first and retry.`,
+        });
+      }
+
       if (requiresEncryptedStore) {
         const storeRes = writeEncryptedMysqlCredentials(
           {
@@ -809,7 +831,12 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
             sslRequested: Boolean(cfg.ssl),
             updatedBy: reqSession?.staffId || (bootstrapValid ? 'bootstrap_admin' : 'setup_wizard'),
           },
-          { env, credentialStorePath, credentialKeyFilePath }
+          {
+            env,
+            credentialStorePath,
+            credentialKeyFilePath,
+            allowWithoutSelfHostedFlag: isFirstRunMysqlSetup,
+          }
         );
         if (!storeRes.ok) {
           return res.status(503).json({

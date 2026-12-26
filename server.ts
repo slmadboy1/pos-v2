@@ -334,10 +334,13 @@ function resolveMysqlConfigForRequest(
   bodyConfig: any,
   opts?: { authRole?: string; isBootstrap?: boolean }
 ) {
+  const persisted = readPersistedBackendAuthority()?.authoritativeBackend;
+  const envLock = resolveAuthoritativeBackendConstraint().backend;
   return buildServerOwnedMysqlConfig({
     bodyConfig,
     authRole: opts?.authRole,
     isBootstrap: opts?.isBootstrap,
+    allowEncryptedStoreRead: persisted === 'mysql' || envLock === 'mysql',
   });
 }
 

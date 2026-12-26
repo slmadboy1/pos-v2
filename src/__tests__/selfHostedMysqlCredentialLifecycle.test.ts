@@ -379,4 +379,195 @@ describe('Self-Hosted MySQL Credential Store & Restart Authority Lifecycle', () 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('allows full-field MySQL setup during a truly fresh install when encryption key is set, refuses missing key or missing DB, survives restart without ERP_SELF_HOSTED_DB_CONFIG, and blocks later overrides', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'razt-fresh-mysql-'));
+    const authorityFilePath = path.join(tmpDir, 'erp-authority.json');
+    const credentialStorePath = path.join(tmpDir, 'erp-mysql-credentials.enc.json');
+    const firebaseConfigPath = path.join(tmpDir, 'firebase-applet-config.json');
+    fs.writeFileSync(firebaseConfigPath, '{}', 'utf8');
+
+    const FRESH_PW = 'FreshInstallMysqlSecret!2026#';
+    const cluster = new AcidSqlCluster();
+    let dbExistsFlag = false;
+
+    const startServer = (envOverrides: Record<string, string | undefined>) => {
+      const envState: Record<string, string | undefined> = {
+        NODE_ENV: 'production',
+        ERP_SELF_HOSTED_DB_CONFIG: 'false',
+        SESSION_SECRET,
+        ...envOverrides,
+      };
+      const app = express();
+      app.use(express.json({ limit: '2mb' }));
+      registerSystemProvisioningRoutes({
+        app,
+        apiRateLimiter: (_req, _res, next) => next(),
+        signingSecret: SESSION_SECRET,
+        authorityFilePath,
+        firebaseConfigPath,
+        credentialStorePath,
+        env: envState,
+        createConnection: async () => {
+          const conn = await cluster.createConnection();
+          const origQuery = conn.query.bind(conn);
+          (conn as any).query = async (sql: string, params?: any[]) => {
+            const trimmed = String(sql || '').trim().toUpperCase();
+            if (trimmed === 'SELECT 1') return [[{ '1': 1 }], []];
+            if (trimmed.startsWith('USE ')) {
+              if (!dbExistsFlag) {
+                throw Object.assign(new Error('Unknown database'), { code: 'ER_BAD_DB_ERROR' });
+              }
+              return [[], []];
+            }
+            return origQuery(sql, params);
+          };
+          return conn;
+        },
+      });
+      const srv = http.createServer(app);
+      return new Promise<{ srv: http.Server; base: string }>((resolve) => {
+        srv.listen(0, '127.0.0.1', () => {
+          const addr = srv.address();
+          if (!addr || typeof addr === 'string') throw new Error('Port bind failed');
+          resolve({ srv, base: `http://127.0.0.1:${addr.port}` });
+        });
+      });
+    };
+
+    try {
+      // 1. Missing encryption key -> fails closed, writes nothing
+      const noKey = await startServer({});
+      try {
+        const cap0 = await (await fetch(`${noKey.base}/api/system/capabilities`)).json();
+        expect(cap0.setupRequired).toBe(true);
+        expect(cap0.selfHostedDbConfigEnabled).toBe(false);
+        expect(cap0.encryptionKeyConfigured).toBe(false);
+
+        const missingKeyRes = await fetch(`${noKey.base}/api/system/activate-backend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'mysql',
+            config: {
+              activeProvider: 'mysql',
+              host: 'db.fresh.example.com',
+              port: 3306,
+              databaseName: 'razt_fresh',
+              username: 'razt_user',
+              password: FRESH_PW,
+              sslMode: true,
+            },
+          }),
+        });
+        expect(missingKeyRes.status).toBe(503);
+        expect((await missingKeyRes.json()).code).toBe('CREDENTIAL_ENCRYPTION_KEY_MISSING');
+        expect(fs.existsSync(credentialStorePath)).toBe(false);
+        expect(readPersistedBackendAuthority(authorityFilePath)).toBeNull();
+      } finally {
+        await new Promise<void>((r) => noKey.srv.close(() => r()));
+      }
+
+      // 2. With encryption key: missing DB -> 400 MYSQL_DATABASE_NOT_FOUND, writes nothing
+      const inst1 = await startServer({ ERP_CREDENTIAL_ENCRYPTION_KEY: CREDENTIAL_KEY });
+      try {
+        const cap1 = await (await fetch(`${inst1.base}/api/system/capabilities`)).json();
+        expect(cap1.setupRequired).toBe(true);
+        expect(cap1.encryptionKeyConfigured).toBe(true);
+
+        const missingDbRes = await fetch(`${inst1.base}/api/system/activate-backend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'mysql',
+            config: {
+              activeProvider: 'mysql',
+              host: 'db.fresh.example.com',
+              port: 3306,
+              databaseName: 'razt_fresh',
+              username: 'razt_user',
+              password: FRESH_PW,
+              sslMode: true,
+            },
+          }),
+        });
+        expect(missingDbRes.status).toBe(400);
+        expect((await missingDbRes.json()).code).toBe('MYSQL_DATABASE_NOT_FOUND');
+        expect(fs.existsSync(credentialStorePath)).toBe(false);
+        expect(readPersistedBackendAuthority(authorityFilePath)).toBeNull();
+
+        // 3. DB exists -> activates, writes encrypted store (never plaintext), locks authority
+        dbExistsFlag = true;
+        const okRes = await fetch(`${inst1.base}/api/system/activate-backend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'mysql',
+            config: {
+              activeProvider: 'mysql',
+              host: 'db.fresh.example.com',
+              port: 3306,
+              databaseName: 'razt_fresh',
+              username: 'razt_user',
+              password: FRESH_PW,
+              sslMode: true,
+            },
+          }),
+        });
+        expect(okRes.status).toBe(200);
+        const okJson = await okRes.json();
+        expect(okJson.authoritativeBackend).toBe('mysql');
+        expect(okJson.dbExists).toBe(true);
+        expect(JSON.stringify(okJson)).not.toContain(FRESH_PW);
+
+        const rawStore = fs.readFileSync(credentialStorePath, 'utf8');
+        expect(rawStore).not.toContain(FRESH_PW);
+        expect(readPersistedBackendAuthority(authorityFilePath)?.authoritativeBackend).toBe('mysql');
+        expect(
+          readEncryptedMysqlCredentials({
+            env: { ERP_CREDENTIAL_ENCRYPTION_KEY: CREDENTIAL_KEY },
+            credentialStorePath,
+            allowWithoutSelfHostedFlag: true,
+          })?.password
+        ).toBe(FRESH_PW);
+      } finally {
+        await new Promise<void>((r) => inst1.srv.close(() => r()));
+      }
+
+      // 4. Restart with ERP_SELF_HOSTED_DB_CONFIG=false -> stays locked to mysql & blocks overrides
+      const inst2 = await startServer({ ERP_CREDENTIAL_ENCRYPTION_KEY: CREDENTIAL_KEY });
+      try {
+        const cap2 = await (await fetch(`${inst2.base}/api/system/capabilities`)).json();
+        expect(cap2.setupRequired).toBe(false);
+        expect(cap2.mysqlServerConfigured).toBe(true);
+        expect(cap2.effectiveAuthoritativeBackend).toBe('mysql');
+
+        const statusRes = await (await fetch(`${inst2.base}/api/system/setup-status`)).json();
+        expect(statusRes.status).toBe('fresh_install');
+        expect(statusRes.provider).toBe('mysql');
+
+        const overrideRes = await fetch(`${inst2.base}/api/system/activate-backend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'mysql',
+            config: {
+              activeProvider: 'mysql',
+              host: 'evil.example.com',
+              port: 3306,
+              databaseName: 'evil',
+              username: 'root',
+              password: 'pw',
+            },
+          }),
+        });
+        expect(overrideRes.status).toBe(403);
+        expect((await overrideRes.json()).code).toBe('CLIENT_MYSQL_CONFIG_FORBIDDEN');
+      } finally {
+        await new Promise<void>((r) => inst2.srv.close(() => r()));
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

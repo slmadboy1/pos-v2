@@ -134,10 +134,11 @@ export function writeEncryptedMysqlCredentials(
     env?: Record<string, string | undefined>;
     credentialStorePath?: string;
     credentialKeyFilePath?: string;
+    allowWithoutSelfHostedFlag?: boolean;
   }
 ): { ok: boolean; storePath?: string; code?: string; error?: string } {
   const env = opts?.env || process.env;
-  if (!isSelfHostedDbConfigEnabled(env)) {
+  if (!isSelfHostedDbConfigEnabled(env) && !opts?.allowWithoutSelfHostedFlag) {
     return {
       ok: false,
       code: 'CLIENT_MYSQL_CONFIG_FORBIDDEN',
@@ -323,9 +324,10 @@ export function readEncryptedMysqlCredentialsDetailed(opts?: {
   env?: Record<string, string | undefined>;
   credentialStorePath?: string;
   credentialKeyFilePath?: string;
+  allowWithoutSelfHostedFlag?: boolean;
 }): EncryptedCredentialReadResult {
   const env = opts?.env || process.env;
-  if (!isSelfHostedDbConfigEnabled(env)) {
+  if (!isSelfHostedDbConfigEnabled(env) && !opts?.allowWithoutSelfHostedFlag) {
     return { status: 'missing' };
   }
 
@@ -411,6 +413,7 @@ export function readEncryptedMysqlCredentials(opts?: {
   env?: Record<string, string | undefined>;
   credentialStorePath?: string;
   credentialKeyFilePath?: string;
+  allowWithoutSelfHostedFlag?: boolean;
 }): PersistedSelfHostedMysqlCredentials | null {
   const res = readEncryptedMysqlCredentialsDetailed(opts);
   return res.status === 'ok' ? res.creds : null;
