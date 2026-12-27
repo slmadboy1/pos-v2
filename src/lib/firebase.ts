@@ -22,6 +22,7 @@ import {
 import { getAuth, signInAnonymously } from 'firebase/auth';
 import {
   isFirestoreActive,
+  isMySqlActive,
   recordBlockedCrossDatabaseAttempt,
   getActiveDatabaseProvider,
   setFirebaseAuthorityMetadata,
@@ -364,6 +365,83 @@ async function callFirestoreServerEndpoint<T = any>(
   }
 }
 
+/**
+ * Sends a dual-backend `/api/erp/*` request strictly to the single active authoritative
+ * provider (`firestore` or `mysql`). Never performs cross-database fallback.
+ */
+async function callAuthoritativeErpApi<T = any>(
+  endpoint: string,
+  payload: Record<string, any>,
+  timeoutMs = 15000
+): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
+  const activeProvider = getActiveDatabaseProvider();
+  if (activeProvider !== 'firestore' && activeProvider !== 'mysql') {
+    return {
+      ok: false,
+      status: 503,
+      error: `Active database authority "${activeProvider}" is unsupported for ${endpoint}. Configure Firestore or MySQL.`,
+    };
+  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  const token = getMySqlSessionToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({
+        ...payload,
+        config: { activeProvider },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const parsed = await res.json().catch(() => ({}));
+    if (res.ok && parsed?.success) {
+      return { ok: true, status: res.status, data: parsed as T };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      error: parsed?.error || parsed?.message || `Server rejected request (${res.status}).`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 503,
+      error: err?.message || 'Authoritative ERP backend endpoint unreachable.',
+    };
+  }
+}
+
+/**
+ * Routes operational batch commits strictly to the active authoritative provider:
+ * - Firestore -> /api/erp/operational/commit
+ * - MySQL     -> /api/erp/mysql/operational/commit
+ * Never performs cross-database fallback.
+ */
+async function callOperationalCommitEndpoint<T = any>(
+  payload: Record<string, any>,
+  timeoutMs = 15000
+): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
+  const activeProvider = getActiveDatabaseProvider();
+  if (activeProvider === 'mysql') {
+    return callAuthoritativeErpApi<T>('/api/erp/mysql/operational/commit', payload, timeoutMs);
+  }
+  if (activeProvider === 'firestore') {
+    return callFirestoreServerEndpoint<T>('/api/erp/operational/commit', payload, timeoutMs);
+  }
+  return {
+    ok: false,
+    status: 503,
+    error: `Active database authority "${activeProvider}" is unsupported for operational commit.`,
+  };
+}
+
 async function fetchAllErpQueryPages<T = Record<string, any>>(
   endpoint: string,
   extractRows: (data: any) => T[],
@@ -375,7 +453,7 @@ async function fetchAllErpQueryPages<T = Record<string, any>>(
   let offset = 0;
   let lastData: any = null;
   for (let page = 0; page < maxPages; page += 1) {
-    const res = await callFirestoreServerEndpoint<any>(endpoint, {
+    const res = await callAuthoritativeErpApi<any>(endpoint, {
       limit: pageSize,
       offset,
     });
@@ -517,7 +595,7 @@ export async function saveFabricToFirestore(
   options?: { profileOnly?: boolean }
 ): Promise<boolean> {
   if (!fabric?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/fabrics/save', {
+  const res = await callAuthoritativeErpApi('/api/erp/fabrics/save', {
     fabric: sanitizeFirestorePayload(fabric),
     branchId: (fabric as any).locationId || '',
     profileOnly: Boolean(options?.profileOnly),
@@ -538,7 +616,7 @@ export async function saveFabricPricingToFirestore(
   branchId = '',
   expectedPricingVersion?: number
 ): Promise<{ ok: boolean; error?: string; pricingVersion?: number }> {
-  const res = await callFirestoreServerEndpoint<{ pricingVersion?: number }>('/api/erp/fabrics/pricing', {
+  const res = await callAuthoritativeErpApi<{ pricingVersion?: number }>('/api/erp/fabrics/pricing', {
     fabricId,
     branchId,
     updates,
@@ -554,7 +632,7 @@ export async function saveFabricPricingToFirestore(
  */
 export async function deleteFabricFromFirestore(id: string, branchId = ''): Promise<boolean> {
   if (!id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/fabrics/delete', {
+  const res = await callAuthoritativeErpApi('/api/erp/fabrics/delete', {
     fabricId: id,
     branchId,
   });
@@ -629,7 +707,7 @@ export async function saveStaffPrivateCredentialToFirestore(
 export async function saveStaffUserToFirestore(user: StaffUser): Promise<boolean> {
   if (!user?.id) return false;
   const cleanUser = sanitizeFirestorePayload(sanitizeStaffForCloud(user));
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -651,7 +729,7 @@ export async function saveStaffLastLoginToFirestore(
   lastLogin: string
 ): Promise<boolean> {
   if (!staffId || !lastLogin) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -670,7 +748,7 @@ export async function saveStaffLastLoginToFirestore(
  */
 export async function deleteStaffUserFromFirestore(id: string): Promise<boolean> {
   if (!id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'delete',
@@ -964,6 +1042,20 @@ export function extractPublicStoreSettings(settings: StoreSettings): Record<stri
  * Save store settings to Firestore DB with deep payload sanitization
  */
 export async function saveStoreSettingsToFirestore(settings: StoreSettings): Promise<boolean> {
+  // Strictly MySQL-only when MySQL is authoritative (never touch Firebase/Firestore SDK)
+  if (isMySqlActive()) {
+    const cleanForMysql = sanitizeSettingsForCloud(settings);
+    const res = await callAuthoritativeErpApi<{ updatedAt?: string }>(
+      '/api/erp/mysql/settings/save',
+      { settings: cleanForMysql },
+      15000
+    );
+    if (!res.ok) {
+      console.warn('[MySQL ERP] Failed to save store settings:', res.error);
+    }
+    return res.ok;
+  }
+
   // Ensure anonymous auth is active before writing to satisfy security rules
   await ensureAuthReady();
   if (!db) return false;
@@ -1138,7 +1230,7 @@ export async function testFirestoreConnection(): Promise<{ success: boolean; lat
  */
 export async function saveSaleToFirestore(sale: SaleTransaction): Promise<boolean> {
   if (!sale?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -1197,7 +1289,7 @@ export async function fetchShiftsFromFirestore(): Promise<PosShift[] | null> {
  */
 export async function saveShiftToFirestore(shift: PosShift): Promise<boolean> {
   if (!shift?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -1262,7 +1354,7 @@ export function subscribeShiftsFromFirestore(
  */
 export async function deleteShiftFromFirestore(id: string): Promise<boolean> {
   if (!id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [{ op: 'delete', collection: SHIFTS_COLLECTION, docId: id }],
   });
   return res.ok;
@@ -1311,6 +1403,12 @@ export async function fetchFloatDiscrepancyAlertsFromFirestore(): Promise<FloatD
  * Save a float discrepancy alert to Firestore DB
  */
 export async function saveFloatDiscrepancyAlertToFirestore(alert: FloatDiscrepancyAlert): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'set', collection: DISCREPANCY_ALERTS_COLLECTION, docId: alert.id, data: sanitizeFirestorePayload(alert), merge: true }],
+    });
+    return res.ok;
+  }
   try {
     const cleanAlert = sanitizeFirestorePayload(alert);
     const docRef = doc(db, DISCREPANCY_ALERTS_COLLECTION, alert.id);
@@ -1326,6 +1424,12 @@ export async function saveFloatDiscrepancyAlertToFirestore(alert: FloatDiscrepan
  * Permanently delete a float discrepancy alert from Firestore DB (Super Admin)
  */
 export async function deleteFloatDiscrepancyAlertFromFirestore(alertId: string): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'delete', collection: DISCREPANCY_ALERTS_COLLECTION, docId: alertId }],
+    });
+    return res.ok;
+  }
   try {
     const docRef = doc(db, DISCREPANCY_ALERTS_COLLECTION, alertId);
     await withTimeout(deleteDoc(docRef), 4000);
@@ -1532,6 +1636,14 @@ function logSystemAlertPermissionDiagnostic(err: unknown, operationType: Operati
 }
 
 export async function saveSystemAlertToFirestore(alert: SystemAlertRecord, forceRetry = false): Promise<boolean> {
+  if (isMySqlActive()) {
+    const cleanAlert = sanitizeSystemAlertForFirestore(alert);
+    if (!cleanAlert) return false;
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'set', collection: SYSTEM_ALERTS_COLLECTION, docId: cleanAlert.id, data: cleanAlert, merge: true }],
+    });
+    return res.ok;
+  }
   if (!isFirestoreActive()) {
     recordBlockedCrossDatabaseAttempt('firestore');
     return false;
@@ -1628,6 +1740,12 @@ export async function bulkSaveSystemAlertsToFirestore(
 }
 
 export async function deleteSystemAlertFromFirestore(alertId: string): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'delete', collection: SYSTEM_ALERTS_COLLECTION, docId: alertId }],
+    });
+    return res.ok;
+  }
   if (!isFirestoreActive()) {
     recordBlockedCrossDatabaseAttempt('firestore');
     return false;
@@ -1739,6 +1857,12 @@ export async function fetchBranchChatsFromFirestore(): Promise<BranchChatInquiry
 export async function saveBranchChatToFirestore(chat: BranchChatInquiry): Promise<boolean> {
   // Prevent legacy mock sample chats from ever being written to cloud database
   if (chat.id === 'chat_sample_1' || chat.id === 'chat_sample_2') return true;
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'set', collection: BRANCH_CHATS_COLLECTION, docId: chat.id, data: sanitizeFirestorePayload(chat), merge: true }],
+    });
+    return res.ok;
+  }
   try {
     const cleanChat = sanitizeFirestorePayload(chat);
     const docRef = doc(db, BRANCH_CHATS_COLLECTION, chat.id);
@@ -1754,6 +1878,12 @@ export async function saveBranchChatToFirestore(chat: BranchChatInquiry): Promis
  * Permanently delete a website branch chat session from Firestore DB
  */
 export async function deleteBranchChatFromFirestore(chatId: string): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'delete', collection: BRANCH_CHATS_COLLECTION, docId: chatId }],
+    });
+    return res.ok;
+  }
   try {
     const docRef = doc(db, BRANCH_CHATS_COLLECTION, chatId);
     await withTimeout(deleteDoc(docRef), 4000);
@@ -2035,7 +2165,7 @@ export async function updateCustomerCreditLimitToFirestore(
   creditLimit: number,
   options?: { creditPeriodDays?: number; isBlocked?: boolean; branchId?: string; reason?: string }
 ): Promise<{ ok: boolean; error?: string }> {
-  const res = await callFirestoreServerEndpoint('/api/erp/credit/limit', {
+  const res = await callAuthoritativeErpApi('/api/erp/credit/limit', {
     customerId,
     creditLimit,
     ...(options?.creditPeriodDays !== undefined ? { creditPeriodDays: options.creditPeriodDays } : {}),
@@ -2051,7 +2181,7 @@ export async function updateCustomerCreditLimitToFirestore(
  */
 export async function saveCustomerCreditAccountToFirestore(account: CustomerCreditAccount): Promise<boolean> {
   if (!account?.customerId) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2085,7 +2215,7 @@ export async function fetchCustomerCreditTxsFromFirestore(): Promise<CustomerCre
  */
 export async function saveCustomerCreditTxToFirestore(tx: CustomerCreditTransaction): Promise<boolean> {
   if (!tx?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2108,7 +2238,7 @@ export async function saveCustomerCreditTxToFirestore(tx: CustomerCreditTransact
  */
 export async function fetchBankAccountsFromFirestore(): Promise<BankAccount[] | null> {
   try {
-    const res = await callFirestoreServerEndpoint<any>('/api/erp/query/cash-treasury', {
+    const res = await callAuthoritativeErpApi<any>('/api/erp/query/cash-treasury', {
       limit: 200,
       offset: 0,
     });
@@ -2125,7 +2255,7 @@ export async function fetchBankAccountsFromFirestore(): Promise<BankAccount[] | 
  */
 export async function saveBankAccountToFirestore(account: BankAccount): Promise<boolean> {
   if (!account?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2144,7 +2274,7 @@ export async function saveBankAccountToFirestore(account: BankAccount): Promise<
  */
 export async function deleteBankAccountFromFirestore(accountId: string): Promise<boolean> {
   if (!accountId) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [{ op: 'delete', collection: BANK_ACCOUNTS_COLLECTION, docId: accountId }],
   });
   return res.ok;
@@ -2172,7 +2302,7 @@ export async function fetchCashTransactionsFromFirestore(): Promise<CashTransact
  */
 export async function saveCashTransactionToFirestore(tx: CashTransaction): Promise<boolean> {
   if (!tx?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2191,7 +2321,7 @@ export async function saveCashTransactionToFirestore(tx: CashTransaction): Promi
  */
 export async function deleteCashTransactionFromFirestore(txId: string): Promise<boolean> {
   if (!txId) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'delete',
@@ -2215,7 +2345,7 @@ export async function clearAllCashTransactionsFromFirestore(
     const key =
       (idempotencyKey || '').trim() ||
       `cash_clear_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`}`;
-    const res = await callFirestoreServerEndpoint('/api/erp/cash/clear', {
+    const res = await callAuthoritativeErpApi('/api/erp/cash/clear', {
       branchId,
       idempotencyKey: key,
       reason: 'Operator cleared cash register',
@@ -2258,7 +2388,7 @@ export async function fetchCustomersFromFirestore(): Promise<Customer[] | null> 
  */
 export async function saveCustomerToFirestore(cust: Customer): Promise<boolean> {
   if (!cust?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/customers/save', {
+  const res = await callAuthoritativeErpApi('/api/erp/customers/save', {
     customer: sanitizeFirestorePayload(cust),
     branchId: (cust as any).locationId || '',
   });
@@ -2273,7 +2403,7 @@ export async function saveCustomerToFirestore(cust: Customer): Promise<boolean> 
  */
 export async function deleteCustomerFromFirestore(customerId: string): Promise<boolean> {
   if (!customerId) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/customers/delete', {
+  const res = await callAuthoritativeErpApi('/api/erp/customers/delete', {
     customerId,
   });
   if (!res.ok) {
@@ -2300,21 +2430,96 @@ export async function fetchSuppliersFromFirestore(): Promise<Supplier[] | null> 
 }
 
 /**
- * Save or update a supplier via server-authoritative `/api/erp/suppliers/save`
+ * Sends a supplier mutation strictly to the active authoritative server provider
+ * (`firestore` or `mysql`). Never performs cross-database fallback.
  */
-export async function saveSupplierToFirestore(sup: Supplier): Promise<boolean> {
-  if (!sup?.id) return false;
+async function callAuthoritativeSupplierEndpoint<T = any>(
+  endpoint: string,
+  payload: Record<string, any>,
+  timeoutMs = 15000
+): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
+  const activeProvider = getActiveDatabaseProvider();
+  if (activeProvider !== 'firestore' && activeProvider !== 'mysql') {
+    return {
+      ok: false,
+      status: 503,
+      error: 'No authoritative database is active. Configure Firestore or MySQL first.',
+    };
+  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  const token = getMySqlSessionToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({
+        ...payload,
+        config: { activeProvider },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const parsed = await res.json().catch(() => ({}));
+    if (res.ok && parsed?.success) {
+      return { ok: true, status: res.status, data: parsed as T };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      error:
+        parsed?.error ||
+        parsed?.message ||
+        `Server rejected supplier request (HTTP ${res.status}).`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 503,
+      error: err?.message || 'Authoritative server unreachable while saving supplier.',
+    };
+  }
+}
+
+/**
+ * Save or update a supplier via server-authoritative `/api/erp/suppliers/save`
+ * returning detailed success/error information for UI confirmation.
+ */
+export async function saveSupplierToServerDetailed(sup: Supplier): Promise<{
+  ok: boolean;
+  supplier?: Supplier;
+  error?: string;
+}> {
+  if (!sup?.id) {
+    return { ok: false, error: 'Supplier ID is missing.' };
+  }
   const safeSup: Supplier = {
     ...sup,
     name: String(sup.name || 'Vendor').trim().slice(0, 150) || 'Vendor',
   };
-  const res = await callFirestoreServerEndpoint('/api/erp/suppliers/save', {
-    supplier: sanitizeFirestorePayload(safeSup),
-    branchId: (safeSup as any).locationId || '',
-  });
+  const res = await callAuthoritativeSupplierEndpoint<{ supplier?: Supplier }>(
+    '/api/erp/suppliers/save',
+    {
+      supplier: sanitizeFirestorePayload(safeSup),
+      branchId: (safeSup as any).locationId || '',
+    }
+  );
   if (!res.ok) {
     console.warn('[ERP API] Failed to save supplier:', res.error);
+    return { ok: false, error: res.error || 'Failed to save supplier to database.' };
   }
+  return { ok: true, supplier: res.data?.supplier || safeSup };
+}
+
+/**
+ * Save or update a supplier via server-authoritative `/api/erp/suppliers/save`
+ */
+export async function saveSupplierToFirestore(sup: Supplier): Promise<boolean> {
+  const res = await saveSupplierToServerDetailed(sup);
   return res.ok;
 }
 
@@ -2323,7 +2528,7 @@ export async function saveSupplierToFirestore(sup: Supplier): Promise<boolean> {
  */
 export async function deleteSupplierFromFirestore(supplierId: string): Promise<boolean> {
   if (!supplierId) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/suppliers/delete', {
+  const res = await callAuthoritativeSupplierEndpoint('/api/erp/suppliers/delete', {
     supplierId,
   });
   if (!res.ok) {
@@ -2341,7 +2546,7 @@ export async function deleteSupplierCascadeFromFirestore(
   supplierName?: string
 ): Promise<boolean> {
   if (!supplierId) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/suppliers/delete', {
+  const res = await callAuthoritativeSupplierEndpoint('/api/erp/suppliers/delete', {
     supplierId,
     supplierName,
     cascade: true,
@@ -2414,6 +2619,12 @@ export async function fetchFabricRemnantsFromFirestore(): Promise<FabricRemnant[
 }
 
 export async function saveFabricRemnantToFirestore(remnant: FabricRemnant): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'set', collection: REMNANTS_COLLECTION, docId: remnant.id, data: sanitizeFirestorePayload(remnant), merge: true }],
+    });
+    return res.ok;
+  }
   try {
     const docRef = doc(db, REMNANTS_COLLECTION, remnant.id);
     await withTimeout(setDoc(docRef, sanitizeFirestorePayload(remnant), { merge: true }), 3500);
@@ -2425,6 +2636,12 @@ export async function saveFabricRemnantToFirestore(remnant: FabricRemnant): Prom
 }
 
 export async function deleteFabricRemnantFromFirestore(id: string): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'delete', collection: REMNANTS_COLLECTION, docId: id }],
+    });
+    return res.ok;
+  }
   try {
     const docRef = doc(db, REMNANTS_COLLECTION, id);
     await withTimeout(deleteDoc(docRef), 3500);
@@ -2449,7 +2666,7 @@ export async function fetchTailoringOrdersFromFirestore(): Promise<TailoringOrde
 
 export async function saveTailoringOrderToFirestore(order: TailoringOrder): Promise<boolean> {
   if (!order?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2465,7 +2682,7 @@ export async function saveTailoringOrderToFirestore(order: TailoringOrder): Prom
 
 export async function deleteTailoringOrderFromFirestore(id: string): Promise<boolean> {
   if (!id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [{ op: 'delete', collection: TAILORING_COLLECTION, docId: id }],
   });
   return res.ok;
@@ -2485,7 +2702,7 @@ export async function fetchChequesFromFirestore(): Promise<ChequeRecord[] | null
 
 export async function saveChequeToFirestore(cheque: ChequeRecord): Promise<boolean> {
   if (!cheque?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2501,7 +2718,7 @@ export async function saveChequeToFirestore(cheque: ChequeRecord): Promise<boole
 
 export async function deleteChequeFromFirestore(id: string): Promise<boolean> {
   if (!id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'delete',
@@ -2526,6 +2743,12 @@ export async function fetchHandExchangesFromFirestore(): Promise<HandExchange[] 
 }
 
 export async function saveHandExchangeToFirestore(exchange: HandExchange): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'set', collection: HAND_EXCHANGES_COLLECTION, docId: exchange.id, data: sanitizeFirestorePayload(exchange), merge: true }],
+    });
+    return res.ok;
+  }
   try {
     const docRef = doc(db, HAND_EXCHANGES_COLLECTION, exchange.id);
     await withTimeout(setDoc(docRef, sanitizeFirestorePayload(exchange), { merge: true }), 3500);
@@ -2537,6 +2760,12 @@ export async function saveHandExchangeToFirestore(exchange: HandExchange): Promi
 }
 
 export async function deleteHandExchangeFromFirestore(id: string): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'delete', collection: HAND_EXCHANGES_COLLECTION, docId: id }],
+    });
+    return res.ok;
+  }
   try {
     const docRef = doc(db, HAND_EXCHANGES_COLLECTION, id);
     await withTimeout(deleteDoc(docRef), 3500);
@@ -2560,6 +2789,12 @@ export async function fetchWholesaleOrdersFromFirestore(): Promise<WholesaleOrde
 }
 
 export async function saveWholesaleOrderToFirestore(order: WholesaleOrder): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'set', collection: WHOLESALE_COLLECTION, docId: order.id, data: sanitizeFirestorePayload(order), merge: true }],
+    });
+    return res.ok;
+  }
   try {
     const docRef = doc(db, WHOLESALE_COLLECTION, order.id);
     await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
@@ -2583,6 +2818,12 @@ export async function fetchPurchaseOrdersFromFirestore(): Promise<PurchaseOrder[
 }
 
 export async function savePurchaseOrderToFirestore(order: PurchaseOrder): Promise<boolean> {
+  if (isMySqlActive()) {
+    const res = await callOperationalCommitEndpoint({
+      operations: [{ op: 'set', collection: PURCHASE_ORDERS_COLLECTION, docId: order.id, data: sanitizeFirestorePayload(order), merge: true }],
+    });
+    return res.ok;
+  }
   try {
     const docRef = doc(db, PURCHASE_ORDERS_COLLECTION, order.id);
     await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
@@ -2607,7 +2848,7 @@ export async function fetchInwardPurchaseOrdersFromFirestore(): Promise<InwardPu
 
 export async function saveInwardPurchaseOrderToFirestore(order: InwardPurchaseOrder): Promise<boolean> {
   if (!order?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2635,7 +2876,7 @@ export async function fetchGoodsReceivedNotesFromFirestore(): Promise<GoodsRecei
 
 export async function saveGoodsReceivedNoteToFirestore(grn: GoodsReceivedNote): Promise<boolean> {
   if (!grn?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2663,7 +2904,7 @@ export async function fetchStockTransfersFromFirestore(): Promise<StockTransfer[
 
 export async function saveStockTransferToFirestore(transfer: StockTransfer): Promise<boolean> {
   if (!transfer?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2691,7 +2932,7 @@ export async function fetchStockTransferNotesFromFirestore(): Promise<StockTrans
 
 export async function saveStockTransferNoteToFirestore(note: StockTransferNote): Promise<boolean> {
   if (!note?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2719,7 +2960,7 @@ export async function fetchReturnsFromFirestore(): Promise<ReturnExchangeRecord[
 
 export async function saveReturnToFirestore(returnRec: ReturnExchangeRecord): Promise<boolean> {
   if (!returnRec?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2748,7 +2989,7 @@ export async function fetchReturnVouchersFromFirestore(): Promise<ReturnVoucher[
 
 export async function saveReturnVoucherToFirestore(voucher: ReturnVoucher): Promise<boolean> {
   if (!voucher?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2764,7 +3005,7 @@ export async function saveReturnVoucherToFirestore(voucher: ReturnVoucher): Prom
 
 export async function deleteReturnVoucherFromFirestore(voucherId: string): Promise<boolean> {
   if (!voucherId) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'delete',
@@ -2833,7 +3074,7 @@ export async function fetchDayClosingReportsFromFirestore(): Promise<DayClosingZ
 
 export async function saveDayClosingReportToFirestore(report: DayClosingZReport): Promise<boolean> {
   if (!report?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2861,7 +3102,7 @@ export async function fetchInterBranchSettlementsFromFirestore(): Promise<InterB
 
 export async function saveInterBranchSettlementToFirestore(entry: InterBranchSettlementEntry): Promise<boolean> {
   if (!entry?.id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2877,7 +3118,7 @@ export async function saveInterBranchSettlementToFirestore(entry: InterBranchSet
 
 export async function fetchSupplierTransactionsFromFirestore(): Promise<SupplierTransaction[] | null> {
   try {
-    const res = await callFirestoreServerEndpoint<any>('/api/erp/query/suppliers', {
+    const res = await callAuthoritativeErpApi<any>('/api/erp/query/suppliers', {
       limit: 200,
       offset: 0,
     });
@@ -2897,7 +3138,7 @@ export async function saveSupplierTransactionToFirestore(tx: SupplierTransaction
     supplierId: String(tx.supplierId || 'unknown').trim().slice(0, 128) || 'unknown',
     amount: Number.isFinite(amt) && amt >= 0 ? Math.min(100000000, amt) : 0,
   };
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'set',
@@ -2931,7 +3172,7 @@ export async function bulkSaveSupplierTransactionsToFirestore(txsList: SupplierT
       };
     });
   for (let i = 0; i < ops.length; i += 150) {
-    const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+    const res = await callOperationalCommitEndpoint({
       operations: ops.slice(i, i + 150),
     }, 15000);
     if (!res.ok) return false;
@@ -2941,7 +3182,7 @@ export async function bulkSaveSupplierTransactionsToFirestore(txsList: SupplierT
 
 export async function deleteSupplierTransactionFromFirestore(id: string): Promise<boolean> {
   if (!id) return false;
-  const res = await callFirestoreServerEndpoint('/api/erp/operational/commit', {
+  const res = await callOperationalCommitEndpoint({
     operations: [
       {
         op: 'delete',
@@ -2965,7 +3206,7 @@ export async function clearAllSupplierTransactionsFromFirestore(
     const key =
       (idempotencyKey || '').trim() ||
       `sup_clear_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`}`;
-    const res = await callFirestoreServerEndpoint('/api/erp/suppliers/clear-transactions', {
+    const res = await callAuthoritativeErpApi('/api/erp/suppliers/clear-transactions', {
       branchId,
       idempotencyKey: key,
       reason: 'Operator cleared supplier ledger',
@@ -2995,20 +3236,18 @@ export async function fetchActivityLogsFromFirestore(): Promise<ActivityLog[] | 
 export async function saveActivityLogToFirestore(log: ActivityLog): Promise<boolean> {
   if (!log?.id) return false;
   try {
-    const res = await callFirestoreServerEndpoint(
-      '/api/erp/activity-logs/save',
-      { log: sanitizeFirestorePayload(log) },
-      5000
-    );
+    const res = isMySqlActive()
+      ? await callAuthoritativeErpApi('/api/erp/mysql/activity-logs/save', { log: sanitizeFirestorePayload(log) }, 5000)
+      : await callFirestoreServerEndpoint('/api/erp/activity-logs/save', { log: sanitizeFirestorePayload(log) }, 5000);
     if (!res.ok) {
       if (res.status !== 401) {
-        console.warn('[Firestore DB] saveActivityLog rejected:', res.error);
+        console.warn('[ERP DB] saveActivityLog rejected:', res.error);
       }
       return false;
     }
     return true;
   } catch (err) {
-    console.warn('[Firestore DB] saveActivityLog error:', err);
+    console.warn('[ERP DB] saveActivityLog error:', err);
     return false;
   }
 }
@@ -3066,8 +3305,8 @@ export async function bulkSaveFabricsToFirestore(
   options?: { profileOnly?: boolean }
 ): Promise<boolean> {
   if (!fabricsList || fabricsList.length === 0) return true;
-  if (!isFirestoreActive()) {
-    recordBlockedCrossDatabaseAttempt('firestore');
+  const activeProvider = getActiveDatabaseProvider();
+  if (activeProvider !== 'firestore' && activeProvider !== 'mysql') {
     return false;
   }
   const validList = fabricsList.filter((f) => f && f.id).map((f) => sanitizeFirestorePayload(sanitizeFabricForFirestoreRule(f)));
@@ -3075,7 +3314,7 @@ export async function bulkSaveFabricsToFirestore(
   let allOk = true;
   for (let i = 0; i < validList.length; i += CHUNK_SIZE) {
     const chunk = validList.slice(i, i + CHUNK_SIZE);
-    const res = await callFirestoreServerEndpoint('/api/erp/fabrics/save', {
+    const res = await callAuthoritativeErpApi('/api/erp/fabrics/save', {
       fabrics: chunk,
       profileOnly: Boolean(options?.profileOnly),
     }, 25000);
@@ -3133,7 +3372,7 @@ export async function executeAtomicCreditSettlement(
   payload: AtomicCreditSettlementPayload
 ): Promise<AtomicCreditSettlementResult> {
   const txId = payload.creditTxId || `cctx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-  const res = await callFirestoreServerEndpoint<{
+  const res = await callAuthoritativeErpApi<{
     creditTx?: CustomerCreditTransaction;
     cashTx?: CashTransaction;
     remainingBalance?: number;

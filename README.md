@@ -747,6 +747,33 @@ Because `server.ts` performs authoritative Firestore reads/writes and credential
 - You can **revoke** this role binding in IAM anytime you no longer need it.
 - Never loosen `firestore.rules` to work around `PERMISSION_DENIED`; keep server-side auth, `sessionVersion`, and RBAC checks enforced because Admin SDK calls bypass `firestore.rules`.
 
+### Where to Set `ERP_CREDENTIAL_ENCRYPTION_KEY` Before Deploy
+- **Never** put `ERP_CREDENTIAL_ENCRYPTION_KEY` in `VITE_*` variables, `.env.example`, or the browser Setup Wizard form (the wizard only displays a warning if it is missing on the server).
+- Generate a valid 64-char key (`>= 32` high-entropy chars required):
+  ```bash
+  node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+  ```
+- Set it on your **Node/Express backend** (only needed when saving MySQL credentials from the in-app Setup Wizard with `ERP_SELF_HOSTED_DB_CONFIG=true` without `MYSQL_*` env vars):
+  - **Cloud Run / Render / Railway / Fly.io:** Add it in the backend service's **Environment Variables / Secrets** panel (do not put it on Cloudflare Pages; Pages only needs `API_ORIGIN`).
+  - **Namecheap Shared Hosting (cPanel):** **cPanel → Setup Node.js App → your app → Environment variables → Add Variable**, then **Save** and **Restart** (or place a `.env` file in the Node app root folder, outside `public_html/`). If MySQL runs locally on the same server (`localhost` / `127.0.0.1` / private IP), configure `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, and `MYSQL_ALLOW_PRIVATE_SERVER_HOST=true` directly in server env vars.
+  - **Namecheap VPS / Dedicated / Docker / Local:** Put it in a gitignored `.env` file (`chmod 600 .env`) in the app root (`server.ts` loads `.env` automatically via `dotenv/config`), or pass it via PM2 / systemd / `ERP_CREDENTIAL_KEY_FILE` (outside `data/`).
+
+### Password & PIN Recovery (Forgot Password)
+RAZT intentionally has **no self-service "Forgot Password" email link flow**—all credential resets are strictly server-controlled:
+
+- **Staff (or a second `super_admin`):** A signed-in **`super_admin`** resets their password and/or PIN under **Settings → Admin Controls & Roles**. This saves fresh `scrypt$` hashes via `POST /api/auth/staff-upsert` and automatically bumps `sessionVersion`, immediately revoking any older sessions (`401 SESSION_REVOKED`).
+- **Only `super_admin` locked out completely:** Because one-time setup (`/setup`, `/first-run`, `/bootstrap`) is permanently sealed after initialization, clearing cookies or reopening `/setup` will **not** reset credentials. Recovery requires direct server/database admin access:
+  1. Generate a fresh `scrypt$` hash + salt matching `src/server/erpAuth.ts`:
+     ```bash
+     node -e "const c=require('crypto'),s=c.randomBytes(16).toString('hex'),p='YOUR_NEW_16_PLUS_CHAR_PASSWORD',pin='739182';console.log({salt:s,passwordHash:'scrypt$'+s+'$'+c.scryptSync(p,s,32).toString('hex'),pinHash:'scrypt$'+s+'$'+c.scryptSync(pin,s,32).toString('hex')})"
+     ```
+  2. **MySQL:** Update `staff_credentials_private` (`passwordHash`, `pinHash`, `credentialSalt`, `updatedAt`) for `staffId = 'usr_superadmin'` and run:
+     ```sql
+     UPDATE `staff_users` SET `sessionVersion` = `sessionVersion` + 1 WHERE `id` = 'usr_superadmin';
+     ```
+  3. **Firestore:** Update `staffCredentialsPrivate/usr_superadmin` (`passwordHash`, `pinHash`, `credentialSalt`, `updatedAt`) and increment `sessionVersion` on `staffUsers/usr_superadmin` via the Firebase Admin SDK or Firestore Console. Never write plaintext passwords or PINs into `staffUsers` or `staffCredentialsPrivate`.
+- **Best practice:** Create a **backup `super_admin`** account and store its credentials safely in a password manager to avoid needing database-level recovery.
+
 ### Commands
 ```bash
 npm install                  # Install dependencies

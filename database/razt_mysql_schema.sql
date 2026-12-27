@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS `terminal_sessions` (
 CREATE TABLE IF NOT EXISTS `store_settings` (
   `id` VARCHAR(64) PRIMARY KEY,
   `featureModules` JSON,
+  `settingsJson` JSON,
   `updatedAt` VARCHAR(64)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -205,8 +206,16 @@ CREATE TABLE IF NOT EXISTS `suppliers` (
   `companyName` VARCHAR(255),
   `category` VARCHAR(64),
   `locationId` VARCHAR(64),
+  `contactPerson` VARCHAR(255),
   `phone` VARCHAR(64),
   `email` VARCHAR(128),
+  `city` VARCHAR(128),
+  `address` TEXT,
+  `taxNumber` VARCHAR(64),
+  `bankDetails` JSON,
+  `paymentTermsDays` INT DEFAULT 0,
+  `notes` TEXT,
+  `status` VARCHAR(32) DEFAULT 'active',
   `totalPurchases` DECIMAL(14,2) DEFAULT 0,
   `paidAmount` DECIMAL(14,2) DEFAULT 0,
   `outstandingPayable` DECIMAL(14,2) DEFAULT 0
@@ -794,7 +803,9 @@ INSERT INTO `schema_migrations` (`version`, `appliedAt`, `appliedBy`, `status`, 
   ('migration_002', '2026-12-26T00:00:00.000Z', 'sql_schema_seed', 'applied', NULL),
   ('migration_003', '2026-12-26T00:00:00.000Z', 'sql_schema_seed', 'applied', NULL),
   ('migration_004', '2026-12-26T00:00:00.000Z', 'sql_schema_seed', 'applied', NULL),
-  ('migration_005', '2026-12-26T00:00:00.000Z', 'sql_schema_seed', 'applied', NULL)
+  ('migration_005', '2026-12-26T00:00:00.000Z', 'sql_schema_seed', 'applied', NULL),
+  ('migration_006', '2026-12-27T00:00:00.000Z', 'sql_schema_seed', 'applied', NULL),
+  ('migration_007', '2026-12-27T00:00:00.000Z', 'sql_schema_seed', 'applied', NULL)
 ON DUPLICATE KEY UPDATE `status` = VALUES(`status`), `lastError` = NULL;
 
 -- 23 System-Locked Chart of Accounts (required by `journal_lines.accountId` FK)

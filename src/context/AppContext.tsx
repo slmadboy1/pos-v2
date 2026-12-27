@@ -115,6 +115,7 @@ import {
   seedCustomersToFirestore,
   fetchSuppliersFromFirestore,
   saveSupplierToFirestore,
+  saveSupplierToServerDetailed,
   deleteSupplierFromFirestore,
   deleteSupplierCascadeFromFirestore,
   seedSuppliersToFirestore,
@@ -587,7 +588,14 @@ interface AppContextType {
   // Suppliers & Vendor Management
   suppliers: Supplier[];
   addSupplier: (supplier: Omit<Supplier, 'id' | 'totalPurchases' | 'paidAmount' | 'outstandingPayable'>) => Supplier;
+  addSupplierAuthoritative: (
+    supplier: Omit<Supplier, 'id' | 'totalPurchases' | 'paidAmount' | 'outstandingPayable'>
+  ) => Promise<{ success: boolean; supplier?: Supplier; error?: string }>;
   updateSupplier: (id: string, updates: Partial<Supplier>) => void;
+  updateSupplierAuthoritative: (
+    id: string,
+    updates: Partial<Supplier>
+  ) => Promise<{ success: boolean; supplier?: Supplier; error?: string }>;
   deleteSupplier: (
     id: string,
     backupInfo?: { jsonFilename?: string; csvFilename?: string; totalRecordsArchived?: number; exportedAt?: string }
@@ -3055,13 +3063,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCloudDbSyncState('synced');
       setLastCloudDbSyncTime(`${activeProvider.toUpperCase()} Mode (Isolated)`);
 
-      // If MySQL is the active database, load data from MySQL with verified session
+      // If MySQL is the active database, load authoritative data from MySQL with verified session
       if (activeProvider === 'mysql') {
         const dbCfg = storeSettings.databaseConfig;
-        fetchTableFromMySql<FabricItem>('fabrics', dbCfg).then((items) => {
-          if (isMounted && items && items.length > 0) {
-            setFabrics(items);
-            safeLocalStorageSet('textile_fabrics', JSON.stringify(items));
+        fetchTableFromMySql<Location>('locations', dbCfg).then((locs) => {
+          if (isMounted && locs && locs.length > 0) {
+            setLocations(locs);
+            safeLocalStorageSet('textile_locations', JSON.stringify(locs));
           }
         });
         (async () => {
@@ -3069,6 +3077,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             await syncMySqlTerminalSession(currentUser);
           }
           if (!isMounted) return;
+          queryErpScopeFromServer<{ rows?: FabricItem[]; fabrics?: FabricItem[] }>('/api/erp/query/fabrics', { limit: 200 }).then((res) => {
+            const items = res.success ? (res.data?.rows || res.data?.fabrics) : null;
+            if (isMounted && items && items.length > 0) {
+              setFabrics(items);
+              safeLocalStorageSet('textile_fabrics', JSON.stringify(items));
+            }
+          });
           queryErpScopeFromServer<{ rows: StaffUser[] }>('/api/erp/query/staff', { limit: 200 }).then(async (res) => {
             const users = res.success ? res.data?.rows : null;
             if (isMounted && users && users.length > 0) {
@@ -3085,13 +3100,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               safeLocalStorageSet('textile_sales', JSON.stringify(saleList));
             }
           });
+          queryErpScopeFromServer<{
+            suppliers?: Supplier[];
+            supplierInvoices?: SupplierInvoice[];
+            supplierTransactions?: SupplierTransaction[];
+          }>('/api/erp/query/suppliers', { limit: 200 }).then((res) => {
+            if (!isMounted || !res.success || !res.data) return;
+            if (Array.isArray(res.data.suppliers) && res.data.suppliers.length > 0) {
+              setSuppliers(res.data.suppliers);
+              safeLocalStorageSet('textile_suppliers', JSON.stringify(res.data.suppliers));
+            }
+            if (Array.isArray(res.data.supplierTransactions) && res.data.supplierTransactions.length > 0) {
+              setSupplierTransactions(res.data.supplierTransactions);
+            }
+            if (Array.isArray(res.data.supplierInvoices) && res.data.supplierInvoices.length > 0) {
+              setSupplierInvoices(res.data.supplierInvoices);
+            }
+          });
+          queryErpScopeFromServer<{
+            rows?: Customer[];
+            creditAccounts?: CustomerCreditAccount[];
+          }>('/api/erp/query/customers', { limit: 200 }).then((res) => {
+            if (!isMounted || !res.success || !res.data) return;
+            if (Array.isArray(res.data.rows) && res.data.rows.length > 0) {
+              setCustomers(res.data.rows);
+              safeLocalStorageSet('textile_customers', JSON.stringify(res.data.rows));
+            }
+            if (Array.isArray(res.data.creditAccounts) && res.data.creditAccounts.length > 0) {
+              setCustomerCreditAccounts(res.data.creditAccounts);
+            }
+          });
+          queryErpScopeFromServer<{
+            cashTransactions?: CashTransaction[];
+            bankAccounts?: BankAccount[];
+          }>('/api/erp/query/cash-treasury', { limit: 200 }).then((res) => {
+            if (!isMounted || !res.success || !res.data) return;
+            if (Array.isArray(res.data.cashTransactions) && res.data.cashTransactions.length > 0) {
+              setCashTransactions(res.data.cashTransactions);
+            }
+            if (Array.isArray(res.data.bankAccounts) && res.data.bankAccounts.length > 0) {
+              setBankAccounts(res.data.bankAccounts);
+            }
+          });
+          queryErpScopeFromServer<{ settings?: Partial<StoreSettings> | null }>('/api/erp/query/settings', {}).then((res) => {
+            if (!isMounted || !res.success || !res.data?.settings) return;
+            const remote = res.data.settings;
+            setStoreSettings((prev) => ({
+              ...prev,
+              ...remote,
+              databaseConfig: prev.databaseConfig,
+            }));
+          });
           fetchErpCollection<ChartOfAccount>('chartOfAccounts').then((rows) => { if (isMounted && rows && rows.length > 0) setChartOfAccounts(rows); });
           fetchErpCollection<FiscalPeriod>('fiscalPeriods').then((rows) => { if (isMounted && rows && rows.length > 0) setFiscalPeriods(rows); });
           fetchErpCollection<JournalEntry>('journalEntries').then((rows) => { if (isMounted && rows && rows.length > 0) setJournalEntries(rows); });
           fetchErpCollection<JournalLine>('journalLines').then((rows) => { if (isMounted && rows && rows.length > 0) setJournalLines(rows); });
           fetchErpCollection<StockBalance>('stockBalances').then((rows) => { if (isMounted && rows && rows.length > 0) setStockBalances(rows); });
           fetchErpCollection<StockMovement>('stockMovements').then((rows) => { if (isMounted && rows && rows.length > 0) setStockMovements(rows); });
-          fetchErpCollection<SupplierInvoice>('supplierInvoices').then((rows) => { if (isMounted && rows && rows.length > 0) setSupplierInvoices(rows); });
           fetchErpCollection<RfqRecord>('rfqs').then((rows) => { if (isMounted && rows && rows.length > 0) setRfqs(rows); });
           fetchErpCollection<SupplierQuotation>('supplierQuotations').then((rows) => { if (isMounted && rows && rows.length > 0) setSupplierQuotations(rows); });
           fetchErpCollection<PricingRule>('pricingRules').then((rows) => { if (isMounted && rows && rows.length > 0) setPricingRules(rows); });
@@ -5554,27 +5619,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       logBelowCostViolations(belowCostViolations, 'Product Added Below Cost in Inventory');
     }
 
-    if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
-      dispatchMySqlMutation(
-        'fabrics',
-        'INSERT',
-        {
-          id: fabricItem.id,
-          code: fabricItem.code,
-          barcode: fabricItem.barcode || '',
-          name: fabricItem.name,
-          category: fabricItem.category,
-          weave: fabricItem.weave || '',
-          color: fabricItem.color || '',
-          costPrice: fabricItem.costPrice || 0,
-          retailPrice: fabricItem.retailPrice || 0,
-          wholesalePrice: fabricItem.wholesalePrice || 0,
-          taxRatePercent: fabricItem.taxRatePercent || 0,
-          hsnCode: fabricItem.hsnCode || '',
-        },
-        storeSettings.databaseConfig
-      );
-    }
+    // Authoritative persistence is handled exclusively by /api/erp/fabrics/save above for both Firestore and MySQL.
 
     // If sourced from a supplier and requested to record in supplier account
     if (newFabric.sourceType === 'supplier' && newFabric.supplierId && supplierBilling?.recordInAccount) {
@@ -6001,27 +6046,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             rollback
           );
         }
-        if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
-          dispatchMySqlMutation(
-            'fabrics',
-            'UPDATE',
-            {
-              id: target.id,
-              code: target.code,
-              barcode: target.barcode || '',
-              name: target.name,
-              category: target.category,
-              weave: target.weave || '',
-              color: target.color || '',
-              costPrice: target.costPrice || 0,
-              retailPrice: target.retailPrice || 0,
-              wholesalePrice: target.wholesalePrice || 0,
-              taxRatePercent: target.taxRatePercent || 0,
-              hsnCode: target.hsnCode || '',
-            },
-            storeSettings.databaseConfig
-          );
-        }
+        // Authoritative updates route exclusively through /api/erp/fabrics/save & /api/erp/fabrics/pricing above.
       }
       return updated;
     });
@@ -6184,31 +6209,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newSupplier;
   };
 
-  const updateSupplier = (id: string, updates: Partial<Supplier>) => {
-    const existing = effectiveSuppliers.find((s) => s.id === id);
-    if (!existing) return;
-
-    const sanitizedUpdates = sanitizeUpdatedSupplier(existing, updates);
-
+  const addSupplierAuthoritative = async (
+    supplierData: Omit<Supplier, 'id' | 'totalPurchases' | 'paidAmount' | 'outstandingPayable'>
+  ): Promise<{ success: boolean; supplier?: Supplier; error?: string }> => {
+    const id = `sup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const newSupplier: Supplier = {
+      ...supplierData,
+      id,
+      totalPurchases: 0,
+      paidAmount: 0,
+      outstandingPayable: 0,
+    };
     if (isSandboxSession) {
       enqueueDummyApproval({
         actionType: 'general_change',
-        title: `Update Vendor: ${existing.name || id}`,
-        description: `Modified: ${Object.keys(updates).join(', ')}`,
+        title: `Add Vendor/Supplier: ${newSupplier.name}`,
+        description: `Category: ${newSupplier.category} | Phone: ${newSupplier.phone || 'N/A'}`,
         targetId: id,
-        payload: { entity: 'supplier', op: 'update', id, data: sanitizedUpdates },
+        payload: { entity: 'supplier', op: 'add', id, data: newSupplier },
       });
-      return;
+      return { success: true, supplier: newSupplier };
     }
+    const res = await saveSupplierToServerDetailed(newSupplier);
+    if (!res.ok) {
+      reportRemoteSyncFailure('addSupplierAuthoritative.saveSupplier', res.error || 'Server rejected supplier save.');
+      return { success: false, error: res.error || 'Failed to save supplier to database.' };
+    }
+    const committed: Supplier = { ...newSupplier, ...(res.supplier || {}) };
+    persistTombstones(unmarkDeletedIds(tombstoneStateRef.current, 'suppliers', [id]));
+    setSuppliers((prev) => [committed, ...prev.filter((s) => s.id !== id)]);
+    setCloudDbSyncState('synced');
+    setLastCloudDbSyncTime(new Date().toLocaleTimeString());
 
-    const resolvedUpdated: Supplier = sanitizedUpdates;
-    setSuppliers((prev) => prev.map((s) => (s.id === id ? resolvedUpdated : s)));
-    ensureRemoteWrite(
-      'updateSupplier.saveSupplier',
-      saveSupplierToFirestore(resolvedUpdated),
-      () => setSuppliers((prev) => prev.map((s) => (s.id === id ? existing : s)))
-    );
+    addActivityLog({
+      actionType: 'supplier_created',
+      summary: `New supplier "${committed.name}" registered`,
+      details: `Category: ${committed.category || 'N/A'}, Phone: ${committed.phone || 'N/A'}, City: ${committed.city || 'N/A'}`,
+      referenceId: id,
+      metadata: { entityId: id },
+    });
 
+    return { success: true, supplier: committed };
+  };
+
+  const applyCommittedSupplierUpdate = (
+    id: string,
+    existing: Supplier,
+    resolvedUpdated: Supplier,
+    updates: Partial<Supplier>
+  ) => {
     if (resolvedUpdated.name !== existing.name) {
       const propagated = propagateSupplierRename({
         supplierId: id,
@@ -6265,6 +6314,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       referenceId: id,
       isEditedAction: true,
     });
+  };
+
+  const updateSupplierAuthoritative = async (
+    id: string,
+    updates: Partial<Supplier>
+  ): Promise<{ success: boolean; supplier?: Supplier; error?: string }> => {
+    const existing = effectiveSuppliers.find((s) => s.id === id);
+    if (!existing) return { success: false, error: 'Supplier not found.' };
+
+    const sanitizedUpdates = sanitizeUpdatedSupplier(existing, updates);
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Update Vendor: ${existing.name || id}`,
+        description: `Modified: ${Object.keys(updates).join(', ')}`,
+        targetId: id,
+        payload: { entity: 'supplier', op: 'update', id, data: sanitizedUpdates },
+      });
+      return { success: true, supplier: sanitizedUpdates };
+    }
+
+    const res = await saveSupplierToServerDetailed(sanitizedUpdates);
+    if (!res.ok) {
+      reportRemoteSyncFailure('updateSupplierAuthoritative.saveSupplier', res.error || 'Server rejected supplier update.');
+      return { success: false, error: res.error || 'Failed to update supplier in database.' };
+    }
+
+    const committed: Supplier = { ...sanitizedUpdates, ...(res.supplier || {}) };
+    setSuppliers((prev) => prev.map((s) => (s.id === id ? committed : s)));
+    setCloudDbSyncState('synced');
+    setLastCloudDbSyncTime(new Date().toLocaleTimeString());
+    applyCommittedSupplierUpdate(id, existing, committed, updates);
+    return { success: true, supplier: committed };
+  };
+
+  const updateSupplier = (id: string, updates: Partial<Supplier>) => {
+    const existing = effectiveSuppliers.find((s) => s.id === id);
+    if (!existing) return;
+
+    const sanitizedUpdates = sanitizeUpdatedSupplier(existing, updates);
+
+    if (isSandboxSession) {
+      enqueueDummyApproval({
+        actionType: 'general_change',
+        title: `Update Vendor: ${existing.name || id}`,
+        description: `Modified: ${Object.keys(updates).join(', ')}`,
+        targetId: id,
+        payload: { entity: 'supplier', op: 'update', id, data: sanitizedUpdates },
+      });
+      return;
+    }
+
+    const resolvedUpdated: Supplier = sanitizedUpdates;
+    setSuppliers((prev) => prev.map((s) => (s.id === id ? resolvedUpdated : s)));
+    ensureRemoteWrite(
+      'updateSupplier.saveSupplier',
+      saveSupplierToFirestore(resolvedUpdated),
+      () => setSuppliers((prev) => prev.map((s) => (s.id === id ? existing : s)))
+    );
+
+    applyCommittedSupplierUpdate(id, existing, resolvedUpdated, updates);
   };
 
   const executeSupplierCascadeRemoval = (id: string, supplierName?: string) => {
@@ -11085,20 +11195,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     );
 
-    if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
-      dispatchMySqlMutation(
-        'customers',
-        'INSERT',
-        {
-          id: newCust.id,
-          name: newCust.name,
-          phone: newCust.phone || '',
-          loyaltyPoints: newCust.loyaltyPoints || 0,
-          totalPurchases: newCust.totalPurchases || 0,
-        },
-        storeSettings.databaseConfig
-      );
-    }
+    // Authoritative customer creation (including credit account) routes exclusively via /api/erp/customers/save above.
 
     // Simultaneously initialize matching local CustomerCreditAccount (server /api/erp/customers/save creates it atomically)
     const newCreditAcc: CustomerCreditAccount = {
@@ -11133,20 +11230,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ? () => setCustomers((curr) => curr.map((item) => (item.id === id ? prevCustomer : item)))
             : undefined
         );
-        if (storeSettings.databaseConfig?.activeProvider === 'mysql') {
-          dispatchMySqlMutation(
-            'customers',
-            'UPDATE',
-            {
-              id: next.id,
-              name: next.name,
-              phone: next.phone || '',
-              loyaltyPoints: next.loyaltyPoints || 0,
-              totalPurchases: next.totalPurchases || 0,
-            },
-            storeSettings.databaseConfig
-          );
-        }
+        // Authoritative customer updates route exclusively via /api/erp/customers/save above.
         return next;
       })
     );
@@ -14731,7 +14815,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         bulkUpdateFabricImages,
         suppliers: effectiveSuppliers,
         addSupplier,
+        addSupplierAuthoritative,
         updateSupplier,
+        updateSupplierAuthoritative,
         deleteSupplier,
         supplierTransactions,
         addSupplierTransaction,

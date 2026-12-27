@@ -289,6 +289,27 @@ export const SERVER_MYSQL_MIGRATIONS: readonly ServerMigrationStep[] = [
       'CREATE INDEX `idx_je_channel_date` ON `journal_entries` (`saleChannel`, `postingDate`)',
     ],
   },
+  {
+    version: 'migration_006',
+    description: 'Full vendor/supplier profile column parity (contactPerson, city, address, taxNumber, bankDetails, paymentTermsDays, notes, status)',
+    statements: [
+      'ALTER TABLE `suppliers` ADD COLUMN `contactPerson` VARCHAR(255)',
+      'ALTER TABLE `suppliers` ADD COLUMN `city` VARCHAR(128)',
+      'ALTER TABLE `suppliers` ADD COLUMN `address` TEXT',
+      'ALTER TABLE `suppliers` ADD COLUMN `taxNumber` VARCHAR(64)',
+      'ALTER TABLE `suppliers` ADD COLUMN `bankDetails` JSON',
+      'ALTER TABLE `suppliers` ADD COLUMN `paymentTermsDays` INT DEFAULT 0',
+      'ALTER TABLE `suppliers` ADD COLUMN `notes` TEXT',
+      "ALTER TABLE `suppliers` ADD COLUMN `status` VARCHAR(32) DEFAULT 'active'",
+    ],
+  },
+  {
+    version: 'migration_007',
+    description: 'Add settingsJson column to store_settings so all non-secret global store settings persist authoritatively in MySQL',
+    statements: [
+      'ALTER TABLE `store_settings` ADD COLUMN `settingsJson` JSON',
+    ],
+  },
 ];
 
 export const MIGRATION_VERSION_MAP = new Map<string, ServerMigrationStep>(

@@ -38,6 +38,8 @@ import {
   FileCheck,
   ShieldCheck,
   ArrowRightLeft,
+  Layers,
+  List,
 } from 'lucide-react';
 import { VendorReturnModal } from './VendorReturnModal';
 import { executePrintDebitNote, executePrintVendorLedger } from '../../utils/printReceipt';
@@ -67,8 +69,9 @@ export const VendorManager: React.FC = () => {
   const {
     storeSettings,
     suppliers,
-    addSupplier,
-    updateSupplier,
+    addSupplierAuthoritative,
+    updateSupplierAuthoritative,
+    addVendorCategory,
     deleteSupplier,
     supplierTransactions,
     deleteSupplierTransaction,
@@ -110,6 +113,14 @@ export const VendorManager: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'suppliers' | 'ledger' | 'reminders' | 'returns' | 'banks'>('suppliers');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
+  const [vendorViewMode, setVendorViewMode] = useState<'by_category' | 'flat'>('by_category');
+  const [showNewCategoryInline, setShowNewCategoryInline] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [newCategoryError, setNewCategoryError] = useState<string | null>(null);
+  const [isSavingSupplier, setIsSavingSupplier] = useState(false);
+  const [supplierSaveError, setSupplierSaveError] = useState<string | null>(null);
+  const [isSavingEditSupplier, setIsSavingEditSupplier] = useState(false);
+  const [editSupplierSaveError, setEditSupplierSaveError] = useState<string | null>(null);
 
   // Handle incoming deep link navigation target
   React.useEffect(() => {
@@ -419,58 +430,115 @@ export const VendorManager: React.FC = () => {
     }
   };
 
-  // Submit new supplier
-  const handleCreateSupplier = (e: React.FormEvent) => {
+  // Create a new vendor category directly inside Vendors & Mills
+  const handleCreateVendorCategory = (e?: React.FormEvent, selectInModal = false) => {
+    if (e) e.preventDefault();
+    const trimmed = newCategoryName.trim();
+    if (!trimmed) {
+      setNewCategoryError('Please enter a category name.');
+      return;
+    }
+    if (vendorCategoryOptions.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
+      setNewCategoryError(`Category "${trimmed}" already exists.`);
+      return;
+    }
+    addVendorCategory(trimmed);
+    setNewCategoryName('');
+    setNewCategoryError(null);
+    setShowNewCategoryInline(false);
+    if (selectInModal) {
+      setNewSupplier((prev) => ({ ...prev, category: trimmed as Supplier['category'] }));
+    } else {
+      setVendorViewMode('by_category');
+      setCategoryFilter('All');
+    }
+    showVendorToast(`Created vendor category "${trimmed}"`);
+  };
+
+  // Submit new supplier (waits strictly for authoritative DB commit before showing success)
+  const handleCreateSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingSupplier) return;
     if (!newSupplier.name.trim()) {
+      setSupplierSaveError('Please enter a vendor / supplier name.');
       showVendorToast('Please enter a vendor / supplier name');
       return;
     }
 
-    const createdPayload = formStateToSupplierUpdates(newSupplier);
-    addSupplier({
-      name: createdPayload.name || newSupplier.name.trim(),
-      companyName: createdPayload.companyName || newSupplier.name.trim(),
-      category: createdPayload.category || 'Weaving Mill',
-      contactPerson: createdPayload.contactPerson || '',
-      phone: createdPayload.phone || '',
-      email: createdPayload.email || '',
-      city: createdPayload.city || '',
-      address: createdPayload.address || '',
-      taxNumber: createdPayload.taxNumber || '',
-      bankDetails: createdPayload.bankDetails,
-      paymentTermsDays: createdPayload.paymentTermsDays,
-      notes: createdPayload.notes || '',
-    });
+    setSupplierSaveError(null);
+    setIsSavingSupplier(true);
+    try {
+      const createdPayload = formStateToSupplierUpdates(newSupplier);
+      const res = await addSupplierAuthoritative({
+        name: createdPayload.name || newSupplier.name.trim(),
+        companyName: createdPayload.companyName || newSupplier.name.trim(),
+        category: createdPayload.category || vendorCategoryOptions[0] || 'Weaving Mill',
+        contactPerson: createdPayload.contactPerson || '',
+        phone: createdPayload.phone || '',
+        email: createdPayload.email || '',
+        city: createdPayload.city || '',
+        address: createdPayload.address || '',
+        taxNumber: createdPayload.taxNumber || '',
+        bankDetails: createdPayload.bankDetails,
+        paymentTermsDays: createdPayload.paymentTermsDays,
+        notes: createdPayload.notes || '',
+      });
 
-    setShowAddSupplierModal(false);
-    setNewSupplier(createEmptySupplierFormState());
-    showVendorToast(`Added vendor "${createdPayload.name}"`);
+      if (!res.success) {
+        const msg = res.error || 'Could not save vendor to database. Please retry.';
+        setSupplierSaveError(msg);
+        showVendorToast(`Failed to add vendor: ${msg}`);
+        return;
+      }
+
+      setShowAddSupplierModal(false);
+      setNewSupplier(createEmptySupplierFormState());
+      setSupplierSaveError(null);
+      showVendorToast(`Added vendor "${res.supplier?.name || createdPayload.name}"`);
+    } finally {
+      setIsSavingSupplier(false);
+    }
   };
 
   // Open Edit Supplier modal
   const handleOpenEditSupplierModal = (supplier: Supplier) => {
+    setEditSupplierSaveError(null);
     setEditingSupplier(supplier);
     setEditSupplierForm(supplierToFormState(supplier));
   };
 
-  // Submit edited supplier
-  const handleSaveEditedSupplier = (e: React.FormEvent) => {
+  // Submit edited supplier (waits strictly for authoritative DB commit before showing success)
+  const handleSaveEditedSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingSupplier) return;
+    if (!editingSupplier || isSavingEditSupplier) return;
     if (!editSupplierForm.name.trim()) {
+      setEditSupplierSaveError('Vendor / Mill Name is required.');
       showVendorToast('Vendor / Mill Name is required');
       return;
     }
 
-    const updates = formStateToSupplierUpdates(editSupplierForm, editingSupplier.name);
-    updateSupplier(editingSupplier.id, updates);
+    setEditSupplierSaveError(null);
+    setIsSavingEditSupplier(true);
+    try {
+      const updates = formStateToSupplierUpdates(editSupplierForm, editingSupplier.name);
+      const res = await updateSupplierAuthoritative(editingSupplier.id, updates);
+      if (!res.success) {
+        const msg = res.error || 'Could not update vendor in database. Please retry.';
+        setEditSupplierSaveError(msg);
+        showVendorToast(`Failed to update vendor: ${msg}`);
+        return;
+      }
 
-    setSelectedSupplier((prev) =>
-      prev && prev.id === editingSupplier.id ? { ...prev, ...updates } : prev
-    );
-    showVendorToast(`Updated vendor "${updates.name}"`);
-    setEditingSupplier(null);
+      const committed = res.supplier || { ...editingSupplier, ...updates };
+      setSelectedSupplier((prev) =>
+        prev && prev.id === editingSupplier.id ? { ...prev, ...committed } : prev
+      );
+      showVendorToast(`Updated vendor "${committed.name || updates.name}"`);
+      setEditingSupplier(null);
+      setEditSupplierSaveError(null);
+    } finally {
+      setIsSavingEditSupplier(false);
+    }
   };
 
   // Submit new bank account
@@ -612,7 +680,10 @@ export const VendorManager: React.FC = () => {
           {canManageVendors && (
             <button
               id="btn-register-vendor"
-              onClick={() => setShowAddSupplierModal(true)}
+              onClick={() => {
+                setSupplierSaveError(null);
+                setShowAddSupplierModal(true);
+              }}
               className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -766,28 +837,323 @@ export const VendorManager: React.FC = () => {
       </div>
 
       {/* TAB 1: SUPPLIERS DIRECTORY & ACCOUNTS */}
-      {activeTab === 'suppliers' && (
-        <div className="space-y-3 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
-          {/* Filter / Search Bar */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <div className="relative flex-1 max-w-sm">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Search by vendor name, contact person, city, or phone..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:bg-white text-slate-900"
-              />
+      {activeTab === 'suppliers' && (() => {
+        const allCategoriesForGrouping = Array.from(
+          new Set([
+            ...vendorCategoryOptions,
+            ...suppliers.map((s) => s.category || 'Uncategorized'),
+          ])
+        );
+        const visibleCategoryGroups =
+          categoryFilter === 'All'
+            ? allCategoriesForGrouping
+            : allCategoriesForGrouping.filter((cat) => cat === categoryFilter);
+
+        const renderSupplierRows = (list: Supplier[], showCategoryCol: boolean) =>
+          list.map((supplier) => {
+            const hasPayable = (supplier.outstandingPayable || 0) > 0;
+            return (
+              <tr key={supplier.id} className="hover:bg-slate-50/70 transition-colors">
+                <td className="py-2.5 px-3">
+                  <div className="font-bold text-slate-900 text-xs">{supplier.name}</div>
+                  {supplier.taxNumber && (
+                    <span className="text-[10px] font-mono text-slate-400 block">
+                      GST: {supplier.taxNumber}
+                    </span>
+                  )}
+                  {typeof supplier.paymentTermsDays === 'number' && (
+                    <span className="text-[10px] text-slate-500">
+                      {supplier.paymentTermsDays === 0
+                        ? 'Terms: Cash / Advance'
+                        : `Terms: ${supplier.paymentTermsDays} Days Credit`}
+                    </span>
+                  )}
+                </td>
+
+                {showCategoryCol && (
+                  <td className="py-2.5 px-3">
+                    <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                      {supplier.category}
+                    </span>
+                  </td>
+                )}
+
+                <td className="py-2.5 px-3">
+                  <div className="text-slate-800 font-medium">{supplier.contactPerson || 'Direct'}</div>
+                  <div className="text-[10px] text-slate-500 flex items-center gap-2 mt-0.5">
+                    <span className="flex items-center gap-0.5 font-mono">
+                      <Phone className="w-2.5 h-2.5 text-slate-400" />
+                      {supplier.phone || '—'}
+                    </span>
+                    <span className="flex items-center gap-0.5">
+                      <MapPin className="w-2.5 h-2.5 text-slate-400" />
+                      {supplier.city || '—'}
+                    </span>
+                  </div>
+                </td>
+
+                <td className="py-2.5 px-3">
+                  {supplier.bankDetails ? (
+                    <div className="text-[11px]">
+                      <span className="font-semibold text-slate-800 block">{supplier.bankDetails.bankName}</span>
+                      <span className="font-mono text-[10px] text-slate-500 block">
+                        A/C: {supplier.bankDetails.accountNumber}
+                      </span>
+                      <span className="text-[9px] text-slate-400 font-mono">
+                        {supplier.bankDetails.ifscOrBranch}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-[10px] text-slate-400 italic">No bank recorded</span>
+                  )}
+                </td>
+
+                <td className="py-2.5 px-3 text-right font-mono">
+                  <div className="font-bold text-slate-900">{currency} {(supplier.totalPurchases || 0).toFixed(2)}</div>
+                  <div className="text-[10px] text-emerald-600">Paid: {currency} {(supplier.paidAmount || 0).toFixed(2)}</div>
+                </td>
+
+                <td className="py-2.5 px-3 text-right font-mono">
+                  <div
+                    className={`font-black text-xs ${
+                      hasPayable ? 'text-rose-600' : 'text-slate-500'
+                    }`}
+                  >
+                    {currency} {(supplier.outstandingPayable || 0).toFixed(2)}
+                  </div>
+                  <div className="flex flex-col items-end gap-0.5 mt-0.5">
+                    {hasPayable ? (
+                      <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200">
+                        Due
+                      </span>
+                    ) : (
+                      <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        Settled
+                      </span>
+                    )}
+                    {partyChequeTotals.supplierPendingById[supplier.id]?.totalPending > 0 && (
+                      <span
+                        className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-amber-50 text-amber-800 border border-amber-200"
+                        title={`Pending cheques: ${partyChequeTotals.supplierPendingById[supplier.id].ownCount} own, ${partyChequeTotals.supplierPendingById[supplier.id].thirdPartyCount} 3rd-party`}
+                      >
+                        Chq Pend: {currency}{' '}
+                        {partyChequeTotals.supplierPendingById[supplier.id].totalPending.toFixed(0)}
+                      </span>
+                    )}
+                    {partyChequeTotals.supplierPendingById[supplier.id]?.bouncedCount > 0 && (
+                      <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-100 text-rose-800 border border-rose-300">
+                        {partyChequeTotals.supplierPendingById[supplier.id].bouncedCount} Bounced Chq
+                      </span>
+                    )}
+                  </div>
+                </td>
+
+                <td className="py-2.5 px-3 text-right">
+                  <div className="flex items-center justify-end gap-1.5">
+                    {canDebitNotes && (
+                      <button
+                        id={`btn-rtv-${supplier.id}`}
+                        onClick={() => {
+                          setSelectedSupplier(supplier);
+                          setShowReturnModal(true);
+                        }}
+                        className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                        title="Return Goods & Issue Debit Note"
+                      >
+                        <RotateCcw className="w-3 h-3 text-rose-600" />
+                        <span>Return (RTV)</span>
+                      </button>
+                    )}
+                    <button
+                      id={`btn-ledger-${supplier.id}`}
+                      onClick={() => handleOpenLedgerModal(supplier)}
+                      className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors"
+                      title="View Statement & History"
+                    >
+                      <FileText className="w-3 h-3 text-slate-500" />
+                      <span>Ledger</span>
+                    </button>
+                    <button
+                      id={`btn-print-ledger-${supplier.id}`}
+                      type="button"
+                      onClick={() => handleOpenPrintLedgerModal(supplier)}
+                      className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                      title="Print Date-Range Summary Statement"
+                    >
+                      <Printer className="w-3 h-3 text-emerald-600" />
+                      <span>Print</span>
+                    </button>
+                    {canVendorPayments && (
+                      <button
+                        id={`btn-remind-${supplier.id}`}
+                        onClick={() => {
+                          setNewReminderData({
+                            supplierId: supplier.id,
+                            amount: supplier.outstandingPayable > 0 ? supplier.outstandingPayable : 500,
+                            reminderType: 'specific_date',
+                            specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                            recurringFrequency: 'monthly',
+                            nextDueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+                            notes: `Payment for ${supplier.name}`,
+                          });
+                          setShowAddReminderModal(true);
+                        }}
+                        className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                        title="Set Payment Reminder"
+                      >
+                        <Bell className="w-3 h-3 text-amber-600" />
+                        <span>Remind</span>
+                      </button>
+                    )}
+                    {canVendorPayments && (
+                      <button
+                        id={`btn-pay-${supplier.id}`}
+                        onClick={() => handleOpenPaymentModal(supplier)}
+                        className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors"
+                        title="Disburse Payment"
+                      >
+                        <DollarSign className="w-3 h-3" />
+                        <span>Disburse Pay</span>
+                      </button>
+                    )}
+                    {canManageVendors && (
+                      <button
+                        id={`btn-edit-supplier-${supplier.id}`}
+                        type="button"
+                        onClick={() => handleOpenEditSupplierModal(supplier)}
+                        className="p-1.5 text-indigo-600 hover:bg-indigo-50 border border-indigo-200 rounded transition-colors cursor-pointer"
+                        title="Edit Vendor / Supplier Details"
+                      >
+                        <Edit className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {canDeleteVendor && (
+                      <button
+                        id={`btn-delete-supplier-${supplier.id}`}
+                        type="button"
+                        onClick={() => setSupplierToDelete(supplier)}
+                        className="p-1.5 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded transition-colors cursor-pointer"
+                        title="Delete Vendor / Supplier"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            );
+          });
+
+        return (
+          <div className="space-y-3 bg-white p-3 sm:p-4 rounded-b-xl border border-t-0 border-slate-200 shadow-xs">
+            {/* Search, View Toggle & New Category Bar */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+              <div className="relative flex-1 max-w-sm">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Search by vendor name, contact person, city, or phone..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:bg-white text-slate-900"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setVendorViewMode('by_category')}
+                    className={`px-2 py-1 rounded-md flex items-center gap-1 transition-colors cursor-pointer ${
+                      vendorViewMode === 'by_category'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Layers className="w-3 h-3" />
+                    <span>By Category</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVendorViewMode('flat')}
+                    className={`px-2 py-1 rounded-md flex items-center gap-1 transition-colors cursor-pointer ${
+                      vendorViewMode === 'flat'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <List className="w-3 h-3" />
+                    <span>All Vendors</span>
+                  </button>
+                </div>
+
+                {canManageVendors && (
+                  <button
+                    type="button"
+                    id="btn-new-vendor-category"
+                    onClick={() => {
+                      setNewCategoryError(null);
+                      setShowNewCategoryInline((prev) => !prev);
+                    }}
+                    className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>New Category</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+            {showNewCategoryInline && canManageVendors && (
+              <form
+                onSubmit={(e) => handleCreateVendorCategory(e, false)}
+                className="flex flex-col sm:flex-row sm:items-center gap-2 p-2.5 rounded-lg bg-indigo-50/60 border border-indigo-200"
+              >
+                <div className="flex-1">
+                  <input
+                    type="text"
+                    value={newCategoryName}
+                    onChange={(e) => {
+                      setNewCategoryName(e.target.value);
+                      if (newCategoryError) setNewCategoryError(null);
+                    }}
+                    placeholder="New vendor category name (e.g. Embroidery Unit, Packaging)..."
+                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-indigo-300 rounded-lg text-slate-900 focus:outline-none"
+                    autoFocus
+                  />
+                  {newCategoryError && (
+                    <p className="text-[11px] text-rose-600 font-medium mt-1">{newCategoryError}</p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs cursor-pointer"
+                  >
+                    Create Category Table
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowNewCategoryInline(false);
+                      setNewCategoryError(null);
+                    }}
+                    className="px-2.5 py-1.5 border border-slate-300 bg-white text-slate-600 rounded-lg text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Category Filter Tabs */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
               <Filter className="w-3 h-3 text-slate-400 shrink-0" />
               {categories.map((cat) => (
                 <button
                   key={cat}
                   onClick={() => setCategoryFilter(cat)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                     categoryFilter === cat
                       ? 'bg-slate-900 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
@@ -797,219 +1163,122 @@ export const VendorManager: React.FC = () => {
                 </button>
               ))}
             </div>
-          </div>
 
-          {/* Suppliers Table */}
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
-                <tr>
-                  <th className="py-2.5 px-3">Supplier / Mill</th>
-                  <th className="py-2.5 px-3">Category</th>
-                  <th className="py-2.5 px-3">Contact & Location</th>
-                  <th className="py-2.5 px-3">Bank Details</th>
-                  <th className="py-2.5 px-3 text-right">Purchases</th>
-                  <th className="py-2.5 px-3 text-right">Balance Payable</th>
-                  <th className="py-2.5 px-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200">
-                {filteredSuppliers.map((supplier) => {
-                  const hasPayable = (supplier.outstandingPayable || 0) > 0;
+            {vendorViewMode === 'by_category' ? (
+              <div className="space-y-4">
+                {visibleCategoryGroups.map((catName) => {
+                  const catSuppliers = filteredSuppliers.filter(
+                    (s) => (s.category || 'Uncategorized') === catName
+                  );
+                  if (searchQuery.trim() && catSuppliers.length === 0) return null;
+                  const catPurchases = catSuppliers.reduce(
+                    (sum, s) => sum + (s.totalPurchases || 0),
+                    0
+                  );
+                  const catPayable = catSuppliers.reduce(
+                    (sum, s) => sum + (s.outstandingPayable || 0),
+                    0
+                  );
                   return (
-                    <tr key={supplier.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-2.5 px-3">
-                        <div className="font-bold text-slate-900 text-xs">{supplier.name}</div>
-                        {supplier.taxNumber && (
-                          <span className="text-[10px] font-mono text-slate-400 block">
-                            GST: {supplier.taxNumber}
+                    <div
+                      key={catName}
+                      className="rounded-lg border border-slate-200 overflow-hidden bg-white"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 bg-slate-50 border-b border-slate-200">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-slate-900 text-xs">{catName}</span>
+                          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-100 text-indigo-800">
+                            {catSuppliers.length} {catSuppliers.length === 1 ? 'vendor' : 'vendors'}
                           </span>
-                        )}
-                        {typeof supplier.paymentTermsDays === 'number' && (
-                          <span className="text-[10px] text-slate-500">
-                            {supplier.paymentTermsDays === 0
-                              ? 'Terms: Cash / Advance'
-                              : `Terms: ${supplier.paymentTermsDays} Days Credit`}
-                          </span>
-                        )}
-                      </td>
-
-                      <td className="py-2.5 px-3">
-                        <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                          {supplier.category}
-                        </span>
-                      </td>
-
-                      <td className="py-2.5 px-3">
-                        <div className="text-slate-800 font-medium">{supplier.contactPerson || 'Direct'}</div>
-                        <div className="text-[10px] text-slate-500 flex items-center gap-2 mt-0.5">
-                          <span className="flex items-center gap-0.5 font-mono">
-                            <Phone className="w-2.5 h-2.5 text-slate-400" />
-                            {supplier.phone}
-                          </span>
-                          <span className="flex items-center gap-0.5">
-                            <MapPin className="w-2.5 h-2.5 text-slate-400" />
-                            {supplier.city}
+                          <span className="text-[10px] text-slate-500 font-mono">
+                            Purchases: {currency} {catPurchases.toFixed(2)} • Payable: {currency}{' '}
+                            {catPayable.toFixed(2)}
                           </span>
                         </div>
-                      </td>
-
-                      <td className="py-2.5 px-3">
-                        {supplier.bankDetails ? (
-                          <div className="text-[11px]">
-                            <span className="font-semibold text-slate-800 block">{supplier.bankDetails.bankName}</span>
-                            <span className="font-mono text-[10px] text-slate-500 block">
-                              A/C: {supplier.bankDetails.accountNumber}
-                            </span>
-                            <span className="text-[9px] text-slate-400 font-mono">
-                              {supplier.bankDetails.ifscOrBranch}
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-[10px] text-slate-400 italic">No bank recorded</span>
-                        )}
-                      </td>
-
-                      <td className="py-2.5 px-3 text-right font-mono">
-                        <div className="font-bold text-slate-900">{currency} {(supplier.totalPurchases || 0).toFixed(2)}</div>
-                        <div className="text-[10px] text-emerald-600">Paid: {currency} {(supplier.paidAmount || 0).toFixed(2)}</div>
-                      </td>
-
-                      <td className="py-2.5 px-3 text-right font-mono">
-                        <div
-                          className={`font-black text-xs ${
-                            hasPayable ? 'text-rose-600' : 'text-slate-500'
-                          }`}
-                        >
-                          {currency} {(supplier.outstandingPayable || 0).toFixed(2)}
-                        </div>
-                        <div className="flex flex-col items-end gap-0.5 mt-0.5">
-                          {hasPayable ? (
-                            <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200">
-                              Due
-                            </span>
-                          ) : (
-                            <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                              Settled
-                            </span>
-                          )}
-                          {partyChequeTotals.supplierPendingById[supplier.id]?.totalPending > 0 && (
-                            <span
-                              className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-amber-50 text-amber-800 border border-amber-200"
-                              title={`Pending cheques: ${partyChequeTotals.supplierPendingById[supplier.id].ownCount} own, ${partyChequeTotals.supplierPendingById[supplier.id].thirdPartyCount} 3rd-party`}
-                            >
-                              Chq Pend: {currency}{' '}
-                              {partyChequeTotals.supplierPendingById[supplier.id].totalPending.toFixed(0)}
-                            </span>
-                          )}
-                          {partyChequeTotals.supplierPendingById[supplier.id]?.bouncedCount > 0 && (
-                            <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-100 text-rose-800 border border-rose-300">
-                              {partyChequeTotals.supplierPendingById[supplier.id].bouncedCount} Bounced Chq
-                            </span>
-                          )}
-                        </div>
-                      </td>
-
-                      <td className="py-2.5 px-3 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          {canDebitNotes && (
-                            <button
-                              id={`btn-rtv-${supplier.id}`}
-                              onClick={() => {
-                                setSelectedSupplier(supplier);
-                                setShowReturnModal(true);
-                              }}
-                              className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                              title="Return Goods & Issue Debit Note"
-                            >
-                              <RotateCcw className="w-3 h-3 text-rose-600" />
-                              <span>Return (RTV)</span>
-                            </button>
-                          )}
+                        {canManageVendors && (
                           <button
-                            id={`btn-ledger-${supplier.id}`}
-                            onClick={() => handleOpenLedgerModal(supplier)}
-                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors"
-                            title="View Statement & History"
-                          >
-                            <FileText className="w-3 h-3 text-slate-500" />
-                            <span>Ledger</span>
-                          </button>
-                          <button
-                            id={`btn-print-ledger-${supplier.id}`}
                             type="button"
-                            onClick={() => handleOpenPrintLedgerModal(supplier)}
-                            className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                            title="Print Date-Range Summary Statement"
+                            onClick={() => {
+                              setSupplierSaveError(null);
+                              setNewSupplier({
+                                ...createEmptySupplierFormState(),
+                                category: catName as Supplier['category'],
+                              });
+                              setShowAddSupplierModal(true);
+                            }}
+                            className="px-2 py-1 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded text-[10px] font-bold flex items-center gap-1 self-start sm:self-auto cursor-pointer"
                           >
-                            <Printer className="w-3 h-3 text-emerald-600" />
-                            <span>Print</span>
+                            <Plus className="w-3 h-3" />
+                            <span>Add to {catName}</span>
                           </button>
-                          {canVendorPayments && (
-                            <button
-                              id={`btn-remind-${supplier.id}`}
-                              onClick={() => {
-                                setNewReminderData({
-                                  supplierId: supplier.id,
-                                  amount: supplier.outstandingPayable > 0 ? supplier.outstandingPayable : 500,
-                                  reminderType: 'specific_date',
-                                  specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
-                                  recurringFrequency: 'monthly',
-                                  nextDueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
-                                  notes: `Payment for ${supplier.name}`,
-                                });
-                                setShowAddReminderModal(true);
-                              }}
-                              className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                              title="Set Payment Reminder"
-                            >
-                              <Bell className="w-3 h-3 text-amber-600" />
-                              <span>Remind</span>
-                            </button>
-                          )}
-                          {canVendorPayments && (
-                            <button
-                              id={`btn-pay-${supplier.id}`}
-                              onClick={() => handleOpenPaymentModal(supplier)}
-                              className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors"
-                              title="Disburse Payment"
-                            >
-                              <DollarSign className="w-3 h-3" />
-                              <span>Disburse Pay</span>
-                            </button>
-                          )}
-                          {canManageVendors && (
-                            <button
-                              id={`btn-edit-supplier-${supplier.id}`}
-                              type="button"
-                              onClick={() => handleOpenEditSupplierModal(supplier)}
-                              className="p-1.5 text-indigo-600 hover:bg-indigo-50 border border-indigo-200 rounded transition-colors cursor-pointer"
-                              title="Edit Vendor / Supplier Details"
-                            >
-                              <Edit className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                          {canDeleteVendor && (
-                            <button
-                              id={`btn-delete-supplier-${supplier.id}`}
-                              type="button"
-                              onClick={() => setSupplierToDelete(supplier)}
-                              className="p-1.5 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded transition-colors cursor-pointer"
-                              title="Delete Vendor / Supplier"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
+                        )}
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-white text-slate-500 font-bold border-b border-slate-200 uppercase text-[10px]">
+                            <tr>
+                              <th className="py-2 px-3">Supplier / Mill</th>
+                              <th className="py-2 px-3">Contact & Location</th>
+                              <th className="py-2 px-3">Bank Details</th>
+                              <th className="py-2 px-3 text-right">Purchases</th>
+                              <th className="py-2 px-3 text-right">Balance Payable</th>
+                              <th className="py-2 px-3 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {catSuppliers.length > 0 ? (
+                              renderSupplierRows(catSuppliers, false)
+                            ) : (
+                              <tr>
+                                <td
+                                  colSpan={6}
+                                  className="py-4 px-3 text-center text-[11px] text-slate-400 italic"
+                                >
+                                  No vendors in "{catName}" yet.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
                   );
                 })}
-              </tbody>
-            </table>
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 uppercase text-[10px]">
+                    <tr>
+                      <th className="py-2.5 px-3">Supplier / Mill</th>
+                      <th className="py-2.5 px-3">Category</th>
+                      <th className="py-2.5 px-3">Contact & Location</th>
+                      <th className="py-2.5 px-3">Bank Details</th>
+                      <th className="py-2.5 px-3 text-right">Purchases</th>
+                      <th className="py-2.5 px-3 text-right">Balance Payable</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {filteredSuppliers.length > 0 ? (
+                      renderSupplierRows(filteredSuppliers, true)
+                    ) : (
+                      <tr>
+                        <td
+                          colSpan={7}
+                          className="py-6 px-3 text-center text-xs text-slate-400 italic"
+                        >
+                          No matching vendors found.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB 2: VENDOR PURCHASE, PAYMENT & RETURN LEDGER (BILL-WISE EXPANDABLE) */}
       {activeTab === 'ledger' && (() => {
@@ -2909,6 +3178,12 @@ export const VendorManager: React.FC = () => {
             </div>
 
             <form onSubmit={handleCreateSupplier} className="space-y-2.5 text-xs">
+              {supplierSaveError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-medium flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{supplierSaveError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="text-slate-700 font-semibold block mb-0.5 text-[11px]">
@@ -3077,16 +3352,21 @@ export const VendorManager: React.FC = () => {
               <div className="pt-2 flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowAddSupplierModal(false)}
-                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50"
+                  disabled={isSavingSupplier}
+                  onClick={() => {
+                    setSupplierSaveError(null);
+                    setShowAddSupplierModal(false);
+                  }}
+                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50 disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors"
+                  disabled={isSavingSupplier}
+                  className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors disabled:opacity-60"
                 >
-                  Save Vendor
+                  {isSavingSupplier ? 'Saving...' : 'Save Vendor'}
                 </button>
               </div>
             </form>
@@ -3355,20 +3635,32 @@ export const VendorManager: React.FC = () => {
                   />
                 </div>
 
+                {editSupplierSaveError && (
+                  <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-medium flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{editSupplierSaveError}</span>
+                  </div>
+                )}
+
                 <div className="pt-2 flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setEditingSupplier(null)}
-                    className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50 cursor-pointer"
+                    disabled={isSavingEditSupplier}
+                    onClick={() => {
+                      setEditSupplierSaveError(null);
+                      setEditingSupplier(null);
+                    }}
+                    className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50 cursor-pointer disabled:opacity-50"
                   >
                     Cancel
                   </button>
                   <button
                     id="btn-save-edit-supplier"
                     type="submit"
-                    className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors cursor-pointer"
+                    disabled={isSavingEditSupplier}
+                    className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-60"
                   >
-                    Save Vendor Changes
+                    {isSavingEditSupplier ? 'Saving...' : 'Save Vendor Changes'}
                   </button>
                 </div>
               </form>

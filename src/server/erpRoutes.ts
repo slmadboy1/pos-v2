@@ -132,6 +132,7 @@ import {
 } from './managementIntelligenceEngine';
 import {
   createCustomerCreditTxSql,
+  insertActivityLogAppendOnlySql,
   insertChequeStrictSql,
   insertPaymentAllocationStrictSql,
   insertReturnStrictSql,
@@ -4699,9 +4700,40 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       'outstandingBalance', 'isBlocked', 'lastPaymentDate', 'lastPaymentAmount',
     ],
     suppliers: [
-      'id', 'name', 'companyName', 'category', 'locationId', 'phone', 'email',
+      'id', 'name', 'companyName', 'category', 'locationId', 'contactPerson', 'phone', 'email',
+      'city', 'address', 'taxNumber', 'bankDetails', 'paymentTermsDays', 'notes', 'status',
       'totalPurchases', 'paidAmount', 'outstandingPayable',
     ],
+    store_settings: ['id', 'featureModules', 'settingsJson', 'updatedAt'],
+    locations: ['id', 'name', 'code', 'type', 'address', 'phone', 'taxNumber'],
+    warehouse_locations: ['id', 'code', 'name', 'nodeType', 'purposeType', 'parentId', 'branchId', 'active', 'pathLabel'],
+    chart_of_accounts: ['id', 'code', 'name', 'classification', 'normalBalance', 'parentAccountId', 'isControlAccount', 'controlType', 'isSystemLocked', 'active', 'branchId'],
+    fiscal_periods: ['id', 'code', 'name', 'startDate', 'endDate', 'status', 'closedAt', 'closedBy', 'closingJournalEntryId'],
+    staff_users: ['id', 'name', 'username', 'role', 'assignedLocationId', 'phone', 'email', 'active', 'sessionVersion', 'customPermissions'],
+    customer_credit_txs: ['id', 'customerId', 'locationId', 'saleId', 'invoiceNumber', 'date', 'type', 'amount', 'balanceAfter', 'paymentMode', 'referenceNumber', 'description', 'createdBy', 'notes'],
+    supplier_transactions: ['id', 'supplierId', 'locationId', 'date', 'type', 'amount', 'paymentMethod', 'referenceNumber', 'createdBy', 'notes'],
+    inward_purchase_orders: ['id', 'poNumber', 'supplierId', 'supplierName', 'locationId', 'date', 'subtotal', 'taxTotal', 'grandTotal', 'status', 'items'],
+    goods_received_notes: ['id', 'grnNumber', 'purchaseOrderId', 'poNumber', 'supplierId', 'supplierName', 'locationId', 'date', 'totalAcceptedAmount', 'status', 'items'],
+    returns: ['id', 'returnNumber', 'originalSaleId', 'originalInvoiceNumber', 'locationId', 'date', 'type', 'taxReversedTotal', 'totalRefundValue', 'differenceAmount', 'settlementMethod', 'saleChannel', 'returnedItems'],
+    return_vouchers: ['id', 'voucherNumber', 'originalInvoiceNumber', 'originLocationId', 'originLocationName', 'totalCreditAmount', 'remainingBalance', 'status', 'issuedAt'],
+    cheques: ['id', 'chequeNumber', 'type', 'partyId', 'partyName', 'locationId', 'amount', 'status', 'dueDate', 'bankName'],
+    cash_transactions: ['id', 'locationId', 'shiftId', 'date', 'timestamp', 'type', 'category', 'amount', 'description', 'referenceId', 'paymentMode', 'performedBy', 'handledBy', 'fromType'],
+    pos_shifts: ['id', 'shiftNumber', 'operatorId', 'operatorName', 'cashierId', 'locationId', 'status', 'openingFloat', 'cashSales', 'cardSales', 'creditSales', 'chequeSales', 'totalSalesAmount', 'expectedCashAtClose', 'totalBillsProcessed', 'cashRefunds', 'cashExpenses', 'nonSaleCashIn', 'openedAt', 'closedAt'],
+    bank_accounts: ['id', 'bankName', 'accountName', 'accountNumber', 'locationId', 'balance', 'currentBalance'],
+    stock_transfer_notes: ['id', 'stnNumber', 'sourceLocationId', 'destinationLocationId', 'status', 'inTransitDispatched', 'inTransitDispatchedAt', 'inTransitTotalCost', 'receiptConfirmedAt', 'dispatchedAt', 'receivedAt', 'items'],
+    stock_transfers: ['id', 'transferNumber', 'fromLocationId', 'toLocationId', 'status', 'date', 'items', 'notes', 'createdBy'],
+    tailoring_orders: ['id', 'orderNumber', 'customerId', 'customerName', 'locationId', 'linkedFabricId', 'fabricMetersConsumed', 'metersConsumed', 'bookingDate', 'status', 'actualMaterialCost', 'materialUnitCostAtConsumption', 'materialConsumedMovementId'],
+    inter_branch_settlements: ['id', 'originLocationId', 'returningLocationId', 'fromLocationId', 'toLocationId', 'amount', 'status', 'referenceId', 'createdBy', 'date'],
+    hand_exchanges: ['id', 'locationId', 'partyName', 'type', 'amount', 'status', 'date', 'dueDate', 'notes', 'handledBy'],
+    system_alerts: ['id', 'sourceType', 'category', 'severity', 'status', 'title', 'summary', 'locationId'],
+    pricing_rules: ['id', 'name', 'locationId', 'active', 'priority', 'rulesPayload'],
+    fabric_remnants: ['id', 'fabricId', 'locationId', 'lengthMeters', 'totalDiscountedPrice'],
+    branch_chats: ['id', 'locationId', 'customerName', 'message', 'timestamp'],
+    float_discrepancy_alerts: ['id', 'locationId', 'shiftId', 'amount', 'status'],
+    day_closing_reports: ['id', 'locationId', 'date', 'totalSales', 'closedBy'],
+    purchase_orders: ['id', 'poNumber', 'supplierId', 'locationId', 'totalAmount', 'status'],
+    wholesale_orders: ['id', 'orderNumber', 'customerId', 'locationId', 'totalAmount', 'status'],
+    terminal_sessions: ['uid', 'staffId', 'username', 'role', 'assignedLocationId', 'updatedAt'],
   };
   const getTableCols = async (conn: mysql.Connection, table: string): Promise<Set<string>> => {
     try {
@@ -4901,9 +4933,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
       // Create: validate initial stock & non-negative pricing fields
       clean.stockByLocation = validateFabricStock(clean.stockByLocation, session);
-      for (const nf of ['costPrice', 'retailPrice', 'offerPrice', 'wholesalePrice', 'minWholesaleQty', 'taxRatePercent', 'discountValue']) {
+      for (const nf of ['costPrice', 'retailPrice', 'offerPrice', 'wholesalePrice', 'minWholesaleQty', 'taxRatePercent', 'discountValue', 'widthInches', 'gsm']) {
         if (clean[nf] !== undefined) {
-          const num = Number(clean[nf]);
+          const num = clean[nf] === '' || clean[nf] === null ? 0 : Number(clean[nf]);
           if (!Number.isFinite(num) || num < 0) {
             throw new RedTeamSecurityError('INVALID_PRICE', `Field "${nf}" must be a non-negative finite number.`, 400);
           }
@@ -8669,6 +8701,448 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     }
   });
 
+  // POST /api/erp/mysql/settings/save (Authoritative MySQL-only Store Settings persistence)
+  app.post('/api/erp/mysql/settings/save', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider !== 'mysql') {
+      return res.status(409).json({
+        success: false,
+        code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+        error: 'MySQL settings save endpoint is blocked while Firestore is the active authoritative backend.',
+      });
+    }
+    const rawSettings = req.body?.settings;
+    if (!rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_SETTINGS',
+        error: 'Settings payload object is required.',
+      });
+    }
+    const idempotencyKey = String(req.body?.idempotencyKey || `mysql_settings_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+    await runMySqlErpTx(req, res, undefined, 'all', idempotencyKey, 'mysql_settings_save', async (conn, session) => {
+      if (session.role !== 'super_admin') {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', 'Only Super Admin can update global store settings.', 403);
+      }
+      const clean: Record<string, any> = sanitizePlainForDb(rawSettings);
+      delete clean.dummyAdminSettings;
+      delete clean.apiKeys;
+      delete clean.internalSecrets;
+      if (clean.databaseConfig && typeof clean.databaseConfig === 'object') {
+        clean.databaseConfig = {
+          activeProvider: 'mysql',
+          host: clean.databaseConfig.host || '',
+          port: clean.databaseConfig.port || 3306,
+          database: clean.databaseConfig.database || '',
+          username: clean.databaseConfig.username || '',
+          ssl: Boolean(clean.databaseConfig.ssl),
+          password: '',
+          connectionUri: '',
+        };
+      }
+      const nowIso = new Date().toISOString();
+      clean.lastSavedToDbAt = nowIso;
+      const featureModules = clean.featureModules && typeof clean.featureModules === 'object' ? clean.featureModules : {};
+
+      const colSet = await getTableCols(conn, 'store_settings');
+      const [existingRows]: any = await conn.query(
+        'SELECT `id` FROM `store_settings` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+        ['global_config']
+      );
+      const exists = Boolean(existingRows?.[0]);
+      const payload: Record<string, any> = {
+        id: 'global_config',
+        featureModules,
+        updatedAt: nowIso,
+      };
+      if (colSet.has('settingsJson')) {
+        payload.settingsJson = clean;
+      }
+      await upsertMysqlFiltered(
+        conn,
+        'store_settings',
+        colSet.size > 0 ? colSet : new Set(['id', 'featureModules', 'updatedAt']),
+        payload,
+        exists,
+        'id'
+      );
+
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: 'all',
+          action: 'STORE_SETTINGS_UPDATED',
+          targetEntity: 'store_settings',
+          targetId: 'global_config',
+          newValue: {
+            hasSettingsJson: colSet.has('settingsJson'),
+            vendorCategoriesCount: Array.isArray(clean.vendorCategories) ? clean.vendorCategories.length : undefined,
+          },
+          reason: 'Authoritative MySQL global store settings update',
+        })
+      );
+      return { docId: 'global_config', extra: { updatedAt: nowIso, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/mysql/activity-logs/save (Authoritative MySQL-only Append-Only Activity Stream)
+  app.post('/api/erp/mysql/activity-logs/save', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider !== 'mysql') {
+      return res.status(409).json({
+        success: false,
+        code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+        error: 'MySQL activity log endpoint is blocked while Firestore is the active authoritative backend.',
+      });
+    }
+    const rawLog = req.body?.log;
+    if (!rawLog || typeof rawLog !== 'object' || Array.isArray(rawLog)) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_ACTIVITY_LOG',
+        error: 'Activity log payload object is required.',
+      });
+    }
+    const docId = String(rawLog.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(docId)) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_DOC_ID',
+        error: 'Invalid activity log document ID.',
+      });
+    }
+    const idempotencyKey = String(req.body?.idempotencyKey || `mysql_act_${docId}`);
+    await runMySqlErpTx(req, res, undefined, String(rawLog.locationId || '').trim(), idempotencyKey, 'mysql_activity_log', async (conn, session) => {
+      const stampedBranch =
+        session.role === 'super_admin'
+          ? String(rawLog.locationId || 'all').slice(0, 50)
+          : String(session.assignedLocationId || 'unassigned').slice(0, 50);
+      await insertActivityLogAppendOnlySql(conn, {
+        id: docId,
+        action: String(rawLog.actionType || rawLog.action || 'STAFF_ACTIVITY').slice(0, 100),
+        summary: String(rawLog.summary || '').slice(0, 300),
+        actorId: session.staffId,
+        actorName: String(session.name || session.username || 'Staff').slice(0, 120),
+        actorRole: session.role,
+        branchId: stampedBranch,
+        targetEntity: rawLog.targetEntity ? String(rawLog.targetEntity).slice(0, 80) : undefined,
+        targetId: rawLog.referenceId || rawLog.targetId ? String(rawLog.referenceId || rawLog.targetId).slice(0, 128) : undefined,
+        amount: rawLog.amount !== undefined ? Number(rawLog.amount) : undefined,
+      });
+      return { docId, extra: { id: docId } };
+    });
+  });
+
+  // POST /api/erp/mysql/operational/commit (Authoritative MySQL-only Operational Writes with RBAC, Branch Scope & Immutability Guards)
+  const MYSQL_OPERATIONAL_TABLE_MAP: Record<string, { table: string; pkCol: string }> = {
+    staffUsers: { table: 'staff_users', pkCol: 'id' },
+    staff_users: { table: 'staff_users', pkCol: 'id' },
+    posShifts: { table: 'pos_shifts', pkCol: 'id' },
+    pos_shifts: { table: 'pos_shifts', pkCol: 'id' },
+    bankAccounts: { table: 'bank_accounts', pkCol: 'id' },
+    bank_accounts: { table: 'bank_accounts', pkCol: 'id' },
+    cashTransactions: { table: 'cash_transactions', pkCol: 'id' },
+    cash_transactions: { table: 'cash_transactions', pkCol: 'id' },
+    cheques: { table: 'cheques', pkCol: 'id' },
+    tailoringOrders: { table: 'tailoring_orders', pkCol: 'id' },
+    tailoring_orders: { table: 'tailoring_orders', pkCol: 'id' },
+    purchaseOrders: { table: 'purchase_orders', pkCol: 'id' },
+    purchase_orders: { table: 'purchase_orders', pkCol: 'id' },
+    wholesaleOrders: { table: 'wholesale_orders', pkCol: 'id' },
+    wholesale_orders: { table: 'wholesale_orders', pkCol: 'id' },
+    inwardPurchaseOrders: { table: 'inward_purchase_orders', pkCol: 'id' },
+    inward_purchase_orders: { table: 'inward_purchase_orders', pkCol: 'id' },
+    goodsReceivedNotes: { table: 'goods_received_notes', pkCol: 'id' },
+    goods_received_notes: { table: 'goods_received_notes', pkCol: 'id' },
+    stockTransfers: { table: 'stock_transfers', pkCol: 'id' },
+    stock_transfers: { table: 'stock_transfers', pkCol: 'id' },
+    stockTransferNotes: { table: 'stock_transfer_notes', pkCol: 'id' },
+    stock_transfer_notes: { table: 'stock_transfer_notes', pkCol: 'id' },
+    returns: { table: 'returns', pkCol: 'id' },
+    returnVouchers: { table: 'return_vouchers', pkCol: 'id' },
+    return_vouchers: { table: 'return_vouchers', pkCol: 'id' },
+    dayClosingReports: { table: 'day_closing_reports', pkCol: 'id' },
+    day_closing_reports: { table: 'day_closing_reports', pkCol: 'id' },
+    interBranchSettlements: { table: 'inter_branch_settlements', pkCol: 'id' },
+    inter_branch_settlements: { table: 'inter_branch_settlements', pkCol: 'id' },
+    supplierTransactions: { table: 'supplier_transactions', pkCol: 'id' },
+    supplier_transactions: { table: 'supplier_transactions', pkCol: 'id' },
+    customerCreditAccounts: { table: 'customer_credit_accounts', pkCol: 'customerId' },
+    customer_credit_accounts: { table: 'customer_credit_accounts', pkCol: 'customerId' },
+    customerCreditTxs: { table: 'customer_credit_txs', pkCol: 'id' },
+    customer_credit_txs: { table: 'customer_credit_txs', pkCol: 'id' },
+    fabricRemnants: { table: 'fabric_remnants', pkCol: 'id' },
+    fabric_remnants: { table: 'fabric_remnants', pkCol: 'id' },
+    handExchanges: { table: 'hand_exchanges', pkCol: 'id' },
+    hand_exchanges: { table: 'hand_exchanges', pkCol: 'id' },
+    systemAlerts: { table: 'system_alerts', pkCol: 'id' },
+    system_alerts: { table: 'system_alerts', pkCol: 'id' },
+    floatDiscrepancyAlerts: { table: 'float_discrepancy_alerts', pkCol: 'id' },
+    float_discrepancy_alerts: { table: 'float_discrepancy_alerts', pkCol: 'id' },
+    branchChats: { table: 'branch_chats', pkCol: 'id' },
+    branch_chats: { table: 'branch_chats', pkCol: 'id' },
+    terminalSessions: { table: 'terminal_sessions', pkCol: 'uid' },
+    terminal_sessions: { table: 'terminal_sessions', pkCol: 'uid' },
+    sales: { table: 'sales', pkCol: 'id' },
+    fiscalPeriods: { table: 'fiscal_periods', pkCol: 'id' },
+    fiscal_periods: { table: 'fiscal_periods', pkCol: 'id' },
+    chartOfAccounts: { table: 'chart_of_accounts', pkCol: 'id' },
+    chart_of_accounts: { table: 'chart_of_accounts', pkCol: 'id' },
+    pricingRules: { table: 'pricing_rules', pkCol: 'id' },
+    pricing_rules: { table: 'pricing_rules', pkCol: 'id' },
+    warehouseLocations: { table: 'warehouse_locations', pkCol: 'id' },
+    warehouse_locations: { table: 'warehouse_locations', pkCol: 'id' },
+    locations: { table: 'locations', pkCol: 'id' },
+  };
+  const MYSQL_FIN_OP_TABLES = new Set([
+    'sales', 'returns', 'return_vouchers', 'cash_transactions', 'customer_credit_txs',
+    'inter_branch_settlements', 'supplier_transactions', 'goods_received_notes',
+    'inward_purchase_orders', 'stock_transfer_notes', 'stock_transfers', 'cheques',
+    'day_closing_reports', 'bank_accounts',
+  ]);
+  const MYSQL_IMMUTABLE_OP_DELETE_TABLES = new Set([
+    'sales', 'returns', 'customer_credit_txs', 'customer_credit_accounts',
+    'inter_branch_settlements', 'goods_received_notes', 'day_closing_reports',
+  ]);
+  const MYSQL_PROTECTED_STAFF_FIELDS = new Set([
+    'role', 'assignedLocationId', 'customPermissions', 'active', 'sessionVersion',
+    'password', 'pin', 'passwordHash', 'pinHash', 'credentialSalt', 'permissions',
+    'isSuperAdmin', 'isAdmin',
+  ]);
+  const MYSQL_PROTECTED_SHIFT_FIELDS = new Set([
+    'openingFloat', 'expectedCash', 'closingCash', 'closingCashCounted', 'closingVariance',
+    'cashExpenses', 'totalSales', 'totalCashSales', 'cashierId', 'locationId',
+    'closedAt', 'endTime', 'status',
+  ]);
+  const MYSQL_PROTECTED_CREDIT_ACC_FIELDS = new Set([
+    'outstandingBalance', 'totalCreditSales', 'totalPaymentsReceived', 'creditLimit', 'isBlocked',
+  ]);
+  const MYSQL_PROTECTED_SALE_FIELDS = new Set([
+    'grandTotal', 'subtotal', 'taxAmount', 'discountAmount', 'paidAmount', 'status',
+    'isVoided', 'locationId', 'saleChannel', 'invoiceNumber',
+  ]);
+  const MYSQL_PROTECTED_RETURN_FIELDS = new Set([
+    'totalRefundValue', 'refundAmount', 'status', 'locationId', 'originalSaleId', 'saleChannel',
+  ]);
+
+  app.post('/api/erp/mysql/operational/commit', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider !== 'mysql') {
+      return res.status(409).json({
+        success: false,
+        code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+        error: 'MySQL operational commit endpoint is blocked while Firestore is the active authoritative backend.',
+      });
+    }
+    const operations: any[] = Array.isArray(req.body?.operations) ? req.body.operations : [];
+    if (operations.length === 0 || operations.length > 200) {
+      return res.status(400).json({
+        success: false,
+        code: 'VALIDATION_FAILED',
+        error: 'Provide non-empty operations[] array (1-200 items).',
+      });
+    }
+    const idempotencyKey = String(req.body?.idempotencyKey || `mysql_op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+    const isManagerOrAdmin = (r: string) => ['super_admin', 'branch_admin', 'store_manager'].includes(r);
+
+    await runMySqlErpTx(req, res, undefined, '', idempotencyKey, 'mysql_operational_commit', async (conn, session) => {
+      const colCache = new Map<string, Set<string>>();
+      const getCachedCols = async (tbl: string) => {
+        if (!colCache.has(tbl)) {
+          colCache.set(tbl, await getTableCols(conn, tbl));
+        }
+        return colCache.get(tbl)!;
+      };
+
+      const appliedTargets: string[] = [];
+      for (const rawOp of operations) {
+        const op: 'set' | 'delete' = rawOp?.op === 'delete' ? 'delete' : 'set';
+        const collectionName = String(rawOp?.collection || '').trim();
+        const docId = String(rawOp?.docId || '').trim();
+        const target = MYSQL_OPERATIONAL_TABLE_MAP[collectionName];
+        if (!target) {
+          throw new RedTeamSecurityError('FORBIDDEN_COLLECTION', `Direct operational mutation on "${collectionName}" is blocked.`, 403);
+        }
+        if (!isSafeMasterDocId(docId)) {
+          throw new RedTeamSecurityError('VALIDATION_FAILED', `Invalid docId "${docId}" for "${collectionName}".`, 400);
+        }
+        const { table, pkCol } = target;
+        const data: Record<string, any> = rawOp?.data && typeof rawOp.data === 'object' && !Array.isArray(rawOp.data)
+          ? sanitizePlainForDb(rawOp.data)
+          : {};
+
+        // Never allow raw credential writes via operational commit
+        if (table === 'staff_users') {
+          const keys = Object.keys(data);
+          const isSelfLastLogin =
+            op === 'set' &&
+            docId === session.staffId &&
+            keys.length > 0 &&
+            keys.every((k) => k === 'id' || k === 'lastLogin');
+          if (!isSelfLastLogin) {
+            if (keys.some((k) => MYSQL_PROTECTED_STAFF_FIELDS.has(k))) {
+              throw new RedTeamSecurityError(
+                'RBAC_FORBIDDEN',
+                'Security-sensitive staffUsers fields cannot be modified via operational commit.',
+                403
+              );
+            }
+            if (session.role !== 'super_admin') {
+              throw new RedTeamSecurityError(
+                'RBAC_FORBIDDEN',
+                'Only Super Admin may create, modify, or delete staffUsers records.',
+                403
+              );
+            }
+          }
+        } else if (table === 'fiscal_periods' || table === 'chart_of_accounts') {
+          if (session.role !== 'super_admin' && session.role !== 'accountant') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot mutate "${table}".`, 403);
+          }
+        } else if (table === 'pricing_rules') {
+          if (!isManagerOrAdmin(session.role) && session.role !== 'accountant') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot mutate pricing_rules.`, 403);
+          }
+        } else if (table === 'warehouse_locations' || table === 'locations') {
+          if (session.role !== 'super_admin' && session.role !== 'branch_admin') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot mutate "${table}".`, 403);
+          }
+        } else if (MYSQL_FIN_OP_TABLES.has(table)) {
+          if (!isManagerOrAdmin(session.role) && session.role !== 'accountant') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Direct mutation of "${table}" requires Manager/Admin/Accountant role.`, 403);
+          }
+        } else if (table === 'customer_credit_accounts') {
+          if (!isManagerOrAdmin(session.role) && session.role !== 'accountant') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot mutate customer_credit_accounts.`, 403);
+          }
+          if (op === 'delete') {
+            throw new RedTeamSecurityError('MUTATION_VIA_ATOMIC_ERP_ONLY', 'customer_credit_accounts cannot be deleted via operational commit.', 403);
+          }
+        } else if (table === 'pos_shifts') {
+          const touchesProtected = Object.keys(data).some((k) => MYSQL_PROTECTED_SHIFT_FIELDS.has(k));
+          if ((op === 'delete' || touchesProtected) && !isManagerOrAdmin(session.role) && session.role !== 'accountant') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot mutate protected pos_shifts fields.`, 403);
+          }
+        } else if (session.role === 'auditor') {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Auditor role is read-only and cannot mutate "${table}".`, 403);
+        }
+
+        if (op === 'delete' && MYSQL_IMMUTABLE_OP_DELETE_TABLES.has(table)) {
+          throw new RedTeamSecurityError(
+            'MUTATION_VIA_ATOMIC_ERP_ONLY',
+            `Authoritative ledger record "${table}/${docId}" cannot be deleted via operational commit.`,
+            403
+          );
+        }
+
+        // Branch isolation on incoming payload
+        const incomingBranches = [
+          data.locationId, data.fromLocationId, data.toLocationId,
+          data.branchId, data.originLocationId, data.returningLocationId,
+        ].map((v) => String(v || '').trim()).filter(Boolean);
+        for (const bId of incomingBranches) {
+          if (!userHasBranchAccess(session, bId)) {
+            throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `User cannot mutate "${table}/${docId}" for branch "${bId}".`, 403);
+          }
+        }
+
+        const [existingRows]: any = await conn.query(
+          `SELECT * FROM \`${table}\` WHERE \`${pkCol}\` = ? LIMIT 1 FOR UPDATE`,
+          [docId]
+        );
+        const existing = existingRows?.[0] ? parseRowJsonFields(existingRows[0]) : null;
+        if (existing) {
+          const existingBranch = String(existing.locationId || existing.fromLocationId || existing.branchId || '').trim();
+          if (existingBranch && !userHasBranchAccess(session, existingBranch)) {
+            throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Existing record "${table}/${docId}" belongs to branch "${existingBranch}".`, 403);
+          }
+          if (table === 'pos_shifts' && !isManagerOrAdmin(session.role) && existing.cashierId && String(existing.cashierId) !== session.staffId) {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Cannot modify another cashier's shift "${docId}".`, 403);
+          }
+          if (op === 'set') {
+            if (table === 'customer_credit_accounts') {
+              const changed = Object.keys(data).find(
+                (k) => MYSQL_PROTECTED_CREDIT_ACC_FIELDS.has(k) && JSON.stringify(data[k] ?? null) !== JSON.stringify(existing[k] ?? null)
+              );
+              if (changed) {
+                throw new RedTeamSecurityError('MUTATION_VIA_ATOMIC_ERP_ONLY', `Cannot overwrite credit account field "${changed}" via operational commit.`, 403);
+              }
+            }
+            if (table === 'sales') {
+              const changed = Object.keys(data).find(
+                (k) => MYSQL_PROTECTED_SALE_FIELDS.has(k) && JSON.stringify(data[k] ?? null) !== JSON.stringify(existing[k] ?? null)
+              );
+              if (changed) {
+                throw new RedTeamSecurityError('MUTATION_VIA_ATOMIC_ERP_ONLY', `Cannot overwrite committed sale field "${changed}" via operational commit.`, 403);
+              }
+            }
+            if (table === 'returns') {
+              const changed = Object.keys(data).find(
+                (k) => MYSQL_PROTECTED_RETURN_FIELDS.has(k) && JSON.stringify(data[k] ?? null) !== JSON.stringify(existing[k] ?? null)
+              );
+              if (changed) {
+                throw new RedTeamSecurityError('MUTATION_VIA_ATOMIC_ERP_ONLY', `Cannot overwrite committed return field "${changed}" via operational commit.`, 403);
+              }
+            }
+            if (table === 'cheques') {
+              const changed = ['status', 'amount', 'type', 'locationId', 'partyId', 'chequeNumber'].find(
+                (k) => data[k] !== undefined && JSON.stringify(data[k] ?? null) !== JSON.stringify(existing[k] ?? null)
+              );
+              if (changed) {
+                throw new RedTeamSecurityError('MUTATION_VIA_ATOMIC_ERP_ONLY', `Cheque field "${changed}" must be changed via /api/erp/cheques/status.`, 403);
+              }
+            }
+            if (table === 'fiscal_periods') {
+              const prevStatus = String(existing.status || '').toLowerCase();
+              const nextStatus = data.status !== undefined ? String(data.status).toLowerCase() : prevStatus;
+              if (prevStatus === 'closed' && nextStatus !== 'closed') {
+                throw new RedTeamSecurityError('FISCAL_PERIOD_REOPEN_FORBIDDEN', `Closed fiscal period "${docId}" cannot be reopened.`, 403);
+              }
+              if (nextStatus === 'closed' && prevStatus !== 'closed') {
+                throw new RedTeamSecurityError('MUTATION_VIA_ATOMIC_ERP_ONLY', 'Close fiscal periods via /api/erp/accounting/close-period.', 403);
+              }
+            }
+          }
+        }
+
+        if (op === 'delete') {
+          await conn.query(`DELETE FROM \`${table}\` WHERE \`${pkCol}\` = ?`, [docId]);
+        } else {
+          const colSet = await getCachedCols(table);
+          const rowPayload: Record<string, any> = { ...data, [pkCol]: docId };
+          // Normalize booleans for MySQL TINYINT columns safely
+          for (const [k, v] of Object.entries(rowPayload)) {
+            if (typeof v === 'boolean') rowPayload[k] = v ? 1 : 0;
+          }
+          await upsertMysqlFiltered(conn, table, colSet, rowPayload, Boolean(existing), pkCol);
+        }
+        appliedTargets.push(`${table}:${op}:${docId}`);
+      }
+
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: session.role === 'super_admin' ? 'all' : session.assignedLocationId || 'all',
+          action: 'MYSQL_OPERATIONAL_BATCH_COMMITTED',
+          targetEntity: 'operational_batch',
+          targetId: appliedTargets[0] || idempotencyKey,
+          newValue: { count: appliedTargets.length, targets: appliedTargets.slice(0, 20) },
+          reason: String(req.body?.auditNote || 'Authoritative MySQL operational batch commit').slice(0, 200),
+        })
+      );
+      return { docId: appliedTargets[0] || idempotencyKey, extra: { appliedCount: appliedTargets.length, auditEventId: audit.id } };
+    });
+  });
+
   // POST /api/erp/integrity-check (12-Invariant Server Reconciliation & Audit)
   app.post('/api/erp/integrity-check', apiRateLimiter, async (req, res) => {
     const provider = resolveAuthoritativeProvider(req, res);
@@ -9748,12 +10222,32 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       let raw: Record<string, any> | null = null;
       if (conn) {
         try {
-          const [rows]: any = await conn.query('SELECT * FROM `store_settings` WHERE `id` = ? LIMIT 1', ['store_main']);
-          if (Array.isArray(rows) && rows[0]) {
-            raw = parseRowJsonFields(rows[0]);
+          const [rows]: any = await conn.query('SELECT * FROM `store_settings` WHERE `id` = ? LIMIT 1', ['global_config']);
+          const row = Array.isArray(rows) && rows[0] ? parseRowJsonFields(rows[0]) : null;
+          if (row) {
+            const baseJson =
+              row.settingsJson && typeof row.settingsJson === 'object' && !Array.isArray(row.settingsJson)
+                ? row.settingsJson
+                : {};
+            raw = {
+              ...baseJson,
+              ...(row.featureModules !== undefined ? { featureModules: row.featureModules } : {}),
+              ...(row.updatedAt !== undefined ? { updatedAt: row.updatedAt } : {}),
+            };
           } else {
-            const [rows2]: any = await conn.query('SELECT * FROM `store_settings` WHERE `id` = ? LIMIT 1', ['global_config']);
-            if (Array.isArray(rows2) && rows2[0]) raw = parseRowJsonFields(rows2[0]);
+            const [rows2]: any = await conn.query('SELECT * FROM `store_settings` WHERE `id` = ? LIMIT 1', ['store_main']);
+            const row2 = Array.isArray(rows2) && rows2[0] ? parseRowJsonFields(rows2[0]) : null;
+            if (row2) {
+              const baseJson2 =
+                row2.settingsJson && typeof row2.settingsJson === 'object' && !Array.isArray(row2.settingsJson)
+                  ? row2.settingsJson
+                  : {};
+              raw = {
+                ...baseJson2,
+                ...(row2.featureModules !== undefined ? { featureModules: row2.featureModules } : {}),
+                ...(row2.updatedAt !== undefined ? { updatedAt: row2.updatedAt } : {}),
+              };
+            }
           }
         } catch (err: any) {
           if (err?.code === 'ER_NO_SUCH_TABLE') {

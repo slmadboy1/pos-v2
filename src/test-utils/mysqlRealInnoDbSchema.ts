@@ -88,6 +88,7 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
     ddl: `CREATE TABLE store_settings (
       id VARCHAR(64) PRIMARY KEY,
       featureModules JSON,
+      settingsJson JSON,
       updatedAt VARCHAR(64)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   },
@@ -375,8 +376,16 @@ export const REAL_MYSQL_INNODB_TABLES: Array<{ name: string; ddl: string }> = [
       companyName VARCHAR(255),
       category VARCHAR(64),
       locationId VARCHAR(64),
+      contactPerson VARCHAR(255),
       phone VARCHAR(64),
       email VARCHAR(128),
+      city VARCHAR(128),
+      address TEXT,
+      taxNumber VARCHAR(64),
+      bankDetails JSON,
+      paymentTermsDays INT DEFAULT 0,
+      notes TEXT,
+      status VARCHAR(32) DEFAULT 'active',
       totalPurchases DECIMAL(14,2) DEFAULT 0,
       paidAmount DECIMAL(14,2) DEFAULT 0,
       outstandingPayable DECIMAL(14,2) DEFAULT 0
