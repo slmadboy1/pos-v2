@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
+import { backfillOpeningStockBalances } from '../../lib/firebase';
 import { BarcodePriceVariant, FabricItem, ProductVariant, UnitOfMeasure } from '../../types';
 import { BulkCsvManager } from './BulkCsvManager';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
@@ -80,6 +81,7 @@ import {
   Image as ImageIcon,
   ShieldAlert,
   ShieldCheck,
+  RefreshCw,
 } from 'lucide-react';
 import { EditFabricModal } from './EditFabricModal';
 import { ProductImageUploader } from './ProductImageUploader';
@@ -157,6 +159,29 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   const [interBranchFabric, setInterBranchFabric] = useState<FabricItem | null>(null);
   const [fraudScanReport, setFraudScanReport] = useState<FraudScanReport | null>(null);
   const [showFraudScanModal, setShowFraudScanModal] = useState(false);
+  const [isSyncingBalances, setIsSyncingBalances] = useState(false);
+  const [syncBalanceNotice, setSyncBalanceNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const handleSyncOpeningStockBalances = async () => {
+    setIsSyncingBalances(true);
+    setSyncBalanceNotice(null);
+    try {
+      const res = await backfillOpeningStockBalances();
+      if (res.success) {
+        setSyncBalanceNotice({
+          type: 'ok',
+          text:
+            res.initializedCount > 0
+              ? `Initialized ${res.initializedCount} missing stock balance(s). Ready for POS sales.`
+              : `All stock balances are already initialized (${res.skippedCount} checked).`,
+        });
+      } else {
+        setSyncBalanceNotice({ type: 'err', text: res.error || 'Failed to sync stock balances.' });
+      }
+    } finally {
+      setIsSyncingBalances(false);
+    }
+  };
 
   const handleRunFraudScan = () => {
     const report = runInventoryFraudScan();
@@ -1714,6 +1739,31 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             <ShieldAlert className="w-3.5 h-3.5 text-rose-600" />
             <span>Fraud / False Return Scan</span>
           </button>
+          )}
+
+          {['super_admin', 'branch_admin', 'store_manager', 'inventory_manager'].includes(currentUser?.role || '') && (
+            <button
+              type="button"
+              disabled={isSyncingBalances}
+              onClick={() => void handleSyncOpeningStockBalances()}
+              className="px-2.5 py-1.5 bg-sky-50 hover:bg-sky-100 disabled:opacity-60 text-sky-900 border border-sky-300 font-bold rounded-md text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              title="Initialize missing opening stock ledger balances for existing products so POS sales work cleanly"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-sky-700 ${isSyncingBalances ? 'animate-spin' : ''}`} />
+              <span>{isSyncingBalances ? 'Syncing...' : 'Sync Stock Balances'}</span>
+            </button>
+          )}
+
+          {syncBalanceNotice && (
+            <span
+              className={`px-2 py-1 rounded text-[11px] font-semibold ${
+                syncBalanceNotice.type === 'ok'
+                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                  : 'bg-rose-50 text-rose-800 border border-rose-200'
+              }`}
+            >
+              {syncBalanceNotice.text}
+            </span>
           )}
 
           {storeSettings.featureModules?.enableStockTransfers !== false &&

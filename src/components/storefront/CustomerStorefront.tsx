@@ -816,11 +816,16 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
           const priceSummary = getFabricPriceSummary(fabric);
           const totalVariantCount = (fabric.variants?.length || 0) + (fabric.barcodePriceVariants?.length || 0);
 
-          // Calculate total stock across all branches
-          const totalStock = (Object.values(fabric.stockByLocation) as number[]).reduce(
-            (acc, val) => acc + Number(val || 0),
-            0
-          );
+          // Calculate total stock across all branches (or fall back to public inStock flag)
+          const hasBranchStockMap = Boolean(fabric.stockByLocation && typeof fabric.stockByLocation === 'object');
+          const totalStock = hasBranchStockMap
+            ? (Object.values(fabric.stockByLocation) as number[]).reduce(
+                (acc, val) => acc + Number(val || 0),
+                0
+              )
+            : (fabric as any).inStock
+            ? 1
+            : 0;
 
           const stepSlide = (delta: number, e: React.MouseEvent) => {
             e.stopPropagation();
@@ -1286,8 +1291,10 @@ export const CustomerStorefront: React.FC<CustomerStorefrontProps> = ({
                     Store &amp; Showroom Availability
                   </div>
                   {locations.map((loc) => {
-                    const stock = selectedFabricForModal.stockByLocation[loc.id] || 0;
-                    const inStock = stock > 0;
+                    const stock = selectedFabricForModal.stockByLocation?.[loc.id] || 0;
+                    const inStock = selectedFabricForModal.stockByLocation
+                      ? stock > 0
+                      : Boolean((selectedFabricForModal as any).inStock);
 
                     return (
                       <div

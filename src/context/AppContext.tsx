@@ -2804,10 +2804,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentUserId, currentUser?.role, isAuthenticated]);
 
-  // Sync Storefront Visitor Sessions from Firestore for authenticated staff dashboards
+  // Sync Storefront Visitor Sessions from Firestore for authenticated staff dashboards (never on MySQL!)
   useEffect(() => {
-    const activeProvider = storeSettings.databaseConfig?.activeProvider || 'firestore';
-    if (activeProvider !== 'firestore' || !isAuthenticated || !currentUser) return;
+    const activeProvider = serverCapabilities?.effectiveAuthoritativeBackend;
+    if (activeProvider !== 'firestore' || !isFirestoreActive() || !isAuthenticated || !currentUser) return;
 
     let mounted = true;
     let unsubscribe = () => {};
@@ -2855,7 +2855,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mounted = false;
       unsubscribe();
     };
-  }, [isAuthenticated, currentUserId, currentUser?.role, storeSettings.databaseConfig?.activeProvider]);
+  }, [isAuthenticated, currentUserId, currentUser?.role, serverCapabilities?.effectiveAuthoritativeBackend]);
 
   // Helper to stage a Dummy Admin approval entry
   const enqueueDummyApproval = (
@@ -3063,27 +3063,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCloudDbSyncState('synced');
       setLastCloudDbSyncTime(`${activeProvider.toUpperCase()} Mode (Isolated)`);
 
-      // If MySQL is the active database, load authoritative data from MySQL with verified session
+      // If MySQL is the active database, load public storefront projection when signed out
+      // and authoritative ERP tables when signed in with a verified session
       if (activeProvider === 'mysql') {
-        const dbCfg = storeSettings.databaseConfig;
-        fetchTableFromMySql<Location>('locations', dbCfg).then((locs) => {
-          if (isMounted && locs && locs.length > 0) {
-            setLocations(locs);
-            safeLocalStorageSet('textile_locations', JSON.stringify(locs));
-          }
-        });
-        (async () => {
-          if (isAuthenticated && currentUser) {
-            await syncMySqlTerminalSession(currentUser);
-          }
-          if (!isMounted) return;
-          queryErpScopeFromServer<{ rows?: FabricItem[]; fabrics?: FabricItem[] }>('/api/erp/query/fabrics', { limit: 200 }).then((res) => {
-            const items = res.success ? (res.data?.rows || res.data?.fabrics) : null;
-            if (isMounted && items && items.length > 0) {
-              setFabrics(items);
-              safeLocalStorageSet('textile_fabrics', JSON.stringify(items));
+        if (!isAuthenticated || !currentUser) {
+          fetch('/api/public/settings', { method: 'GET', cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((payload) => {
+              if (!isMounted || !payload?.success) return;
+              if (payload.settings && typeof payload.settings === 'object' && Object.keys(payload.settings).length > 0) {
+                setStoreSettings((prev) => ({
+                  ...prev,
+                  ...payload.settings,
+                  webCustomizer: payload.settings.webCustomizer
+                    ? {
+                        ...DEFAULT_WEB_CUSTOMIZER,
+                        ...(prev.webCustomizer || {}),
+                        ...payload.settings.webCustomizer,
+                      }
+                    : prev.webCustomizer,
+                  databaseConfig: prev.databaseConfig,
+                }));
+              }
+              if (Array.isArray(payload.locations) && payload.locations.length > 0) {
+                setLocations(payload.locations as Location[]);
+              }
+            })
+            .catch(() => {});
+
+          fetch('/api/public/catalog', { method: 'GET', cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((payload) => {
+              if (!isMounted || !payload?.success || !Array.isArray(payload.data)) return;
+              if (payload.data.length > 0) {
+                setFabrics(payload.data as FabricItem[]);
+              }
+            })
+            .catch(() => {});
+        } else {
+          const dbCfg = storeSettings.databaseConfig;
+          fetchTableFromMySql<Location>('locations', dbCfg).then((locs) => {
+            if (isMounted && locs && locs.length > 0) {
+              setLocations(locs);
+              safeLocalStorageSet('textile_locations', JSON.stringify(locs));
             }
           });
+          (async () => {
+            await syncMySqlTerminalSession(currentUser);
+            if (!isMounted) return;
+            queryErpScopeFromServer<{ rows?: FabricItem[]; fabrics?: FabricItem[] }>('/api/erp/query/fabrics', { limit: 200 }).then((res) => {
+              const items = res.success ? (res.data?.rows || res.data?.fabrics) : null;
+              if (isMounted && items && items.length > 0) {
+                setFabrics(items);
+                safeLocalStorageSet('textile_fabrics', JSON.stringify(items));
+              }
+            });
           queryErpScopeFromServer<{ rows: StaffUser[] }>('/api/erp/query/staff', { limit: 200 }).then(async (res) => {
             const users = res.success ? res.data?.rows : null;
             if (isMounted && users && users.length > 0) {
@@ -3161,7 +3195,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           fetchErpCollection<SupplierQuotation>('supplierQuotations').then((rows) => { if (isMounted && rows && rows.length > 0) setSupplierQuotations(rows); });
           fetchErpCollection<PricingRule>('pricingRules').then((rows) => { if (isMounted && rows && rows.length > 0) setPricingRules(rows); });
           fetchErpCollection<StorefrontOrder>('storefrontOrders').then((rows) => { if (isMounted && rows && rows.length > 0) setStorefrontOrders(rows); });
-        })();
+          })();
+        }
       }
 
       return () => {
@@ -14707,7 +14742,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }): StorefrontOrder => {
     const order = buildStorefrontOrder(params);
     setStorefrontOrders((prev) => [order, ...prev]);
-    ensureRemoteWrite('createStorefrontOrder.save', saveErpRecord('storefrontOrders', order));
+    if (isMySqlActive()) {
+      ensureRemoteWrite(
+        'createStorefrontOrder.save',
+        fetch('/api/public/storefront-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+          body: JSON.stringify({
+            customerName: params.customerName,
+            customerPhone: params.customerPhone,
+            customerEmail: params.customerEmail,
+            deliveryAddress: params.deliveryAddress,
+            branchId: params.branchId,
+            paymentMethod: params.paymentMethod,
+            items: params.items.map((it) => ({
+              fabricId: it.fabric.id,
+              quantity: it.quantity,
+            })),
+          }),
+        })
+          .then((r) => r.ok)
+          .catch(() => false)
+      );
+    } else {
+      ensureRemoteWrite('createStorefrontOrder.save', saveErpRecord('storefrontOrders', order));
+    }
     addActivityLog({
       actionType: 'sale_completed',
       summary: `Web Storefront Order ${order.orderNumber} placed by ${order.customerName}`,
@@ -14722,7 +14781,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((o) => {
         if (o.id !== id) return o;
         const updated = { ...o, status };
-        ensureRemoteWrite('updateStorefrontOrderStatus.save', saveErpRecord('storefrontOrders', updated));
+        if (isMySqlActive()) {
+          ensureRemoteWrite(
+            'updateStorefrontOrderStatus.save',
+            dispatchMySqlMutation('storefront_orders', 'UPDATE', { id, status }).then((r) => r.success)
+          );
+        } else {
+          ensureRemoteWrite('updateStorefrontOrderStatus.save', saveErpRecord('storefrontOrders', updated));
+        }
         return updated;
       })
     );

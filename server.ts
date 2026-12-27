@@ -458,6 +458,257 @@ app.get('/api/public/catalog', apiRateLimiter, async (_req, res) => {
   }
 });
 
+// Sanitized public storefront settings + branch showroom directory (never exposes credentials/internal config)
+app.get('/api/public/settings', apiRateLimiter, async (_req, res) => {
+  const state = resolveSystemDatabaseState({
+    firebaseConfigured: getFirebaseProjectConfig().configured,
+  });
+  if (state.effectiveAuthoritativeBackend === 'firestore') {
+    try {
+      const fsDb = getAdminFirestore();
+      const pubSnap = await fsDb.collection('storeSettings').doc('public_config').get();
+      const brandSnap = await fsDb.collection('storeSettings').doc('branding_assets').get();
+      const raw: Record<string, any> = {
+        ...(pubSnap.exists ? (pubSnap.data() || {}) : {}),
+        ...(brandSnap.exists ? (brandSnap.data() || {}) : {}),
+      };
+      const locSnap = await fsDb.collection('locations').get();
+      const locations = locSnap.docs.map((d) => {
+        const l = d.data() || {};
+        return { id: d.id, name: l.name, code: l.code, type: l.type, address: l.address, phone: l.phone };
+      });
+      return res.json({
+        success: true,
+        settings: sanitizeStoreSettingsForPublic(raw),
+        locations,
+      });
+    } catch (err: any) {
+      if (isFirestoreAdminPermissionError(err)) {
+        return res.status(503).json({ success: false, settings: null, error: 'Store settings temporarily unavailable.' });
+      }
+      return res.status(500).json({ success: false, settings: null, error: 'Failed to load public settings.' });
+    }
+  }
+  const cfgCheck = resolveMysqlConfigForRequest(undefined, {});
+  if (!cfgCheck.allowed || !cfgCheck.config) {
+    return res.json({ success: true, settings: null, locations: [] });
+  }
+  let conn: mysql.Connection | null = null;
+  try {
+    conn = await openPinnedMySqlConnection(cfgCheck.config);
+    const [rows]: any = await conn.query(
+      'SELECT * FROM `store_settings` WHERE `id` IN (?, ?) LIMIT 2',
+      ['global_config', 'store_main']
+    );
+    const picked =
+      (Array.isArray(rows) ? rows.find((r: any) => r?.id === 'global_config') : null) ||
+      (Array.isArray(rows) ? rows[0] : null) ||
+      null;
+    let merged: Record<string, any> = {};
+    if (picked) {
+      let settingsJson = picked.settingsJson;
+      if (typeof settingsJson === 'string') {
+        try { settingsJson = JSON.parse(settingsJson); } catch { settingsJson = {}; }
+      }
+      let featureModules = picked.featureModules;
+      if (typeof featureModules === 'string') {
+        try { featureModules = JSON.parse(featureModules); } catch { featureModules = undefined; }
+      }
+      merged = {
+        ...(settingsJson && typeof settingsJson === 'object' ? settingsJson : {}),
+        ...(featureModules && typeof featureModules === 'object' ? { featureModules } : {}),
+      };
+    }
+    let locations: Array<Record<string, any>> = [];
+    try {
+      const [locRows]: any = await conn.query(
+        'SELECT `id`, `name`, `code`, `type`, `address`, `phone` FROM `locations` LIMIT 100'
+      );
+      locations = Array.isArray(locRows) ? locRows : [];
+    } catch (locErr: any) {
+      if (locErr?.code !== 'ER_NO_SUCH_TABLE') throw locErr;
+    }
+    await conn.end();
+    conn = null;
+    return res.json({
+      success: true,
+      settings: sanitizeStoreSettingsForPublic(merged),
+      locations,
+    });
+  } catch (err: any) {
+    if (conn) try { await conn.end(); } catch {}
+    if (err?.code === 'ER_NO_SUCH_TABLE') {
+      return res.status(503).json({
+        success: false,
+        code: 'SCHEMA_TABLE_MISSING',
+        settings: null,
+        error: 'Store settings table is missing.',
+      });
+    }
+    return res.status(500).json({ success: false, settings: null, error: 'Failed to load public settings.' });
+  }
+});
+
+// Public Web Storefront express order submission (server-authoritative pricing & forced pending status)
+app.post('/api/public/storefront-order', apiRateLimiter, async (req, res) => {
+  const body = req.body || {};
+  const customerName = String(body.customerName || '').trim().slice(0, 120);
+  const customerPhone = String(body.customerPhone || '').trim().slice(0, 40);
+  const customerEmail = String(body.customerEmail || '').trim().slice(0, 120);
+  const deliveryAddress = String(body.deliveryAddress || '').trim().slice(0, 400);
+  const branchId = String(body.branchId || 'loc_main').trim().slice(0, 64);
+  const paymentMethod = ['cash_on_delivery', 'upi', 'card'].includes(String(body.paymentMethod))
+    ? String(body.paymentMethod)
+    : 'cash_on_delivery';
+  const rawItems = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
+
+  if (!customerName || !customerPhone || rawItems.length === 0) {
+    return res.status(400).json({
+      success: false,
+      error: 'Customer name, phone number, and at least one item are required.',
+    });
+  }
+
+  const orderId = `sfo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const orderNumber = `WEB-${Date.now().toString().slice(-6)}-${Math.floor(10 + Math.random() * 90)}`;
+  const createdAt = new Date().toISOString();
+
+  const state = resolveSystemDatabaseState({
+    firebaseConfigured: getFirebaseProjectConfig().configured,
+  });
+
+  if (state.effectiveAuthoritativeBackend === 'firestore') {
+    try {
+      const fsDb = getAdminFirestore();
+      const verifiedItems: Array<Record<string, any>> = [];
+      let grandTotal = 0;
+      for (const line of rawItems) {
+        const fabId = String(line?.fabricId || line?.fabric?.id || '').trim();
+        const qty = Number(line?.quantity);
+        if (!fabId || !Number.isFinite(qty) || qty <= 0) continue;
+        const fabSnap = await fsDb.collection('fabrics').doc(fabId).get();
+        if (!fabSnap.exists) {
+          return res.status(404).json({ success: false, error: `Product not found: ${fabId}` });
+        }
+        const fab = fabSnap.data() || {};
+        const unitPrice = Number(
+          fab.offerPrice && Number(fab.offerPrice) > 0 ? fab.offerPrice : fab.retailPrice || 0
+        );
+        const lineTotal = Math.round((unitPrice * qty + Number.EPSILON) * 100) / 100;
+        grandTotal = Math.round((grandTotal + lineTotal + Number.EPSILON) * 100) / 100;
+        verifiedItems.push({
+          fabricId: fabId,
+          fabricName: fab.name || 'Fabric',
+          fabricCode: fab.code || '',
+          quantity: qty,
+          unitPrice,
+          lineTotal,
+        });
+      }
+      if (verifiedItems.length === 0) {
+        return res.status(400).json({ success: false, error: 'No valid order items provided.' });
+      }
+      const orderRecord = {
+        id: orderId,
+        orderNumber,
+        locationId: branchId,
+        customerName,
+        customerPhone,
+        customerEmail,
+        deliveryAddress,
+        paymentMethod,
+        status: 'pending',
+        grandTotal,
+        items: verifiedItems,
+        createdAt,
+      };
+      await fsDb.collection('storefrontOrders').doc(orderId).set(orderRecord);
+      return res.json({ success: true, order: orderRecord });
+    } catch {
+      return res.status(500).json({ success: false, error: 'Failed to submit storefront order.' });
+    }
+  }
+
+  const cfgCheck = resolveMysqlConfigForRequest(undefined, {});
+  if (!cfgCheck.allowed || !cfgCheck.config) {
+    return res.status(503).json({ success: false, error: 'Database is not configured.' });
+  }
+  let conn: mysql.Connection | null = null;
+  try {
+    conn = await openPinnedMySqlConnection(cfgCheck.config);
+    const verifiedItems: Array<Record<string, any>> = [];
+    let grandTotal = 0;
+    for (const line of rawItems) {
+      const fabId = String(line?.fabricId || line?.fabric?.id || '').trim();
+      const qty = Number(line?.quantity);
+      if (!fabId || !Number.isFinite(qty) || qty <= 0) continue;
+      const [fabRows]: any = await conn.query(
+        'SELECT `id`, `name`, `code`, `retailPrice`, `offerPrice` FROM `fabrics` WHERE `id` = ? LIMIT 1',
+        [fabId]
+      );
+      const fab = Array.isArray(fabRows) ? fabRows[0] : null;
+      if (!fab) {
+        await conn.end();
+        conn = null;
+        return res.status(404).json({ success: false, error: `Product not found: ${fabId}` });
+      }
+      const unitPrice = Number(
+        fab.offerPrice && Number(fab.offerPrice) > 0 ? fab.offerPrice : fab.retailPrice || 0
+      );
+      const lineTotal = Math.round((unitPrice * qty + Number.EPSILON) * 100) / 100;
+      grandTotal = Math.round((grandTotal + lineTotal + Number.EPSILON) * 100) / 100;
+      verifiedItems.push({
+        fabricId: fabId,
+        fabricName: fab.name || 'Fabric',
+        fabricCode: fab.code || '',
+        quantity: qty,
+        unitPrice,
+        lineTotal,
+      });
+    }
+    if (verifiedItems.length === 0) {
+      await conn.end();
+      conn = null;
+      return res.status(400).json({ success: false, error: 'No valid order items provided.' });
+    }
+    const itemsPayload = {
+      lines: verifiedItems,
+      customerName,
+      customerPhone,
+      customerEmail,
+      deliveryAddress,
+      paymentMethod,
+      createdAt,
+    };
+    await conn.query(
+      'INSERT INTO `storefront_orders` (`id`, `orderNumber`, `locationId`, `status`, `grandTotal`, `items`) VALUES (?, ?, ?, ?, ?, ?)',
+      [orderId, orderNumber, branchId, 'pending', grandTotal, JSON.stringify(itemsPayload)]
+    );
+    await conn.end();
+    conn = null;
+    return res.json({
+      success: true,
+      order: {
+        id: orderId,
+        orderNumber,
+        locationId: branchId,
+        customerName,
+        customerPhone,
+        customerEmail,
+        deliveryAddress,
+        paymentMethod,
+        status: 'pending',
+        grandTotal,
+        items: verifiedItems,
+        createdAt,
+      },
+    });
+  } catch (err: any) {
+    if (conn) try { await conn.end(); } catch {}
+    return res.status(500).json({ success: false, error: 'Failed to submit storefront order.' });
+  }
+});
+
 // Non-sensitive capabilities, Firebase config setup, and server-persisted authoritative backend selection
 registerSystemProvisioningRoutes({
   app,

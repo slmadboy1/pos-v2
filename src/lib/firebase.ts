@@ -643,6 +643,35 @@ export async function deleteFabricFromFirestore(id: string, branchId = ''): Prom
 }
 
 /**
+ * Idempotent non-destructive backfill: initializes missing stock_balances rows
+ * for existing fabrics with positive stockByLocation quantities on the active backend.
+ */
+export async function backfillOpeningStockBalances(): Promise<{
+  success: boolean;
+  initializedCount: number;
+  skippedCount: number;
+  error?: string;
+}> {
+  const res = await callAuthoritativeErpApi<{
+    initializedCount?: number;
+    skippedCount?: number;
+  }>('/api/erp/inventory/backfill-opening', {}, 30000);
+  if (!res.ok) {
+    return {
+      success: false,
+      initializedCount: 0,
+      skippedCount: 0,
+      error: res.error || 'Failed to sync opening stock balances.',
+    };
+  }
+  return {
+    success: true,
+    initializedCount: Number(res.data?.initializedCount || 0),
+    skippedCount: Number(res.data?.skippedCount || 0),
+  };
+}
+
+/**
  * Batch seed initial fabrics via server-authoritative `/api/erp/fabrics/save`
  */
 export async function seedFabricsToFirestore(fabrics: FabricItem[]): Promise<boolean> {
@@ -1994,6 +2023,10 @@ function logStorefrontReadDiagnostic(operationType: 'get' | 'list', err: unknown
  * Fetch all website storefront visitor sessions from Firestore DB (Staff only)
  */
 export async function fetchStorefrontSessionsFromFirestore(): Promise<StorefrontVisitorSession[] | null> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return null;
+  }
   if (Date.now() < storefrontReadPermissionDeniedUntil) {
     return null;
   }
@@ -2021,6 +2054,10 @@ let hasLoggedStorefrontPermissionWarning = false;
  * Save or update a visitor storefront session in Firestore DB
  */
 export async function saveStorefrontSessionToFirestore(session: StorefrontVisitorSession): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
   if (Date.now() < storefrontSyncPermissionDeniedUntil) {
     return false;
   }
@@ -2121,6 +2158,10 @@ export function subscribeStorefrontSessionsFromFirestore(
  * Permanently clear all storefront visitor analytics sessions from Firestore DB
  */
 export async function clearAllStorefrontSessionsFromFirestore(): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
   try {
     await ensureAuthReady();
     const colRef = collection(db, STOREFRONT_SESSIONS_COLLECTION);

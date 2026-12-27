@@ -4956,12 +4956,91 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return fsDb.runTransaction(async (tx) => {
           const refs = rawList.map((f) => fsDb.collection('fabrics').doc(String(f.id)));
           const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+          const prepared: Array<{ ref: any; payload: Record<string, any>; isUpdate: boolean; id: string }> = [];
+          const openingCandidates: Array<{
+            fabricId: string;
+            branchId: string;
+            whId: string;
+            balanceId: string;
+            qty: number;
+            unitCost: number;
+            ref: any;
+          }> = [];
           const savedIds: string[] = [];
           for (let i = 0; i < rawList.length; i += 1) {
             const existing = snaps[i].exists ? (snaps[i].data() || {}) : null;
             const { payload, isUpdate } = prepareFabricWrite(rawList[i], existing, session);
-            tx.set(refs[i], payload, { merge: isUpdate });
-            savedIds.push(String(rawList[i].id));
+            const fabId = String(rawList[i].id);
+            prepared.push({ ref: refs[i], payload, isUpdate, id: fabId });
+            savedIds.push(fabId);
+            if (!isUpdate && payload.stockByLocation && typeof payload.stockByLocation === 'object') {
+              const unitCost = Math.max(0, Number(payload.costPrice || 0) || 0);
+              for (const [bId, qtyRaw] of Object.entries(payload.stockByLocation)) {
+                const qty = Number(qtyRaw);
+                if (!Number.isFinite(qty) || qty <= 0) continue;
+                const whId = getDefaultWarehouseId(bId, 'showroom');
+                const balanceId = `${fabId}__base__${whId}`;
+                openingCandidates.push({
+                  fabricId: fabId,
+                  branchId: bId,
+                  whId,
+                  balanceId,
+                  qty: roundQty(qty),
+                  unitCost,
+                  ref: fsDb.collection('stockBalances').doc(balanceId),
+                });
+              }
+            }
+          }
+          // Firestore transaction rule: read all balance docs BEFORE any tx.set()
+          const balSnaps = openingCandidates.length > 0
+            ? await Promise.all(openingCandidates.map((c) => tx.get(c.ref)))
+            : [];
+          const nowIso = new Date().toISOString();
+          for (const entry of prepared) {
+            tx.set(entry.ref, entry.payload, { merge: entry.isUpdate });
+          }
+          let initializedBalances = 0;
+          for (let i = 0; i < openingCandidates.length; i += 1) {
+            if (balSnaps[i]?.exists) continue;
+            const c = openingCandidates[i];
+            const totalValuation = roundMoney(c.qty * c.unitCost);
+            tx.set(c.ref, {
+              id: c.balanceId,
+              fabricId: c.fabricId,
+              variantId: 'base',
+              branchId: c.branchId,
+              warehouseLocationId: c.whId,
+              onHandQty: c.qty,
+              reservedQty: 0,
+              inTransitQty: 0,
+              availableQty: c.qty,
+              avgUnitCost: c.unitCost,
+              totalValuation,
+              updatedAt: nowIso,
+            });
+            const movId = `mov_open_${c.fabricId}_${c.branchId}_${Date.now().toString(36)}_${i}`;
+            tx.set(fsDb.collection('stockMovements').doc(movId), {
+              id: movId,
+              movementNumber: `OPN-${c.fabricId.slice(-6).toUpperCase()}-${i + 1}`,
+              timestamp: nowIso,
+              fabricId: c.fabricId,
+              variantId: 'base',
+              branchId: c.branchId,
+              toWarehouseLocationId: c.whId,
+              deltaQty: c.qty,
+              balanceAfter: c.qty,
+              movementType: 'opening_stock',
+              unitCostAtEvent: c.unitCost,
+              totalCostImpact: totalValuation,
+              referenceDocType: 'initial_stock_seeding',
+              referenceDocId: c.fabricId,
+              reason: 'Initial opening stock balance on fabric creation',
+              actorId: session.staffId,
+              actorName: session.name || session.username,
+              idempotencyKey: `opening_fab_${c.fabricId}_${c.branchId}`,
+            });
+            initializedBalances += 1;
           }
           const audit = buildImmutableAuditEvent({
             actorId: session.staffId,
@@ -4971,14 +5050,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             action: rawList.length > 1 ? 'FABRICS_BULK_SAVED' : 'FABRIC_SAVED',
             targetEntity: 'fabrics',
             targetId: savedIds[0],
-            newValue: { count: savedIds.length, ids: savedIds.slice(0, 20) },
+            newValue: { count: savedIds.length, ids: savedIds.slice(0, 20), initializedBalances },
             reason: `Authoritative fabric catalog save (${savedIds.length})`,
           });
           tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
           return {
             status: 'applied' as const,
             resultDocId: savedIds[0],
-            extra: { savedCount: savedIds.length, savedIds, auditEventId: audit.id },
+            extra: { savedCount: savedIds.length, savedIds, initializedBalances, auditEventId: audit.id },
           };
         });
       });
@@ -4991,12 +5070,48 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
       const colSet = await getTableCols(conn, 'fabrics');
       const savedIds: string[] = [];
+      let initializedBalances = 0;
       for (const item of rawList) {
-        const [rows]: any = await conn.query('SELECT * FROM `fabrics` WHERE id = ? LIMIT 1 FOR UPDATE', [String(item.id)]);
+        const fabId = String(item.id);
+        const [rows]: any = await conn.query('SELECT * FROM `fabrics` WHERE id = ? LIMIT 1 FOR UPDATE', [fabId]);
         const existing = rows?.[0] ? parseRowJsonFields(rows[0]) : null;
         const { payload, isUpdate } = prepareFabricWrite(item, existing, session);
         await upsertMysqlFiltered(conn, 'fabrics', colSet, payload, isUpdate, 'id');
-        savedIds.push(String(item.id));
+        savedIds.push(fabId);
+        // Auto-initialize opening stock_balances & stock_movements on fabric creation
+        if (!isUpdate && payload.stockByLocation && typeof payload.stockByLocation === 'object') {
+          const unitCost = Math.max(0, Number(payload.costPrice || 0) || 0);
+          let lineIdx = 0;
+          for (const [bId, qtyRaw] of Object.entries(payload.stockByLocation)) {
+            const qty = Number(qtyRaw);
+            if (!Number.isFinite(qty) || qty <= 0) continue;
+            const whId = getDefaultWarehouseId(bId, 'showroom');
+            const balanceId = `${fabId}__base__${whId}`;
+            const [balRows]: any = await conn.query(
+              'SELECT id FROM `stock_balances` WHERE id = ? LIMIT 1 FOR UPDATE',
+              [balanceId]
+            );
+            if (balRows?.[0]) continue;
+            await applyStockMovementSql(conn, {
+              fabricId: fabId,
+              variantId: 'base',
+              branchId: bId,
+              warehouseLocationId: whId,
+              deltaQty: roundQty(qty),
+              unitCostIncoming: unitCost,
+              movementType: 'opening_stock',
+              referenceDocType: 'initial_stock_seeding',
+              referenceDocId: fabId,
+              reason: 'Initial opening stock balance on fabric creation',
+              actorId: session.staffId,
+              actorName: session.name || session.username,
+              idempotencyKey: `opening_fab_${fabId}_${bId}`,
+              lineIndex: lineIdx++,
+              allowUninitializedBalance: true,
+            });
+            initializedBalances += 1;
+          }
+        }
       }
       const audit = await insertAuditEventSql(
         conn,
@@ -5008,11 +5123,215 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           action: rawList.length > 1 ? 'FABRICS_BULK_SAVED' : 'FABRIC_SAVED',
           targetEntity: 'fabrics',
           targetId: savedIds[0],
-          newValue: { count: savedIds.length, ids: savedIds.slice(0, 20) },
+          newValue: { count: savedIds.length, ids: savedIds.slice(0, 20), initializedBalances },
           reason: `Authoritative fabric catalog save (${savedIds.length})`,
         })
       );
-      return { docId: savedIds[0], extra: { savedCount: savedIds.length, savedIds, auditEventId: audit.id } };
+      return { docId: savedIds[0], extra: { savedCount: savedIds.length, savedIds, initializedBalances, auditEventId: audit.id } };
+    });
+  });
+
+  // POST /api/erp/inventory/backfill-opening — Idempotent non-destructive initializer for missing stock_balances
+  app.post('/api/erp/inventory/backfill-opening', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    const idempotencyKey = String(req.body?.idempotencyKey || `opening_backfill_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, undefined, '', async ({ db: fsDb, session }) => {
+        if (!MASTER_FABRIC_ROLES.includes(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot run opening stock backfill.`, 403);
+        }
+        const fabSnap = await fsDb.collection('fabrics').get();
+        const balSnap = await fsDb.collection('stockBalances').get();
+        const existingBalIds = new Set<string>(balSnap.docs.map((d) => d.id));
+        const toCreate: Array<{
+          balanceId: string;
+          fabricId: string;
+          branchId: string;
+          whId: string;
+          qty: number;
+          unitCost: number;
+          totalValuation: number;
+        }> = [];
+        let skippedCount = 0;
+
+        for (const docSnap of fabSnap.docs) {
+          const fab = { id: docSnap.id, ...(docSnap.data() || {}) } as Record<string, any>;
+          const stockMap = fab.stockByLocation;
+          if (!stockMap || typeof stockMap !== 'object' || Array.isArray(stockMap)) continue;
+          const unitCost = Math.max(0, Number(fab.costPrice || 0) || 0);
+          for (const [bId, qtyRaw] of Object.entries(stockMap)) {
+            if (!isSafeMasterDocId(bId)) continue;
+            if (!userHasBranchAccess(session, bId)) continue;
+            const qty = Number(qtyRaw);
+            if (!Number.isFinite(qty) || qty <= 0) continue;
+            const whId = getDefaultWarehouseId(bId, 'showroom');
+            const balanceId = `${fab.id}__base__${whId}`;
+            if (existingBalIds.has(balanceId)) {
+              skippedCount += 1;
+              continue;
+            }
+            const roundedQty = roundQty(qty);
+            toCreate.push({
+              balanceId,
+              fabricId: String(fab.id),
+              branchId: bId,
+              whId,
+              qty: roundedQty,
+              unitCost,
+              totalValuation: roundMoney(roundedQty * unitCost),
+            });
+            existingBalIds.add(balanceId);
+          }
+        }
+
+        const CHUNK = 150;
+        const initializedIds: string[] = [];
+        const nowIso = new Date().toISOString();
+        for (let offset = 0; offset < toCreate.length; offset += CHUNK) {
+          const slice = toCreate.slice(offset, offset + CHUNK);
+          await fsDb.runTransaction(async (tx) => {
+            const refs = slice.map((c) => fsDb.collection('stockBalances').doc(c.balanceId));
+            const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+            for (let i = 0; i < slice.length; i += 1) {
+              if (snaps[i]?.exists) {
+                skippedCount += 1;
+                continue;
+              }
+              const c = slice[i];
+              tx.set(refs[i], {
+                id: c.balanceId,
+                fabricId: c.fabricId,
+                variantId: 'base',
+                branchId: c.branchId,
+                warehouseLocationId: c.whId,
+                onHandQty: c.qty,
+                reservedQty: 0,
+                inTransitQty: 0,
+                availableQty: c.qty,
+                avgUnitCost: c.unitCost,
+                totalValuation: c.totalValuation,
+                updatedAt: nowIso,
+              });
+              const movId = `mov_bf_${c.fabricId}_${c.branchId}`;
+              tx.set(fsDb.collection('stockMovements').doc(movId), {
+                id: movId,
+                movementNumber: `OPN-BF-${c.fabricId.slice(-6).toUpperCase()}`,
+                timestamp: nowIso,
+                fabricId: c.fabricId,
+                variantId: 'base',
+                branchId: c.branchId,
+                toWarehouseLocationId: c.whId,
+                deltaQty: c.qty,
+                balanceAfter: c.qty,
+                movementType: 'opening_stock',
+                unitCostAtEvent: c.unitCost,
+                totalCostImpact: c.totalValuation,
+                referenceDocType: 'opening_backfill',
+                referenceDocId: c.fabricId,
+                reason: 'Non-destructive opening stock balance backfill',
+                actorId: session.staffId,
+                actorName: session.name || session.username,
+                idempotencyKey: `opening_bf_${c.fabricId}_${c.branchId}`,
+              });
+              initializedIds.push(c.balanceId);
+            }
+          });
+        }
+        const initializedCount = initializedIds.length;
+        const audit = buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: session.role === 'super_admin' ? 'all' : session.assignedLocationId,
+          action: 'OPENING_STOCK_BACKFILLED',
+          targetEntity: 'stockBalances',
+          targetId: initializedIds[0] || 'none',
+          newValue: { initializedCount, skippedCount },
+          reason: `Backfilled ${initializedCount} missing opening stock balances`,
+        });
+        await fsDb.runTransaction(async (tx) => {
+          tx.set(fsDb.collection('auditEvents').doc(audit.id), audit);
+        });
+        return {
+          status: 'applied' as const,
+          resultDocId: initializedIds[0] || 'none',
+          extra: { initializedCount, skippedCount, initializedIds: initializedIds.slice(0, 50), auditEventId: audit.id },
+        };
+      });
+      return;
+    }
+
+    await runMySqlErpTx(req, res, undefined, '', idempotencyKey, 'opening_stock_backfill', async (conn, session) => {
+      if (!MASTER_FABRIC_ROLES.includes(session.role)) {
+        throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot run opening stock backfill.`, 403);
+      }
+      const [fabRows]: any = await conn.query('SELECT * FROM `fabrics`');
+      const fabs = (Array.isArray(fabRows) ? fabRows : []).map((r: any) => parseRowJsonFields(r));
+      let initializedCount = 0;
+      let skippedCount = 0;
+      const initializedIds: string[] = [];
+
+      for (const fab of fabs) {
+        const stockMap = fab.stockByLocation;
+        if (!stockMap || typeof stockMap !== 'object' || Array.isArray(stockMap)) continue;
+        const unitCost = Math.max(0, Number(fab.costPrice || 0) || 0);
+        let lineIdx = 0;
+        for (const [bId, qtyRaw] of Object.entries(stockMap)) {
+          if (!isSafeMasterDocId(bId)) continue;
+          if (!userHasBranchAccess(session, bId)) continue;
+          const qty = Number(qtyRaw);
+          if (!Number.isFinite(qty) || qty <= 0) continue;
+          const whId = getDefaultWarehouseId(bId, 'showroom');
+          const balanceId = `${fab.id}__base__${whId}`;
+          const [balRows]: any = await conn.query(
+            'SELECT id FROM `stock_balances` WHERE id = ? LIMIT 1 FOR UPDATE',
+            [balanceId]
+          );
+          if (balRows?.[0]) {
+            skippedCount += 1;
+            continue;
+          }
+          await applyStockMovementSql(conn, {
+            fabricId: String(fab.id),
+            variantId: 'base',
+            branchId: bId,
+            warehouseLocationId: whId,
+            deltaQty: roundQty(qty),
+            unitCostIncoming: unitCost,
+            movementType: 'opening_stock',
+            referenceDocType: 'opening_backfill',
+            referenceDocId: String(fab.id),
+            reason: 'Non-destructive opening stock balance backfill',
+            actorId: session.staffId,
+            actorName: session.name || session.username,
+            idempotencyKey: `opening_bf_${fab.id}_${bId}`,
+            lineIndex: lineIdx++,
+            allowUninitializedBalance: true,
+          });
+          initializedIds.push(balanceId);
+          initializedCount += 1;
+        }
+      }
+      const audit = await insertAuditEventSql(
+        conn,
+        buildImmutableAuditEvent({
+          actorId: session.staffId,
+          actorName: session.name || session.username,
+          actorRole: session.role,
+          branchId: session.role === 'super_admin' ? 'all' : session.assignedLocationId,
+          action: 'OPENING_STOCK_BACKFILLED',
+          targetEntity: 'stock_balances',
+          targetId: initializedIds[0] || 'none',
+          newValue: { initializedCount, skippedCount },
+          reason: `Backfilled ${initializedCount} missing opening stock balances`,
+        })
+      );
+      return {
+        docId: initializedIds[0] || 'none',
+        extra: { initializedCount, skippedCount, initializedIds: initializedIds.slice(0, 50), auditEventId: audit.id },
+      };
     });
   });
 
