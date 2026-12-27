@@ -222,21 +222,46 @@ STEP 2B: FIRST-TIME MYSQL 8.x / INNODB SETUP (SKIP IF USING FIRESTORE)
 2. Create database (default name `textile_pos_erp`) and a dedicated app user
    with least-privilege permissions on that database only (do NOT use `root` in
    production).
-3. Configure either:
+3. **Optional Manual Schema Import (`database/razt_mysql_schema.sql`)**:
+   This repository includes a complete MySQL 8.x / InnoDB SQL file containing
+   all **52 tables** (all 50 allowlisted ERP tables + `schema_migrations` +
+   `erp_bootstrap_state`), all columns/indexes/foreign keys matching
+   `migration_001` through `migration_005`, the **23 locked Chart of Accounts**
+   rows, and open `fiscal_periods` rows:
+
+     mysql -u YOUR_USER -p textile_pos_erp < database/razt_mysql_schema.sql
+
+   - **Temporary Super Admin Included (Section 6 of the SQL file)**:
+     * Username : `superadmin`
+     * Password : `Razt!Temp#2026!ChangeMe`
+     * PIN      : `739182`
+     * Stored securely as real `scrypt$<salt>$<hexDigest>` hashes inside
+       `staff_credentials_private` (zero plaintext stored in MySQL).
+     * **IMPORTANT**: Log in immediately after importing and change BOTH the
+       password and PIN under **Settings -> Admin Controls & Roles** (which
+       rotates `sessionVersion` and revokes older sessions).
+   - **To use the in-app Fresh-Install Setup Wizard instead**: delete or comment
+     out `SECTION 6: TEMPORARY SUPER ADMIN SEED` before importing so
+     `staff_users`, `staff_credentials_private`, and `erp_bootstrap_state` stay
+     empty.
+4. Configure MySQL in RAZT using either:
    - **Recommended (stateless/server-owned)**: Set `ERP_AUTHORITATIVE_BACKEND=mysql`
      plus `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`,
      `MYSQL_DATABASE`, and `MYSQL_SSL=true` (plus `MYSQL_SSL_CA` if using a
      custom CA).
-   - **Self-Hosted Wizard**: Set `ERP_SELF_HOSTED_DB_CONFIG=true` and
-     `ERP_CREDENTIAL_ENCRYPTION_KEY` (>= 32 chars). In the Setup Wizard choose
-     MySQL, enter connection details, validate (`SELECT 1`), and activate.
-     Credentials are encrypted with AES-256-GCM + HKDF-SHA256 + AAD and written
-     to `data/erp-mysql-credentials.enc.json` (`0o600`), never stored in
-     `localStorage`, `erp-authority.json`, or browser state.
-     For stateless containers, you may base64-encode that generated
-     `.enc.json` file into `ERP_ENCRYPTED_MYSQL_CREDENTIALS_B64` alongside
-     the separate `ERP_CREDENTIAL_ENCRYPTION_KEY`.
-4. Note on MySQL release gate:
+   - **In-App Fresh Setup Wizard**: Open RAZT on a fresh installation, choose
+     MySQL, and enter Host, Port, Database Name, Username, Password (optional
+     for passwordless local/fresh MySQL servers), and TLS/SSL toggle. Click
+     Validate & Activate (`SELECT 1` + database check).
+     * On self-hosted mode (`ERP_SELF_HOSTED_DB_CONFIG=true` +
+       `ERP_CREDENTIAL_ENCRYPTION_KEY` >= 32 chars), credentials are encrypted
+       with AES-256-GCM + HKDF-SHA256 + AAD and written to
+       `data/erp-mysql-credentials.enc.json` (`0o600`), never stored in
+       `localStorage`, `erp-authority.json`, or browser state.
+     * For stateless containers, you may base64-encode that generated
+       `.enc.json` file into `ERP_ENCRYPTED_MYSQL_CREDENTIALS_B64` alongside
+       the separate `ERP_CREDENTIAL_ENCRYPTION_KEY`.
+5. Note on MySQL release gate:
    Before calling a MySQL deployment production-certified, run the live MySQL
    8.x/InnoDB certification suite against your target MySQL engine with
    `MYSQL_TEST_URL` (or `MYSQL_TEST_HOST`) and `mysql`/`mysqldump` installed:
@@ -258,7 +283,9 @@ OPTION A — GUIDED UI SETUP (RECOMMENDED FOR FRESH INSTALLS)
 3. Complete **Step 1 of 2 (Database Setup)** if prompted — or, if the backend
    is already configured, RAZT skips directly to **Step 2 of 2: Create Your
    Super Admin** once `GET /api/system/setup-status` detects `fresh_install`.
-4. Confirm all **System Readiness** checks show green:
+4. Confirm Step 2 displays **Database: Connected** and your **Authoritative
+   backend** (`Firestore` or `MySQL`), and all **System Readiness** checks show
+   green:
    - Backend server reachable
    - Database connected & ready
    - Security & sign-in service ready
@@ -271,20 +298,28 @@ OPTION A — GUIDED UI SETUP (RECOMMENDED FOR FRESH INSTALLS)
    - Password & Confirm Password (minimum 16 chars; no common/placeholder words)
    - Security PIN & Confirm PIN (minimum 6 digits; no repeated digits like
      `111111` or sequential digits like `123456` / `654321`)
-   (Role: `Super Admin`, Location: `All Branches`, Active: `Yes` are pre-set.)
+   (Role is fixed to `super_admin`, Location is fixed to `All Branches`, and
+   Active is `Yes` — not selectable by the user.)
 6. Click **Create Super Admin**. The server atomically:
-   - creates `staffUsers/usr_superadmin` (profile only — NO password/PIN/salt),
-   - creates `staffCredentialsPrivate/usr_superadmin` (per-user salt + `scrypt`
-     hashes only),
-   - seals `systemSecurity/bootstrapState` (`completed: true`),
-   - (on MySQL: creates `staff_users`, `staff_credentials_private`, and
-     `erp_bootstrap_state` inside InnoDB and seals bootstrap).
+   - hashes the password and PIN server-side using `scrypt` with random salt,
+   - writes `staffUsers/usr_superadmin` (profile only — NO password/PIN/salt),
+   - writes `staffCredentialsPrivate/usr_superadmin` (`scrypt` hashes only),
+   - seals `systemSecurity/bootstrapState` (`completed: true`,
+     `setupCompleted: true`) — or on MySQL writes `staff_users`,
+     `staff_credentials_private`, and `erp_bootstrap_state` inside InnoDB,
+   - **re-reads and verifies persistence** by authenticating the newly created
+     credentials through the normal auth service BEFORE returning success.
 7. On success:
-   - If auto-login succeeds: click **Enter RAZT** to go straight to Dashboard.
-   - If creation succeeded but cookie/session init failed: click **Go to Login**
-     and sign in with the credentials you just created.
-   - If the database write failed: NO changes are committed; retry after
-     fixing the reported database error.
+   - First-time setup is permanently disabled on the authoritative backend.
+     Visiting `/setup`, `/first-run`, or `/bootstrap` returns HTTP `403
+     SETUP_ALREADY_COMPLETED` for API/JSON clients or redirects browsers to
+     `/dashboard` (signed in) / `/login` (signed out).
+   - If auto-login succeeds: click **Continue to RAZT** to go straight to Dashboard.
+   - If creation succeeded but cookie/session init failed: click **Continue to
+     Login** and sign in with the credentials you just created.
+   - If the database write or post-commit verification fails: setup is NOT
+     marked complete and remains open with:
+     `"Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again."`
 
 OPTION B — MANUAL / AUTOMATION SETUP (`POST /api/auth/staff-upsert`)
 Use this only for headless deployments, CI/CD, or emergency recovery on an
