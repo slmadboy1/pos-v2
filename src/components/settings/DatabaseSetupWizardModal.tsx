@@ -419,7 +419,6 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
         (!host.trim() ||
           !databaseName.trim() ||
           !username.trim() ||
-          !password ||
           !Number.isInteger(parsedPort) ||
           parsedPort < 1 ||
           parsedPort > 65535)
@@ -427,7 +426,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
         setTesting(false);
         setTestResult({
           success: false,
-          message: 'Please provide MySQL host, valid port (1–65535), database name, username, and password.',
+          message: 'Please provide MySQL host, valid port (1–65535), database name, and username.',
         });
         return;
       }
@@ -642,9 +641,10 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
         confirmPin: adminConfirmPin,
       });
 
-      if (!res.success || !res.committed) {
+      if (!res.success || !res.committed || res.verified === false) {
         setAdminError(
-          res.error || 'Could not create Super Admin. No changes were committed. Please retry.'
+          res.error ||
+            'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.'
         );
         return;
       }
@@ -735,11 +735,16 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
             </div>
           </div>
           <div className="p-6 space-y-4 text-xs text-slate-700">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5 text-[11px] text-slate-700">
+              <div className="flex items-center gap-2"><CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" /><span>Super Admin created</span></div>
+              <div className="flex items-center gap-2"><CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" /><span>Database &amp; credentials verified</span></div>
+              <div className="flex items-center gap-2"><CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" /><span>Installation secured (first-time setup disabled)</span></div>
+            </div>
             {createdResult.autoLogin ? (
               <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-900 leading-relaxed flex items-start gap-2.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                 <div>
-                  Your Super Admin account (<strong className="font-semibold">{createdResult.user?.username}</strong>) is saved and you are signed in securely.
+                  Your Super Admin account (<strong className="font-semibold">{createdResult.user?.username}</strong>) is verified and you are signed in securely.
                 </div>
               </div>
             ) : (
@@ -765,7 +770,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                 }}
                 className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 cursor-pointer"
               >
-                <span>Enter RAZT</span>
+                <span>Continue to RAZT</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             ) : (
@@ -780,7 +785,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                 }}
                 className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 cursor-pointer"
               >
-                <span>Go to Login</span>
+                <span>Continue to Login</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             )}
@@ -822,7 +827,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
 
           <form onSubmit={handleCreateFirstAdmin}>
             <div className="p-6 space-y-4 max-h-[70vh] overflow-y-auto text-xs">
-              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-slate-800">System Readiness</span>
                   <button
@@ -835,6 +840,18 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
                     <span>Recheck</span>
                   </button>
                 </div>
+                {allReady && (
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-[11px] text-emerald-900 flex flex-wrap items-center gap-x-4 gap-y-1 font-medium">
+                    <span className="flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      Database: Connected
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      Authoritative backend: {setupStatus?.provider === 'mysql' ? 'MySQL' : 'Firestore'}
+                    </span>
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                   {readinessItems.map((item) => (
                     <div key={item.label} className="flex items-center gap-2 text-[11px]">
@@ -974,7 +991,7 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
               </div>
 
               <div className="p-3 bg-indigo-50/70 border border-indigo-100 rounded-xl flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-indigo-950">
-                <span><strong>Role:</strong> Super Admin</span>
+                <span><strong>Role:</strong> <code className="font-mono">super_admin</code> (fixed)</span>
                 <span><strong>Location:</strong> All Branches</span>
                 <span><strong>Active:</strong> Yes</span>
               </div>
@@ -1329,12 +1346,14 @@ export const DatabaseSetupWizardModal: React.FC<DatabaseSetupWizardModalProps> =
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="font-semibold text-slate-700 block mb-1">Password *</label>
+                  <label className="font-semibold text-slate-700 block mb-1">
+                    Password <span className="font-normal text-slate-400">(optional)</span>
+                  </label>
                   <input
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter MySQL password"
+                    placeholder="Leave blank if no password is set"
                     autoComplete="new-password"
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                   />

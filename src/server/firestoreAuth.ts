@@ -110,7 +110,7 @@ export async function isFirestoreBootstrapMode(
     db.collection('sales').limit(1).get(),
     db.collection('auditEvents').limit(1).get(),
   ]);
-  if (sealSnap.exists && sealSnap.data()?.completed === true) {
+  if (sealSnap.exists && (sealSnap.data()?.completed === true || sealSnap.data()?.setupCompleted === true)) {
     return false;
   }
   if (settingsSnap.exists || !staffSnap.empty || !salesSnap.empty || !auditSnap.empty) {
@@ -142,7 +142,10 @@ export async function inspectFirestoreInstallationState(
     db.collection('auditEvents').limit(1).get(),
   ]);
 
-  const bootstrapCompleted = Boolean(sealSnap.exists && sealSnap.data()?.completed === true);
+  const bootstrapCompleted = Boolean(
+    sealSnap.exists &&
+      (sealSnap.data()?.completed === true || sealSnap.data()?.setupCompleted === true)
+  );
   const hasStaffUsers = !staffSnap.empty;
   const hasStaffCredentials = !privSnap.empty;
   const hasStoreSettings = settingsSnap.exists;
@@ -316,6 +319,7 @@ export async function createFirstSuperAdminFirestoreAtomic(params: {
     tx.set(privRef, privDoc);
     tx.set(sealRef, {
       completed: true,
+      setupCompleted: true,
       completedAt: nowIso,
       bootstrapAdminId: staffId,
       source: 'ui_fresh_install',
@@ -334,6 +338,68 @@ export async function createFirstSuperAdminFirestoreAtomic(params: {
   return { ok: true, user: createdUser };
 }
 
+export async function verifyPersistedFirstSuperAdminFirestore(params: {
+  db: FirestoreAdminLike;
+  staffId: string;
+  username: string;
+  password: string;
+  pin?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const { db, staffId, username, password, pin } = params;
+  const [staffSnap, privSnap, sealSnap] = await Promise.all([
+    db.collection('staffUsers').doc(staffId).get(),
+    db.collection('staffCredentialsPrivate').doc(staffId).get(),
+    db.collection('systemSecurity').doc('bootstrapState').get(),
+  ]);
+
+  if (!staffSnap.exists) {
+    return { ok: false, error: 'Super Admin profile document could not be verified after write.' };
+  }
+  const staffData = staffSnap.data() || {};
+  if (String(staffData.role || '') !== 'super_admin') {
+    return { ok: false, error: 'Persisted administrator role verification failed.' };
+  }
+  if (
+    'password' in staffData ||
+    'passwordHash' in staffData ||
+    'pin' in staffData ||
+    'pinHash' in staffData ||
+    'credentialSalt' in staffData
+  ) {
+    return { ok: false, error: 'Secret field detected on staffUsers profile document.' };
+  }
+
+  if (!privSnap.exists) {
+    return { ok: false, error: 'Protected credential record could not be verified after write.' };
+  }
+  const privData = privSnap.data() || {};
+  const pwdHash = String(privData.passwordHash || '');
+  const pinHash = String(privData.pinHash || '');
+  const salt = String(privData.credentialSalt || '');
+  if (!salt || !pwdHash.startsWith('scrypt$') || pwdHash === password) {
+    return { ok: false, error: 'Stored password hash structure verification failed.' };
+  }
+  if (pin && (!pinHash.startsWith('scrypt$') || pinHash === pin)) {
+    return { ok: false, error: 'Stored PIN hash structure verification failed.' };
+  }
+
+  const sealData = sealSnap.exists ? sealSnap.data() || {} : {};
+  if (sealData.completed !== true && sealData.setupCompleted !== true) {
+    return { ok: false, error: 'Installation completion state was not persisted.' };
+  }
+
+  const authCheck = await verifyFirestoreStaffCredential({
+    db,
+    usernameOrId: username,
+    password,
+  });
+  if (!authCheck.ok || !authCheck.user) {
+    return { ok: false, error: 'Created credentials failed authentication verification.' };
+  }
+
+  return { ok: true };
+}
+
 export async function sealFirestoreBootstrapState(
   db: FirestoreAdminLike,
   bootstrapAdminId: string
@@ -342,6 +408,7 @@ export async function sealFirestoreBootstrapState(
   await db.runTransaction(async (tx) => {
     tx.set(ref, {
       completed: true,
+      setupCompleted: true,
       completedAt: new Date().toISOString(),
       bootstrapAdminId,
     });

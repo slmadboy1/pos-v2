@@ -1920,6 +1920,32 @@ async function startServer() {
     });
   });
 
+  // Ensure unexpected middleware/body-parser errors on /api/* ALWAYS respond with JSON, never HTML.
+  app.use(
+    '/api',
+    (err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (res.headersSent) {
+        return next(err);
+      }
+      const status =
+        typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+          ? err.status
+          : typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+          ? err.statusCode
+          : 500;
+      const isPayloadError = err?.type === 'entity.parse.failed' || err?.type === 'entity.too.large';
+      return res.status(status).json({
+        success: false,
+        code: isPayloadError ? 'INVALID_REQUEST_PAYLOAD' : 'INTERNAL_API_ERROR',
+        error: isPayloadError
+          ? err?.type === 'entity.too.large'
+            ? 'Request payload exceeds the server size limit.'
+            : 'Invalid JSON request payload.'
+          : sanitizeServerErrorMessage(err, 'An unexpected server error occurred.'),
+      });
+    }
+  );
+
   if (!isProd) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1941,5 +1967,9 @@ async function startServer() {
     console.log(`[Textile POS Server] Hardened full-stack server running on port ${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Textile POS Server] Unhandled promise rejection:', reason);
+});
 
 startServer();

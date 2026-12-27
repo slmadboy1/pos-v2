@@ -482,12 +482,12 @@ export function buildServerOwnedMysqlConfig(params: {
       const database = String(body.databaseName || body.database || env.MYSQL_DATABASE || (canUseFirstRun ? '' : 'textile_pos_erp')).trim();
       const user = String(body.username || body.user || env.MYSQL_USER || '').trim();
       const password = String(body.password ?? env.MYSQL_PASSWORD ?? '');
-      if (!host || !database || !user || !password || !Number.isInteger(port) || port < 1 || port > 65535) {
+      if (!host || !database || !user || !Number.isInteger(port) || port < 1 || port > 65535) {
         return {
           allowed: false,
           statusCode: 400,
           code: 'MYSQL_SERVER_NOT_CONFIGURED',
-          error: 'Self-hosted MySQL configuration requires host, valid port (1–65535), database name, username, and password.',
+          error: 'Self-hosted MySQL configuration requires host, valid port (1–65535), database name, and username.',
         };
       }
       const ssl = buildMysqlTlsConfig({ sslRequested: body.sslMode !== false, env, originalHost: host });
@@ -595,12 +595,12 @@ export function buildServerOwnedMysqlConfig(params: {
     ).trim();
     const user = String(body.username || body.user || (canUseFirstRun ? '' : devDefaults.user)).trim();
     const password = String(body.password ?? (canUseFirstRun ? '' : devDefaults.password));
-    if (canUseFirstRun && (!host || !database || !user || !password || !Number.isInteger(port) || port < 1 || port > 65535)) {
+    if (canUseFirstRun && (!host || !database || !user || !Number.isInteger(port) || port < 1 || port > 65535)) {
       return {
         allowed: false,
         statusCode: 400,
         code: 'MYSQL_SERVER_NOT_CONFIGURED',
-        error: 'MySQL setup requires host, valid port (1–65535), database name, username, and password.',
+        error: 'MySQL setup requires host, valid port (1–65535), database name, and username.',
       };
     }
     const ssl = buildMysqlTlsConfig({

@@ -152,11 +152,11 @@ export function writeEncryptedMysqlCredentials(
   const database = String(creds.database || '').trim();
   const port = Number(creds.port || 3306);
 
-  if (!host || !user || !password || !database) {
+  if (!host || !user || !database || typeof creds.password !== 'string') {
     return {
       ok: false,
       code: 'MYSQL_SERVER_NOT_CONFIGURED',
-      error: 'Host, database, username, and password are required to store MySQL credentials.',
+      error: 'Host, database, and username are required to store MySQL credentials.',
     };
   }
 
@@ -284,11 +284,11 @@ function decryptCredentialEnvelopeRaw(
 
     const host = String(parsed.host || '').trim();
     const user = String(parsed.user || '').trim();
-    const password = String(parsed.password || '');
+    const password = typeof parsed.password === 'string' ? parsed.password : '';
     const database = String(parsed.database || '').trim();
     const port = Number(parsed.port || 3306);
 
-    if (!host || !user || !password || !database || !Number.isInteger(port)) {
+    if (!host || !user || !database || typeof parsed.password !== 'string' || !Number.isInteger(port)) {
       return {
         status: 'error',
         code: 'CREDENTIAL_STORE_CORRUPT',

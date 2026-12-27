@@ -244,39 +244,53 @@ export async function fetchSystemSetupStatus(): Promise<SystemSetupStatus> {
       message: 'Authoritative backend is unreachable.',
     };
   }
-  try {
-    const res = await fetchWithTimeout(
-      '/api/system/setup-status',
-      {
-        method: 'GET',
-        credentials: 'include',
-        cache: 'no-store',
-        headers: { Accept: 'application/json' },
-      },
-      12000
-    );
-    const data = await safeParseResponse(res);
-    if (data && typeof data.status === 'string' && data.readiness) {
-      return data as unknown as SystemSetupStatus;
+  const retryDelaysMs = [500, 1200];
+  let lastErrorMsg = 'Unable to verify backend setup status.';
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/system/setup-status',
+        {
+          method: 'GET',
+          credentials: 'include',
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+        },
+        12000
+      );
+      const data = await safeParseResponse(res);
+      if (data && typeof data.status === 'string' && data.readiness) {
+        return data as unknown as SystemSetupStatus;
+      }
+      const isTransient = res.status === 502 || res.status === 503 || res.status === 504;
+      if (isTransient && attempt < retryDelaysMs.length) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+        continue;
+      }
+      return {
+        status: 'backend_unavailable',
+        provider: null,
+        bootstrapCompleted: false,
+        readiness: unavailableReadiness,
+        code: data?.code || 'AUTH_BACKEND_UNAVAILABLE',
+        message: data?.message || data?.error || `Server returned HTTP ${res.status} during setup status check.`,
+      };
+    } catch (err: any) {
+      lastErrorMsg = err?.message || 'Unable to verify backend setup status.';
+      if (attempt < retryDelaysMs.length) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+        continue;
+      }
     }
-    return {
-      status: 'backend_unavailable',
-      provider: null,
-      bootstrapCompleted: false,
-      readiness: unavailableReadiness,
-      code: data?.code || 'AUTH_BACKEND_UNAVAILABLE',
-      message: data?.message || data?.error || `Server returned HTTP ${res.status} during setup status check.`,
-    };
-  } catch (err: any) {
-    return {
-      status: 'backend_unavailable',
-      provider: null,
-      bootstrapCompleted: false,
-      readiness: unavailableReadiness,
-      code: 'AUTH_BACKEND_UNAVAILABLE',
-      message: err?.message || 'Unable to verify backend setup status.',
-    };
   }
+  return {
+    status: 'backend_unavailable',
+    provider: null,
+    bootstrapCompleted: false,
+    readiness: unavailableReadiness,
+    code: 'AUTH_BACKEND_UNAVAILABLE',
+    message: lastErrorMsg,
+  };
 }
 
 export async function setupFirstSuperAdmin(params: {
@@ -291,6 +305,8 @@ export async function setupFirstSuperAdmin(params: {
 }): Promise<{
   success: boolean;
   committed: boolean;
+  verified?: boolean;
+  setupCompleted?: boolean;
   autoLogin?: boolean;
   token?: string;
   user?: any;
@@ -315,16 +331,18 @@ export async function setupFirstSuperAdmin(params: {
         },
         body: JSON.stringify(params),
       },
-      20000
+      25000
     );
     const data = await safeParseResponse(res);
-    if (res.ok && data?.success && data?.committed) {
+    if (res.ok && data?.success && data?.committed && data?.verified !== false) {
       if (data.autoLogin && data.token) {
         inMemorySessionToken = String(data.token);
       }
       return {
         success: true,
         committed: true,
+        verified: Boolean(data.verified ?? true),
+        setupCompleted: Boolean(data.setupCompleted ?? true),
         autoLogin: Boolean(data.autoLogin),
         token: data.token,
         user: data.user,
@@ -338,16 +356,23 @@ export async function setupFirstSuperAdmin(params: {
     return {
       success: false,
       committed: false,
+      verified: false,
+      setupCompleted: false,
       code: data?.code,
       diagnosticCode: data?.diagnosticCode,
-      error: data?.error || 'Could not create Super Admin. No changes were committed. Please retry.',
+      error:
+        data?.error ||
+        'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.',
     };
   } catch {
     return {
       success: false,
       committed: false,
+      verified: false,
+      setupCompleted: false,
       code: 'AUTH_BACKEND_UNAVAILABLE',
-      error: 'Could not create Super Admin. No changes were committed. Please retry.',
+      error:
+        'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.',
     };
   }
 }
@@ -398,7 +423,7 @@ export async function activateServerBackend(params: {
           : {}),
         confirmCutover: Boolean(params.confirmCutover),
       }),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(20000),
     });
     const data = await safeParseResponse(res);
     if (res.ok && data.success) {
@@ -417,7 +442,11 @@ export async function activateServerBackend(params: {
     }
     return {
       success: false,
-      code: data.code || (res.status === 404 || res.status === 405 ? 'AUTH_BACKEND_UNAVAILABLE' : undefined),
+      code:
+        data.code ||
+        (res.status === 404 || res.status === 405 || res.status === 502 || res.status === 503 || res.status === 504
+          ? 'AUTH_BACKEND_UNAVAILABLE'
+          : undefined),
       error:
         data.error ||
         (res.status === 404 || res.status === 405
@@ -793,19 +822,24 @@ async function safeParseResponse(res: Response): Promise<{ success: boolean; [ke
     const contentType = res.headers.get('content-type') || '';
     const isHtml = contentType.includes('text/html') || text.trim().startsWith('<!doctype') || text.trim().startsWith('<html');
     if (!text || text.trim() === '' || isHtml) {
+      const isTransientGateway = res.status === 502 || res.status === 503 || res.status === 504;
       const isSql = isMySqlActive();
       const statusNote =
         res.status === 405
           ? 'Server responded with status 405 (Method Not Allowed - server API route not available).'
+          : isHtml && isTransientGateway
+          ? `Backend server returned an unavailable HTML page (HTTP ${res.status}). Wait a few seconds if the server is restarting or cold-starting, and confirm your Node/Express server is running and reachable.`
           : isHtml
           ? `Server returned HTML page instead of JSON API response (Status: ${res.status}).`
           : `Server responded with status ${res.status} (${res.statusText || 'No Content'}) with an empty response.`;
       return {
         success: false,
-        statusCode: isHtml ? 404 : res.status,
-        error: isSql
-          ? `${statusNote} Remote MySQL connection timed out or was dropped.`
-          : statusNote,
+        statusCode: isTransientGateway ? res.status : isHtml ? 404 : res.status,
+        ...(isHtml || isTransientGateway ? { code: 'AUTH_BACKEND_UNAVAILABLE' } : {}),
+        error:
+          isSql && !isTransientGateway
+            ? `${statusNote} Remote MySQL connection timed out or was dropped.`
+            : statusNote,
       };
     }
     const parsed = JSON.parse(text);

@@ -19,6 +19,8 @@ import {
   readFirebaseAppletConfig,
   resetFirebaseAdminCache,
   validateFirebaseConfigPayload,
+  verifyFirebaseCandidateConnectivity,
+  withFirestoreTimeout,
 } from './firebaseAdmin';
 import {
   FirestoreAdminLike,
@@ -138,6 +140,76 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
   const { credentialStorePath, credentialKeyFilePath } = deps;
   const getEnv = () => deps.env || process.env;
 
+  app.get(['/setup', '/first-run', '/bootstrap'], async (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+      const env = getEnv();
+      const proj = getFirebaseProjectConfig(firebaseConfigPath, env);
+      const state = resolveSystemDatabaseState({
+        env,
+        firebaseConfigured: proj.configured,
+        authorityFilePath,
+        credentialStorePath,
+        credentialKeyFilePath,
+      });
+      if (state.setupRequired || state.conflict || state.configError || !state.effectiveAuthoritativeBackend) {
+        return next();
+      }
+      let isInitialized = false;
+      if (state.effectiveAuthoritativeBackend === 'firestore') {
+        const fsDb = deps.getFirestoreDb
+          ? deps.getFirestoreDb()
+          : (getAdminFirestore() as unknown as FirestoreAdminLike);
+        const installState = await withFirestoreTimeout(
+          inspectFirestoreInstallationState(fsDb),
+          8000,
+          'Timed out verifying installation state.'
+        );
+        isInitialized = installState.status === 'initialized';
+      } else {
+        const cfgCheck = buildServerOwnedMysqlConfig({
+          bodyConfig: { activeProvider: 'mysql' },
+          env,
+          credentialStorePath,
+          credentialKeyFilePath,
+          allowEncryptedStoreRead:
+            state.persistedAuthoritativeBackend === 'mysql' ||
+            state.authoritativeBackendLock === 'mysql',
+        });
+        if (cfgCheck.allowed && cfgCheck.config) {
+          const connector = deps.createConnection || openPinnedMySqlConnection;
+          let conn: mysql.Connection | null = null;
+          try {
+            conn = await connector(cfgCheck.config, { includeDatabase: true, env });
+            const [staffRows]: any = await conn.query('SELECT COUNT(*) AS cnt FROM `staff_users`');
+            const [credRows]: any = await conn.query('SELECT COUNT(*) AS cnt FROM `staff_credentials_private`');
+            isInitialized = Number(staffRows?.[0]?.cnt || 0) > 0 && Number(credRows?.[0]?.cnt || 0) > 0;
+          } catch {
+            isInitialized = false;
+          } finally {
+            if (conn) try { await conn.end(); } catch {}
+          }
+        }
+      }
+      if (!isInitialized) {
+        return next();
+      }
+      const accept = String(req.headers.accept || '').toLowerCase();
+      if (accept.includes('application/json') && !accept.includes('text/html')) {
+        return res.status(403).json({
+          success: false,
+          code: 'SETUP_ALREADY_COMPLETED',
+          setupCompleted: true,
+          message: 'Installation is already initialized. Please sign in at /login.',
+        });
+      }
+      const session = extractErpSessionFromRequest(req, signingSecret);
+      return res.redirect(302, session?.staffId ? '/dashboard' : '/login');
+    } catch {
+      return next();
+    }
+  });
+
   app.get('/api/system/capabilities', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     return res.json(
@@ -215,7 +287,11 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
         const fsDb = deps.getFirestoreDb
           ? deps.getFirestoreDb()
           : (getAdminFirestore() as unknown as FirestoreAdminLike);
-        const installState = await inspectFirestoreInstallationState(fsDb);
+        const installState = await withFirestoreTimeout(
+          inspectFirestoreInstallationState(fsDb),
+          10000,
+          'Timed out inspecting Firestore installation state.'
+        );
         const ready = {
           backendReachable: true,
           authoritativeBackendSelected: true,
@@ -571,24 +647,7 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
 
       if (targetProvider === 'firestore') {
         const candidateFirebaseConfig = req.body?.firebaseConfig;
-        let wroteCandidateConfig = false;
-        let hadPreviousFirebaseFile = false;
-        let previousFirebaseFileRaw = '';
-
-        const rollbackFirebaseCandidate = () => {
-          if (!wroteCandidateConfig) return;
-          try {
-            if (hadPreviousFirebaseFile) {
-              const restoreTmp = `${firebaseConfigPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-              fs.writeFileSync(restoreTmp, previousFirebaseFileRaw, { encoding: 'utf8', mode: 0o600 });
-              fs.renameSync(restoreTmp, firebaseConfigPath);
-              try { fs.chmodSync(firebaseConfigPath, 0o600); } catch {}
-            } else if (fs.existsSync(firebaseConfigPath)) {
-              fs.unlinkSync(firebaseConfigPath);
-            }
-          } catch {}
-          resetFirebaseAdminCache();
-        };
+        let validatedCandidateConfig: ReturnType<typeof validateFirebaseConfigPayload>['config'] | null = null;
 
         if (candidateFirebaseConfig !== undefined && candidateFirebaseConfig !== null) {
           const alreadyConfiguredFb =
@@ -612,54 +671,26 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
               error: validation.error || 'Invalid Firebase configuration JSON.',
             });
           }
+          validatedCandidateConfig = validation.config;
+        }
 
-          try {
-            hadPreviousFirebaseFile = fs.existsSync(firebaseConfigPath);
-            if (hadPreviousFirebaseFile) {
-              previousFirebaseFileRaw = fs.readFileSync(firebaseConfigPath, 'utf8');
-            }
-            const dir = path.dirname(firebaseConfigPath);
-            if (!fs.existsSync(dir)) {
-              fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-            }
-            const tmpPath = `${firebaseConfigPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-            try {
-              fs.writeFileSync(tmpPath, JSON.stringify(validation.config, null, 2), { encoding: 'utf8', mode: 0o600 });
-              fs.renameSync(tmpPath, firebaseConfigPath);
-              try { fs.chmodSync(firebaseConfigPath, 0o600); } catch {}
-            } catch (writeErr) {
-              try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
-              throw writeErr;
-            }
-            wroteCandidateConfig = true;
-            resetFirebaseAdminCache();
-          } catch (writeErr: any) {
-            rollbackFirebaseCandidate();
-            return res.status(500).json({
+        if (!validatedCandidateConfig) {
+          const effectiveProj = getFirebaseProjectConfig(firebaseConfigPath, env);
+          if (!effectiveProj.configured) {
+            return res.status(400).json({
               success: false,
-              code: 'FIREBASE_CONFIG_WRITE_FAILED',
-              error: sanitizeServerErrorMessage(writeErr, 'Failed to stage Firebase configuration.', env),
+              code: 'FIREBASE_NOT_CONFIGURED',
+              error:
+                effectiveProj.reason ||
+                'Firebase project configuration is not valid. Upload or configure valid Firebase credentials first.',
             });
           }
         }
 
-        const effectiveProj = getFirebaseProjectConfig(firebaseConfigPath, env);
-        if (!effectiveProj.configured) {
-          rollbackFirebaseCandidate();
-          return res.status(400).json({
-            success: false,
-            code: 'FIREBASE_NOT_CONFIGURED',
-            error:
-              effectiveProj.reason ||
-              'Firebase project configuration is not valid. Upload or configure valid Firebase credentials first.',
-          });
-        }
-
-        // Verify real server-side Admin SDK / ADC Firestore connectivity BEFORE keeping config or saving authority
+        // Verify real server-side Admin SDK / ADC Firestore connectivity BEFORE writing firebase-applet-config.json or saving authority
         if (deps.verifyFirestoreConnection) {
           const check = await deps.verifyFirestoreConnection();
           if (!check.ok) {
-            rollbackFirebaseCandidate();
             return res.status(503).json({
               success: false,
               code: check.code || 'AUTH_DATABASE_UNAVAILABLE',
@@ -668,27 +699,67 @@ export function registerSystemProvisioningRoutes(deps: SystemProvisioningRouteDe
                 'Backend could not verify Firestore connectivity using the server Admin SDK.',
             });
           }
+        } else if (validatedCandidateConfig && !deps.getFirestoreDb) {
+          const check = await verifyFirebaseCandidateConnectivity(validatedCandidateConfig, 10000);
+          if (!check.ok) {
+            return res.status(503).json({
+              success: false,
+              code: check.code || 'AUTH_DATABASE_UNAVAILABLE',
+              error:
+                check.error ||
+                'Backend could not connect to Cloud Firestore. Verify your Firebase project ID, database ID, and server credentials.',
+            });
+          }
         } else {
           try {
             const fsDb = deps.getFirestoreDb
               ? deps.getFirestoreDb()
               : (getAdminFirestore() as unknown as FirestoreAdminLike);
-            await fsDb.collection('systemSecurity').doc('bootstrapState').get();
+            await withFirestoreTimeout(
+              fsDb.collection('systemSecurity').doc('bootstrapState').get(),
+              10000,
+              'Timed out connecting to Cloud Firestore from the server.'
+            );
           } catch (fsErr: any) {
-            rollbackFirebaseCandidate();
-            const isPerm = isFirestoreAdminPermissionError(fsErr);
+            const isTimeout = fsErr?.code === 'FIRESTORE_TIMEOUT';
+            const isPerm = !isTimeout && isFirestoreAdminPermissionError(fsErr);
             return res.status(503).json({
               success: false,
               code: isPerm ? 'FIRESTORE_ADMIN_IAM_REQUIRED' : 'AUTH_DATABASE_UNAVAILABLE',
-              error: isPerm
+              error: isTimeout
+                ? 'Timed out connecting to Cloud Firestore from the server. Verify network access, project ID, and database ID.'
+                : isPerm
                 ? 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user) on the runtime service account.'
                 : 'Backend could not connect to Cloud Firestore. Verify your Firebase project ID, database ID, and server credentials.',
             });
           }
         }
 
-        if (wroteCandidateConfig) {
-          deps.onFirebaseConfigured?.();
+        // Persist firebase-applet-config.json atomically ONLY after Firestore connectivity succeeded
+        if (validatedCandidateConfig) {
+          try {
+            const dir = path.dirname(firebaseConfigPath);
+            if (!fs.existsSync(dir)) {
+              fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            }
+            const tmpPath = `${firebaseConfigPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+            try {
+              fs.writeFileSync(tmpPath, JSON.stringify(validatedCandidateConfig, null, 2), { encoding: 'utf8', mode: 0o600 });
+              fs.renameSync(tmpPath, firebaseConfigPath);
+              try { fs.chmodSync(firebaseConfigPath, 0o600); } catch {}
+            } catch (writeErr) {
+              try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+              throw writeErr;
+            }
+            resetFirebaseAdminCache();
+            deps.onFirebaseConfigured?.();
+          } catch (writeErr: any) {
+            return res.status(500).json({
+              success: false,
+              code: 'FIREBASE_CONFIG_WRITE_FAILED',
+              error: sanitizeServerErrorMessage(writeErr, 'Failed to save Firebase configuration on server.', env),
+            });
+          }
         }
 
         writePersistedBackendAuthority(

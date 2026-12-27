@@ -270,6 +270,12 @@ describe('RAZT Fresh Installation & First Super Admin Setup (E2E)', () => {
         sessionServiceAvailable: true,
       });
 
+      // 3b. Before setup completes, GET /setup is allowed to pass through (not 403 SETUP_ALREADY_COMPLETED)
+      const preSetupRoute = await fetch(`${srv1.url}/setup`, {
+        headers: { Accept: 'application/json' },
+      });
+      expect(preSetupRoute.status).not.toBe(403);
+
       // 4. Reject weak password, mismatch, and sequential/repeated PINs
       const weakPwdRes = await fetch(`${srv1.url}/api/auth/setup-first-admin`, {
         method: 'POST',
@@ -321,7 +327,11 @@ describe('RAZT Fresh Installation & First Super Admin Setup (E2E)', () => {
       expect(failCommitRes.status).toBe(503);
       const failCommitJson = await failCommitRes.json();
       expect(failCommitJson.committed).toBe(false);
-      expect(failCommitJson.error).toBe('Could not create Super Admin. No changes were committed. Please retry.');
+      expect(failCommitJson.verified).toBe(false);
+      expect(failCommitJson.setupCompleted).toBe(false);
+      expect(failCommitJson.error).toBe(
+        'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.'
+      );
       expect(mockFs.getDoc('staffUsers', 'usr_superadmin')).toBeUndefined();
       expect(mockFs.getDoc('staffCredentialsPrivate', 'usr_superadmin')).toBeUndefined();
       expect(mockFs.getDoc('systemSecurity', 'bootstrapState')).toBeUndefined();
@@ -349,6 +359,8 @@ describe('RAZT Fresh Installation & First Super Admin Setup (E2E)', () => {
       const createJson = await createRes.json();
       expect(createJson.success).toBe(true);
       expect(createJson.committed).toBe(true);
+      expect(createJson.verified).toBe(true);
+      expect(createJson.setupCompleted).toBe(true);
       expect(createJson.autoLogin).toBe(true);
       expect(createJson.token).toBeTruthy();
 
@@ -373,9 +385,10 @@ describe('RAZT Fresh Installation & First Super Admin Setup (E2E)', () => {
       expect(String(privDoc.pinHash)).toContain('scrypt$');
       expect(privDoc.pinHash).not.toBe(STRONG_PIN);
 
-      // Verify bootstrapState is sealed
+      // Verify bootstrapState is sealed with setupCompleted = true
       const sealDoc = mockFs.getDoc('systemSecurity', 'bootstrapState')!;
       expect(sealDoc.completed).toBe(true);
+      expect(sealDoc.setupCompleted).toBe(true);
       expect(sealDoc.bootstrapAdminId).toBe('usr_superadmin');
 
       // 7. Second attempt to call setup-first-admin MUST be rejected (403)
@@ -403,6 +416,35 @@ describe('RAZT Fresh Installation & First Super Admin Setup (E2E)', () => {
         const afterRestartStatus = await (await fetch(`${srv2.url}/api/system/setup-status`)).json();
         expect(afterRestartStatus.status).toBe('initialized');
         expect(afterRestartStatus.bootstrapCompleted).toBe(true);
+
+        // First-time setup routes MUST be permanently blocked/redirected after restart
+        for (const setupPath of ['/setup', '/first-run', '/bootstrap']) {
+          const jsonBlocked = await fetch(`${srv2.url}${setupPath}`, {
+            headers: { Accept: 'application/json' },
+            redirect: 'manual',
+          });
+          expect(jsonBlocked.status).toBe(403);
+          const jsonBlockedBody = await jsonBlocked.json();
+          expect(jsonBlockedBody.code).toBe('SETUP_ALREADY_COMPLETED');
+          expect(jsonBlockedBody.setupCompleted).toBe(true);
+
+          const htmlAnonRedirect = await fetch(`${srv2.url}${setupPath}`, {
+            headers: { Accept: 'text/html' },
+            redirect: 'manual',
+          });
+          expect(htmlAnonRedirect.status).toBe(302);
+          expect(htmlAnonRedirect.headers.get('location')).toBe('/login');
+
+          const htmlAuthRedirect = await fetch(`${srv2.url}${setupPath}`, {
+            headers: {
+              Accept: 'text/html',
+              Authorization: `Bearer ${initialSessionToken}`,
+            },
+            redirect: 'manual',
+          });
+          expect(htmlAuthRedirect.status).toBe(302);
+          expect(htmlAuthRedirect.headers.get('location')).toBe('/dashboard');
+        }
 
         // Wrong password MUST return 401 (never 200)
         const wrongLogin = await fetch(`${srv2.url}/api/auth/login`, {
@@ -463,6 +505,90 @@ describe('RAZT Fresh Installation & First Super Admin Setup (E2E)', () => {
       }
     } finally {
       try { await srv1.close(); } catch {}
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed with 503 if post-commit credential verification fails', async () => {
+    const dir = makeTempDir();
+    const firebaseConfigPath = path.join(dir, 'firebase-applet-config.json');
+    const authorityFilePath = path.join(dir, 'erp-authority.json');
+    const env: Record<string, string | undefined> = {
+      NODE_ENV: 'production',
+      ERP_SELF_HOSTED_DB_CONFIG: 'false',
+    };
+    process.env.NODE_ENV = 'production';
+
+    fs.writeFileSync(
+      firebaseConfigPath,
+      JSON.stringify({
+        apiKey: 'AIzaSyTestVerifyFailValidKey123456',
+        authDomain: 'razt-verify-fail.firebaseapp.com',
+        projectId: 'razt-verify-fail',
+        storageBucket: 'razt-verify-fail.firebasestorage.app',
+        messagingSenderId: '123456789',
+        appId: '1:123456789:web:verifyfail123',
+        firestoreDatabaseId: '(default)',
+      }),
+      'utf8'
+    );
+    writePersistedBackendAuthority({ authoritativeBackend: 'firestore' }, authorityFilePath);
+
+    const mockFs = createInMemoryFirestore();
+    const origCollection = mockFs.db.collection;
+    let verificationCorrupted = false;
+    mockFs.db.collection = (colName: string) => {
+      const col = origCollection(colName);
+      if (colName !== 'staffCredentialsPrivate') return col;
+      const origDoc = col.doc;
+      col.doc = (docId: string) => {
+        const ref = origDoc(docId);
+        const origGet = ref.get;
+        ref.get = async () => {
+          if (verificationCorrupted && mockFs.getDoc('staffCredentialsPrivate', docId)) {
+            return {
+              exists: true,
+              id: docId,
+              data: () => ({
+                staffId: docId,
+                credentialSalt: 'corrupted-salt',
+                passwordHash: 'scrypt$corrupted$hash',
+              }),
+            };
+          }
+          return origGet();
+        };
+        return ref;
+      };
+      return col;
+    };
+
+    const srv = await startServer(buildApp({ dir, db: mockFs.db, env, firebaseConfigPath, authorityFilePath }));
+    try {
+      verificationCorrupted = true;
+      const res = await fetch(`${srv.url}/api/auth/setup-first-admin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Ayesha Khan',
+          username: 'owner',
+          password: STRONG_PASSWORD,
+          confirmPassword: STRONG_PASSWORD,
+          pin: STRONG_PIN,
+          confirmPin: STRONG_PIN,
+        }),
+      });
+      expect(res.status).toBe(503);
+      const body = await res.json();
+      expect(body.success).toBe(false);
+      expect(body.committed).toBe(false);
+      expect(body.verified).toBe(false);
+      expect(body.setupCompleted).toBe(false);
+      expect(body.error).toBe(
+        'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.'
+      );
+    } finally {
+      await srv.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

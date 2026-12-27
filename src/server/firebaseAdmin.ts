@@ -30,6 +30,7 @@ let cachedApp: App | null = null;
 let cachedFirestore: Firestore | null = null;
 let cachedAuth: Auth | null = null;
 let cachedProjectKey: string | null = null;
+const deletingApps = new WeakSet<App>();
 
 function isPlaceholderFirebaseValue(val: string): boolean {
   const lower = val.trim().toLowerCase();
@@ -104,6 +105,7 @@ export function resetFirebaseAdminCache(): void {
   cachedAuth = null;
   cachedProjectKey = null;
   if (prevApp) {
+    deletingApps.add(prevApp);
     try {
       void deleteApp(prevApp).catch(() => {});
     } catch {}
@@ -184,7 +186,9 @@ export function getAdminApp(): App {
   if (cachedApp && cachedProjectKey !== nextKey) {
     resetFirebaseAdminCache();
   }
-  const matchingExisting = getApps().find((a) => a.options?.projectId === info.projectId);
+  const matchingExisting = getApps().find(
+    (a) => !deletingApps.has(a) && a.options?.projectId === info.projectId
+  );
   cachedApp =
     matchingExisting ||
     (getApps().length === 0
@@ -224,6 +228,76 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<DecodedIdT
     return await auth.verifyIdToken(clean);
   } catch {
     return null;
+  }
+}
+
+export async function withFirestoreTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = 10000,
+  label = 'Firestore operation timed out.'
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(label) as Error & { code?: string };
+          err.code = 'FIRESTORE_TIMEOUT';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Verifies real server-side Admin SDK / ADC connectivity against a candidate Firebase config
+ * using a short-lived isolated Admin App so firebase-applet-config.json is never modified on disk
+ * before connectivity succeeds.
+ */
+export async function verifyFirebaseCandidateConnectivity(
+  candidate: { projectId: string; firestoreDatabaseId?: string },
+  timeoutMs = 10000
+): Promise<{ ok: boolean; code?: string; error?: string }> {
+  const projectId = String(candidate.projectId || '').trim();
+  const rawDbId = String(candidate.firestoreDatabaseId || '').trim();
+  const databaseId = rawDbId && rawDbId !== '(default)' ? rawDbId : undefined;
+  const probeApp = initializeApp(
+    { projectId },
+    `erp-probe-${projectId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  try {
+    const probeDb = databaseId ? getFirestore(probeApp, databaseId) : getFirestore(probeApp);
+    await withFirestoreTimeout(
+      probeDb.collection('systemSecurity').doc('bootstrapState').get(),
+      timeoutMs,
+      'Timed out while verifying Firestore connectivity from the server.'
+    );
+    return { ok: true };
+  } catch (fsErr: any) {
+    if (fsErr?.code === 'FIRESTORE_TIMEOUT') {
+      return {
+        ok: false,
+        code: 'AUTH_DATABASE_UNAVAILABLE',
+        error: 'Timed out connecting to Cloud Firestore from the server. Verify network access, project ID, and database ID.',
+      };
+    }
+    const isPerm = isFirestoreAdminPermissionError(fsErr);
+    return {
+      ok: false,
+      code: isPerm ? 'FIRESTORE_ADMIN_IAM_REQUIRED' : 'AUTH_DATABASE_UNAVAILABLE',
+      error: isPerm
+        ? 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user) on the runtime service account.'
+        : 'Backend could not connect to Cloud Firestore. Verify your Firebase project ID, database ID, and server credentials.',
+    };
+  } finally {
+    deletingApps.add(probeApp);
+    try {
+      await deleteApp(probeApp);
+    } catch {}
   }
 }
 

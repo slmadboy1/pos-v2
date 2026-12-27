@@ -88,6 +88,7 @@ import {
   FirestoreAdminLike,
   resolveFirestoreLiveStaff,
   revokeFirestoreStaffSessions,
+  verifyPersistedFirstSuperAdminFirestore,
   syncFirestoreTerminalSessionDoc,
   verifyFirestoreStaffCredential,
 } from './firestoreAuth';
@@ -1924,6 +1925,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return res.status(201).json({
           success: true,
           committed: true,
+          verified: true,
+          setupCompleted: true,
           autoLogin: true,
           token,
           user: safeUser,
@@ -1935,6 +1938,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return res.status(201).json({
           success: true,
           committed: true,
+          verified: true,
+          setupCompleted: true,
           autoLogin: false,
           user: safeUser,
           code: 'AUTO_LOGIN_FAILED',
@@ -1965,6 +1970,25 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             error: result.error || 'Initial setup is not available for this database.',
           });
         }
+        const verifyRes = await verifyPersistedFirstSuperAdminFirestore({
+          db: fsDb,
+          staffId: String(result.user.id),
+          username: String(result.user.username),
+          password,
+          pin,
+        });
+        if (!verifyRes.ok) {
+          return res.status(503).json({
+            success: false,
+            committed: false,
+            verified: false,
+            setupCompleted: false,
+            code: 'ADMIN_VERIFICATION_FAILED',
+            diagnosticCode: 'AUTH_CREDENTIAL_LOOKUP_FAILED',
+            error:
+              'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.',
+          });
+        }
         return finalizeCreatedAdmin({
           id: String(result.user.id),
           username: String(result.user.username),
@@ -1981,17 +2005,23 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           return res.status(503).json({
             success: false,
             committed: false,
+            verified: false,
+            setupCompleted: false,
             code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
             diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
-            error: 'Could not create Super Admin. No changes were committed. Please retry.',
+            error:
+              'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.',
           });
         }
         return res.status(503).json({
           success: false,
           committed: false,
+          verified: false,
+          setupCompleted: false,
           code: 'ADMIN_CREATE_FAILED',
           diagnosticCode: 'AUTH_DATABASE_UNAVAILABLE',
-          error: 'Could not create Super Admin. No changes were committed. Please retry.',
+          error:
+            'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.',
         });
       }
     }
@@ -2070,8 +2100,50 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         pin,
         sealBootstrap: true,
       });
+      // Post-commit server-side persistence & authentication verification
+      const [staffRows]: any = await conn.query(
+        'SELECT id, role FROM `staff_users` WHERE id = ? LIMIT 1',
+        [staffId]
+      );
+      const [privRows]: any = await conn.query(
+        'SELECT passwordHash, pinHash, credentialSalt FROM `staff_credentials_private` WHERE staffId = ? LIMIT 1',
+        [staffId]
+      );
+      const [sealRows]: any = await conn.query(
+        'SELECT completed FROM `erp_bootstrap_state` WHERE id = ? LIMIT 1',
+        ['singleton']
+      );
+      const privRow = privRows?.[0];
+      const staffOk = staffRows?.[0]?.role === 'super_admin';
+      const privOk = Boolean(
+        privRow &&
+          String(privRow.credentialSalt || '').length > 0 &&
+          String(privRow.passwordHash || '').startsWith('scrypt$') &&
+          String(privRow.passwordHash || '') !== password &&
+          String(privRow.pinHash || '').startsWith('scrypt$') &&
+          String(privRow.pinHash || '') !== pin
+      );
+      const sealOk = Boolean(sealRows?.[0]?.completed === 1 || sealRows?.[0]?.completed === true);
+      const authVerify =
+        staffOk && privOk && sealOk
+          ? await verifyMySqlStaffCredential({ conn, usernameOrId: username, password })
+          : { ok: false };
+
       await conn.end();
       conn = null;
+
+      if (!staffOk || !privOk || !sealOk || !authVerify.ok) {
+        return res.status(503).json({
+          success: false,
+          committed: false,
+          verified: false,
+          setupCompleted: false,
+          code: 'ADMIN_VERIFICATION_FAILED',
+          diagnosticCode: 'AUTH_CREDENTIAL_LOOKUP_FAILED',
+          error:
+            'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.',
+        });
+      }
 
       return finalizeCreatedAdmin({
         id: staffId,
@@ -2089,11 +2161,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       return res.status(503).json({
         success: false,
         committed: false,
+        verified: false,
+        setupCompleted: false,
         code: 'ADMIN_CREATE_FAILED',
         diagnosticCode: isLikelyDbConnectivityError(err)
           ? 'AUTH_DATABASE_UNAVAILABLE'
           : 'AUTH_CREDENTIAL_LOOKUP_FAILED',
-        error: 'Could not create Super Admin. No changes were committed. Please retry.',
+        error:
+          'Unable to create Super Admin. Your setup has not been completed. Please check the database connection and try again.',
       });
     }
   });

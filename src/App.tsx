@@ -416,6 +416,30 @@ function RootAppRouter() {
     checkSetupStatus,
   ]);
 
+  // Once installation is initialized, visiting /setup, /first-run, or /bootstrap must redirect cleanly.
+  useEffect(() => {
+    if (setupStatus?.status !== 'initialized' || typeof window === 'undefined') return;
+    const path = window.location.pathname.toLowerCase();
+    const hash = window.location.hash.toLowerCase();
+    const isSetupRoute =
+      path === '/setup' ||
+      path === '/first-run' ||
+      path === '/bootstrap' ||
+      hash === '#setup' ||
+      hash === '#/setup' ||
+      hash === '#first-run' ||
+      hash === '#/first-run' ||
+      hash === '#bootstrap' ||
+      hash === '#/bootstrap';
+    if (!isSetupRoute) return;
+    const targetPath = isAuthenticated ? '/dashboard' : '/login';
+    try {
+      window.history.replaceState({}, '', targetPath);
+      localStorage.setItem('textile_current_view', isAuthenticated ? 'pos' : 'login');
+    } catch {}
+    setCurrentView(isAuthenticated ? 'pos' : 'login');
+  }, [setupStatus?.status, isAuthenticated]);
+
   // Global Theme Synchronization across entire application (Light / Dark / System OS)
   useEffect(() => {
     let storedTheme: string | null = null;
