@@ -362,7 +362,7 @@ export async function callAuthoritativeErpEndpoint<T = any>(
       headers,
       credentials: 'include',
       body: JSON.stringify({ ...payload, config }),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(45000),
     });
     const parsed = await res.json();
     if (res.ok && parsed.success) {
@@ -375,10 +375,16 @@ export async function callAuthoritativeErpEndpoint<T = any>(
       conflict: res.status === 409,
     };
   } catch (err: any) {
+    const isTimeout =
+      err?.name === 'TimeoutError' ||
+      err?.name === 'AbortError' ||
+      String(err?.message || '').toLowerCase().includes('timed out');
     return {
       executed: true,
       success: false,
-      error: err?.message || 'Authoritative ERP endpoint unreachable',
+      error: isTimeout
+        ? 'The database transaction took too long and timed out. Check your database latency and retry safely (duplicate charges are prevented by the invoice idempotency key).'
+        : err?.message || 'Authoritative ERP endpoint unreachable',
     };
   }
 }

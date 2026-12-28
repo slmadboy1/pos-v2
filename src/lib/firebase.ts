@@ -372,7 +372,7 @@ async function callFirestoreServerEndpoint<T = any>(
 async function callAuthoritativeErpApi<T = any>(
   endpoint: string,
   payload: Record<string, any>,
-  timeoutMs = 15000
+  timeoutMs = 30000
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   const activeProvider = getActiveDatabaseProvider();
   if (activeProvider !== 'firestore' && activeProvider !== 'mysql') {
@@ -410,10 +410,16 @@ async function callAuthoritativeErpApi<T = any>(
       error: parsed?.error || parsed?.message || `Server rejected request (${res.status}).`,
     };
   } catch (err: any) {
+    const isTimeout =
+      err?.name === 'TimeoutError' ||
+      err?.name === 'AbortError' ||
+      String(err?.message || '').toLowerCase().includes('timed out');
     return {
       ok: false,
       status: 503,
-      error: err?.message || 'Authoritative ERP backend endpoint unreachable.',
+      error: isTimeout
+        ? 'Request timed out waiting for the database server. Please retry.'
+        : err?.message || 'Authoritative ERP backend endpoint unreachable.',
     };
   }
 }

@@ -1,0 +1,6 @@
+{
+  "summary": "Twelve-section ERP technical implementation plan for RAZT covering current architecture, retained vs corrected modules, Firestore-default + MySQL-migrated parity schema, Express/Firebase transaction boundaries, double-entry accounting rules, immutable stock ledger & branch AVCO costing, server/rule-level security hardening, non-destructive migration, test strategy, and P0-P2 rollout order.",
+  "updatedAt": "2026-11-26T07:53:02.253465660Z",
+  "requestFeedback": true,
+  "userFacing": true
+}

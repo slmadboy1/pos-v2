@@ -1,0 +1,5 @@
+{
+  "summary": "Security Summary and Proof-of-Concept verification report for the V9 ERP security hardening pass across session revocation, scoped queries, server-owned DB config, strict TLS, SSRF/DNS pinning, versioned migrations, sealed bootstrap, and shared rate limiting.",
+  "updatedAt": "2026-12-01T08:36:15.682193956Z",
+  "userFacing": true
+}

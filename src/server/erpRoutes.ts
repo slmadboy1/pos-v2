@@ -1184,12 +1184,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         ...(config.ssl && originalHost !== dest.pinnedIp
           ? { ssl: { ...config.ssl, servername: originalHost } }
           : {}),
-        connectTimeout: 6000,
+        connectTimeout: 10000,
       });
     }
     return mysql.createConnection({
       ...config,
-      connectTimeout: 6000,
+      connectTimeout: 10000,
     });
   }
 
@@ -2976,19 +2976,20 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           new Set(validatedSale.lines.map((l) => String(l.fabricId || '')).filter(Boolean))
         );
         const fabricsById = new Map<string, Record<string, any>>();
-        for (const fabId of uniqueFabIds) {
+        if (uniqueFabIds.length > 0) {
+          const placeholders = uniqueFabIds.map(() => '?').join(', ');
           const [fabRows]: any = await conn.query(
-            'SELECT * FROM `fabrics` WHERE `id` = ? LIMIT 1',
-            [fabId]
+            `SELECT * FROM \`fabrics\` WHERE \`id\` IN (${placeholders})`,
+            uniqueFabIds
           );
-          if (fabRows?.[0]) {
-            const fabRow = { ...fabRows[0] };
+          for (const rawFab of Array.isArray(fabRows) ? fabRows : []) {
+            const fabRow = { ...rawFab };
             for (const k of Object.keys(fabRow)) {
               if (typeof fabRow[k] === 'string' && (fabRow[k].startsWith('{') || fabRow[k].startsWith('['))) {
                 try { fabRow[k] = JSON.parse(fabRow[k]); } catch {}
               }
             }
-            fabricsById.set(fabId, fabRow);
+            if (fabRow.id) fabricsById.set(String(fabRow.id), fabRow);
           }
         }
 
@@ -3045,7 +3046,20 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           branchId: validatedSale.locationId,
         });
 
-        const storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
+        let storeAllowsNegative = false;
+        if (storeSettingsRow?.featureModules) {
+          try {
+            const fm =
+              typeof storeSettingsRow.featureModules === 'string'
+                ? JSON.parse(storeSettingsRow.featureModules)
+                : storeSettingsRow.featureModules;
+            storeAllowsNegative = fm?.negativeStockAllowed === true;
+          } catch {
+            storeAllowsNegative = false;
+          }
+        } else if (!storeSettingsRow) {
+          storeAllowsNegative = await resolveStoreAllowsNegativeStock(conn);
+        }
         const canOverrideNegative = Boolean(
           allowNegativeOverride &&
             (rolePermitsAction(session.role, 'stock_adjustment') ||
