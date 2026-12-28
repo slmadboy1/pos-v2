@@ -213,4 +213,78 @@ describe('MySQL-only authoritative writes & strict backend isolation', () => {
     expect(sql).toContain('`settingsJson` JSON');
     expect(sql).toContain('migration_007');
   });
+
+  it('coerces MySQL DECIMAL string fields to finite JS numbers in /api/erp/query/customers', async () => {
+    const { post, sqlCluster } = await createHarness('mysql');
+    sqlCluster.tables.get('customers')!.set('cust_dec_1', {
+      id: 'cust_dec_1',
+      name: 'Nimal Perera',
+      phone: '0771234567',
+      email: 'nimal@example.com',
+      loyaltyPoints: '42',
+      creditLimit: '5000.00',
+      outstandingBalance: '125.50',
+      totalPurchases: '9999.99',
+      totalPaid: '9874.49',
+    });
+    sqlCluster.tables.get('customer_credit_accounts')!.set('cust_dec_1', {
+      customerId: 'cust_dec_1',
+      customerName: 'Nimal Perera',
+      customerPhone: '0771234567',
+      creditLimit: '5000.00',
+      creditPeriodDays: '30',
+      totalCreditSales: '1000.00',
+      totalPaymentsReceived: '874.50',
+      outstandingBalance: '125.50',
+      lastPaymentAmount: '250.00',
+      isBlocked: 0,
+    });
+
+    const cashierRes = await post('/api/erp/query/customers', 'cashier', { limit: 50 });
+    expect(cashierRes.status).toBe(200);
+    const cashierCust = cashierRes.data.rows.find((r: any) => r.id === 'cust_dec_1');
+    expect(cashierCust).toBeTruthy();
+    expect(typeof cashierCust.creditLimit).toBe('number');
+    expect(cashierCust.creditLimit.toFixed(2)).toBe('5000.00');
+    expect(typeof cashierCust.outstandingBalance).toBe('number');
+    expect(cashierCust.outstandingBalance.toFixed(2)).toBe('125.50');
+    expect(cashierCust.loyaltyPoints).toBe(42);
+    expect(cashierCust.phone).toBe('0771234567');
+
+    const adminRes = await post('/api/erp/query/customers', 'super_admin', { limit: 50 });
+    expect(adminRes.status).toBe(200);
+    const adminCust = adminRes.data.rows.find((r: any) => r.id === 'cust_dec_1');
+    expect(adminCust.totalPurchases).toBe(9999.99);
+    expect(adminCust.totalPaid).toBe(9874.49);
+    const adminAcc = adminRes.data.creditAccounts.find((a: any) => a.customerId === 'cust_dec_1');
+    expect(adminAcc.creditLimit).toBe(5000);
+    expect(adminAcc.outstandingBalance).toBe(125.5);
+    expect(adminAcc.lastPaymentAmount).toBe(250);
+    expect(adminAcc.isBlocked).toBe(false);
+  });
+
+  it('passes decimalNumbers: true and 5000ms default connectTimeout to mysql2', async () => {
+    const { openPinnedMySqlConnection } = await import('../server/mysqlSecurityTransport.js');
+    let capturedOpts: any = null;
+    await openPinnedMySqlConnection(
+      {
+        host: '93.184.216.34',
+        port: 3306,
+        user: 'erp',
+        password: 'pw',
+        database: 'razt',
+        connectTimeout: 0,
+        source: 'server_env',
+      },
+      {
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        connectFn: async (opts) => {
+          capturedOpts = opts;
+          return {} as any;
+        },
+      }
+    );
+    expect(capturedOpts.decimalNumbers).toBe(true);
+    expect(capturedOpts.connectTimeout).toBe(5000);
+  });
 });

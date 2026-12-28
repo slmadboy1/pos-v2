@@ -726,7 +726,8 @@ export async function openPinnedMySqlConnection(
     ...(options?.includeDatabase !== false && config.database ? { database: config.database } : {}),
     ...(tlsCfg ? { ssl: tlsCfg as any } : {}),
     ...(options?.multipleStatements ? { multipleStatements: true } : {}),
-    connectTimeout: config.connectTimeout || 10000,
+    decimalNumbers: true,
+    connectTimeout: config.connectTimeout || 5000,
   };
 
   const connector = options?.connectFn || ((o) => mysql.createConnection(o));

@@ -1184,12 +1184,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         ...(config.ssl && originalHost !== dest.pinnedIp
           ? { ssl: { ...config.ssl, servername: originalHost } }
           : {}),
-        connectTimeout: 10000,
+        decimalNumbers: true,
+        connectTimeout: 5000,
       });
     }
     return mysql.createConnection({
       ...config,
-      connectTimeout: 10000,
+      decimalNumbers: true,
+      connectTimeout: 5000,
     });
   }
 
@@ -9847,6 +9849,24 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     return copy;
   }
 
+  function toFiniteNum(val: unknown, fallback = 0): number {
+    if (typeof val === 'number') return Number.isFinite(val) ? val : fallback;
+    if (val === null || val === undefined || val === '') return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function coerceNumericFields(row: Record<string, any>, fields: string[]): Record<string, any> {
+    const out: Record<string, any> = { ...row };
+    for (const f of fields) {
+      if (out[f] !== undefined && out[f] !== null && out[f] !== '') {
+        const n = Number(out[f]);
+        if (Number.isFinite(n)) out[f] = n;
+      }
+    }
+    return out;
+  }
+
   async function queryMysqlPaged(
     conn: mysql.Connection,
     table: string,
@@ -9990,9 +10010,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
       }
       const hideMargin = liveUser.role === 'cashier' || liveUser.role === 'staff';
+      const SALE_NUM_FIELDS = [
+        'subtotal', 'discountTotal', 'taxTotal', 'grandTotal', 'paidAmount', 'balanceDue',
+        'changeGiven', 'costPriceTotal', 'grossProfit', 'loyaltyPointsEarned',
+        'loyaltyPointsRedeemed', 'loyaltyDiscountAmount', 'additionalDiscountAmount',
+      ];
       const projected = paged.rows.map((s) => {
-        if (!hideMargin) return s;
-        const { costPriceTotal: _c, grossProfit: _g, ...safeSale } = s;
+        const normalized = coerceNumericFields(s, SALE_NUM_FIELDS);
+        if (!hideMargin) return normalized;
+        const { costPriceTotal: _c, grossProfit: _g, ...safeSale } = normalized;
         return safeSale;
       });
       return { ...paged, rows: projected, branchFilter: scope.effectiveBranch || 'all' };
@@ -10038,7 +10064,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       } else {
         pagedEntries = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
       }
-      return { ...pagedEntries, journalEntries: pagedEntries.rows, journalLines: scopedLines, branchFilter: scope.effectiveBranch || 'all' };
+      const entriesOut = pagedEntries.rows.map((e) => coerceNumericFields(e, ['totalDebit', 'totalCredit']));
+      const linesOut = scopedLines.map((l) => coerceNumericFields(l, ['debit', 'credit']));
+      return { ...pagedEntries, rows: entriesOut, journalEntries: entriesOut, journalLines: linesOut, branchFilter: scope.effectiveBranch || 'all' };
     });
   });
 
@@ -10078,7 +10106,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               bankName: b.bankName,
               accountName: b.accountName,
               accountNumberMasked: typeof b.accountNumber === 'string' && b.accountNumber.length > 4 ? `****${b.accountNumber.slice(-4)}` : '****',
-              balance: b.balance,
+              balance: toFiniteNum(b.balance, 0),
               locationId: b.locationId,
             }));
         }
@@ -10096,7 +10124,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               bankName: b.bankName,
               accountName: b.accountName,
               accountNumberMasked: typeof b.accountNumber === 'string' && b.accountNumber.length > 4 ? `****${b.accountNumber.slice(-4)}` : '****',
-              balance: b.balance,
+              balance: toFiniteNum(b.balance, 0),
               locationId: b.locationId,
             }));
         }
@@ -10104,7 +10132,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
       }
 
-      return { ...paged, cashTransactions: paged.rows, bankAccounts, branchFilter: scope.effectiveBranch || 'all' };
+      const cashOut = paged.rows.map((ct) => coerceNumericFields(ct, ['amount']));
+      return { ...paged, rows: cashOut, cashTransactions: cashOut, bankAccounts, branchFilter: scope.effectiveBranch || 'all' };
     });
   });
 
@@ -10167,15 +10196,16 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return true;
       });
       const projected = scopedRows.map((c) => {
-        const cr = creditMap.get(c.id);
+        const cr = creditMap.get(String(c.id));
         const sameBranchOrShared =
           !scope.effectiveBranch ||
           !c.locationId ||
           String(c.locationId).trim() === scope.effectiveBranch;
         return {
           id: c.id,
-          name: c.name,
+          name: c.name || '',
           phone: c.phone || '',
+          ...(c.city ? { city: c.city } : {}),
           ...(restrictPii
             ? {}
             : {
@@ -10183,22 +10213,22 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
                 address: c.address || '',
                 taxId: c.taxId || '',
                 notes: c.notes || '',
-                totalPurchases: c.totalPurchases ?? 0,
-                totalPaid: c.totalPaid ?? 0,
+                totalPurchases: toFiniteNum(c.totalPurchases, 0),
+                totalPaid: toFiniteNum(c.totalPaid, 0),
               }),
-          loyaltyPoints: c.loyaltyPoints ?? 0,
+          loyaltyPoints: toFiniteNum(c.loyaltyPoints, 0),
           loyaltyTier: c.loyaltyTier || 'Bronze Weaver',
           ...(sameBranchOrShared
             ? {
-                creditLimit: cr?.creditLimit ?? c.creditLimit ?? 0,
-                outstandingBalance: cr?.outstandingBalance ?? c.outstandingBalance ?? 0,
+                creditLimit: toFiniteNum(cr?.creditLimit ?? c.creditLimit, 0),
+                outstandingBalance: toFiniteNum(cr?.outstandingBalance ?? c.outstandingBalance, 0),
               }
             : {}),
         };
       });
       const creditAccounts = scopedRows
         .map((c) => {
-          const cr = creditMap.get(c.id);
+          const cr = creditMap.get(String(c.id));
           if (!cr) return null;
           const sameBranchOrShared =
             !scope.effectiveBranch ||
@@ -10208,14 +10238,20 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           if (restrictPii) {
             return {
               customerId: cr.customerId || c.id,
-              customerName: cr.customerName || c.name,
+              customerName: cr.customerName || c.name || '',
               customerPhone: cr.customerPhone || c.phone || '',
-              creditLimit: cr.creditLimit ?? 0,
-              outstandingBalance: cr.outstandingBalance ?? 0,
+              creditLimit: toFiniteNum(cr.creditLimit, 0),
+              outstandingBalance: toFiniteNum(cr.outstandingBalance, 0),
               isBlocked: Boolean(cr.isBlocked),
             };
           }
-          return { ...cr };
+          return {
+            ...coerceNumericFields(cr, [
+              'creditLimit', 'creditPeriodDays', 'totalCreditSales',
+              'totalPaymentsReceived', 'outstandingBalance', 'lastPaymentAmount',
+            ]),
+            isBlocked: Boolean(cr.isBlocked),
+          };
         })
         .filter(Boolean);
       return {
@@ -10293,13 +10329,21 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         pagedInv = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
       }
 
+      const suppliersOut = pagedSuppliers.rows.map((s) =>
+        coerceNumericFields(s, ['totalPurchases', 'paidAmount', 'outstandingPayable', 'paymentTermsDays'])
+      );
+      const invoicesOut = pagedInv.rows.map((inv) =>
+        coerceNumericFields(inv, ['subtotal', 'taxTotal', 'grandTotal', 'paidAmount', 'balanceDue', 'matchVarianceAmount'])
+      );
+      const txsOut = scopedTxs.map((tx) => coerceNumericFields(tx, ['amount']));
       return {
         ...pagedInv,
-        suppliers: pagedSuppliers.rows,
+        rows: invoicesOut,
+        suppliers: suppliersOut,
         totalSuppliers: pagedSuppliers.total,
         suppliersHasMore: pagedSuppliers.hasMore,
-        supplierInvoices: pagedInv.rows,
-        supplierTransactions: scopedTxs,
+        supplierInvoices: invoicesOut,
+        supplierTransactions: txsOut,
         branchFilter: scope.effectiveBranch || 'all',
       };
     });
@@ -10366,13 +10410,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
 
       const balancesOut = balPage.rows.map((b) => {
-        if (!hideCosts) return b;
-        const { avgUnitCost: _a, totalValuation: _v, ...rest } = b;
+        const normalized = coerceNumericFields(b, ['onHandQty', 'reservedQty', 'inTransitQty', 'availableQty', 'avgUnitCost', 'totalValuation']);
+        if (!hideCosts) return normalized;
+        const { avgUnitCost: _a, totalValuation: _v, ...rest } = normalized;
         return rest;
       });
       const movementsOut = movPage.rows.map((m) => {
-        if (!hideCosts) return m;
-        const { unitCostAtEvent: _u, totalCostImpact: _t, ...rest } = m;
+        const normalized = coerceNumericFields(m, ['deltaQty', 'balanceAfter', 'unitCostAtEvent', 'totalCostImpact']);
+        if (!hideCosts) return normalized;
+        const { unitCostAtEvent: _u, totalCostImpact: _t, ...rest } = normalized;
         return rest;
       });
       return {
@@ -10511,9 +10557,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             })
           : fab.barcodePriceVariants;
 
+        const FABRIC_NUM_FIELDS = [
+          'widthInches', 'gsm', 'costPrice', 'retailPrice', 'offerPrice',
+          'wholesalePrice', 'minWholesaleQty', 'taxRatePercent', 'discountValue',
+          'offerDiscountPercent', 'pricingVersion', 'lowStockThreshold',
+        ];
+        const normStockMap = projectStockMap(fab.stockByLocation);
+        for (const sk of Object.keys(normStockMap)) {
+          normStockMap[sk] = toFiniteNum(normStockMap[sk], 0);
+        }
         const out: Record<string, any> = {
-          ...fab,
-          stockByLocation: projectStockMap(fab.stockByLocation),
+          ...coerceNumericFields(fab, FABRIC_NUM_FIELDS),
+          stockByLocation: normStockMap,
           ...(safeVariants !== undefined ? { variants: safeVariants } : {}),
           ...(safeBarcodeVariants !== undefined ? { barcodePriceVariants: safeBarcodeVariants } : {}),
         };

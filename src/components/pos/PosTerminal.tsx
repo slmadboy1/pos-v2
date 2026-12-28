@@ -871,8 +871,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     return customerCreditAccounts?.find((a) => a.customerId === selectedCustomer.id) || null;
   }, [customerCreditAccounts, selectedCustomer]);
 
-  const customerCreditLimit = customerCreditAcc?.creditLimit ?? selectedCustomer?.creditLimit ?? 15000;
-  const customerOutstanding = customerCreditAcc?.outstandingBalance ?? selectedCustomer?.outstandingBalance ?? selectedCustomer?.creditBalance ?? 0;
+  const rawCreditLimit = customerCreditAcc?.creditLimit ?? selectedCustomer?.creditLimit;
+  const customerCreditLimit =
+    rawCreditLimit !== undefined && rawCreditLimit !== null && String(rawCreditLimit) !== '' && Number.isFinite(Number(rawCreditLimit))
+      ? Number(rawCreditLimit)
+      : 15000;
+  const rawOutstanding = customerCreditAcc?.outstandingBalance ?? selectedCustomer?.outstandingBalance ?? selectedCustomer?.creditBalance ?? 0;
+  const customerOutstanding = Number.isFinite(Number(rawOutstanding)) ? Number(rawOutstanding) : 0;
 
   // Loyalty Program Rules & Calculations (Requirement 5)
   const loyaltySettings = storeSettings.loyaltySettings || {
@@ -1096,9 +1101,9 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     const q = customerSearch.toLowerCase();
     return customers.filter(
       (c) =>
-        (c.name && c.name.toLowerCase().includes(q)) ||
-        (c.phone && c.phone.toLowerCase().includes(q)) ||
-        (c.city && c.city.toLowerCase().includes(q))
+        String(c.name || '').toLowerCase().includes(q) ||
+        String(c.phone || '').toLowerCase().includes(q) ||
+        String(c.city || '').toLowerCase().includes(q)
     );
   }, [customers, customerSearch]);
 
@@ -1584,11 +1589,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     setQuickWalkInError(null);
     const cleanDigits = phone.replace(/\D/g, '');
     const existingCustomer = customers.find((c) => {
-      const existingDigits = (c.phone || '').replace(/\D/g, '');
+      const existingDigits = String(c.phone || '').replace(/\D/g, '');
       if (cleanDigits.length >= 7 && existingDigits.length >= 7) {
         return existingDigits === cleanDigits || existingDigits.endsWith(cleanDigits) || cleanDigits.endsWith(existingDigits);
       }
-      return (c.phone || '').trim().toLowerCase() === phone.toLowerCase();
+      return String(c.phone || '').trim().toLowerCase() === phone.toLowerCase();
     });
 
     if (existingCustomer) {
@@ -2534,7 +2539,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                             <div className="mt-1">
                               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
                                 <Tag className="w-2.5 h-2.5 text-amber-700" />
-                                Barcode Discount: {item.fabric.discountType === 'fixed' ? `${currency} ${item.fabric.discountValue?.toFixed(2)} OFF` : `${item.fabric.discountValue || item.fabric.offerDiscountPercent}% OFF`}
+                                Barcode Discount: {item.fabric.discountType === 'fixed' ? `${currency} ${Number(item.fabric.discountValue || 0).toFixed(2)} OFF` : `${Number(item.fabric.discountValue || item.fabric.offerDiscountPercent || 0)}% OFF`}
                               </span>
                             </div>
                           )}
@@ -3884,7 +3889,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                     >
                       <span className="font-bold text-indigo-900">#{s.invoiceNumber}</span>
                       <span className="text-slate-500 truncate max-w-[90px]">{s.customerName}</span>
-                      <span className="font-bold text-slate-700">Rs {s.grandTotal.toFixed(2)}</span>
+                      <span className="font-bold text-slate-700">Rs {Number(s.grandTotal || 0).toFixed(2)}</span>
                     </button>
                   ))}
                 </div>
@@ -4422,7 +4427,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                       )}
                       {((fabric.discountValue !== undefined && fabric.discountValue > 0) || Boolean(fabric.isOfferItem && fabric.offerDiscountPercent)) && (
                         <span className="absolute top-7 right-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500 text-white shadow-xs">
-                          {fabric.discountType === 'fixed' ? `Rs ${fabric.discountValue?.toFixed(0)} OFF` : `${fabric.discountValue || fabric.offerDiscountPercent}% OFF`}
+                          {fabric.discountType === 'fixed' ? `Rs ${Number(fabric.discountValue || 0).toFixed(0)} OFF` : `${Number(fabric.discountValue || fabric.offerDiscountPercent || 0)}% OFF`}
                         </span>
                       )}
                       <span
@@ -4744,12 +4749,12 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                             {c.phone} {c.city ? `• ${c.city}` : ''}
                           </div>
                           <div className="text-[10px] text-amber-700 font-semibold mt-0.5">
-                            Credit Limit: Rs {(c.creditLimit ?? 0).toFixed(2)}
+                            Credit Limit: Rs {(Number(c.creditLimit) || 0).toFixed(2)}
                           </div>
                         </div>
                         <div className="text-right flex flex-col items-end gap-1">
                           <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
-                            {c.loyaltyPoints} pts
+                            {Number(c.loyaltyPoints) || 0} pts
                           </span>
                           <span className="text-[10px] font-bold text-emerald-600 opacity-0 group-hover:opacity-100 transition-opacity">
                             {isCreditFlow ? 'Select for Credit →' : 'Select →'}
@@ -5064,7 +5069,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                     return (
                       <div className="flex justify-between text-slate-600">
                         <span>Subtotal:</span>
-                        <span>Rs {completedInvoice.subtotal.toFixed(2)}</span>
+                        <span>Rs {Number(completedInvoice.subtotal || 0).toFixed(2)}</span>
                       </div>
                     );
                   }
@@ -5108,31 +5113,31 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                 {(completedInvoice.taxTotal || 0) > 0 && completedInvoice.isTaxEnabled !== false && (
                   <div className="flex justify-between text-slate-600">
                     <span>Tax:</span>
-                    <span>{currency} {completedInvoice.taxTotal.toFixed(2)}</span>
+                    <span>{currency} {Number(completedInvoice.taxTotal || 0).toFixed(2)}</span>
                   </div>
                 )}
                 <div className="flex justify-between font-bold text-slate-900 pt-1 border-t border-dashed border-slate-300 text-sm">
-                  <span>{completedInvoice.grandTotal < 0 ? 'NET REFUND DUE:' : 'NET TOTAL:'}</span>
-                  <span className={completedInvoice.grandTotal < 0 ? 'text-rose-700 font-black' : 'text-emerald-700 font-black'}>
-                    {completedInvoice.grandTotal < 0 ? `-${currency} ${Math.abs(completedInvoice.grandTotal).toFixed(2)}` : `${currency} ${completedInvoice.grandTotal.toFixed(2)}`}
+                  <span>{Number(completedInvoice.grandTotal || 0) < 0 ? 'NET REFUND DUE:' : 'NET TOTAL:'}</span>
+                  <span className={Number(completedInvoice.grandTotal || 0) < 0 ? 'text-rose-700 font-black' : 'text-emerald-700 font-black'}>
+                    {Number(completedInvoice.grandTotal || 0) < 0 ? `-${currency} ${Math.abs(Number(completedInvoice.grandTotal || 0)).toFixed(2)}` : `${currency} ${Number(completedInvoice.grandTotal || 0).toFixed(2)}`}
                   </span>
                 </div>
-                {completedInvoice.creditReturnAmount !== undefined && completedInvoice.creditReturnAmount > 0 && (
+                {completedInvoice.creditReturnAmount !== undefined && Number(completedInvoice.creditReturnAmount) > 0 && (
                   <div className="flex justify-between text-indigo-700 font-bold bg-indigo-50 px-2 py-1 rounded border border-indigo-200 text-xs my-0.5">
                     <span>Credit Balance Adjusted:</span>
-                    <span>-{currency} {completedInvoice.creditReturnAmount.toFixed(2)}</span>
+                    <span>-{currency} {Number(completedInvoice.creditReturnAmount || 0).toFixed(2)}</span>
                   </div>
                 )}
                 {completedInvoice.totalPaidAmount !== undefined && (
                   <div className="flex justify-between text-slate-700 pt-1 border-t border-dashed border-slate-200">
                     <span>Total Paid:</span>
-                    <span className="font-bold">{currency} {completedInvoice.totalPaidAmount.toFixed(2)}</span>
+                    <span className="font-bold">{currency} {Number(completedInvoice.totalPaidAmount || 0).toFixed(2)}</span>
                   </div>
                 )}
-                {completedInvoice.balanceGiven !== undefined && completedInvoice.balanceGiven > 0 && (
+                {completedInvoice.balanceGiven !== undefined && Number(completedInvoice.balanceGiven) > 0 && (
                   <div className="flex justify-between text-emerald-700 font-bold">
                     <span>{completedInvoice.paymentStatus === 'credit_adjusted' || completedInvoice.paymentStatus === 'refunded' ? 'Cash Refunded:' : 'Balance Given:'}</span>
-                    <span>{currency} {completedInvoice.balanceGiven.toFixed(2)}</span>
+                    <span>{currency} {Number(completedInvoice.balanceGiven || 0).toFixed(2)}</span>
                   </div>
                 )}
                 {completedInvoice.returnedInvoiceRef && (
@@ -5152,11 +5157,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
             <div className="space-y-2">
               <button
                 onClick={() => {
-                  const hasTax = (completedInvoice.taxTotal || 0) > 0;
-                  const taxTxt = hasTax ? `\nTax: ${currency} ${completedInvoice.taxTotal.toFixed(2)}` : '';
+                  const hasTax = (Number(completedInvoice.taxTotal) || 0) > 0;
+                  const taxTxt = hasTax ? `\nTax: ${currency} ${Number(completedInvoice.taxTotal || 0).toFixed(2)}` : '';
                   const linkedTxt = completedInvoice.returnedInvoiceRef ? `\nLinked Bill Ref: #${completedInvoice.returnedInvoiceRef}` : '';
                   const notesTxt = completedInvoice.customNotes ? `\nNote: ${completedInvoice.customNotes}` : '';
-                  const message = `*${(storeSettings.posHeading || storeSettings.businessName || 'TAKKUFY POS').toUpperCase()} RECEIPT*\n*Invoice: ${completedInvoice.invoiceNumber}*\nCustomer: ${completedInvoice.customerName}\nTotal Amount: ${currency} ${completedInvoice.grandTotal.toFixed(2)}${taxTxt}${linkedTxt}${notesTxt}\nThank you for your visit!`;
+                  const message = `*${(storeSettings.posHeading || storeSettings.businessName || 'TAKKUFY POS').toUpperCase()} RECEIPT*\n*Invoice: ${completedInvoice.invoiceNumber}*\nCustomer: ${completedInvoice.customerName}\nTotal Amount: ${currency} ${Number(completedInvoice.grandTotal || 0).toFixed(2)}${taxTxt}${linkedTxt}${notesTxt}\nThank you for your visit!`;
                   sendWhatsAppNotification(
                     completedInvoice.customerName,
                     completedInvoice.customerPhone,
