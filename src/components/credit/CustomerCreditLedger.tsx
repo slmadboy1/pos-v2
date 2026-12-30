@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { CustomerCreditAccount, CustomerCreditTransaction, Customer } from '../../types';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
@@ -127,6 +127,8 @@ export const CustomerCreditLedger: React.FC = () => {
 
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
+  const paymentSubmitLockRef = useRef(false);
 
   // Build unified account list combining customers with their credit ledger info
   const allAccounts: CustomerCreditAccount[] = useMemo(() => {
@@ -260,15 +262,17 @@ export const CustomerCreditLedger: React.FC = () => {
   // Submit Payment
   const handlePaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!paymentModalAccount || paymentAmount <= 0) return;
+    if (!paymentModalAccount || paymentAmount <= 0 || paymentSubmitLockRef.current) return;
     setActionError(null);
-
-    const selectedBank = bankAccounts.find((b) => b.id === selectedBankId);
-    const fromDetails = `${paymentModalAccount.customerName} (${paymentModalAccount.customerPhone || 'Credit Account'})`;
-    const toDetails =
-      destinationType === 'bank_account' && selectedBank
-        ? `${selectedBank.bankName} - A/C ...${selectedBank.accountNumber.slice(-4)}`
-        : `POS Cash Drawer (${currentLocation?.name || 'Primary Store'})`;
+    paymentSubmitLockRef.current = true;
+    setIsSubmittingPayment(true);
+    try {
+      const selectedBank = bankAccounts.find((b) => b.id === selectedBankId);
+      const fromDetails = `${paymentModalAccount.customerName} (${paymentModalAccount.customerPhone || 'Credit Account'})`;
+      const toDetails =
+        destinationType === 'bank_account' && selectedBank
+          ? `${selectedBank.bankName} - A/C ...${(selectedBank.accountNumber || (selectedBank as any).accountNumberMasked || '****').slice(-4)}`
+          : `POS Cash Drawer (${currentLocation?.name || 'Primary Store'})`;
 
     if (paymentMode === 'cheque') {
       if (!payChequeNumber.trim()) {
@@ -356,11 +360,15 @@ export const CustomerCreditLedger: React.FC = () => {
       );
     }
 
-    setActionSuccess(
-      `Recorded ${currency}${paymentAmount.toFixed(2)} payment from ${paymentModalAccount.customerName} (From: ${paymentModalAccount.customerName} ➔ To: ${destinationType === 'bank_account' ? selectedBank?.bankName || 'Bank' : 'Cash Drawer'})!`
-    );
-    setTimeout(() => setActionSuccess(null), 4000);
-    setPaymentModalAccount(null);
+      setActionSuccess(
+        `Recorded ${currency}${Number(paymentAmount || 0).toFixed(2)} payment from ${paymentModalAccount.customerName} (From: ${paymentModalAccount.customerName} ➔ To: ${destinationType === 'bank_account' ? selectedBank?.bankName || 'Bank' : 'Cash Drawer'})!`
+      );
+      setTimeout(() => setActionSuccess(null), 4000);
+      setPaymentModalAccount(null);
+    } finally {
+      paymentSubmitLockRef.current = false;
+      setIsSubmittingPayment(false);
+    }
   };
 
   // Open Edit Terms Modal
@@ -925,14 +933,14 @@ export const CustomerCreditLedger: React.FC = () => {
                 <div className="pt-1.5 border-t border-rose-200/60 dark:border-rose-900/40 flex items-center justify-between text-xs font-mono">
                   <span className="text-slate-600 dark:text-slate-400">Current Outstanding Due:</span>
                   <span className="font-bold text-rose-600 dark:text-rose-400 text-sm">
-                    {currency}{paymentModalAccount.outstandingBalance.toFixed(2)}
+                    {currency}{Number(paymentModalAccount.outstandingBalance || 0).toFixed(2)}
                   </span>
                 </div>
                 {paymentAmount > 0 && (
                   <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-0.5">
                     <span>Balance After This Settlement:</span>
                     <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                      {currency}{Math.max(0, paymentModalAccount.outstandingBalance - paymentAmount).toFixed(2)}
+                      {currency}{Math.max(0, Number(paymentModalAccount.outstandingBalance || 0) - Number(paymentAmount || 0)).toFixed(2)}
                     </span>
                   </div>
                 )}
@@ -1111,7 +1119,7 @@ export const CustomerCreditLedger: React.FC = () => {
                       >
                         {bankAccounts.map((b) => (
                           <option key={b.id} value={b.id}>
-                            {b.bankName} - A/C ...{b.accountNumber.slice(-4)} (Bal: {currency}{Number(b.currentBalance || 0).toFixed(2)})
+                            {b.bankName} - A/C ...{(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)} (Bal: {currency}{Number(b.currentBalance ?? (b as any).balance ?? 0).toFixed(2)})
                           </option>
                         ))}
                       </select>
@@ -1204,17 +1212,19 @@ export const CustomerCreditLedger: React.FC = () => {
               <div className="flex justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
+                  disabled={isSubmittingPayment}
                   onClick={() => setPaymentModalAccount(null)}
-                  className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-sm text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-sm text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-xs cursor-pointer flex items-center gap-2"
+                  disabled={isSubmittingPayment}
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-xs cursor-pointer flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>Confirm Settlement & Route Funds</span>
+                  <span>{isSubmittingPayment ? 'Processing...' : 'Confirm Settlement & Route Funds'}</span>
                 </button>
               </div>
             </form>
@@ -1584,10 +1594,10 @@ export const CustomerCreditLedger: React.FC = () => {
                         >
                           {isPendingZeroNotice
                             ? `${currency}0.00`
-                            : `${isCreditReduction ? '-' : '+'}${currency}${tx.amount.toFixed(2)}`}
+                            : `${isCreditReduction ? '-' : '+'}${currency}${Number(tx.amount || 0).toFixed(2)}`}
                         </div>
                         <div className="text-[10px] text-slate-400 font-mono">
-                          Bal: {currency}{tx.computedRunningBalance.toFixed(2)}
+                          Bal: {currency}{Number(tx.computedRunningBalance || 0).toFixed(2)}
                         </div>
                         <div className="text-[10px] text-slate-400">By: {tx.handledBy}</div>
                       </div>

@@ -1106,10 +1106,10 @@ export function generateDebitNoteHtml(
         ${it.metersOrUnits} ${it.unit || 'm'}
       </td>
       <td style="padding: 8px; text-align: right; font-mono;">
-        ${currency}${(it.costPrice || 0).toFixed(2)}
+        ${currency}${Number(it.costPrice || 0).toFixed(2)}
       </td>
       <td style="padding: 8px; text-align: right; font-weight: bold; font-mono;">
-        ${currency}${(it.totalDebitAmount || 0).toFixed(2)}
+        ${currency}${Number(it.totalDebitAmount || 0).toFixed(2)}
       </td>
     </tr>
   `
@@ -1274,20 +1274,20 @@ export function generateDebitNoteHtml(
       <div class="total-box">
         <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px;">
           <span>Material Subtotal:</span>
-          <span style="font-mono font-bold">${currency}${(rtv.subtotal || 0).toFixed(2)}</span>
+          <span style="font-mono font-bold">${currency}${Number(rtv.subtotal || 0).toFixed(2)}</span>
         </div>
         <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px;">
           <span>Tax / GST Reversal:</span>
-          <span style="font-mono">${currency}${(rtv.taxAdjustment || 0).toFixed(2)}</span>
+          <span style="font-mono">${currency}${Number(rtv.taxAdjustment || 0).toFixed(2)}</span>
         </div>
         <div style="border-top: 2px solid #0f172a; padding-top: 6px; display: flex; justify-content: space-between; font-size: 15px; font-weight: 900; color: #dc2626;">
           <span>NET DEBIT AMOUNT:</span>
-          <span style="font-mono">${currency}${(rtv.totalDebitAmount || 0).toFixed(2)}</span>
+          <span style="font-mono">${currency}${Number(rtv.totalDebitAmount || 0).toFixed(2)}</span>
         </div>
       </div>
 
       <div style="margin-top: 20px; font-size: 10px; color: #64748b; line-height: 1.5; border-top: 1px dashed #cbd5e1; padding-top: 8px;">
-        <strong>Notice to Vendor:</strong> We have debited your ledger account for the sum of ${currency}${(rtv.totalDebitAmount || 0).toFixed(2)} on account of defective/rejected goods returned as detailed above. Please issue your corresponding Credit Note or acknowledge adjustment on statement of account.
+        <strong>Notice to Vendor:</strong> We have debited your ledger account for the sum of ${currency}${Number(rtv.totalDebitAmount || 0).toFixed(2)} on account of defective/rejected goods returned as detailed above. Please issue your corresponding Credit Note or acknowledge adjustment on statement of account.
       </div>
 
       <div class="sign-row">

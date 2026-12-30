@@ -1533,6 +1533,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return saved ? JSON.parse(saved) : INITIAL_CASH_TRANSACTIONS;
   });
   const cashTransactionsRef = useRef<CashTransaction[]>(cashTransactions);
+  const inFlightCashTxKeysRef = useRef<Set<string>>(new Set());
+  const inFlightChequeIdsRef = useRef<Set<string>>(new Set());
+  const inFlightCustPayKeysRef = useRef<Set<string>>(new Set());
+  const inFlightSuppPayKeysRef = useRef<Set<string>>(new Set());
   cashTransactionsRef.current = cashTransactions;
 
   const [handExchanges, setHandExchanges] = useState<HandExchange[]>(() => {
@@ -3158,11 +3162,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }>('/api/erp/query/suppliers', { limit: 200 }).then((res) => {
             if (!isMounted || !res.success || !res.data) return;
             if (Array.isArray(res.data.suppliers) && res.data.suppliers.length > 0) {
-              setSuppliers(res.data.suppliers);
-              safeLocalStorageSet('textile_suppliers', JSON.stringify(res.data.suppliers));
+              const normalizedSuppliers = res.data.suppliers.map((s) => ({
+                ...s,
+                totalPurchases: Number(s.totalPurchases || 0),
+                paidAmount: Number(s.paidAmount || 0),
+                outstandingPayable: Number(s.outstandingPayable || 0),
+                paymentTermsDays: Number(s.paymentTermsDays || 0),
+              }));
+              setSuppliers(normalizedSuppliers);
+              safeLocalStorageSet('textile_suppliers', JSON.stringify(normalizedSuppliers));
             }
             if (Array.isArray(res.data.supplierTransactions) && res.data.supplierTransactions.length > 0) {
-              setSupplierTransactions(res.data.supplierTransactions);
+              const normalizedTxs = res.data.supplierTransactions.map((tx) => ({
+                ...tx,
+                amount: Number(tx.amount || 0),
+              }));
+              setSupplierTransactions(normalizedTxs);
             }
             if (Array.isArray(res.data.supplierInvoices) && res.data.supplierInvoices.length > 0) {
               setSupplierInvoices(res.data.supplierInvoices);
@@ -3183,14 +3198,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
           queryErpScopeFromServer<{
             cashTransactions?: CashTransaction[];
-            bankAccounts?: BankAccount[];
+            bankAccounts?: Array<BankAccount & { accountNumberMasked?: string; balance?: number }>;
           }>('/api/erp/query/cash-treasury', { limit: 200 }).then((res) => {
             if (!isMounted || !res.success || !res.data) return;
             if (Array.isArray(res.data.cashTransactions) && res.data.cashTransactions.length > 0) {
-              setCashTransactions(res.data.cashTransactions);
+              const normalizedCash = res.data.cashTransactions.map((ct) => ({
+                ...ct,
+                amount: Number(ct.amount || 0),
+              }));
+              setCashTransactions(normalizedCash);
             }
             if (Array.isArray(res.data.bankAccounts) && res.data.bankAccounts.length > 0) {
-              setBankAccounts(res.data.bankAccounts);
+              const normalizedBanks: BankAccount[] = res.data.bankAccounts.map((b) => ({
+                ...b,
+                accountNumber: b.accountNumber || b.accountNumberMasked || '****',
+                currentBalance: Number(b.currentBalance ?? b.balance ?? 0),
+              }));
+              setBankAccounts(normalizedBanks);
             }
           });
           queryErpScopeFromServer<{ settings?: Partial<StoreSettings> | null }>('/api/erp/query/settings', {}).then((res) => {
@@ -6722,179 +6746,190 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: 'Selected vendor not found.' };
     }
 
-    // Third-party customer cheque distribution (endorse customer cheque directly to supplier)
-    if (paymentMethod === 'cheque' && chequeOptions?.thirdPartyChequeId) {
-      const res = endorseChequeToSupplier(chequeOptions.thirdPartyChequeId, supplierId, {
-        notes: notes || `Distributed to ${targetSupplier.name} against payable`,
-        deductSupplierImmediately: chequeOptions.deductImmediately ?? true,
-      });
-      if (!res.success) {
-        return { success: false, error: res.error || 'Unable to distribute selected customer cheque.' };
+    const supPayKey = `${supplierId}|${paymentMethod}|${Number(amount || 0).toFixed(2)}|${bankAccountId || ''}|${chequeOptions?.thirdPartyChequeId || ''}|${(notes || '').trim().toLowerCase()}`;
+    if (inFlightSuppPayKeysRef.current.has(supPayKey)) {
+      return { success: false, error: 'This supplier payment is already being processed. Please wait.' };
+    }
+    inFlightSuppPayKeysRef.current.add(supPayKey);
+    try {
+      // Third-party customer cheque distribution (endorse customer cheque directly to supplier)
+      if (paymentMethod === 'cheque' && chequeOptions?.thirdPartyChequeId) {
+        const res = endorseChequeToSupplier(chequeOptions.thirdPartyChequeId, supplierId, {
+          notes: notes || `Distributed to ${targetSupplier.name} against payable`,
+          deductSupplierImmediately: chequeOptions.deductImmediately ?? true,
+        });
+        if (!res.success) {
+          return { success: false, error: res.error || 'Unable to distribute selected customer cheque.' };
+        }
+        if (targetSupplier.phone && res.cheque) {
+          const curr = storeSettings.currencySymbol || 'Rs';
+          sendWhatsAppNotification(
+            targetSupplier.contactPerson || targetSupplier.name,
+            targetSupplier.phone,
+            'invoice',
+            `Dear ${targetSupplier.name}, a 3rd-party cheque #${res.cheque.chequeNumber} (${res.cheque.bankName}) for ${curr} ${Number(res.cheque.amount || 0).toFixed(2)} (Due: ${res.cheque.dueDate}) has been endorsed to your account. Thank you for your partnership.`,
+            res.cheque.chequeNumber,
+            false
+          );
+        }
+        return { success: true };
       }
-      if (targetSupplier.phone && res.cheque) {
+
+      if (paymentMethod === 'cash') {
+        const cashCheck = checkCashAvailability(amount, operationalLocationId, 'cash_drawer', 'cash');
+        if (!cashCheck.allowed) {
+          return { success: false, error: cashCheck.message };
+        }
+      }
+
+      const {
+        payTx,
+        targetBank,
+        cashTxRecord,
+        chequeRecord,
+        shouldDeductNow,
+        refNum,
+      } = buildSupplierPaymentArtifacts({
+        supplier: targetSupplier,
+        amount,
+        paymentMethod,
+        referenceNumber,
+        notes,
+        bankAccountId,
+        chequeOptions,
+        bankAccounts: bankAccountsRef.current,
+        operationalLocationId,
+        actorName: currentUser?.name || 'Accounts Payables',
+      });
+
+      const txRes = await executeSupplierPaymentPost({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        txRecord: payTx,
+        supplier: targetSupplier,
+        locationId: operationalLocationId,
+        paymentMethod,
+        referenceNumber: refNum,
+        existingInvoices: supplierInvoicesRef.current,
+        bankAccount: targetBank,
+        cashTx: cashTxRecord,
+        chequeRecord,
+      });
+
+      if (!txRes.success) {
+        return { success: false, error: txRes.error || 'Supplier payment failed.' };
+      }
+
+      const skipRemoteSync = txRes.mode !== 'local';
+      if (txRes.delta) {
+        commitErpDelta(txRes.delta, { skipRemoteSync });
+      }
+
+      setSupplierTransactions((prev) => {
+        const next = [payTx, ...prev];
+        supplierTransactionsRef.current = next;
+        return next;
+      });
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('recordSupplierPayment.saveSupplierTx', saveSupplierTransactionToFirestore(payTx));
+      }
+
+      if (shouldDeductNow) {
+        setSuppliers((prev) => {
+          const next = prev.map((s) => {
+            if (s.id !== supplierId) return s;
+            const updatedSup: Supplier = {
+              ...s,
+              paidAmount: Number((Number(s.paidAmount || 0) + Number(amount || 0)).toFixed(2)),
+              outstandingPayable: Number(Math.max(0, Number(s.outstandingPayable || 0) - Number(amount || 0)).toFixed(2)),
+            };
+            if (!skipRemoteSync) ensureRemoteWrite('supplierPayment.saveSupplier', saveSupplierToFirestore(updatedSup));
+            return updatedSup;
+          });
+          suppliersRef.current = next;
+          return next;
+        });
+      }
+
+      if (cashTxRecord) {
+        setCashTransactions((prev) => {
+          const next = [cashTxRecord, ...prev];
+          cashTransactionsRef.current = next;
+          return next;
+        });
+        if (!skipRemoteSync) {
+          ensureRemoteWrite('supplierPayment.saveCashTx', saveCashTransactionToFirestore(cashTxRecord));
+        }
+      }
+
+      if (targetBank) {
+        const nextTargetBal = Number((Number(targetBank.currentBalance ?? (targetBank as any).balance ?? 0) - Number(amount || 0)).toFixed(2));
+        setBankAccounts((prev) => {
+          const next = prev.map((b) =>
+            b.id === targetBank.id
+              ? { ...b, currentBalance: Number((Number(b.currentBalance ?? (b as any).balance ?? 0) - Number(amount || 0)).toFixed(2)) }
+              : b
+          );
+          bankAccountsRef.current = next;
+          return next;
+        });
+        if (!skipRemoteSync) {
+          ensureRemoteWrite(
+            'supplierPayment.saveBankAccount',
+            saveBankAccountToFirestore({
+              ...targetBank,
+              currentBalance: nextTargetBal,
+            })
+          );
+        }
+      }
+
+      if (chequeRecord) {
+        setCheques((prev) => {
+          const next = [chequeRecord, ...prev];
+          chequesRef.current = next;
+          safeLocalStorageSet('textile_cheques', JSON.stringify(next));
+          return next;
+        });
+        if (!skipRemoteSync) {
+          ensureRemoteWrite('supplierPayment.saveCheque', saveChequeToFirestore(chequeRecord));
+        }
+      }
+
+      if (txRes.data?.newAllocations && txRes.data.newAllocations.length > 0) {
+        setSupplierInvoices(txRes.data.updatedInvoices);
+        supplierInvoicesRef.current = txRes.data.updatedInvoices;
+        setPaymentAllocations((prev) => [...txRes.data!.newAllocations, ...prev]);
+        if (!skipRemoteSync) {
+          ensureRemoteWrite('supplierPayment.saveInvoices', bulkSaveErpRecords('supplierInvoices', txRes.data.updatedInvoices));
+          ensureRemoteWrite('supplierPayment.saveAllocations', bulkSaveErpRecords('paymentAllocations', txRes.data.newAllocations));
+        }
+      }
+
+      if (targetSupplier.phone) {
         const curr = storeSettings.currencySymbol || 'Rs';
+        const prevPayable = Number(targetSupplier.outstandingPayable || 0);
+        const nextBal = shouldDeductNow
+          ? Math.max(0, prevPayable - Number(amount || 0))
+          : prevPayable;
         sendWhatsAppNotification(
           targetSupplier.contactPerson || targetSupplier.name,
           targetSupplier.phone,
           'invoice',
-          `Dear ${targetSupplier.name}, a 3rd-party cheque #${res.cheque.chequeNumber} (${res.cheque.bankName}) for ${curr} ${res.cheque.amount.toFixed(2)} (Due: ${res.cheque.dueDate}) has been endorsed to your account. Thank you for your partnership.`,
-          res.cheque.chequeNumber,
+          `Dear ${targetSupplier.name}, a payment of ${curr}${Number(amount || 0).toFixed(2)} has been disbursed to your account via ${paymentMethod.toUpperCase()}. Voucher Ref: ${refNum}. Your updated balance payable is ${curr}${nextBal.toFixed(2)}. Thank you for your partnership.`,
+          refNum,
           false
         );
       }
+
+      if (txRes.mode === 'offline_queued') {
+        await refreshOfflineQueue();
+      }
+
       return { success: true };
+    } finally {
+      inFlightSuppPayKeysRef.current.delete(supPayKey);
     }
-
-    if (paymentMethod === 'cash') {
-      const cashCheck = checkCashAvailability(amount, operationalLocationId, 'cash_drawer', 'cash');
-      if (!cashCheck.allowed) {
-        return { success: false, error: cashCheck.message };
-      }
-    }
-
-    const {
-      payTx,
-      targetBank,
-      cashTxRecord,
-      chequeRecord,
-      shouldDeductNow,
-      refNum,
-    } = buildSupplierPaymentArtifacts({
-      supplier: targetSupplier,
-      amount,
-      paymentMethod,
-      referenceNumber,
-      notes,
-      bankAccountId,
-      chequeOptions,
-      bankAccounts: bankAccountsRef.current,
-      operationalLocationId,
-      actorName: currentUser?.name || 'Accounts Payables',
-    });
-
-    const txRes = await executeSupplierPaymentPost({
-      isOnline,
-      snapshot: getErpSnapshot(),
-      txRecord: payTx,
-      supplier: targetSupplier,
-      locationId: operationalLocationId,
-      paymentMethod,
-      referenceNumber: refNum,
-      existingInvoices: supplierInvoicesRef.current,
-      bankAccount: targetBank,
-      cashTx: cashTxRecord,
-      chequeRecord,
-    });
-
-    if (!txRes.success) {
-      return { success: false, error: txRes.error || 'Supplier payment failed.' };
-    }
-
-    const skipRemoteSync = txRes.mode !== 'local';
-    if (txRes.delta) {
-      commitErpDelta(txRes.delta, { skipRemoteSync });
-    }
-
-    setSupplierTransactions((prev) => {
-      const next = [payTx, ...prev];
-      supplierTransactionsRef.current = next;
-      return next;
-    });
-    if (!skipRemoteSync) {
-      ensureRemoteWrite('recordSupplierPayment.saveSupplierTx', saveSupplierTransactionToFirestore(payTx));
-    }
-
-    if (shouldDeductNow) {
-      setSuppliers((prev) => {
-        const next = prev.map((s) => {
-          if (s.id !== supplierId) return s;
-          const updatedSup: Supplier = {
-            ...s,
-            paidAmount: Number(((s.paidAmount || 0) + amount).toFixed(2)),
-            outstandingPayable: Number(Math.max(0, (s.outstandingPayable || 0) - amount).toFixed(2)),
-          };
-          if (!skipRemoteSync) ensureRemoteWrite('supplierPayment.saveSupplier', saveSupplierToFirestore(updatedSup));
-          return updatedSup;
-        });
-        suppliersRef.current = next;
-        return next;
-      });
-    }
-
-    if (cashTxRecord) {
-      setCashTransactions((prev) => {
-        const next = [cashTxRecord, ...prev];
-        cashTransactionsRef.current = next;
-        return next;
-      });
-      if (!skipRemoteSync) {
-        ensureRemoteWrite('supplierPayment.saveCashTx', saveCashTransactionToFirestore(cashTxRecord));
-      }
-    }
-
-    if (targetBank) {
-      setBankAccounts((prev) => {
-        const next = prev.map((b) =>
-          b.id === targetBank.id
-            ? { ...b, currentBalance: Number(((b.currentBalance || 0) - amount).toFixed(2)) }
-            : b
-        );
-        bankAccountsRef.current = next;
-        return next;
-      });
-      if (!skipRemoteSync) {
-        ensureRemoteWrite(
-          'supplierPayment.saveBankAccount',
-          saveBankAccountToFirestore({
-            ...targetBank,
-            currentBalance: Number(((targetBank.currentBalance || 0) - amount).toFixed(2)),
-          })
-        );
-      }
-    }
-
-    if (chequeRecord) {
-      setCheques((prev) => {
-        const next = [chequeRecord, ...prev];
-        chequesRef.current = next;
-        safeLocalStorageSet('textile_cheques', JSON.stringify(next));
-        return next;
-      });
-      if (!skipRemoteSync) {
-        ensureRemoteWrite('supplierPayment.saveCheque', saveChequeToFirestore(chequeRecord));
-      }
-    }
-
-    if (txRes.data?.newAllocations && txRes.data.newAllocations.length > 0) {
-      setSupplierInvoices(txRes.data.updatedInvoices);
-      supplierInvoicesRef.current = txRes.data.updatedInvoices;
-      setPaymentAllocations((prev) => [...txRes.data!.newAllocations, ...prev]);
-      if (!skipRemoteSync) {
-        ensureRemoteWrite('supplierPayment.saveInvoices', bulkSaveErpRecords('supplierInvoices', txRes.data.updatedInvoices));
-        ensureRemoteWrite('supplierPayment.saveAllocations', bulkSaveErpRecords('paymentAllocations', txRes.data.newAllocations));
-      }
-    }
-
-    if (targetSupplier.phone) {
-      const curr = storeSettings.currencySymbol || 'Rs';
-      const nextBal = shouldDeductNow
-        ? Math.max(0, targetSupplier.outstandingPayable - amount)
-        : targetSupplier.outstandingPayable;
-      sendWhatsAppNotification(
-        targetSupplier.contactPerson || targetSupplier.name,
-        targetSupplier.phone,
-        'invoice',
-        `Dear ${targetSupplier.name}, a payment of ${curr}${amount.toFixed(2)} has been disbursed to your account via ${paymentMethod.toUpperCase()}. Voucher Ref: ${refNum}. Your updated balance payable is ${curr}${nextBal.toFixed(2)}. Thank you for your partnership.`,
-        refNum,
-        false
-      );
-    }
-
-    if (txRes.mode === 'offline_queued') {
-      await refreshOfflineQueue();
-    }
-
-    return { success: true };
   };
 
   // Bank Account Actions
@@ -11533,7 +11568,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         plan.cheque.partyName,
         custPhone || supPhone || '+1 (555) 778-9901',
         'cheque_alert',
-        `🏦 Cheque Received: We have received Cheque #${plan.cheque.chequeNumber} for ${storeSettings.currencySymbol || 'Rs'}${plan.cheque.amount.toFixed(2)} (${plan.cheque.bankName}) with maturity date ${plan.cheque.dueDate}. Reference: ${plan.cheque.relatedInvoiceOrPo || 'General'}.`,
+        `🏦 Cheque Received: We have received Cheque #${plan.cheque.chequeNumber} for ${storeSettings.currencySymbol || 'Rs'}${Number(plan.cheque.amount || 0).toFixed(2)} (${plan.cheque.bankName}) with maturity date ${plan.cheque.dueDate}. Reference: ${plan.cheque.relatedInvoiceOrPo || 'General'}.`,
         plan.cheque.id,
         false
       );
@@ -11587,77 +11622,85 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const targeted = chequesRef.current.find((c) => c.id === id);
     if (!targeted) return { success: false, error: 'Cheque record not found.' };
 
-    const plan = computeChequeStatusTransitionPlan({
-      cheque: targeted,
-      targetStatus: status,
-      notes,
-      bankAccountIdOverride,
-      customers: customersRef.current,
-      customerCreditAccounts: customerCreditAccountsRef.current,
-      suppliers: suppliersRef.current,
-      bankAccounts: bankAccountsRef.current,
-      actorName: currentUser.name,
-      currencySymbol: storeSettings.currencySymbol || 'Rs',
-      defaultCreditLimit: storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
-      defaultCreditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
-    });
-
-    const resolvedBankId = bankAccountIdOverride || plan.cheque.bankAccountId || bankAccountsRef.current[0]?.id;
-    const targetBank = resolvedBankId ? bankAccountsRef.current.find((b) => b.id === resolvedBankId) : undefined;
-
-    const txRes = await executeChequeStatusPost({
-      isOnline,
-      snapshot: getErpSnapshot(),
-      cheque: targeted,
-      newStatus: status,
-      updatedCheque: plan.cheque,
-      bankAccount: targetBank,
-    });
-
-    if (!txRes.success) {
-      return { success: false, error: txRes.error || 'Failed to update cheque status.' };
+    if (inFlightChequeIdsRef.current.has(id)) {
+      return { success: false, error: 'This cheque update is already in progress. Please wait.' };
     }
+    inFlightChequeIdsRef.current.add(id);
+    try {
+      const plan = computeChequeStatusTransitionPlan({
+        cheque: targeted,
+        targetStatus: status,
+        notes,
+        bankAccountIdOverride,
+        customers: customersRef.current,
+        customerCreditAccounts: customerCreditAccountsRef.current,
+        suppliers: suppliersRef.current,
+        bankAccounts: bankAccountsRef.current,
+        actorName: currentUser.name,
+        currencySymbol: storeSettings.currencySymbol || 'Rs',
+        defaultCreditLimit: storeSettings.featureModules?.defaultCustomerCreditLimit || 15000,
+        defaultCreditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
+      });
 
-    const skipRemoteSync = txRes.mode !== 'local';
-    applyChequeAccountingPlan(plan, 'update', { skipRemoteSync });
-    if (txRes.delta) {
-      commitErpDelta(txRes.delta, { skipRemoteSync });
-    }
-    if (txRes.mode === 'offline_queued') {
-      await refreshOfflineQueue();
-    }
+      const resolvedBankId = bankAccountIdOverride || plan.cheque.bankAccountId || bankAccountsRef.current[0]?.id;
+      const targetBank = resolvedBankId ? bankAccountsRef.current.find((b) => b.id === resolvedBankId) : undefined;
 
-    const partyCust = customersRef.current.find(
-      (c) => c.id === targeted.partyId || c.name.toLowerCase() === targeted.partyName.toLowerCase()
-    );
-    const partySupp = suppliersRef.current.find(
-      (s) => s.id === targeted.partyId || s.name.toLowerCase() === targeted.partyName.toLowerCase()
-    );
-    const recipientPhone = partyCust?.phone || partySupp?.phone || '+1 (555) 778-9901';
-    const currency = storeSettings.currencySymbol || 'Rs';
-    sendWhatsAppNotification(
-      targeted.partyName,
-      recipientPhone,
-      'cheque_alert',
-      `🔔 Cheque Status Alert: Cheque #${targeted.chequeNumber} for ${currency} ${targeted.amount.toFixed(2)} has been marked as [${status.toUpperCase()}]. ${notes || ''}`,
-      targeted.id,
-      false
-    );
+      const txRes = await executeChequeStatusPost({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        cheque: targeted,
+        newStatus: status,
+        updatedCheque: plan.cheque,
+        bankAccount: targetBank,
+      });
 
-    if (targeted.isThirdPartyEndorsed && targeted.endorsedToSupplierId && (status === 'cleared' || status === 'bounced')) {
-      const endSup = suppliersRef.current.find((s) => s.id === targeted.endorsedToSupplierId);
-      if (endSup?.phone) {
-        sendWhatsAppNotification(
-          endSup.contactPerson || endSup.name,
-          endSup.phone,
-          'cheque_alert',
-          `🔔 3rd-Party Cheque Notice: Endorsed Cheque #${targeted.chequeNumber} (Drawer: ${targeted.partyName}, ${currency} ${targeted.amount.toFixed(2)}) has been marked [${status.toUpperCase()}]. ${status === 'bounced' ? 'Supplier payable balance has been recalculated accordingly.' : ''}`,
-          targeted.id,
-          false
-        );
+      if (!txRes.success) {
+        return { success: false, error: txRes.error || 'Failed to update cheque status.' };
       }
+
+      const skipRemoteSync = txRes.mode !== 'local';
+      applyChequeAccountingPlan(plan, 'update', { skipRemoteSync });
+      if (txRes.delta) {
+        commitErpDelta(txRes.delta, { skipRemoteSync });
+      }
+      if (txRes.mode === 'offline_queued') {
+        await refreshOfflineQueue();
+      }
+
+      const partyCust = customersRef.current.find(
+        (c) => c.id === targeted.partyId || (c.name || '').toLowerCase() === (targeted.partyName || '').toLowerCase()
+      );
+      const partySupp = suppliersRef.current.find(
+        (s) => s.id === targeted.partyId || (s.name || '').toLowerCase() === (targeted.partyName || '').toLowerCase()
+      );
+      const recipientPhone = partyCust?.phone || partySupp?.phone || '+1 (555) 778-9901';
+      const currency = storeSettings.currencySymbol || 'Rs';
+      sendWhatsAppNotification(
+        targeted.partyName,
+        recipientPhone,
+        'cheque_alert',
+        `🔔 Cheque Status Alert: Cheque #${targeted.chequeNumber} for ${currency} ${Number(targeted.amount || 0).toFixed(2)} has been marked as [${status.toUpperCase()}]. ${notes || ''}`,
+        targeted.id,
+        false
+      );
+
+      if (targeted.isThirdPartyEndorsed && targeted.endorsedToSupplierId && (status === 'cleared' || status === 'bounced')) {
+        const endSup = suppliersRef.current.find((s) => s.id === targeted.endorsedToSupplierId);
+        if (endSup?.phone) {
+          sendWhatsAppNotification(
+            endSup.contactPerson || endSup.name,
+            endSup.phone,
+            'cheque_alert',
+            `🔔 3rd-Party Cheque Notice: Endorsed Cheque #${targeted.chequeNumber} (Drawer: ${targeted.partyName}, ${currency} ${Number(targeted.amount || 0).toFixed(2)}) has been marked [${status.toUpperCase()}]. ${status === 'bounced' ? 'Supplier payable balance has been recalculated accordingly.' : ''}`,
+            targeted.id,
+            false
+          );
+        }
+      }
+      return { success: true };
+    } finally {
+      inFlightChequeIdsRef.current.delete(id);
     }
-    return { success: true };
   };
 
   const updateCheque = (id: string, updates: Partial<ChequeRecord>) => {
@@ -11790,95 +11833,115 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const resolvedLocId =
       tx.locationId && tx.locationId !== GLOBAL_LOCATION_ID ? tx.locationId : operationalLocationId;
 
-    if (tx.type === 'cash_out') {
-      const cashCheck = checkCashAvailability(tx.amount, resolvedLocId, tx.fromType);
-      if (!cashCheck.allowed) {
-        return { success: false, error: cashCheck.message };
+    const dedupeKey = [
+      resolvedLocId,
+      tx.type,
+      tx.category,
+      Number(tx.amount || 0).toFixed(2),
+      (tx.description || '').trim().toLowerCase(),
+      tx.fromType || '',
+      tx.toType || '',
+      tx.toBankId || tx.fromBankId || (tx as any).bankAccountId || '',
+    ].join('|');
+
+    if (inFlightCashTxKeysRef.current.has(dedupeKey)) {
+      return { success: false, error: 'This cash entry is already being posted. Please wait.' };
+    }
+
+    inFlightCashTxKeysRef.current.add(dedupeKey);
+    try {
+      if (tx.type === 'cash_out') {
+        const cashCheck = checkCashAvailability(tx.amount, resolvedLocId, tx.fromType);
+        if (!cashCheck.allowed) {
+          return { success: false, error: cashCheck.message };
+        }
       }
-    }
 
-    const now = new Date();
-    const dateStr = now.toISOString().slice(0, 10);
-    const newTx: CashTransaction = {
-      ...tx,
-      locationId: resolvedLocId,
-      id: `csh_${Date.now()}`,
-      date: dateStr,
-    };
+      const now = new Date();
+      const dateStr = now.toISOString().slice(0, 10);
+      const newTx: CashTransaction = {
+        ...tx,
+        locationId: resolvedLocId,
+        id: `csh_${Date.now()}`,
+        date: dateStr,
+      };
 
-    const targetShiftId = tx.shiftId || currentShiftId;
-    const activeShiftForTx =
-      targetShiftId && tx.category !== 'sale'
-        ? shiftsRef.current.find((s) => s.id === targetShiftId)
-        : undefined;
-    const bankRefId = tx.toBankId || tx.fromBankId;
-    const targetBank = bankRefId ? bankAccountsRef.current.find((b) => b.id === bankRefId) : undefined;
+      const targetShiftId = tx.shiftId || currentShiftId;
+      const activeShiftForTx =
+        targetShiftId && tx.category !== 'sale'
+          ? shiftsRef.current.find((s) => s.id === targetShiftId)
+          : undefined;
+      const bankRefId = tx.toBankId || tx.fromBankId;
+      const targetBank = bankRefId ? bankAccountsRef.current.find((b) => b.id === bankRefId) : undefined;
 
-    const txRes = await executeCashExpensePost({
-      isOnline,
-      snapshot: getErpSnapshot(),
-      cashTx: newTx,
-      activeShift: activeShiftForTx,
-      bankAccount: targetBank,
-    });
+      const txRes = await executeCashExpensePost({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        cashTx: newTx,
+        activeShift: activeShiftForTx,
+        bankAccount: targetBank,
+      });
 
-    if (!txRes.success) {
-      return { success: false, error: txRes.error || 'Cash transaction failed.' };
-    }
-
-    const skipRemoteSync = txRes.mode !== 'local';
-    setCashTransactions((prev) => {
-      const next = [newTx, ...prev];
-      cashTransactionsRef.current = next;
-      return next;
-    });
-    if (!skipRemoteSync) {
-      ensureRemoteWrite('cashTx.save', saveCashTransactionToFirestore(newTx));
-    }
-
-    if (targetShiftId && tx.category !== 'sale') {
-      let shiftToPersist: PosShift | null = null;
-      setShifts((prev) =>
-        prev.map((s) => {
-          if (s.id !== targetShiftId) return s;
-          if (tx.type === 'cash_out') {
-            const nextExpenses = parseFloat(((s.cashExpenses || 0) + tx.amount).toFixed(2));
-            const nextExpected = parseFloat(
-              ((s.openingFloat || 0) + (s.cashSales || 0) + ((s as any).nonSaleCashIn || 0) - (s.cashRefunds || 0) - nextExpenses).toFixed(2)
-            );
-            shiftToPersist = {
-              ...s,
-              cashExpenses: nextExpenses,
-              expectedCashAtClose: nextExpected,
-            };
-            return shiftToPersist;
-          } else if (tx.type === 'cash_in') {
-            const nextCashIn = parseFloat((((s as any).nonSaleCashIn || 0) + tx.amount).toFixed(2));
-            const nextExpected = parseFloat(
-              ((s.openingFloat || 0) + (s.cashSales || 0) + nextCashIn - (s.cashRefunds || 0) - (s.cashExpenses || 0)).toFixed(2)
-            );
-            shiftToPersist = {
-              ...s,
-              nonSaleCashIn: nextCashIn,
-              expectedCashAtClose: nextExpected,
-            };
-            return shiftToPersist;
-          }
-          return s;
-        })
-      );
-      if (shiftToPersist && !skipRemoteSync) {
-        ensureRemoteWrite('cashTx.saveShift', saveShiftToFirestore(shiftToPersist));
+      if (!txRes.success) {
+        return { success: false, error: txRes.error || 'Cash transaction failed.' };
       }
-    }
 
-    if (txRes.delta) {
-      commitErpDelta(txRes.delta, { skipRemoteSync });
+      const skipRemoteSync = txRes.mode !== 'local';
+      setCashTransactions((prev) => {
+        const next = [newTx, ...prev];
+        cashTransactionsRef.current = next;
+        return next;
+      });
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('cashTx.save', saveCashTransactionToFirestore(newTx));
+      }
+
+      if (targetShiftId && tx.category !== 'sale') {
+        let shiftToPersist: PosShift | null = null;
+        setShifts((prev) =>
+          prev.map((s) => {
+            if (s.id !== targetShiftId) return s;
+            if (tx.type === 'cash_out') {
+              const nextExpenses = parseFloat(((s.cashExpenses || 0) + tx.amount).toFixed(2));
+              const nextExpected = parseFloat(
+                ((s.openingFloat || 0) + (s.cashSales || 0) + ((s as any).nonSaleCashIn || 0) - (s.cashRefunds || 0) - nextExpenses).toFixed(2)
+              );
+              shiftToPersist = {
+                ...s,
+                cashExpenses: nextExpenses,
+                expectedCashAtClose: nextExpected,
+              };
+              return shiftToPersist;
+            } else if (tx.type === 'cash_in') {
+              const nextCashIn = parseFloat((((s as any).nonSaleCashIn || 0) + tx.amount).toFixed(2));
+              const nextExpected = parseFloat(
+                ((s.openingFloat || 0) + (s.cashSales || 0) + nextCashIn - (s.cashRefunds || 0) - (s.cashExpenses || 0)).toFixed(2)
+              );
+              shiftToPersist = {
+                ...s,
+                nonSaleCashIn: nextCashIn,
+                expectedCashAtClose: nextExpected,
+              };
+              return shiftToPersist;
+            }
+            return s;
+          })
+        );
+        if (shiftToPersist && !skipRemoteSync) {
+          ensureRemoteWrite('cashTx.saveShift', saveShiftToFirestore(shiftToPersist));
+        }
+      }
+
+      if (txRes.delta) {
+        commitErpDelta(txRes.delta, { skipRemoteSync });
+      }
+      if (txRes.mode === 'offline_queued') {
+        await refreshOfflineQueue();
+      }
+      return { success: true };
+    } finally {
+      inFlightCashTxKeysRef.current.delete(dedupeKey);
     }
-    if (txRes.mode === 'offline_queued') {
-      await refreshOfflineQueue();
-    }
-    return { success: true };
   };
 
   // Hand Exchanges & Cash Flow Deletes
@@ -12078,8 +12141,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setHandExchanges((prev) => {
       const updated = prev.map((item) => {
         if (item.id === id) {
-          const totalSettled = item.settledAmount + settleAmount;
-          const status = totalSettled >= item.amount ? 'settled' : 'partially_settled';
+          const totalSettled = Number(item.settledAmount || 0) + Number(settleAmount || 0);
+          const status = totalSettled >= Number(item.amount || 0) ? 'settled' : 'partially_settled';
           const updatedItem = {
             ...item,
             settledAmount: totalSettled,
@@ -12102,8 +12165,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       locationId: targeted.locationId,
       type: targeted.direction === 'given' ? 'cash_in' : 'cash_out',
       category: 'hand_exchange',
-      amount: settleAmount,
-      description: `Hand exchange settlement repayment ${targeted.direction === 'given' ? 'from' : 'to'} ${targeted.partyName} (Total settled: ${getCurrencySymbol(storeSettings)}${(targeted.settledAmount + settleAmount).toFixed(2)})`,
+      amount: Number(settleAmount || 0),
+      description: `Hand exchange settlement repayment ${targeted.direction === 'given' ? 'from' : 'to'} ${targeted.partyName} (Total settled: ${getCurrencySymbol(storeSettings)}${(Number(targeted.settledAmount || 0) + Number(settleAmount || 0)).toFixed(2)})`,
       handledBy: 'Manager Cashier',
       referenceId: id,
     });
@@ -13389,141 +13452,152 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: 'Customer not found.' };
     }
 
-    const existingAcc = customerCreditAccountsRef.current.find((a) => a.customerId === customerId);
-    const {
-      savedAcc,
-      newTx,
-      remainingBalance,
-      resolvedDest,
-      targetBank,
-      cashTxRecord,
-      activeShiftForTx,
-    } = buildCustomerCreditPaymentArtifacts({
-      customer,
-      existingAcc,
-      amount,
-      paymentMode,
-      receiptNumber,
-      notes,
-      destinationType,
-      bankAccountId,
-      bankAccounts: bankAccountsRef.current,
-      fromDetails,
-      toDetails,
-      skipCashTransaction,
-      shifts: shiftsRef.current,
-      currentShiftId,
-      currentUserId,
-      actorName: currentUser.name,
-      operationalLocationId,
-      storeSettings,
-    });
-    const dateStr = newTx.date;
-
-    const txRes = await executeCustomerCreditPayment({
-      isOnline,
-      snapshot: getErpSnapshot(),
-      creditTx: newTx,
-      customer,
-      creditAccount: savedAcc,
-      locationId: operationalLocationId,
-      paymentMode,
-      destinationType: resolvedDest,
-      bankAccount: targetBank,
-      cashTx: cashTxRecord,
-      activeShift: cashTxRecord ? activeShiftForTx : undefined,
-    });
-
-    if (!txRes.success) {
-      return { success: false, error: txRes.error || 'Customer credit payment failed.' };
+    const custPayKey = `${customerId}|${paymentMode}|${Number(amount || 0).toFixed(2)}|${destinationType || 'cash_drawer'}|${bankAccountId || ''}|${(notes || '').trim().toLowerCase()}`;
+    if (inFlightCustPayKeysRef.current.has(custPayKey)) {
+      return { success: false, error: 'This customer payment is already being posted. Please wait.' };
     }
+    inFlightCustPayKeysRef.current.add(custPayKey);
+    try {
+      const existingAcc = customerCreditAccountsRef.current.find((a) => a.customerId === customerId);
+      const {
+        savedAcc,
+        newTx,
+        remainingBalance,
+        resolvedDest,
+        targetBank,
+        cashTxRecord,
+        activeShiftForTx,
+      } = buildCustomerCreditPaymentArtifacts({
+        customer,
+        existingAcc,
+        amount,
+        paymentMode,
+        receiptNumber,
+        notes,
+        destinationType,
+        bankAccountId,
+        bankAccounts: bankAccountsRef.current,
+        fromDetails,
+        toDetails,
+        skipCashTransaction,
+        shifts: shiftsRef.current,
+        currentShiftId,
+        currentUserId,
+        actorName: currentUser.name,
+        operationalLocationId,
+        storeSettings,
+      });
+      const dateStr = newTx.date;
 
-    const skipRemoteSync = txRes.mode !== 'local';
-    if (txRes.delta) {
-      commitErpDelta(txRes.delta, { skipRemoteSync });
-    }
+      const txRes = await executeCustomerCreditPayment({
+        isOnline,
+        snapshot: getErpSnapshot(),
+        creditTx: newTx,
+        customer,
+        creditAccount: savedAcc,
+        locationId: operationalLocationId,
+        paymentMode,
+        destinationType: resolvedDest,
+        bankAccount: targetBank,
+        cashTx: cashTxRecord,
+        activeShift: cashTxRecord ? activeShiftForTx : undefined,
+      });
 
-    setCustomerCreditAccounts((prev) => {
-      const exists = prev.some((a) => a.customerId === customerId);
-      const next = exists
-        ? prev.map((a) => (a.customerId === customerId ? savedAcc : a))
-        : [...prev, savedAcc];
-      customerCreditAccountsRef.current = next;
-      return next;
-    });
-    if (!skipRemoteSync) {
-      ensureRemoteWrite('recordCustomerCreditPayment.saveAccount', saveCustomerCreditAccountToFirestore(savedAcc));
-    }
+      if (!txRes.success) {
+        return { success: false, error: txRes.error || 'Customer credit payment failed.' };
+      }
 
-    setCustomers((prev) => {
-      const next = prev.map((c) =>
-        c.id === customerId ? { ...c, outstandingBalance: remainingBalance } : c
-      );
-      customersRef.current = next;
-      return next;
-    });
-    if (!skipRemoteSync) {
-      ensureRemoteWrite('recordCustomerCreditPayment.saveCustomer', saveCustomerToFirestore({ ...customer, outstandingBalance: remainingBalance }));
-    }
+      const skipRemoteSync = txRes.mode !== 'local';
+      if (txRes.delta) {
+        commitErpDelta(txRes.delta, { skipRemoteSync });
+      }
 
-    setCustomerCreditTxs((prev) => [newTx, ...prev]);
-    if (!skipRemoteSync) {
-      ensureRemoteWrite('recordCustomerCreditPayment.saveCreditTx', saveCustomerCreditTxToFirestore(newTx));
-    }
-
-    if (resolvedDest === 'bank_account' && targetBank) {
-      setBankAccounts((prev) => {
-        const next = prev.map((b) =>
-          b.id === targetBank.id
-            ? { ...b, currentBalance: Number((b.currentBalance + amount).toFixed(2)) }
-            : b
-        );
-        bankAccountsRef.current = next;
+      setCustomerCreditAccounts((prev) => {
+        const exists = prev.some((a) => a.customerId === customerId);
+        const next = exists
+          ? prev.map((a) => (a.customerId === customerId ? savedAcc : a))
+          : [...prev, savedAcc];
+        customerCreditAccountsRef.current = next;
         return next;
       });
       if (!skipRemoteSync) {
-        ensureRemoteWrite(
-          'recordCustomerCreditPayment.saveBankAccount',
-          saveBankAccountToFirestore({
-            ...targetBank,
-            currentBalance: Number((targetBank.currentBalance + amount).toFixed(2)),
-          })
-        );
+        ensureRemoteWrite('recordCustomerCreditPayment.saveAccount', saveCustomerCreditAccountToFirestore(savedAcc));
       }
-    }
 
-    if (cashTxRecord) {
-      setCashTransactions((prev) => {
-        const next = [cashTxRecord, ...prev];
-        cashTransactionsRef.current = next;
+      setCustomers((prev) => {
+        const next = prev.map((c) =>
+          c.id === customerId ? { ...c, outstandingBalance: remainingBalance } : c
+        );
+        customersRef.current = next;
         return next;
       });
       if (!skipRemoteSync) {
-        ensureRemoteWrite('recordCustomerCreditPayment.saveCashTx', saveCashTransactionToFirestore(cashTxRecord));
+        ensureRemoteWrite('recordCustomerCreditPayment.saveCustomer', saveCustomerToFirestore({ ...customer, outstandingBalance: remainingBalance }));
       }
-      if (activeShiftForTx) {
-        let updatedShift: PosShift | null = null;
-        setShifts((prev) =>
-          prev.map((s) => {
-            if (s.id !== activeShiftForTx.id) return s;
-            const nextNonSale = parseFloat((((s as any).nonSaleCashIn || 0) + amount).toFixed(2));
-            const nextExp = parseFloat(
-              ((s.openingFloat || 0) + (s.cashSales || 0) + nextNonSale - (s.cashRefunds || 0) - (s.cashExpenses || 0)).toFixed(2)
-            );
-            updatedShift = { ...s, nonSaleCashIn: nextNonSale, expectedCashAtClose: nextExp } as PosShift;
-            return updatedShift;
-          })
-        );
-        if (updatedShift && !skipRemoteSync) {
-          ensureRemoteWrite('recordCustomerCreditPayment.saveShift', saveShiftToFirestore(updatedShift));
+
+      setCustomerCreditTxs((prev) => [newTx, ...prev]);
+      if (!skipRemoteSync) {
+        ensureRemoteWrite('recordCustomerCreditPayment.saveCreditTx', saveCustomerCreditTxToFirestore(newTx));
+      }
+
+      if (resolvedDest === 'bank_account' && targetBank) {
+        const nextTargetBal = Number((Number(targetBank.currentBalance ?? (targetBank as any).balance ?? 0) + Number(amount || 0)).toFixed(2));
+        setBankAccounts((prev) => {
+          const next = prev.map((b) =>
+            b.id === targetBank.id
+              ? { ...b, currentBalance: Number((Number(b.currentBalance ?? (b as any).balance ?? 0) + Number(amount || 0)).toFixed(2)) }
+              : b
+          );
+          bankAccountsRef.current = next;
+          return next;
+        });
+        if (!skipRemoteSync) {
+          ensureRemoteWrite(
+            'recordCustomerCreditPayment.saveBankAccount',
+            saveBankAccountToFirestore({
+              ...targetBank,
+              currentBalance: nextTargetBal,
+            })
+          );
         }
       }
-    }
 
-    if (txRes.mode === 'offline_queued') {
-      await refreshOfflineQueue();
+      if (cashTxRecord) {
+        setCashTransactions((prev) => {
+          const next = [cashTxRecord, ...prev];
+          cashTransactionsRef.current = next;
+          return next;
+        });
+        if (!skipRemoteSync) {
+          ensureRemoteWrite('recordCustomerCreditPayment.saveCashTx', saveCashTransactionToFirestore(cashTxRecord));
+        }
+        if (activeShiftForTx) {
+          let updatedShift: PosShift | null = null;
+          setShifts((prev) =>
+            prev.map((s) => {
+              if (s.id !== activeShiftForTx.id) return s;
+              const nextNonSale = parseFloat((Number((s as any).nonSaleCashIn || 0) + Number(amount || 0)).toFixed(2));
+              const nextExp = parseFloat(
+                (Number(s.openingFloat || 0) + Number(s.cashSales || 0) + nextNonSale - Number(s.cashRefunds || 0) - Number(s.cashExpenses || 0)).toFixed(2)
+              );
+              updatedShift = { ...s, nonSaleCashIn: nextNonSale, expectedCashAtClose: nextExp } as PosShift;
+              return updatedShift;
+            })
+          );
+          if (updatedShift && !skipRemoteSync) {
+            ensureRemoteWrite('recordCustomerCreditPayment.saveShift', saveShiftToFirestore(updatedShift));
+          }
+        }
+      }
+
+      if (txRes.mode === 'offline_queued') {
+        await refreshOfflineQueue();
+      }
+      void dateStr;
+      return { success: true };
+    } finally {
+      inFlightCustPayKeysRef.current.delete(custPayKey);
     }
-    return { success: true };
   };
 
   // -------------------------------------------------------------

@@ -281,7 +281,7 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
                   Return to Vendor Dispatched & Debit Note Generated!
                 </h4>
                 <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-                  Debit Note <strong>#{createdRtv.debitNoteNumber}</strong> (RTV #{createdRtv.returnNumber}) was recorded. Stock has been deducted and {currency} {createdRtv.totalDebitAmount.toFixed(2)} adjusted against supplier ledger.
+                  Debit Note <strong>#{createdRtv.debitNoteNumber}</strong> (RTV #{createdRtv.returnNumber}) was recorded. Stock has been deducted and {currency} {Number(createdRtv.totalDebitAmount || 0).toFixed(2)} adjusted against supplier ledger.
                 </p>
               </div>
 
@@ -301,7 +301,7 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
                 <div className="flex justify-between">
                   <span className="text-slate-500">Total Debit Claim:</span>
                   <span className="font-mono font-black text-rose-700 text-sm">
-                    {currency} {createdRtv.totalDebitAmount.toFixed(2)}
+                    {currency} {Number(createdRtv.totalDebitAmount || 0).toFixed(2)}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -594,10 +594,10 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
                             {item.metersOrUnits} {item.unit}
                           </td>
                           <td className="py-2 px-2 text-right text-slate-600 font-mono">
-                            {currency} {item.unitCostPrice.toFixed(2)}
+                            {currency} {Number(item.unitCostPrice || 0).toFixed(2)}
                           </td>
                           <td className="py-2 px-2 text-right font-mono font-bold text-rose-700">
-                            {currency} {item.totalDebitAmount.toFixed(2)}
+                            {currency} {Number(item.totalDebitAmount || 0).toFixed(2)}
                           </td>
                           <td className="py-2 px-2">
                             <span className="inline-block px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px]">

@@ -252,7 +252,7 @@ export function computeVendorLedgerStatement(
 
   // Preserve exact reconciliation with supplier.outstandingPayable even if legacy opening balance existed
   const allTxNet = supplierTxs.reduce((sum, tx) => sum + getTxSignedDelta(tx), 0);
-  const currentBalance = Number((supplier.outstandingPayable ?? allTxNet).toFixed(2));
+  const currentBalance = Number(Number(supplier.outstandingPayable ?? allTxNet).toFixed(2));
   const historicalCarryOffset = Number((currentBalance - allTxNet).toFixed(2));
 
   const priorNet = supplierTxs

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { ChequeRecord, HandExchange, Customer, CashTransaction, SaleTransaction, CashTransactionPartyType, CustomerCreditAccount } from '../../types';
 import { LOYALTY_TIERS } from '../../data/initialData';
@@ -449,6 +449,19 @@ export const AccountingDashboard: React.FC = () => {
   const [showReceivePaymentModal, setShowReceivePaymentModal] = useState(false);
   const [showEquityBreakdownModal, setShowEquityBreakdownModal] = useState(false);
   const [cashTxError, setCashTxError] = useState<string | null>(null);
+  const [isSubmittingCashTx, setIsSubmittingCashTx] = useState(false);
+  const cashTxSubmitLockRef = useRef(false);
+  const [isClearingCheque, setIsClearingCheque] = useState(false);
+  const clearChequeLockRef = useRef(false);
+  const [isBouncingCheque, setIsBouncingCheque] = useState(false);
+  const bounceChequeLockRef = useRef(false);
+  const [isReceivingCustomerPayment, setIsReceivingCustomerPayment] = useState(false);
+  const receiveCustPayLockRef = useRef(false);
+  const saveChequeLockRef = useRef(false);
+  const endorseChequeLockRef = useRef(false);
+  const handExchangeLockRef = useRef(false);
+  const settleHandExLockRef = useRef(false);
+  const manualSaleLockRef = useRef(false);
   const [handExchangeError, setHandExchangeError] = useState<string | null>(null);
   const [settleError, setSettleError] = useState<string | null>(null);
 
@@ -873,8 +886,10 @@ export const AccountingDashboard: React.FC = () => {
 
     if (newCashTx.type === 'cash_out') {
       if (newCashTx.fromType === 'bank' && selectedBank) {
-        creditAccount = `Bank Asset: ${selectedBank.bankName} (${selectedBank.accountNumber.slice(-4)})`;
-        creditImpact = `Deducts ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(selectedBank.currentBalance - amt).toFixed(2)})`;
+        const bAcc = selectedBank.accountNumber || (selectedBank as any).accountNumberMasked || '****';
+        const bBal = Number(selectedBank.currentBalance ?? (selectedBank as any).balance ?? 0);
+        creditAccount = `Bank Asset: ${selectedBank.bankName} (${bAcc.slice(-4)})`;
+        creditImpact = `Deducts ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(bBal - amt).toFixed(2)})`;
       } else {
         creditAccount = `Cash Asset: POS Cash Drawer (${operationalLocation.name})`;
         creditImpact = `Reduces physical drawer cash by ${currency} ${amt.toFixed(2)}`;
@@ -882,15 +897,18 @@ export const AccountingDashboard: React.FC = () => {
 
       if (newCashTx.toType === 'supplier' || newCashTx.category === 'supplier_payment') {
         const suppName = selectedSupp ? selectedSupp.name : (newCashTx.toDetails || 'Supplier');
+        const suppBal = Number(selectedSupp?.outstandingPayable || 0);
         debitAccount = `Accounts Payable (Liability): ${suppName}`;
         if (selectedSupp) {
-          debitImpact = `Decreases supplier debt from ${currency} ${(selectedSupp.outstandingPayable || 0).toFixed(2)} to ${currency} ${Math.max(0, (selectedSupp.outstandingPayable || 0) - amt).toFixed(2)}`;
+          debitImpact = `Decreases supplier debt from ${currency} ${suppBal.toFixed(2)} to ${currency} ${Math.max(0, suppBal - amt).toFixed(2)}`;
         } else {
           debitImpact = `Reduces accounts payable by ${currency} ${amt.toFixed(2)}`;
         }
       } else if (newCashTx.toType === 'bank' && selectedBank) {
-        debitAccount = `Bank Asset: ${selectedBank.bankName} (${selectedBank.accountNumber.slice(-4)})`;
-        debitImpact = `Increases bank balance by ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(selectedBank.currentBalance + amt).toFixed(2)})`;
+        const bAcc = selectedBank.accountNumber || (selectedBank as any).accountNumberMasked || '****';
+        const bBal = Number(selectedBank.currentBalance ?? (selectedBank as any).balance ?? 0);
+        debitAccount = `Bank Asset: ${selectedBank.bankName} (${bAcc.slice(-4)})`;
+        debitImpact = `Increases bank balance by ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(bBal + amt).toFixed(2)})`;
       } else if (newCashTx.category === 'owner_capital' && newCashTx.categoryOption?.includes('Drawings')) {
         debitAccount = 'Owner Equity (Drawings): Proprietor Personal Account';
         debitImpact = `Deducts ${currency} ${amt.toFixed(2)} from business capital equity`;
@@ -904,8 +922,10 @@ export const AccountingDashboard: React.FC = () => {
       }
     } else {
       if (newCashTx.toType === 'bank' && selectedBank) {
-        debitAccount = `Bank Asset: ${selectedBank.bankName} (${selectedBank.accountNumber.slice(-4)})`;
-        debitImpact = `Increases bank balance by ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(selectedBank.currentBalance + amt).toFixed(2)})`;
+        const bAcc = selectedBank.accountNumber || (selectedBank as any).accountNumberMasked || '****';
+        const bBal = Number(selectedBank.currentBalance ?? (selectedBank as any).balance ?? 0);
+        debitAccount = `Bank Asset: ${selectedBank.bankName} (${bAcc.slice(-4)})`;
+        debitImpact = `Increases bank balance by ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(bBal + amt).toFixed(2)})`;
       } else {
         debitAccount = `Cash Asset: POS Cash Drawer (${operationalLocation.name})`;
         debitImpact = `Increases physical drawer cash by ${currency} ${amt.toFixed(2)}`;
@@ -913,15 +933,18 @@ export const AccountingDashboard: React.FC = () => {
 
       if (newCashTx.fromType === 'customer' || newCashTx.category === 'customer_collection') {
         const custName = selectedCust ? selectedCust.name : (newCashTx.fromDetails || 'Customer');
+        const custBal = Number(selectedCust?.outstandingBalance || 0);
         creditAccount = `Accounts Receivable (Asset): ${custName}`;
         if (selectedCust) {
-          creditImpact = `Reduces customer receivable from ${currency} ${selectedCust.outstandingBalance.toFixed(2)} to ${currency} ${Math.max(0, selectedCust.outstandingBalance - amt).toFixed(2)}`;
+          creditImpact = `Reduces customer receivable from ${currency} ${custBal.toFixed(2)} to ${currency} ${Math.max(0, custBal - amt).toFixed(2)}`;
         } else {
           creditImpact = `Reduces accounts receivable by ${currency} ${amt.toFixed(2)}`;
         }
       } else if (newCashTx.fromType === 'bank' && selectedBank) {
-        creditAccount = `Bank Asset: ${selectedBank.bankName} (${selectedBank.accountNumber.slice(-4)})`;
-        creditImpact = `Reduces bank balance by ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(selectedBank.currentBalance - amt).toFixed(2)})`;
+        const bAcc = selectedBank.accountNumber || (selectedBank as any).accountNumberMasked || '****';
+        const bBal = Number(selectedBank.currentBalance ?? (selectedBank as any).balance ?? 0);
+        creditAccount = `Bank Asset: ${selectedBank.bankName} (${bAcc.slice(-4)})`;
+        creditImpact = `Reduces bank balance by ${currency} ${amt.toFixed(2)} (New balance: ${currency} ${(bBal - amt).toFixed(2)})`;
       } else if (newCashTx.category === 'owner_capital') {
         creditAccount = 'Owner Capital (Equity): Proprietor Infusion';
         creditImpact = `Increases business capital equity by ${currency} ${amt.toFixed(2)}`;
@@ -1100,7 +1123,7 @@ export const AccountingDashboard: React.FC = () => {
 
     // Supplier payables & Bank balances
     const totalSupplierPayables = suppliers.reduce((sum, s) => sum + Number(s.outstandingPayable || 0), 0);
-    const totalBankLiquidity = bankAccounts.reduce((sum, b) => sum + Number(b.currentBalance || 0), 0);
+    const totalBankLiquidity = bankAccounts.reduce((sum, b) => sum + Number(b.currentBalance ?? (b as any).balance ?? 0), 0);
 
     // Physical cash register balances: enterprise-wide in Global mode, active branch otherwise
     const scopedLocations = isGlobalLocation ? locations : [operationalLocation];
@@ -1268,7 +1291,10 @@ export const AccountingDashboard: React.FC = () => {
 
   const handleSaveCheque = (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveChequeLockRef.current) return;
     setChequeModalError(null);
+    saveChequeLockRef.current = true;
+    setTimeout(() => { saveChequeLockRef.current = false; }, 350);
 
     // Case 1: Distributing an existing Customer Cheque (Third-Party Endorsement) to a Supplier
     if (newCheque.type === 'issued' && newCheque.partyType === 'supplier' && newCheque.useThirdPartyCheque) {
@@ -1335,7 +1361,9 @@ export const AccountingDashboard: React.FC = () => {
 
   const handleConfirmEndorseCheque = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!endorseModalCheque) return;
+    if (!endorseModalCheque || endorseChequeLockRef.current) return;
+    endorseChequeLockRef.current = true;
+    setTimeout(() => { endorseChequeLockRef.current = false; }, 350);
     setEndorseError(null);
     if (!endorseSupplierId) {
       setEndorseError('Please select a supplier to distribute this cheque to.');
@@ -1359,150 +1387,176 @@ export const AccountingDashboard: React.FC = () => {
 
   const handleConfirmClearCheque = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!clearModalCheque) return;
-    const res = await updateChequeStatus(
-      clearModalCheque.id,
-      'cleared',
-      clearNotes.trim() || (clearModalCheque.isThirdPartyEndorsed ? 'Passed / Cleared directly between customer & supplier' : 'Cleared in business bank account'),
-      clearModalCheque.isThirdPartyEndorsed ? undefined : clearBankAccountId || undefined
-    );
-    if (!res.success) {
-      setAccountingPrintToast(res.error || 'Unable to clear cheque.');
-      setTimeout(() => setAccountingPrintToast(null), 4000);
-      return;
+    if (!clearModalCheque || clearChequeLockRef.current) return;
+    clearChequeLockRef.current = true;
+    setIsClearingCheque(true);
+    try {
+      const res = await updateChequeStatus(
+        clearModalCheque.id,
+        'cleared',
+        clearNotes.trim() || (clearModalCheque.isThirdPartyEndorsed ? 'Passed / Cleared directly between customer & supplier' : 'Cleared in business bank account'),
+        clearModalCheque.isThirdPartyEndorsed ? undefined : clearBankAccountId || undefined
+      );
+      if (!res.success) {
+        setAccountingPrintToast(res.error || 'Unable to clear cheque.');
+        setTimeout(() => setAccountingPrintToast(null), 4000);
+        return;
+      }
+      setAccountingPrintToast(`Cheque #${clearModalCheque.chequeNumber} marked CLEARED & accounts updated.`);
+      setTimeout(() => setAccountingPrintToast(null), 3500);
+      setClearModalCheque(null);
+    } finally {
+      clearChequeLockRef.current = false;
+      setIsClearingCheque(false);
     }
-    setAccountingPrintToast(`Cheque #${clearModalCheque.chequeNumber} marked CLEARED & accounts updated.`);
-    setTimeout(() => setAccountingPrintToast(null), 3500);
-    setClearModalCheque(null);
   };
 
   const handleConfirmBounceCheque = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!bounceModalCheque) return;
-    const res = await updateChequeStatus(
-      bounceModalCheque.id,
-      'bounced',
-      bounceReason.trim() || 'Marked bounced - insufficient balance'
-    );
-    if (!res.success) {
-      setAccountingPrintToast(res.error || 'Unable to mark cheque bounced.');
-      setTimeout(() => setAccountingPrintToast(null), 4000);
-      return;
+    if (!bounceModalCheque || bounceChequeLockRef.current) return;
+    bounceChequeLockRef.current = true;
+    setIsBouncingCheque(true);
+    try {
+      const res = await updateChequeStatus(
+        bounceModalCheque.id,
+        'bounced',
+        bounceReason.trim() || 'Marked bounced - insufficient balance'
+      );
+      if (!res.success) {
+        setAccountingPrintToast(res.error || 'Unable to mark cheque bounced.');
+        setTimeout(() => setAccountingPrintToast(null), 4000);
+        return;
+      }
+      setAccountingPrintToast(
+        `Cheque #${bounceModalCheque.chequeNumber} marked BOUNCED & affected party accounts recalculated.`
+      );
+      setTimeout(() => setAccountingPrintToast(null), 3500);
+      setBounceModalCheque(null);
+    } finally {
+      bounceChequeLockRef.current = false;
+      setIsBouncingCheque(false);
     }
-    setAccountingPrintToast(
-      `Cheque #${bounceModalCheque.chequeNumber} marked BOUNCED & affected party accounts recalculated.`
-    );
-    setTimeout(() => setAccountingPrintToast(null), 3500);
-    setBounceModalCheque(null);
   };
 
   const handleSaveCashTx = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (cashTxSubmitLockRef.current) return;
     setCashTxError(null);
     if (newCashTx.amount <= 0) return;
 
-    const normalizedCategory: CashTransaction['category'] =
-      newCashTx.category === 'customer_collection'
-        ? 'sale'
-        : newCashTx.category === 'bank_withdrawal'
-        ? 'bank_deposit'
-        : newCashTx.category === 'owner_capital'
-        ? 'petty_cash'
-        : (newCashTx.category as any);
+    cashTxSubmitLockRef.current = true;
+    setIsSubmittingCashTx(true);
 
-    const isCustomerCollection = newCashTx.fromType === 'customer' || newCashTx.category === 'customer_collection';
-    const isSupplierPayment = newCashTx.toType === 'supplier' || newCashTx.category === 'supplier_payment';
-    const targetSupplier = suppliers.find(
-      (s) =>
-        s.id === newCashTx.supplierId ||
-        s.name.toLowerCase() === newCashTx.toDetails.toLowerCase() ||
-        s.name.toLowerCase() === newCashTx.fromDetails.toLowerCase()
-    );
+    try {
+      const normalizedCategory: CashTransaction['category'] =
+        newCashTx.category === 'customer_collection'
+          ? 'sale'
+          : newCashTx.category === 'bank_withdrawal'
+          ? 'bank_deposit'
+          : newCashTx.category === 'owner_capital'
+          ? 'petty_cash'
+          : (newCashTx.category as any);
 
-    // When settling a matched supplier ledger in cash/bank, recordSupplierPayment records the Cash Register outflow once
-    const delegateSupplierPayment = Boolean(newCashTx.applyLedgerCalculation && isSupplierPayment && targetSupplier);
-
-    if (delegateSupplierPayment && targetSupplier) {
-      const payResult = await recordSupplierPayment(
-        targetSupplier.id,
-        newCashTx.amount,
-        newCashTx.fromType === 'bank' ? 'bank_transfer' : 'cash',
-        `CASH-REG-${Date.now().toString().slice(-5)}`,
-        newCashTx.description || `Cash Register disbursement: ${newCashTx.categoryOption}`,
-        newCashTx.bankAccountId
+      const isCustomerCollection = newCashTx.fromType === 'customer' || newCashTx.category === 'customer_collection';
+      const isSupplierPayment = newCashTx.toType === 'supplier' || newCashTx.category === 'supplier_payment';
+      const targetSupplier = suppliers.find(
+        (s) =>
+          s.id === newCashTx.supplierId ||
+          (s.name || '').toLowerCase() === (newCashTx.toDetails || '').toLowerCase() ||
+          (s.name || '').toLowerCase() === (newCashTx.fromDetails || '').toLowerCase()
       );
-      if (!payResult.success) {
-        setCashTxError(payResult.error || 'Insufficient cash in drawer for this supplier payment.');
-        return;
-      }
-      setShowAddCashTxModal(false);
-      return;
-    }
 
-    const resolvedBranchId = newCashTx.locationId || operationalLocation.id;
-    const txResult = await addCashTransaction({
-      locationId: resolvedBranchId,
-      type: newCashTx.type,
-      category: normalizedCategory,
-      amount: newCashTx.amount,
-      description: newCashTx.description || newCashTx.categoryOption,
-      handledBy: newCashTx.handledBy || 'Store Supervisor',
-      fromType: newCashTx.fromType,
-      fromDetails: newCashTx.fromDetails,
-      toType: newCashTx.toType,
-      toDetails: newCashTx.toDetails,
-      bankAccountId: newCashTx.bankAccountId || undefined,
-    });
+      // When settling a matched supplier ledger in cash/bank, recordSupplierPayment records the Cash Register outflow once
+      const delegateSupplierPayment = Boolean(newCashTx.applyLedgerCalculation && isSupplierPayment && targetSupplier);
 
-    if (!txResult.success) {
-      setCashTxError(txResult.error || 'Insufficient cash in drawer for this transaction.');
-      return;
-    }
-
-    if (newCashTx.applyLedgerCalculation) {
-      // 1. Bank balance calculation (only for direct bank deposit/withdrawal, avoiding double-count with customer/supplier ledger routines)
-      if (newCashTx.bankAccountId && !isCustomerCollection && !isSupplierPayment) {
-        if (newCashTx.fromType === 'bank') {
-          updateBankAccountBalance(newCashTx.bankAccountId, -newCashTx.amount);
-        } else if (newCashTx.toType === 'bank') {
-          updateBankAccountBalance(newCashTx.bankAccountId, newCashTx.amount);
-        }
-      }
-
-      // 2. Customer accounts receivable & credit ledger calculation
-      const targetCustomer = customers.find(
-        (c) =>
-          c.id === newCashTx.customerId ||
-          c.name.toLowerCase() === newCashTx.fromDetails.toLowerCase() ||
-          c.name.toLowerCase() === newCashTx.toDetails.toLowerCase()
-      );
-      if (targetCustomer && isCustomerCollection) {
-        const creditRes = await recordCustomerCreditPayment(
-          targetCustomer.id,
+      if (delegateSupplierPayment && targetSupplier) {
+        const payResult = await recordSupplierPayment(
+          targetSupplier.id,
           newCashTx.amount,
           newCashTx.fromType === 'bank' ? 'bank_transfer' : 'cash',
-          `CASH-REC-${Date.now().toString().slice(-5)}`,
-          newCashTx.description || `Cash Register receipt: ${newCashTx.categoryOption}`,
-          newCashTx.toType === 'bank' ? 'bank_account' : 'cash_drawer',
-          newCashTx.bankAccountId,
-          newCashTx.fromDetails || targetCustomer.name,
-          newCashTx.toDetails || (newCashTx.toType === 'bank' ? 'Bank Account' : 'POS Cash Drawer'),
-          true // skipCashTransaction: true so it doesn't duplicate the cash transaction already registered above
+          `CASH-REG-${Date.now().toString().slice(-5)}`,
+          newCashTx.description || `Cash Register disbursement: ${newCashTx.categoryOption}`,
+          newCashTx.bankAccountId
         );
-        if (!creditRes.success) {
-          setCashTxError(creditRes.error || 'Failed to update customer credit ledger.');
+        if (!payResult.success) {
+          setCashTxError(payResult.error || 'Insufficient cash in drawer for this supplier payment.');
           return;
         }
+        setShowAddCashTxModal(false);
+        return;
       }
-    }
 
-    setShowAddCashTxModal(false);
+      const resolvedBranchId = newCashTx.locationId || operationalLocation.id;
+      const txResult = await addCashTransaction({
+        locationId: resolvedBranchId,
+        type: newCashTx.type,
+        category: normalizedCategory,
+        amount: newCashTx.amount,
+        description: newCashTx.description || newCashTx.categoryOption,
+        handledBy: newCashTx.handledBy || 'Store Supervisor',
+        fromType: newCashTx.fromType,
+        fromDetails: newCashTx.fromDetails,
+        toType: newCashTx.toType,
+        toDetails: newCashTx.toDetails,
+        bankAccountId: newCashTx.bankAccountId || undefined,
+      });
+
+      if (!txResult.success) {
+        setCashTxError(txResult.error || 'Insufficient cash in drawer for this transaction.');
+        return;
+      }
+
+      if (newCashTx.applyLedgerCalculation) {
+        // 1. Bank balance calculation (only for direct bank deposit/withdrawal, avoiding double-count with customer/supplier ledger routines)
+        if (newCashTx.bankAccountId && !isCustomerCollection && !isSupplierPayment) {
+          if (newCashTx.fromType === 'bank') {
+            updateBankAccountBalance(newCashTx.bankAccountId, -newCashTx.amount);
+          } else if (newCashTx.toType === 'bank') {
+            updateBankAccountBalance(newCashTx.bankAccountId, newCashTx.amount);
+          }
+        }
+
+        // 2. Customer accounts receivable & credit ledger calculation
+        const targetCustomer = customers.find(
+          (c) =>
+            c.id === newCashTx.customerId ||
+            (c.name || '').toLowerCase() === (newCashTx.fromDetails || '').toLowerCase() ||
+            (c.name || '').toLowerCase() === (newCashTx.toDetails || '').toLowerCase()
+        );
+        if (targetCustomer && isCustomerCollection) {
+          const creditRes = await recordCustomerCreditPayment(
+            targetCustomer.id,
+            newCashTx.amount,
+            newCashTx.fromType === 'bank' ? 'bank_transfer' : 'cash',
+            `CASH-REC-${Date.now().toString().slice(-5)}`,
+            newCashTx.description || `Cash Register receipt: ${newCashTx.categoryOption}`,
+            newCashTx.toType === 'bank' ? 'bank_account' : 'cash_drawer',
+            newCashTx.bankAccountId,
+            newCashTx.fromDetails || targetCustomer.name,
+            newCashTx.toDetails || (newCashTx.toType === 'bank' ? 'Bank Account' : 'POS Cash Drawer'),
+            true // skipCashTransaction: true so it doesn't duplicate the cash transaction already registered above
+          );
+          if (!creditRes.success) {
+            setCashTxError(creditRes.error || 'Failed to update customer credit ledger.');
+            return;
+          }
+        }
+      }
+
+      setShowAddCashTxModal(false);
+    } finally {
+      cashTxSubmitLockRef.current = false;
+      setIsSubmittingCashTx(false);
+    }
   };
 
   const handleSaveHandExchange = (e: React.FormEvent) => {
     e.preventDefault();
+    if (handExchangeLockRef.current) return;
     setHandExchangeError(null);
     if (!newHandEx.partyName) return;
+    handExchangeLockRef.current = true;
+    setTimeout(() => { handExchangeLockRef.current = false; }, 350);
 
     const res = addHandExchange({
       locationId: operationalLocation.id,
@@ -1524,8 +1578,11 @@ export const AccountingDashboard: React.FC = () => {
 
   const handleConfirmSettle = (e: React.FormEvent) => {
     e.preventDefault();
+    if (settleHandExLockRef.current) return;
     setSettleError(null);
     if (!selectedHandExchange || settleAmount <= 0) return;
+    settleHandExLockRef.current = true;
+    setTimeout(() => { settleHandExLockRef.current = false; }, 350);
 
     const res = settleHandExchange(selectedHandExchange.id, settleAmount, settleNotes);
     if (!res.success) {
@@ -1540,78 +1597,87 @@ export const AccountingDashboard: React.FC = () => {
 
   const handleReceiveCustomerPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedCustomerForPayment || receivedPaymentAmount <= 0) return;
+    if (!selectedCustomerForPayment || receivedPaymentAmount <= 0 || receiveCustPayLockRef.current) return;
+    receiveCustPayLockRef.current = true;
+    setIsReceivingCustomerPayment(true);
+    try {
+      const selectedBank = bankAccounts.find((b) => b.id === receivePaymentBankId);
+      const fromDetails = `${selectedCustomerForPayment.name} (${selectedCustomerForPayment.phone || 'Credit Account'})`;
+      const toDetails =
+        receivePaymentDestination === 'bank_account' && selectedBank
+          ? `${selectedBank.bankName} - A/C ...${(selectedBank.accountNumber || (selectedBank as any).accountNumberMasked || '****').slice(-4)}`
+          : `POS Cash Drawer (${operationalLocation.name})`;
 
-    const selectedBank = bankAccounts.find((b) => b.id === receivePaymentBankId);
-    const fromDetails = `${selectedCustomerForPayment.name} (${selectedCustomerForPayment.phone || 'Credit Account'})`;
-    const toDetails =
-      receivePaymentDestination === 'bank_account' && selectedBank
-        ? `${selectedBank.bankName} - A/C ...${selectedBank.accountNumber.slice(-4)}`
-        : `POS Cash Drawer (${operationalLocation.name})`;
+      if (paymentMode === 'cheque') {
+        const chqNo = recChequeNumber.trim() || `CHQ-${Date.now().toString().slice(-6)}`;
+        const created = addCheque(
+          {
+            chequeNumber: chqNo,
+            bankName: recChequeBank.trim() || 'Customer Bank',
+            type: 'received',
+            partyType: 'customer',
+            partyId: selectedCustomerForPayment.id,
+            partyName: selectedCustomerForPayment.name,
+            bankAccountId: receivePaymentDestination === 'bank_account' ? receivePaymentBankId || undefined : undefined,
+            amount: receivedPaymentAmount,
+            issueDate: new Date().toISOString().slice(0, 10),
+            dueDate: recChequeDueDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+            status: 'pending',
+            locationId: operationalLocation.id,
+            notes: `Customer credit account payment cheque from ${selectedCustomerForPayment.name}`,
+          },
+          { deductImmediately: recChequeDeductNow }
+        );
+        setAccountingPrintToast(
+          `Registered Cheque #${created.chequeNumber} (${currency} ${Number(receivedPaymentAmount || 0).toFixed(2)}) for ${selectedCustomerForPayment.name} — ${recChequeDeductNow ? 'Provisional deduction applied (recalculates if bounced)' : 'Deducts upon passing'}`
+        );
+        setTimeout(() => setAccountingPrintToast(null), 3500);
+        setRecChequeNumber('');
+        setRecChequeBank('');
+        setRecChequeDeductNow(false);
+        setShowReceivePaymentModal(false);
+        setSelectedCustomerForPayment(null);
+        setReceivedPaymentAmount(0);
+        return;
+      }
 
-    if (paymentMode === 'cheque') {
-      const chqNo = recChequeNumber.trim() || `CHQ-${Date.now().toString().slice(-6)}`;
-      const created = addCheque(
-        {
-          chequeNumber: chqNo,
-          bankName: recChequeBank.trim() || 'Customer Bank',
-          type: 'received',
-          partyType: 'customer',
-          partyId: selectedCustomerForPayment.id,
-          partyName: selectedCustomerForPayment.name,
-          bankAccountId: receivePaymentDestination === 'bank_account' ? receivePaymentBankId || undefined : undefined,
-          amount: receivedPaymentAmount,
-          issueDate: new Date().toISOString().slice(0, 10),
-          dueDate: recChequeDueDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
-          status: 'pending',
-          locationId: operationalLocation.id,
-          notes: `Customer credit account payment cheque from ${selectedCustomerForPayment.name}`,
-        },
-        { deductImmediately: recChequeDeductNow }
+      const payRes = await recordCustomerCreditPayment(
+        selectedCustomerForPayment.id,
+        receivedPaymentAmount,
+        paymentMode,
+        `REC-${Date.now().toString().slice(-5)}`,
+        `Customer receivable collection via ${paymentMode.toUpperCase()}`,
+        receivePaymentDestination,
+        receivePaymentDestination === 'bank_account' ? receivePaymentBankId : undefined,
+        fromDetails,
+        toDetails
       );
+
+      if (!payRes.success) {
+        setAccountingPrintToast(payRes.error || 'Unable to record customer credit payment.');
+        setTimeout(() => setAccountingPrintToast(null), 4000);
+        return;
+      }
+
       setAccountingPrintToast(
-        `Registered Cheque #${created.chequeNumber} (${currency} ${receivedPaymentAmount.toFixed(2)}) for ${selectedCustomerForPayment.name} — ${recChequeDeductNow ? 'Provisional deduction applied (recalculates if bounced)' : 'Deducts upon passing'}`
+        `Received ${currency} ${Number(receivedPaymentAmount || 0).toFixed(2)} from ${selectedCustomerForPayment.name} (Routed to ${receivePaymentDestination === 'bank_account' ? selectedBank?.bankName || 'Bank' : 'Cash Drawer'})!`
       );
-      setTimeout(() => setAccountingPrintToast(null), 3500);
-      setRecChequeNumber('');
-      setRecChequeBank('');
-      setRecChequeDeductNow(false);
+      setTimeout(() => setAccountingPrintToast(null), 3000);
+
       setShowReceivePaymentModal(false);
       setSelectedCustomerForPayment(null);
       setReceivedPaymentAmount(0);
-      return;
+    } finally {
+      receiveCustPayLockRef.current = false;
+      setIsReceivingCustomerPayment(false);
     }
-
-    const payRes = await recordCustomerCreditPayment(
-      selectedCustomerForPayment.id,
-      receivedPaymentAmount,
-      paymentMode,
-      `REC-${Date.now().toString().slice(-5)}`,
-      `Customer receivable collection via ${paymentMode.toUpperCase()}`,
-      receivePaymentDestination,
-      receivePaymentDestination === 'bank_account' ? receivePaymentBankId : undefined,
-      fromDetails,
-      toDetails
-    );
-
-    if (!payRes.success) {
-      setAccountingPrintToast(payRes.error || 'Unable to record customer credit payment.');
-      setTimeout(() => setAccountingPrintToast(null), 4000);
-      return;
-    }
-
-    setAccountingPrintToast(
-      `Received ${currency} ${receivedPaymentAmount.toFixed(2)} from ${selectedCustomerForPayment.name} (Routed to ${receivePaymentDestination === 'bank_account' ? selectedBank?.bankName || 'Bank' : 'Cash Drawer'})!`
-    );
-    setTimeout(() => setAccountingPrintToast(null), 3000);
-
-    setShowReceivePaymentModal(false);
-    setSelectedCustomerForPayment(null);
-    setReceivedPaymentAmount(0);
   };
 
   const handleSaveManualSale = (e: React.FormEvent) => {
     e.preventDefault();
+    if (manualSaleLockRef.current) return;
+    manualSaleLockRef.current = true;
+    setTimeout(() => { manualSaleLockRef.current = false; }, 350);
     const amt = Math.max(0, Number(newManualSale.grandTotal) || 0);
     const invoiceNum = newManualSale.invoiceNumber.trim() || generateNextReceiptNumber();
     const locId = newManualSale.locationId || currentLocation.id;
@@ -3109,9 +3175,9 @@ export const AccountingDashboard: React.FC = () => {
                           </td>
                           <td className="py-2 px-3 text-[10px]">
                             <div className="space-y-0.5">
-                              {(chq.partyAccountDeltaApplied || 0) > 0 ? (
+                              {Number(chq.partyAccountDeltaApplied || 0) > 0 ? (
                                 <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">
-                                  {chq.partyType === 'supplier' ? 'Payable Deducted' : chq.accountingState === 'pos_paid_direct' ? 'POS Settled' : 'Receivable Deducted'}: {currency} {(chq.partyAccountDeltaApplied || 0).toFixed(0)}
+                                  {chq.partyType === 'supplier' ? 'Payable Deducted' : chq.accountingState === 'pos_paid_direct' ? 'POS Settled' : 'Receivable Deducted'}: {currency} {Number(chq.partyAccountDeltaApplied || 0).toFixed(0)}
                                 </span>
                               ) : chq.status === 'bounced' ? (
                                 <span className="inline-block px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-800 font-bold">
@@ -3412,7 +3478,7 @@ export const AccountingDashboard: React.FC = () => {
                         </div>
                       </td>
                       <td className="py-2 px-3 font-semibold text-slate-700 uppercase text-[10px]">
-                        {tx.category.replace('_', ' ')}
+                        {(tx.category || '').replace('_', ' ')}
                       </td>
                       <td className="py-2 px-3 text-slate-800">{tx.description}</td>
                       <td className="py-2 px-3 text-slate-500 text-[11px]">{tx.handledBy}</td>
@@ -4311,9 +4377,9 @@ export const AccountingDashboard: React.FC = () => {
                         <td className="px-3 py-1.5 font-bold text-indigo-700">{row.accountCode}</td>
                         <td className="px-3 py-1.5 font-sans font-medium text-slate-800">{row.accountName}</td>
                         <td className="px-3 py-1.5 font-sans uppercase text-[10px] text-slate-500">{row.classification}</td>
-                        <td className="px-3 py-1.5 text-right">{currency} {row.totalDebit.toFixed(2)}</td>
-                        <td className="px-3 py-1.5 text-right">{currency} {row.totalCredit.toFixed(2)}</td>
-                        <td className="px-3 py-1.5 text-right font-bold">{currency} {row.netBalance.toFixed(2)}</td>
+                        <td className="px-3 py-1.5 text-right">{currency} {Number(row.totalDebit || 0).toFixed(2)}</td>
+                        <td className="px-3 py-1.5 text-right">{currency} {Number(row.totalCredit || 0).toFixed(2)}</td>
+                        <td className="px-3 py-1.5 text-right font-bold">{currency} {Number(row.netBalance || 0).toFixed(2)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -4333,14 +4399,14 @@ export const AccountingDashboard: React.FC = () => {
                     <div key={je.id} className="p-2.5 rounded border border-slate-200 bg-slate-50 space-y-1">
                       <div className="flex justify-between font-mono text-[11px]">
                         <span className="font-bold text-indigo-700">{je.entryNumber} — {je.sourceModule} ({je.sourceReference || je.sourceDocumentId})</span>
-                        <span className="text-slate-500">{je.postingDate} | DR {currency}{je.totalDebit.toFixed(2)} / CR {currency}{je.totalCredit.toFixed(2)}</span>
+                        <span className="text-slate-500">{je.postingDate} | DR {currency}{Number(je.totalDebit || 0).toFixed(2)} / CR {currency}{Number(je.totalCredit || 0).toFixed(2)}</span>
                       </div>
                       <div className="text-[11px] text-slate-700">{je.description}</div>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-1 pt-1 font-mono text-[10px] text-slate-600">
                         {jeLines.map((l) => (
                           <div key={l.id} className="flex justify-between bg-white px-2 py-0.5 rounded border border-slate-100">
                             <span>{l.accountCode} {l.accountName}</span>
-                            <span>{l.debit > 0 ? `DR ${currency}${l.debit.toFixed(2)}` : `CR ${currency}${l.credit.toFixed(2)}`}</span>
+                            <span>{Number(l.debit || 0) > 0 ? `DR ${currency}${Number(l.debit || 0).toFixed(2)}` : `CR ${currency}${Number(l.credit || 0).toFixed(2)}`}</span>
                           </div>
                         ))}
                       </div>
@@ -4489,7 +4555,7 @@ export const AccountingDashboard: React.FC = () => {
                         const pending = partyPendingChequeSummary.customerPendingById[c.id];
                         return (
                           <option key={c.id} value={c.id}>
-                            {c.name} ({c.phone || 'No phone'}) — Bal Due: {currency} {(c.outstandingBalance || 0).toFixed(2)}
+                            {c.name} ({c.phone || 'No phone'}) — Bal Due: {currency} {Number(c.outstandingBalance || 0).toFixed(2)}
                             {pending?.count ? ` | Pending Chq: ${currency} ${pending.total.toFixed(0)}` : ''}
                           </option>
                         );
@@ -4516,7 +4582,7 @@ export const AccountingDashboard: React.FC = () => {
                       <option value="">-- Select Supplier / Vendor Account --</option>
                       {suppliers.map((s) => (
                         <option key={s.id} value={s.id}>
-                          {s.name} ({s.category}) — Payable Due: {currency} {(s.outstandingPayable || 0).toFixed(2)}
+                          {s.name} ({s.category}) — Payable Due: {currency} {Number(s.outstandingPayable || 0).toFixed(2)}
                         </option>
                       ))}
                     </select>
@@ -4590,7 +4656,7 @@ export const AccountingDashboard: React.FC = () => {
                         >
                           {availableThirdPartyCheques.map((c) => (
                             <option key={c.id} value={c.id}>
-                              #{c.chequeNumber} • From: {c.partyName} • {currency} {c.amount.toFixed(2)} • Due {c.dueDate} ({c.bankName})
+                              #{c.chequeNumber} • From: {c.partyName} • {currency} {Number(c.amount || 0).toFixed(2)} • Due {c.dueDate} ({c.bankName})
                             </option>
                           ))}
                         </select>
@@ -4662,7 +4728,7 @@ export const AccountingDashboard: React.FC = () => {
                         <option value="">-- Select on Clearing --</option>
                         {bankAccounts.map((b) => (
                           <option key={b.id} value={b.id}>
-                            {b.bankName} (...{b.accountNumber.slice(-4)})
+                            {b.bankName} (...{(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)})
                           </option>
                         ))}
                       </select>
@@ -4854,7 +4920,7 @@ export const AccountingDashboard: React.FC = () => {
                   <option value="">-- Select Supplier --</option>
                   {suppliers.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} ({s.category}) — Payable: {currency} {(s.outstandingPayable || 0).toFixed(2)}
+                      {s.name} ({s.category}) — Payable: {currency} {Number(s.outstandingPayable || 0).toFixed(2)}
                     </option>
                   ))}
                 </select>
@@ -4930,7 +4996,7 @@ export const AccountingDashboard: React.FC = () => {
 
             <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs space-y-1 text-emerald-950">
               <div className="font-bold">
-                Amount: {currency} {Number(clearModalCheque.amount || 0).toFixed(2)} ({clearModalCheque.type.toUpperCase()})
+                Amount: {currency} {Number(clearModalCheque.amount || 0).toFixed(2)} ({(clearModalCheque.type || 'received').toUpperCase()})
               </div>
               <div className="text-[11px]">
                 {clearModalCheque.isThirdPartyEndorsed ? (
@@ -4959,7 +5025,7 @@ export const AccountingDashboard: React.FC = () => {
                     <option value="">-- No Business Bank Adjustment --</option>
                     {bankAccounts.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {b.bankName} (...{b.accountNumber.slice(-4)}) • Bal: {currency} {(b.currentBalance || 0).toFixed(2)}
+                        {b.bankName} (...{(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)}) • Bal: {currency} {Number(b.currentBalance ?? (b as any).balance ?? 0).toFixed(2)}
                       </option>
                     ))}
                   </select>
@@ -4980,16 +5046,18 @@ export const AccountingDashboard: React.FC = () => {
               <div className="pt-2 flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={isClearingCheque}
                   onClick={() => setClearModalCheque(null)}
-                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs"
+                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs"
+                  disabled={isClearingCheque}
+                  className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs disabled:opacity-60 disabled:cursor-not-allowed"
                 >
-                  Confirm Passed &amp; Deduct
+                  {isClearingCheque ? 'Clearing...' : 'Confirm Passed & Deduct'}
                 </button>
               </div>
             </form>
@@ -5014,27 +5082,27 @@ export const AccountingDashboard: React.FC = () => {
             <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs space-y-1 text-rose-950">
               <div className="font-bold">Account Recalculation Preview:</div>
               <ul className="list-disc pl-4 text-[11px] space-y-0.5">
-                {(bounceModalCheque.partyAccountDeltaApplied || 0) > 0 && (
+                {Number(bounceModalCheque.partyAccountDeltaApplied || 0) > 0 && (
                   <li>
                     <strong>{bounceModalCheque.partyName}</strong>: Re-adds{' '}
-                    <span className="font-mono font-bold">+{currency} {(bounceModalCheque.partyAccountDeltaApplied || 0).toFixed(2)}</span>{' '}
+                    <span className="font-mono font-bold">+{currency} {Number(bounceModalCheque.partyAccountDeltaApplied || 0).toFixed(2)}</span>{' '}
                     back to {bounceModalCheque.partyType === 'supplier' ? 'Supplier Payable' : 'Customer Receivable'}.
                   </li>
                 )}
-                {(bounceModalCheque.endorsedSupplierDeltaApplied || 0) > 0 && bounceModalCheque.endorsedToSupplierName && (
+                {Number(bounceModalCheque.endorsedSupplierDeltaApplied || 0) > 0 && bounceModalCheque.endorsedToSupplierName && (
                   <li>
                     <strong>{bounceModalCheque.endorsedToSupplierName} (3rd-Party)</strong>: Re-adds{' '}
-                    <span className="font-mono font-bold">+{currency} {(bounceModalCheque.endorsedSupplierDeltaApplied || 0).toFixed(2)}</span>{' '}
+                    <span className="font-mono font-bold">+{currency} {Number(bounceModalCheque.endorsedSupplierDeltaApplied || 0).toFixed(2)}</span>{' '}
                     back to Supplier Payable.
                   </li>
                 )}
-                {(bounceModalCheque.bankBalanceApplied || 0) !== 0 && (
+                {Number(bounceModalCheque.bankBalanceApplied || 0) !== 0 && (
                   <li>
                     Business bank adjustment of{' '}
-                    <span className="font-mono font-bold">{currency} {Math.abs(bounceModalCheque.bankBalanceApplied || 0).toFixed(2)}</span> will be reversed.
+                    <span className="font-mono font-bold">{currency} {Math.abs(Number(bounceModalCheque.bankBalanceApplied || 0)).toFixed(2)}</span> will be reversed.
                   </li>
                 )}
-                {(bounceModalCheque.partyAccountDeltaApplied || 0) === 0 && (bounceModalCheque.endorsedSupplierDeltaApplied || 0) === 0 && (
+                {Number(bounceModalCheque.partyAccountDeltaApplied || 0) === 0 && Number(bounceModalCheque.endorsedSupplierDeltaApplied || 0) === 0 && (
                   <li>Pending cheque credit will be voided &amp; logged on affected party ledger(s).</li>
                 )}
               </ul>
@@ -5056,16 +5124,18 @@ export const AccountingDashboard: React.FC = () => {
               <div className="pt-2 flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={isBouncingCheque}
                   onClick={() => setBounceModalCheque(null)}
-                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs"
+                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs"
+                  disabled={isBouncingCheque}
+                  className="flex-1 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs disabled:opacity-60 disabled:cursor-not-allowed"
                 >
-                  Confirm Bounce &amp; Recalculate
+                  {isBouncingCheque ? 'Processing...' : 'Confirm Bounce & Recalculate'}
                 </button>
               </div>
             </form>
@@ -5187,8 +5257,9 @@ export const AccountingDashboard: React.FC = () => {
               </div>
               <button
                 type="button"
+                disabled={isSubmittingCashTx}
                 onClick={() => setShowAddCashTxModal(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
+                className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -5278,11 +5349,11 @@ export const AccountingDashboard: React.FC = () => {
                           custId = customers[0]?.id || '';
                         }
                         if (catId === 'bank_deposit') {
-                          toDet = bankAccounts[0] ? `${bankAccounts[0].bankName} (${bankAccounts[0].accountNumber.slice(-4)})` : 'Primary Bank';
+                          toDet = bankAccounts[0] ? `${bankAccounts[0].bankName} (${(bankAccounts[0].accountNumber || (bankAccounts[0] as any).accountNumberMasked || '****').slice(-4)})` : 'Primary Bank';
                           bankId = bankAccounts[0]?.id || '';
                         }
                         if (catId === 'bank_withdrawal') {
-                          fromDet = bankAccounts[0] ? `${bankAccounts[0].bankName} (${bankAccounts[0].accountNumber.slice(-4)})` : 'Primary Bank';
+                          fromDet = bankAccounts[0] ? `${bankAccounts[0].bankName} (${(bankAccounts[0].accountNumber || (bankAccounts[0] as any).accountNumberMasked || '****').slice(-4)})` : 'Primary Bank';
                           bankId = bankAccounts[0]?.id || '';
                         }
 
@@ -5456,7 +5527,7 @@ export const AccountingDashboard: React.FC = () => {
                           }
                           if (fType === 'bank') {
                             const firstB = bankAccounts[0];
-                            fDet = firstB ? `${firstB.bankName} (${firstB.accountNumber})` : 'Primary Bank';
+                            fDet = firstB ? `${firstB.bankName} (${firstB.accountNumber || (firstB as any).accountNumberMasked || '****'})` : 'Primary Bank';
                             bankId = firstB?.id || '';
                           }
                           if (fType === 'petty_cash') fDet = 'Store Petty Cash Box';
@@ -5491,7 +5562,7 @@ export const AccountingDashboard: React.FC = () => {
                             setNewCashTx({
                               ...newCashTx,
                               bankAccountId: bId,
-                              fromDetails: b ? `${b.bankName} (${b.accountNumber.slice(-4)})` : '',
+                              fromDetails: b ? `${b.bankName} (${(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)})` : '',
                             });
                           }}
                           className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs"
@@ -5499,7 +5570,7 @@ export const AccountingDashboard: React.FC = () => {
                           <option value="">Select Bank Account</option>
                           {bankAccounts.map((b) => (
                             <option key={b.id} value={b.id}>
-                              {b.bankName} ({(b.accountNumber || '').slice(-4)}) - {currency} {Number(b.currentBalance || 0).toFixed(0)}
+                              {b.bankName} ({(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)}) - {currency} {Number(b.currentBalance ?? (b as any).balance ?? 0).toFixed(0)}
                             </option>
                           ))}
                         </select>
@@ -5618,7 +5689,7 @@ export const AccountingDashboard: React.FC = () => {
                           if (tType === 'cash_drawer') tDet = 'POS Cash Drawer';
                           if (tType === 'bank') {
                             const firstB = bankAccounts[0];
-                            tDet = firstB ? `${firstB.bankName} (${firstB.accountNumber})` : 'Deposit Account';
+                            tDet = firstB ? `${firstB.bankName} (${firstB.accountNumber || (firstB as any).accountNumberMasked || '****'})` : 'Deposit Account';
                             bankId = firstB?.id || '';
                           }
                           if (tType === 'expense') tDet = newCashTx.categoryOption || 'Store Overheads';
@@ -5662,7 +5733,7 @@ export const AccountingDashboard: React.FC = () => {
                             setNewCashTx({
                               ...newCashTx,
                               bankAccountId: bId,
-                              toDetails: b ? `${b.bankName} (${b.accountNumber.slice(-4)})` : '',
+                              toDetails: b ? `${b.bankName} (${(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)})` : '',
                             });
                           }}
                           className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs"
@@ -5670,7 +5741,7 @@ export const AccountingDashboard: React.FC = () => {
                           <option value="">Select Target Bank</option>
                           {bankAccounts.map((b) => (
                             <option key={b.id} value={b.id}>
-                              {b.bankName} ({(b.accountNumber || '').slice(-4)}) - {currency} {Number(b.currentBalance || 0).toFixed(0)}
+                              {b.bankName} ({(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)}) - {currency} {Number(b.currentBalance ?? (b as any).balance ?? 0).toFixed(0)}
                             </option>
                           ))}
                         </select>
@@ -5850,17 +5921,22 @@ export const AccountingDashboard: React.FC = () => {
               <div className="pt-2 flex items-center gap-2 border-t border-slate-100 shrink-0">
                 <button
                   type="button"
+                  disabled={isSubmittingCashTx}
                   onClick={() => setShowAddCashTxModal(false)}
-                  className="flex-1 py-2 border border-slate-300 text-slate-700 font-bold rounded-lg text-xs hover:bg-slate-50 transition-colors"
+                  className="flex-1 py-2 border border-slate-300 text-slate-700 font-bold rounded-lg text-xs hover:bg-slate-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors flex items-center justify-center gap-1.5"
+                  disabled={isSubmittingCashTx}
+                  aria-busy={isSubmittingCashTx}
+                  className="flex-1 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs shadow-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  Post Cash Movement ({currency} {Number(newCashTx.amount || 0).toLocaleString()})
+                  {isSubmittingCashTx
+                    ? 'Posting...'
+                    : `Post Cash Movement (${currency} ${Number(newCashTx.amount || 0).toLocaleString()})`}
                 </button>
               </div>
             </form>
@@ -6259,7 +6335,7 @@ export const AccountingDashboard: React.FC = () => {
                     >
                       {bankAccounts.map((b) => (
                         <option key={b.id} value={b.id}>
-                          {b.bankName} - A/C ...{b.accountNumber.slice(-4)} (Bal: {currency} {Number(b.currentBalance || 0).toFixed(2)})
+                          {b.bankName} - A/C ...{(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)} (Bal: {currency} {Number(b.currentBalance ?? (b as any).balance ?? 0).toFixed(2)})
                         </option>
                       ))}
                     </select>
@@ -6282,14 +6358,14 @@ export const AccountingDashboard: React.FC = () => {
                     {receivePaymentDestination === 'bank_account'
                       ? `Bank (${bankAccounts.find((b) => b.id === receivePaymentBankId)?.bankName || 'Bank'})`
                       : 'Cash Drawer Float'}{' '}
-                    <strong className="text-emerald-700">+{currency} {receivedPaymentAmount.toFixed(2)}</strong>
+                    <strong className="text-emerald-700">+{currency} {Number(receivedPaymentAmount || 0).toFixed(2)}</strong>
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-slate-700">
                   <span className="text-rose-700 font-bold">CREDIT (-):</span>
                   <span>
                     Receivable ({selectedCustomerForPayment.name}){' '}
-                    <strong className="text-rose-700">-{currency} {receivedPaymentAmount.toFixed(2)}</strong>
+                    <strong className="text-rose-700">-{currency} {Number(receivedPaymentAmount || 0).toFixed(2)}</strong>
                   </span>
                 </div>
               </div>
@@ -6297,17 +6373,19 @@ export const AccountingDashboard: React.FC = () => {
               <div className="pt-2 flex items-center gap-2 border-t border-slate-200">
                 <button
                   type="button"
+                  disabled={isReceivingCustomerPayment}
                   onClick={() => setShowReceivePaymentModal(false)}
-                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
+                  className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer flex items-center justify-center gap-1"
+                  disabled={isReceivingCustomerPayment}
+                  className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer flex items-center justify-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Confirm Settlement</span>
+                  <span>{isReceivingCustomerPayment ? 'Posting...' : 'Confirm Settlement'}</span>
                 </button>
               </div>
             </form>
