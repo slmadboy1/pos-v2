@@ -1354,13 +1354,22 @@ function injectPrintControlsIntoHtml(html: string, title: string): string {
       }
     </style>
   `;
+  const isBarcode = /barcode|label|sticker|tag/i.test(title);
   const isStatement = /ledger|statement|dossier|voucher|debit/i.test(title);
-  const previewTitle = isStatement ? 'Document Print Preview & Spooler' : 'Receipt Print Preview & Spooler';
-  const printBtnText = isStatement ? '🖨️ Print Document (Ctrl+P)' : '🖨️ Print Receipt (Ctrl+P)';
+  const previewTitle = isBarcode
+    ? 'Barcode Label Print Preview & Spooler'
+    : isStatement
+    ? 'Document Print Preview & Spooler'
+    : 'Receipt Print Preview & Spooler';
+  const printBtnText = isBarcode
+    ? '🖨️ Print Labels (Ctrl+P)'
+    : isStatement
+    ? '🖨️ Print Document (Ctrl+P)'
+    : '🖨️ Print Receipt (Ctrl+P)';
   const controlToolbar = `
     <div class="no-print" style="position: sticky; top: 0; background: #0f172a; color: white; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.15); z-index: 999999; margin-bottom: 14px; border-bottom: 2px solid #3b82f6; border-radius: 6px;">
       <div style="font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 8px;">
-        <span style="font-size: 16px;">${isStatement ? '📄' : '🧾'}</span>
+        <span style="font-size: 16px;">${isBarcode ? '🏷️' : isStatement ? '📄' : '🧾'}</span>
         <span>${previewTitle}</span>
       </div>
       <div style="display: flex; gap: 8px;">
@@ -1411,20 +1420,19 @@ export interface PrintPopupResult {
  * and falls back safely to in-page spooler / download if blocked.
  */
 export function openPrintPopup(html: string, title: string = 'Receipt_Print'): PrintPopupResult {
+  const augmentedHtml = injectPrintControlsIntoHtml(html, title);
   let blobUrl: string | undefined;
   try {
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8;' });
+    const blob = new Blob([augmentedHtml], { type: 'text/html;charset=utf-8;' });
     blobUrl = URL.createObjectURL(blob);
   } catch (e) {
     console.warn('Blob creation error:', e);
   }
 
-  const augmentedHtml = injectPrintControlsIntoHtml(html, title);
-
   // 1. Try launching an authentic browser popup window
   try {
-    const width = 800;
-    const height = 900;
+    const width = 900;
+    const height = 820;
     const left = typeof window !== 'undefined' ? Math.max(0, (window.screen.width - width) / 2) : 50;
     const top = typeof window !== 'undefined' ? Math.max(0, (window.screen.height - height) / 2) : 50;
     const features = `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,location=no,status=no,resizable=yes,scrollbars=yes`;
@@ -1434,14 +1442,18 @@ export function openPrintPopup(html: string, title: string = 'Receipt_Print'): P
       popup.document.open();
       popup.document.write(augmentedHtml);
       popup.document.close();
-      popup.focus();
+      try {
+        popup.focus();
+      } catch {
+        // Ignore cross-context focus errors
+      }
       return { success: true, openedPopup: true, blobUrl };
     }
   } catch (err) {
     console.warn('Direct popup window open failed:', err);
   }
 
-  // 2. Try window.open with Blob URL (bypasses some popup restrictions)
+  // 2. Try window.open with Blob URL (bypasses some popup/document.write restrictions)
   if (blobUrl) {
     try {
       const popup = window.open(blobUrl, '_blank');
@@ -1456,9 +1468,9 @@ export function openPrintPopup(html: string, title: string = 'Receipt_Print'): P
   // 3. Fallback to in-page print spooler
   const inPageOk = sendInPagePrint(html, title);
 
-  // 4. If everything is blocked (e.g. strict sandboxed preview), provide downloadable receipt
+  // 4. If everything is blocked (e.g. strict sandboxed preview), provide downloadable HTML
   if (!inPageOk && html) {
-    downloadHtmlDocument(html, `${title || 'receipt'}.html`);
+    downloadHtmlDocument(augmentedHtml, `${title || 'document'}.html`);
   }
 
   return { success: inPageOk, openedPopup: false, blobUrl };
@@ -1466,7 +1478,7 @@ export function openPrintPopup(html: string, title: string = 'Receipt_Print'): P
 
 /**
  * Direct in-page print execution using #app-print-root.
- * Injects document HTML, activates print stylesheet, and invokes native window.print().
+ * Extracts <style> tags into <head> and body markup into #app-print-root, then invokes window.print().
  */
 export function sendInPagePrint(html: string, title: string = 'Print_Document'): boolean {
   try {
@@ -1482,23 +1494,41 @@ export function sendInPagePrint(html: string, title: string = 'Print_Document'):
       document.title = title;
     }
 
-    // Extract any <style> tags to inject into <head> so @page and thermal paper sizes apply
-    const tempContainer = document.createElement('div');
-    tempContainer.innerHTML = html;
-    const styleEls = tempContainer.querySelectorAll('style');
-    const injectedStyles: HTMLStyleElement[] = [];
-    styleEls.forEach((st) => {
-      const cloned = document.createElement('style');
-      cloned.setAttribute('data-print-style', 'true');
-      cloned.textContent = st.textContent;
-      document.head.appendChild(cloned);
-      injectedStyles.push(cloned);
-    });
+    // Remove any stale injected print styles before adding the current job's styles
+    document.querySelectorAll('style[data-print-style="true"]').forEach((el) => el.remove());
 
-    printRoot.innerHTML = html;
+    // Extract styles & body content reliably via DOMParser when available
+    const injectedStyles: HTMLStyleElement[] = [];
+    let bodyContent = html;
+    if (typeof DOMParser !== 'undefined') {
+      const parsed = new DOMParser().parseFromString(html, 'text/html');
+      parsed.querySelectorAll('style').forEach((st) => {
+        const cloned = document.createElement('style');
+        cloned.setAttribute('data-print-style', 'true');
+        cloned.textContent = st.textContent;
+        document.head.appendChild(cloned);
+        injectedStyles.push(cloned);
+      });
+      bodyContent = parsed.body?.innerHTML || html;
+    } else {
+      const tempContainer = document.createElement('div');
+      tempContainer.innerHTML = html;
+      tempContainer.querySelectorAll('style').forEach((st) => {
+        const cloned = document.createElement('style');
+        cloned.setAttribute('data-print-style', 'true');
+        cloned.textContent = st.textContent;
+        document.head.appendChild(cloned);
+        injectedStyles.push(cloned);
+      });
+    }
+
+    printRoot.innerHTML = bodyContent;
     document.body.classList.add('app-printing-active');
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       document.title = prevTitle;
       document.body.classList.remove('app-printing-active');
       injectedStyles.forEach((st) => st.remove());
@@ -1511,15 +1541,15 @@ export function sendInPagePrint(html: string, title: string = 'Print_Document'):
       window.addEventListener('afterprint', cleanup, { once: true });
     }
 
-    // Safety fallback cleanup
-    setTimeout(cleanup, 2500);
+    // Long safety fallback (60s) so slow printer selection never blanks out the preview
+    setTimeout(cleanup, 60000);
 
     // Synchronous execution under user click gesture triggers the native system print popup
     window.print();
     return true;
   } catch (err) {
     console.error('In-page print execution failed:', err);
-    downloadHtmlDocument(html, `${title || 'receipt'}.html`);
+    downloadHtmlDocument(html, `${title || 'document'}.html`);
     return false;
   }
 }

@@ -26,8 +26,14 @@ import {
 } from 'lucide-react';
 import { StoreSettings, Location, IndustrialBarcodeSettings, BarcodeCipherSettings } from '../../types';
 import {
+  BarcodeLabelPreset,
   BarcodePrintItem,
   BarcodePrintOptions,
+  BARCODE_LABEL_PRESETS,
+  ZEBRA3_STANDARD_PAGE_WIDTH_MM,
+  ZEBRA3_STANDARD_PAGE_HEIGHT_MM,
+  MAX_BARCODE_COPIES_PER_ITEM,
+  resolveEffectiveBarcodeOptions,
   executePrintBarcodes,
   generateBarcodeSvg,
   encodePriceToCipher,
@@ -43,6 +49,19 @@ interface PrePrintAdjusterModalProps {
   onPrintExecuted: (totalCount: number) => void;
   onUpdateQuantities?: (quantities: Record<string, number>) => void;
   initialFocusTab?: 'layout' | 'stickers_count' | 'sides';
+  activePreset?: BarcodeLabelPreset;
+  fieldToggles?: {
+    showPrice?: boolean;
+    showWidth?: boolean;
+    showColor?: boolean;
+    showCategory?: boolean;
+    showRollBatch?: boolean;
+    showHsnCode?: boolean;
+    showStoreName?: boolean;
+    showBarcodeNumber?: boolean;
+    showPriceCipher?: boolean;
+    showMfdExp?: boolean;
+  };
 }
 
 export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
@@ -54,6 +73,8 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
   onPrintExecuted,
   onUpdateQuantities,
   initialFocusTab = 'sides',
+  activePreset,
+  fieldToggles,
 }) => {
   const { updateStoreSettings } = useApp();
   const industrial = storeSettings.industrialBarcodeSettings;
@@ -80,18 +101,19 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
     return map;
   });
 
-  // Sync local quantities whenever itemsToPrint changes
+  // Raw draft input strings so clearing/typing "15" doesn't snap back to "1"
+  const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
+
+  // Sync local quantities freshly every time the modal opens so edits in BarcodePrinterManager are never stale
   useEffect(() => {
-    setLocalQuantities((prev) => {
-      const next = { ...prev };
-      itemsToPrint.forEach((it) => {
-        if (next[it.fabric.id] === undefined) {
-          next[it.fabric.id] = it.quantity || 1;
-        }
-      });
-      return next;
+    if (!isOpen) return;
+    const fresh: Record<string, number> = {};
+    itemsToPrint.forEach((it) => {
+      fresh[it.fabric.id] = Math.max(1, Math.min(MAX_BARCODE_COPIES_PER_ITEM, it.quantity || 1));
     });
-  }, [itemsToPrint]);
+    setLocalQuantities(fresh);
+    setQtyDrafts({});
+  }, [isOpen]);
 
   // Initialize adjustment state from storeSettings defaults or Zebra3 system standard
   const [params, setParams] = useState({
@@ -250,9 +272,15 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
 
   // Helper to adjust individual sticker count
   const setSingleItemQty = (fabricId: string, count: number) => {
-    const safeCount = Math.max(1, Math.min(500, count || 1));
+    const safeCount = Math.max(1, Math.min(MAX_BARCODE_COPIES_PER_ITEM, Math.round(count || 1)));
     const next = { ...localQuantities, [fabricId]: safeCount };
     setLocalQuantities(next);
+    setQtyDrafts((prev) => {
+      if (prev[fabricId] === undefined) return prev;
+      const copy = { ...prev };
+      delete copy[fabricId];
+      return copy;
+    });
     if (onUpdateQuantities) {
       onUpdateQuantities(next);
     }
@@ -309,8 +337,8 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
 
   const handleResetDefaults = () => {
     const defaults = {
-      pageWidthMm: 112,
-      pageHeightMm: 24.5,
+      pageWidthMm: ZEBRA3_STANDARD_PAGE_WIDTH_MM,
+      pageHeightMm: ZEBRA3_STANDARD_PAGE_HEIGHT_MM,
       priceFontSize: 4,
       barcodeHeight: 8,
       codeFontSize: 3.2,
@@ -386,48 +414,71 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
   };
 
   const handleExecutePrint = () => {
-    if (effectiveItemsToPrint.length === 0) return;
+    if (effectiveItemsToPrint.length === 0) {
+      showToast('Select at least one fabric to print stickers.');
+      return;
+    }
 
-    const options: BarcodePrintOptions = {
-      preset: appliedParams.styleName === 'Zebra3' ? 'custom' : 'custom',
-      showPrice: pricePosition !== 'hidden',
-      showWidth: false,
-      showColor: false,
-      showCategory: false,
-      showRollBatch: false,
-      showHsnCode: false,
-      showStoreName: orgNamePosition !== 'hidden',
-      showBarcodeNumber: barcodeNumberPosition !== 'hidden',
-      showPriceCipher: cipherPosition !== 'hidden',
-      columnsCount,
-      borderStyle: 'solid_hairline',
-      customWidthMm: appliedParams.pageWidthMm,
-      customHeightMm: appliedParams.pageHeightMm,
+    const mappedPreset: BarcodeLabelPreset =
+      appliedParams.styleName === 'tag_50x25' ||
+      appliedParams.styleName === 'tag_38x25' ||
+      appliedParams.styleName === 'tag_50x35' ||
+      appliedParams.styleName === 'swatch_60x40' ||
+      appliedParams.styleName === 'bale_100x60'
+        ? appliedParams.styleName
+        : activePreset && BARCODE_LABEL_PRESETS[activePreset] && appliedParams.styleName !== 'Zebra3'
+        ? activePreset
+        : 'custom';
 
-      // Live Pre-Print Adjuster parameters
-      pageWidthMm: appliedParams.pageWidthMm,
-      pageHeightMm: appliedParams.pageHeightMm,
-      priceFontSize: appliedParams.priceFontSize,
-      barcodeHeight: appliedParams.barcodeHeight,
-      codeFontSize: appliedParams.codeFontSize,
-      nameFontSize: appliedParams.nameFontSize,
-      pcodeFontSize: appliedParams.pcodeFontSize,
-      bnameFontSize: appliedParams.bnameFontSize,
-      paddingMm: appliedParams.paddingMm,
-      styleName: appliedParams.styleName,
-      organizationName: orgName,
-      enableOrganizationName: orgNamePosition !== 'hidden',
-      enablePriceCode: cipherPosition !== 'hidden',
-      enableProductName: namePosition !== 'hidden',
-      enableSerialNumber,
+    const colGapMm = columnsCount > 1 ? (industrial?.horizontalGapMm ?? 2) : 0;
 
-      // Flexible Element Layout Placement
-      orgNamePosition,
-      pricePosition,
-      cipherPosition,
-      namePosition,
-      barcodeNumberPosition,
-    };
+    const options: BarcodePrintOptions = resolveEffectiveBarcodeOptions(
+      {
+        preset: mappedPreset,
+        showPrice: fieldToggles?.showPrice ?? (pricePosition !== 'hidden' && enableRetailPrice),
+        showWidth: fieldToggles?.showWidth ?? industrial?.defaultShowWidth ?? false,
+        showColor: fieldToggles?.showColor ?? industrial?.defaultShowColor ?? false,
+        showCategory: fieldToggles?.showCategory ?? industrial?.defaultShowCategory ?? false,
+        showRollBatch: fieldToggles?.showRollBatch ?? industrial?.defaultShowRollBatch ?? false,
+        showHsnCode: fieldToggles?.showHsnCode ?? industrial?.defaultShowHsnCode ?? false,
+        showMfdExp: fieldToggles?.showMfdExp ?? false,
+        showStoreName: fieldToggles?.showStoreName ?? (orgNamePosition !== 'hidden' && enableOrgName),
+        showBarcodeNumber: fieldToggles?.showBarcodeNumber ?? (barcodeNumberPosition !== 'hidden' && enableBarcodeNumber),
+        showPriceCipher: fieldToggles?.showPriceCipher ?? (cipherPosition !== 'hidden' && enablePriceCode),
+        columnsCount: (columnsCount === 3 ? 3 : columnsCount === 2 ? 2 : 1) as 1 | 2 | 3,
+        borderStyle: industrial?.borderStyle ?? 'none',
+        horizontalGapMm: colGapMm,
+        verticalGapMm: industrial?.verticalGapMm ?? 2,
+        barcodeLineWidth,
+        customWidthMm: appliedParams.pageWidthMm,
+        customHeightMm: appliedParams.pageHeightMm,
+
+        // Live Pre-Print Adjuster parameters
+        pageWidthMm: appliedParams.pageWidthMm,
+        pageHeightMm: appliedParams.pageHeightMm,
+        priceFontSize: appliedParams.priceFontSize,
+        barcodeHeight: appliedParams.barcodeHeight,
+        codeFontSize: appliedParams.codeFontSize,
+        nameFontSize: appliedParams.nameFontSize,
+        pcodeFontSize: appliedParams.pcodeFontSize,
+        bnameFontSize: appliedParams.bnameFontSize,
+        paddingMm: appliedParams.paddingMm,
+        styleName: appliedParams.styleName,
+        organizationName: orgName,
+        enableOrganizationName: orgNamePosition !== 'hidden' && enableOrgName,
+        enablePriceCode: cipherPosition !== 'hidden' && enablePriceCode,
+        enableProductName: namePosition !== 'hidden' && enableProductName,
+        enableSerialNumber,
+
+        // Flexible Element Layout Placement
+        orgNamePosition,
+        pricePosition,
+        cipherPosition,
+        namePosition,
+        barcodeNumberPosition,
+      },
+      storeSettings
+    );
 
     const success = executePrintBarcodes(effectiveItemsToPrint, options, storeSettings, currentLocation);
     if (success) {
@@ -436,6 +487,8 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
       }
       onPrintExecuted(totalLabelCount);
       onClose();
+    } else {
+      showToast('Print dialog was blocked by your browser. Allow pop-ups or check the downloaded HTML file.');
     }
   };
 
@@ -443,9 +496,14 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
 
   // Scale factor for on-screen millimeter to pixel visualization (~3.8px per mm)
   const scale = 3.8;
-  const colCount = Math.max(1, columnsCount);
-  const labelWidthPx =
-    ((appliedParams.pageWidthMm - appliedParams.paddingMm * 2 - (colCount - 1) * 2) / colCount) * scale;
+  const colCount = Math.max(1, Math.min(3, columnsCount));
+  const previewColGapMm = colCount > 1 ? (industrial?.horizontalGapMm ?? 2) : 0;
+  const singleLabelWidthMm = Math.max(
+    10,
+    (appliedParams.pageWidthMm - previewColGapMm * (colCount - 1)) / colCount
+  );
+  const labelWidthPx = singleLabelWidthMm * scale;
+  const previewGapPx = previewColGapMm * scale;
   const labelHeightPx = appliedParams.pageHeightMm * scale;
   const paddingPx = appliedParams.paddingMm * scale;
 
@@ -1002,11 +1060,27 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                       <input
                         type="number"
                         min="1"
-                        max="500"
-                        value={currentQty}
-                        onChange={(e) =>
-                          setSingleItemQty(item.fabric.id, parseInt(e.target.value) || 1)
-                        }
+                        max={MAX_BARCODE_COPIES_PER_ITEM}
+                        value={qtyDrafts[item.fabric.id] ?? String(currentQty)}
+                        onFocus={() => {
+                          setQtyDrafts((prev) => ({ ...prev, [item.fabric.id]: String(currentQty) }));
+                        }}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setQtyDrafts((prev) => ({ ...prev, [item.fabric.id]: raw }));
+                          const parsed = parseInt(raw, 10);
+                          if (Number.isFinite(parsed) && parsed >= 1) {
+                            const safe = Math.min(MAX_BARCODE_COPIES_PER_ITEM, parsed);
+                            const next = { ...localQuantities, [item.fabric.id]: safe };
+                            setLocalQuantities(next);
+                            if (onUpdateQuantities) onUpdateQuantities(next);
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = qtyDrafts[item.fabric.id];
+                          const parsed = raw !== undefined ? parseInt(raw, 10) : currentQty;
+                          setSingleItemQty(item.fabric.id, Number.isFinite(parsed) && parsed >= 1 ? parsed : 1);
+                        }}
                         className="w-12 h-6 px-1 text-center font-black text-slate-900 bg-white border border-slate-200 rounded text-xs focus:ring-1 focus:ring-emerald-500"
                       />
 
@@ -1017,6 +1091,22 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                         title="Increase 1 sticker"
                       >
                         <Plus className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSingleItemQty(item.fabric.id, currentQty + 5)}
+                        className="px-1.5 h-6 flex items-center justify-center rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-black cursor-pointer transition-all"
+                        title="Add 5 stickers"
+                      >
+                        +5
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSingleItemQty(item.fabric.id, currentQty + 10)}
+                        className="px-1.5 h-6 flex items-center justify-center rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-black cursor-pointer transition-all"
+                        title="Add 10 stickers"
+                      >
+                        +10
                       </button>
                       <span className="text-[10px] font-bold text-slate-500 px-1">
                         pcs
@@ -1188,27 +1278,37 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                   value={params.styleName}
                   onChange={(e) => {
                     const style = e.target.value;
-                    setParams((p) => ({ ...p, styleName: style }));
                     if (style === 'Zebra3') {
                       setColumnsCount(3);
-                      setParams((p) => ({ ...p, pageWidthMm: 112, pageHeightMm: 24.5 }));
-                    } else if (style === 'tag_50x25') {
-                      setColumnsCount(1);
-                      setParams((p) => ({ ...p, pageWidthMm: 50, pageHeightMm: 25 }));
-                    } else if (style === 'tag_38x25') {
-                      setColumnsCount(1);
-                      setParams((p) => ({ ...p, pageWidthMm: 38, pageHeightMm: 25 }));
-                    } else if (style === 'tag_100x50') {
-                      setColumnsCount(1);
-                      setParams((p) => ({ ...p, pageWidthMm: 100, pageHeightMm: 50 }));
+                      setParams((p) => ({
+                        ...p,
+                        styleName: style,
+                        pageWidthMm: ZEBRA3_STANDARD_PAGE_WIDTH_MM,
+                        pageHeightMm: ZEBRA3_STANDARD_PAGE_HEIGHT_MM,
+                      }));
+                    } else if (style === 'tag_50x25' || style === 'tag_38x25' || style === 'tag_50x35' || style === 'swatch_60x40' || style === 'bale_100x60') {
+                      const spec = BARCODE_LABEL_PRESETS[style];
+                      setColumnsCount(spec.columns);
+                      setParams((p) => ({
+                        ...p,
+                        styleName: style,
+                        pageWidthMm: spec.pageWidthMm,
+                        pageHeightMm: spec.pageHeightMm,
+                        paddingMm: spec.paddingMm,
+                        barcodeHeight: spec.barcodeHeightMm,
+                      }));
+                    } else {
+                      setParams((p) => ({ ...p, styleName: style }));
                     }
                   }}
                   className="w-full px-2 py-1 bg-white border border-slate-300 rounded font-semibold text-slate-900 focus:bg-white"
                 >
-                  <option value="Zebra3">Zebra3 (3-across Jewelry/Tag 112×24.5mm)</option>
-                  <option value="tag_50x25">Tag 50×25mm (1 Column Roll)</option>
-                  <option value="tag_38x25">Tag 38×25mm (1 Column Compact)</option>
-                  <option value="tag_100x50">Master Tag 100×50mm (Master Bale)</option>
+                  <option value="Zebra3">Zebra3 (3-across Tag {ZEBRA3_STANDARD_PAGE_WIDTH_MM}×{ZEBRA3_STANDARD_PAGE_HEIGHT_MM}mm)</option>
+                  <option value="tag_50x25">Tag {BARCODE_LABEL_PRESETS.tag_50x25.label} (1 Column Roll)</option>
+                  <option value="tag_38x25">Tag {BARCODE_LABEL_PRESETS.tag_38x25.label} (1 Column Compact)</option>
+                  <option value="tag_50x35">Tag {BARCODE_LABEL_PRESETS.tag_50x35.label} (Dual Wholesale)</option>
+                  <option value="swatch_60x40">Swatch {BARCODE_LABEL_PRESETS.swatch_60x40.label}</option>
+                  <option value="bale_100x60">Master Tag {BARCODE_LABEL_PRESETS.bale_100x60.label}</option>
                 </select>
               </div>
 
@@ -1313,20 +1413,20 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
               Live Pre-Print Preview (Total Page: {appliedParams.pageWidthMm}mm × {appliedParams.pageHeightMm}mm)
             </span>
             <span>
-              Calculated tag size: ~{((appliedParams.pageWidthMm - appliedParams.paddingMm * 2 - (colCount - 1) * 2) / colCount).toFixed(1)}mm × {appliedParams.pageHeightMm}mm each
+              Calculated tag size: {singleLabelWidthMm.toFixed(1)}mm × {appliedParams.pageHeightMm}mm each
             </span>
           </div>
 
           <div className="flex justify-center w-full">
             {/* Page Row Container */}
             <div
-              className="bg-white border-2 border-dashed border-slate-300 rounded-sm shadow-md flex gap-2 justify-center items-center overflow-hidden"
+              className="bg-white border-2 border-dashed border-slate-300 rounded-sm shadow-md flex justify-center items-center overflow-hidden"
               style={{
                 width: `${appliedParams.pageWidthMm * scale}px`,
-                height: `${appliedParams.pageHeightMm * scale}px`,
+                height: `${labelHeightPx}px`,
+                gap: `${previewGapPx}px`,
                 maxWidth: '100%',
                 boxSizing: 'border-box',
-                padding: `${paddingPx}px`,
               }}
             >
               {Array.from({ length: colCount }).map((_, tagIndex) => {
@@ -1342,7 +1442,7 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                     style={{
                       width: `${labelWidthPx}px`,
                       height: '100%',
-                      padding: `${appliedParams.paddingMm * 2.5}px`,
+                      padding: `${paddingPx}px`,
                       boxSizing: 'border-box',
                     }}
                   >
@@ -1449,7 +1549,13 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                             height: `${appliedParams.barcodeHeight * scale * 0.9}px`,
                           }}
                           dangerouslySetInnerHTML={{
-                            __html: generateBarcodeSvg(tagBarcode, 130, Math.round(appliedParams.barcodeHeight * scale * 0.9), false),
+                            __html: generateBarcodeSvg(
+                              tagBarcode,
+                              0,
+                              Math.round(appliedParams.barcodeHeight * scale * 0.9),
+                              false,
+                              barcodeLineWidth === 'thin' ? 1 : barcodeLineWidth === 'thick' ? 3 : 2
+                            ),
                           }}
                         />
 

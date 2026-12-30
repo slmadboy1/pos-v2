@@ -33,8 +33,11 @@ export interface BarcodePrintOptions {
   customHeightMm?: number;
   columnsCount?: 1 | 2 | 3;
   borderStyle?: 'none' | 'solid_hairline' | 'dashed';
+  horizontalGapMm?: number;
+  verticalGapMm?: number;
+  barcodeLineWidth?: 'thin' | 'medium' | 'thick';
 
-  // Live Pre-Print Adjuster Attributes (from Image 2)
+  // Live Pre-Print Adjuster Attributes
   pageWidthMm?: number; // e.g. 112
   pageHeightMm?: number; // e.g. 24.5
   priceFontSize?: number; // e.g. 4
@@ -334,55 +337,532 @@ export function explainCipherEncoding(
   return { finalCipher, steps };
 }
 
+// ----------------------------------------------------------------------
+// Canonical Barcode Label Presets & Physical Dimensions Registry
+// ----------------------------------------------------------------------
+export interface BarcodeLabelPresetSpec {
+  id: BarcodeLabelPreset;
+  label: string;
+  shortLabel: string;
+  description: string;
+  widthMm: number;
+  heightMm: number;
+  pageWidthMm: number;
+  pageHeightMm: number;
+  columns: 1 | 2 | 3;
+  colGapMm: number;
+  rowGapMm: number;
+  paddingMm: number;
+  barcodeHeightMm: number;
+  fontSizePx: number;
+  isSheet: boolean;
+  sheetCols?: number;
+  sheetRows?: number;
+  sheetMarginXMm?: number;
+  sheetMarginYMm?: number;
+}
+
+export const BARCODE_LABEL_PRESETS: Record<BarcodeLabelPreset, BarcodeLabelPresetSpec> = {
+  tag_50x25: {
+    id: 'tag_50x25',
+    label: '50mm × 25mm',
+    shortLabel: '50×25',
+    description: 'Standard Roll / Bolt Tag',
+    widthMm: 50,
+    heightMm: 25,
+    pageWidthMm: 50,
+    pageHeightMm: 25,
+    columns: 1,
+    colGapMm: 0,
+    rowGapMm: 2,
+    paddingMm: 2,
+    barcodeHeightMm: 8.5,
+    fontSizePx: 8.5,
+    isSheet: false,
+  },
+  tag_38x25: {
+    id: 'tag_38x25',
+    label: '38mm × 25mm',
+    shortLabel: '38×25',
+    description: 'Compact 1.5" Shelf Tag',
+    widthMm: 38,
+    heightMm: 25,
+    pageWidthMm: 38,
+    pageHeightMm: 25,
+    columns: 1,
+    colGapMm: 0,
+    rowGapMm: 2,
+    paddingMm: 1.5,
+    barcodeHeightMm: 7.5,
+    fontSizePx: 7.5,
+    isSheet: false,
+  },
+  tag_50x35: {
+    id: 'tag_50x35',
+    label: '50mm × 35mm',
+    shortLabel: '50×35',
+    description: 'Dual Wholesale Label',
+    widthMm: 50,
+    heightMm: 35,
+    pageWidthMm: 50,
+    pageHeightMm: 35,
+    columns: 1,
+    colGapMm: 0,
+    rowGapMm: 2,
+    paddingMm: 2,
+    barcodeHeightMm: 11,
+    fontSizePx: 9,
+    isSheet: false,
+  },
+  swatch_60x40: {
+    id: 'swatch_60x40',
+    label: '60mm × 40mm',
+    shortLabel: '60×40',
+    description: 'Fabric Swatch Tag',
+    widthMm: 60,
+    heightMm: 40,
+    pageWidthMm: 60,
+    pageHeightMm: 40,
+    columns: 1,
+    colGapMm: 0,
+    rowGapMm: 2,
+    paddingMm: 2.5,
+    barcodeHeightMm: 12,
+    fontSizePx: 10,
+    isSheet: false,
+  },
+  bale_100x60: {
+    id: 'bale_100x60',
+    label: '100mm × 60mm',
+    shortLabel: '100×60',
+    description: 'Master Carton / Bale',
+    widthMm: 100,
+    heightMm: 60,
+    pageWidthMm: 100,
+    pageHeightMm: 60,
+    columns: 1,
+    colGapMm: 0,
+    rowGapMm: 2,
+    paddingMm: 4,
+    barcodeHeightMm: 18,
+    fontSizePx: 12,
+    isSheet: false,
+  },
+  sheet_a4_24: {
+    id: 'sheet_a4_24',
+    label: 'A4 Sticker Sheet',
+    shortLabel: 'A4-24',
+    description: '24 Stickers (3×8 Grid, 64×33.9mm)',
+    // 3 * 64mm + 2 * 2mm = 196mm (fits inside 210mm A4 with 7mm left/right margin)
+    // 8 * 33.9mm + 7 * 0mm = 271.2mm (fits inside 297mm A4 with 12.9mm top/bottom margin)
+    widthMm: 64,
+    heightMm: 33.9,
+    pageWidthMm: 210,
+    pageHeightMm: 297,
+    columns: 3,
+    colGapMm: 2,
+    rowGapMm: 0,
+    paddingMm: 2,
+    barcodeHeightMm: 10.5,
+    fontSizePx: 9,
+    isSheet: true,
+    sheetCols: 3,
+    sheetRows: 8,
+    sheetMarginXMm: 7,
+    sheetMarginYMm: 12.9,
+  },
+  custom: {
+    id: 'custom',
+    label: 'Custom Size',
+    shortLabel: 'Custom',
+    description: 'User-defined Thermal Pitch',
+    widthMm: 50,
+    heightMm: 25,
+    pageWidthMm: 50,
+    pageHeightMm: 25,
+    columns: 1,
+    colGapMm: 2,
+    rowGapMm: 2,
+    paddingMm: 2,
+    barcodeHeightMm: 8,
+    fontSizePx: 9,
+    isSheet: false,
+  },
+};
+
+export const ZEBRA3_STANDARD_PAGE_WIDTH_MM = 112;
+export const ZEBRA3_STANDARD_PAGE_HEIGHT_MM = 24.5;
+export const MAX_BARCODE_COPIES_PER_ITEM = 500;
+
+export interface ResolvedBarcodeOptions extends Required<Pick<
+  BarcodePrintOptions,
+  | 'preset'
+  | 'showPrice'
+  | 'showWidth'
+  | 'showColor'
+  | 'showCategory'
+  | 'showRollBatch'
+  | 'showHsnCode'
+  | 'showStoreName'
+  | 'showBarcodeNumber'
+  | 'showPriceCipher'
+  | 'showMfdExp'
+  | 'columnsCount'
+  | 'borderStyle'
+  | 'horizontalGapMm'
+  | 'verticalGapMm'
+  | 'barcodeLineWidth'
+  | 'pageWidthMm'
+  | 'pageHeightMm'
+  | 'priceFontSize'
+  | 'barcodeHeight'
+  | 'codeFontSize'
+  | 'nameFontSize'
+  | 'pcodeFontSize'
+  | 'bnameFontSize'
+  | 'paddingMm'
+  | 'styleName'
+  | 'organizationName'
+  | 'enableOrganizationName'
+  | 'enablePriceCode'
+  | 'enableProductName'
+  | 'enableSerialNumber'
+  | 'orgNamePosition'
+  | 'pricePosition'
+  | 'cipherPosition'
+  | 'namePosition'
+  | 'barcodeNumberPosition'
+>> {
+  singleLabelWidthMm: number;
+  singleLabelHeightMm: number;
+  isSheet: boolean;
+  isMultiColumnRow: boolean;
+  printerDpi: 203 | 300 | 600;
+  darknessBurn: number;
+  printSpeedIps: number;
+  fontSizePx: number;
+  sheetMarginXMm: number;
+  sheetMarginYMm: number;
+}
+
+function clampNum(value: number | undefined, fallback: number, min: number, max: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
+function clampColumns(value: number | undefined, fallback: 1 | 2 | 3): 1 | 2 | 3 {
+  if (value === 3) return 3;
+  if (value === 2) return 2;
+  if (value === 1) return 1;
+  return fallback;
+}
+
 /**
- * Generates deterministic, crisp SVG barcode lines for Code 128 / EAN style representation
+ * Single canonical option resolver shared by HTML printing, live previews, ZPL, and TSPL.
+ * Ensures BarcodePrinterManager, PrePrintAdjusterModal, and BarcodeSettingsTab produce identical output.
+ */
+export function resolveEffectiveBarcodeOptions(
+  options: Partial<BarcodePrintOptions> = {},
+  settings?: StoreSettings
+): ResolvedBarcodeOptions {
+  const industrial: Partial<IndustrialBarcodeSettings> = settings?.industrialBarcodeSettings || {};
+  const cipher = settings?.barcodeCipher;
+
+  const preset: BarcodeLabelPreset =
+    options.preset && BARCODE_LABEL_PRESETS[options.preset]
+      ? options.preset
+      : industrial.labelPreset && BARCODE_LABEL_PRESETS[industrial.labelPreset]
+      ? industrial.labelPreset
+      : 'tag_50x25';
+
+  const spec = BARCODE_LABEL_PRESETS[preset];
+  const isSheet = spec.isSheet;
+  const styleName = options.styleName ?? industrial.printStyleName ?? (isSheet ? 'Standard' : 'Standard');
+  const isZebra3Style = styleName === 'Zebra3';
+
+  const rawCols = isSheet
+    ? spec.columns
+    : options.columnsCount ?? (isZebra3Style ? 3 : industrial.columnsCount ?? spec.columns);
+  const columnsCount = clampColumns(rawCols, isZebra3Style ? 3 : spec.columns);
+
+  const horizontalGapMm = isSheet
+    ? spec.colGapMm
+    : clampNum(options.horizontalGapMm ?? industrial.horizontalGapMm, columnsCount > 1 ? 2 : 0, 0, 15);
+  const verticalGapMm = isSheet
+    ? spec.rowGapMm
+    : clampNum(options.verticalGapMm ?? industrial.verticalGapMm, 2, 0, 15);
+
+  let pageWidthMm: number;
+  let pageHeightMm: number;
+  let singleLabelWidthMm: number;
+  let singleLabelHeightMm: number;
+
+  if (isSheet) {
+    pageWidthMm = spec.pageWidthMm;
+    pageHeightMm = spec.pageHeightMm;
+    singleLabelWidthMm = spec.widthMm;
+    singleLabelHeightMm = spec.heightMm;
+  } else if (isZebra3Style && preset !== 'bale_100x60' && preset !== 'swatch_60x40' && preset !== 'tag_50x35') {
+    const defaultW = columnsCount === 3 ? ZEBRA3_STANDARD_PAGE_WIDTH_MM : spec.pageWidthMm;
+    const defaultH = columnsCount === 3 ? ZEBRA3_STANDARD_PAGE_HEIGHT_MM : spec.pageHeightMm;
+    pageWidthMm = clampNum(
+      options.pageWidthMm ?? (preset === 'custom' ? options.customWidthMm ?? industrial.pageWidthMm ?? industrial.customWidthMm : industrial.pageWidthMm),
+      defaultW,
+      15,
+      210
+    );
+    pageHeightMm = clampNum(
+      options.pageHeightMm ?? (preset === 'custom' ? options.customHeightMm ?? industrial.pageHeightMm ?? industrial.customHeightMm : industrial.pageHeightMm),
+      defaultH,
+      10,
+      297
+    );
+    singleLabelWidthMm = Math.max(
+      10,
+      (pageWidthMm - horizontalGapMm * (columnsCount - 1)) / columnsCount
+    );
+    singleLabelHeightMm = pageHeightMm;
+  } else if (preset === 'custom') {
+    const customW = clampNum(options.pageWidthMm ?? options.customWidthMm ?? industrial.pageWidthMm ?? industrial.customWidthMm, spec.widthMm, 15, 210);
+    const customH = clampNum(options.pageHeightMm ?? options.customHeightMm ?? industrial.pageHeightMm ?? industrial.customHeightMm, spec.heightMm, 10, 297);
+    if (columnsCount > 1) {
+      pageWidthMm = customW;
+      pageHeightMm = customH;
+      singleLabelWidthMm = Math.max(
+        10,
+        (pageWidthMm - horizontalGapMm * (columnsCount - 1)) / columnsCount
+      );
+      singleLabelHeightMm = pageHeightMm;
+    } else {
+      pageWidthMm = customW;
+      pageHeightMm = customH;
+      singleLabelWidthMm = customW;
+      singleLabelHeightMm = customH;
+    }
+  } else {
+    // Fixed standard single-label roll preset (tag_50x25, tag_38x25, tag_50x35, swatch_60x40, bale_100x60)
+    // If multi-column roll is explicitly enabled, total strip width scales across columns + gaps.
+    singleLabelWidthMm = spec.widthMm;
+    singleLabelHeightMm = spec.heightMm;
+    pageWidthMm =
+      columnsCount > 1
+        ? singleLabelWidthMm * columnsCount + horizontalGapMm * (columnsCount - 1)
+        : singleLabelWidthMm;
+    pageHeightMm = singleLabelHeightMm;
+  }
+
+  const paddingMm = clampNum(options.paddingMm ?? industrial.labelPaddingMm, spec.paddingMm, 0.5, 10);
+  const barcodeHeight = clampNum(options.barcodeHeight ?? industrial.barcodeHeightMm, spec.barcodeHeightMm, 4, 40);
+
+  const isMultiColumnRow = !isSheet && (isZebra3Style || columnsCount > 1 || Boolean(options.orgNamePosition || options.pricePosition || options.cipherPosition));
+
+  const showPrice = options.showPrice ?? industrial.defaultShowRetailPrice ?? true;
+  const showStoreName = options.showStoreName ?? industrial.defaultShowStoreName ?? true;
+  const showBarcodeNumber = options.showBarcodeNumber ?? industrial.showHumanReadableText ?? true;
+  const showPriceCipher =
+    (options.showPriceCipher ?? industrial.defaultShowPriceCipher ?? (cipher?.enabled !== false)) &&
+    cipher?.enabled !== false;
+
+  const orgNamePosition =
+    options.orgNamePosition ??
+    industrial.orgNamePosition ??
+    (showStoreName ? (isMultiColumnRow ? 'left_vertical' : 'top_header') : 'hidden');
+  const pricePosition =
+    options.pricePosition ??
+    industrial.pricePosition ??
+    (showPrice ? (isMultiColumnRow ? 'top_large' : 'bottom_row') : 'hidden');
+  const cipherPosition =
+    options.cipherPosition ??
+    industrial.cipherPosition ??
+    (showPriceCipher ? (isMultiColumnRow ? 'right_vertical' : 'beside_code') : 'hidden');
+  const namePosition =
+    options.namePosition ??
+    industrial.namePosition ??
+    (industrial.defaultShowItemName === false ? 'hidden' : isMultiColumnRow ? 'bottom' : 'top');
+  const barcodeNumberPosition =
+    options.barcodeNumberPosition ??
+    industrial.humanTextPosition ??
+    (showBarcodeNumber ? 'below' : 'hidden');
+
+  const printerDpi: 203 | 300 | 600 =
+    industrial.printerDpi === 300 || industrial.printerDpi === 600 ? industrial.printerDpi : 203;
+
+  return {
+    preset,
+    showPrice,
+    showWidth: options.showWidth ?? industrial.defaultShowWidth ?? true,
+    showColor: options.showColor ?? industrial.defaultShowColor ?? true,
+    showCategory: options.showCategory ?? industrial.defaultShowCategory ?? true,
+    showRollBatch: options.showRollBatch ?? industrial.defaultShowRollBatch ?? true,
+    showHsnCode: options.showHsnCode ?? industrial.defaultShowHsnCode ?? false,
+    showStoreName,
+    showBarcodeNumber,
+    showPriceCipher,
+    showMfdExp: options.showMfdExp ?? false,
+    columnsCount,
+    borderStyle: options.borderStyle ?? industrial.borderStyle ?? 'none',
+    horizontalGapMm,
+    verticalGapMm,
+    barcodeLineWidth: options.barcodeLineWidth ?? industrial.barcodeLineWidth ?? 'medium',
+    pageWidthMm: Math.round(pageWidthMm * 100) / 100,
+    pageHeightMm: Math.round(pageHeightMm * 100) / 100,
+    singleLabelWidthMm: Math.round(singleLabelWidthMm * 100) / 100,
+    singleLabelHeightMm: Math.round(singleLabelHeightMm * 100) / 100,
+    priceFontSize: clampNum(options.priceFontSize ?? industrial.priceFontSize, 4, 1.5, 10),
+    barcodeHeight,
+    codeFontSize: clampNum(options.codeFontSize ?? industrial.codeFontSize, 2.8, 1.5, 7),
+    nameFontSize: clampNum(options.nameFontSize ?? industrial.nameFontSize, 2.4, 1.4, 6),
+    pcodeFontSize: clampNum(options.pcodeFontSize ?? industrial.pcodeFontSize, 2.6, 1.4, 6),
+    bnameFontSize: clampNum(options.bnameFontSize ?? industrial.bnameFontSize, 1.8, 1.2, 5),
+    paddingMm,
+    styleName,
+    organizationName:
+      options.organizationName ??
+      cipher?.organizationNameInBarcode ??
+      settings?.businessName ??
+      '',
+    enableOrganizationName:
+      options.enableOrganizationName ?? (cipher?.enableOrganizationName !== false && showStoreName),
+    enablePriceCode:
+      options.enablePriceCode ?? (cipher?.enablePriceCode !== false && showPriceCipher),
+    enableProductName:
+      options.enableProductName ?? (cipher?.enableProductName !== false && industrial.defaultShowItemName !== false),
+    enableSerialNumber: options.enableSerialNumber ?? cipher?.enableSerialNumber === true,
+    orgNamePosition,
+    pricePosition,
+    cipherPosition,
+    namePosition,
+    barcodeNumberPosition,
+    isSheet,
+    isMultiColumnRow,
+    printerDpi,
+    darknessBurn: clampNum(industrial.darknessBurn, 10, 1, 15),
+    printSpeedIps: clampNum(industrial.printSpeedIps, 4, 2, 6),
+    fontSizePx:
+      preset === 'custom'
+        ? singleLabelWidthMm < 40
+          ? 8
+          : singleLabelWidthMm >= 80
+          ? 11
+          : 9
+        : spec.fontSizePx,
+    sheetMarginXMm: spec.sheetMarginXMm ?? 0,
+    sheetMarginYMm: spec.sheetMarginYMm ?? 0,
+  };
+}
+
+// ----------------------------------------------------------------------
+// ISO/IEC 15417 Code 128B Encoder (Real, Scannable Vector Barcodes)
+// ----------------------------------------------------------------------
+// Exact bar/space module width patterns for Code 128 symbol values 0..106.
+// Values 0..105 sum to 11 modules (B S B S B S); Stop (106) sums to 13 modules (B S B S B S B).
+const CODE128_PATTERNS: readonly string[] = [
+  '212222', '222122', '222221', '121223', '121322', '131222', '122213', '122312', // 0-7
+  '132212', '221213', '221312', '231212', '112232', '122132', '122231', '113222', // 8-15
+  '123122', '123221', '223211', '221132', '221231', '213212', '223112', '312131', // 16-23
+  '311222', '321122', '321221', '312212', '322112', '322211', '212123', '212321', // 24-31
+  '232121', '111323', '131123', '131321', '112313', '132113', '132311', '211313', // 32-39
+  '231113', '231311', '112133', '112331', '132131', '113123', '113321', '133121', // 40-47
+  '313121', '211331', '231131', '213113', '213311', '213131', '311123', '311321', // 48-55
+  '331121', '312113', '312311', '332111', '314111', '221411', '431111', '111224', // 56-63
+  '111422', '121124', '121421', '141122', '141221', '112214', '112412', '122114', // 64-71
+  '122411', '142112', '142211', '241211', '221114', '413111', '241112', '134111', // 72-79
+  '111242', '121142', '121241', '114212', '124112', '124211', '411212', '421112', // 80-87
+  '421211', '212141', '214121', '412121', '111143', '111341', '131141', '114113', // 88-95
+  '114311', '411113', '411311', '113141', '114131', '311141', '411131', '211412', // 96-103
+  '211214', '211232', '2331112', // 104 (Start B), 105 (Start C), 106 (Stop)
+];
+
+const CODE128_START_B = 104;
+const CODE128_STOP = 106;
+const CODE128_QUIET_ZONE_MODULES = 10;
+
+export interface EncodedCode128 {
+  text: string;
+  values: number[];
+  checksum: number;
+  pattern: string;
+  totalModules: number;
+  quietZoneModules: number;
+}
+
+/**
+ * Encodes printable ASCII text (0x20–0x7E) into a valid ISO/IEC 15417 Code 128B symbol sequence.
+ * Unsupported characters are replaced with safe ASCII equivalents so the output is always scannable.
+ */
+export function encodeCode128B(rawText: string): EncodedCode128 {
+  const sanitized = String(rawText || '00000000')
+    .replace(/[^\x20-\x7E]/g, '')
+    .trim();
+  const text = sanitized.length > 0 ? sanitized : '00000000';
+
+  const values: number[] = [CODE128_START_B];
+  let weightedSum = CODE128_START_B;
+
+  for (let i = 0; i < text.length; i++) {
+    const val = text.charCodeAt(i) - 32;
+    values.push(val);
+    weightedSum += val * (i + 1);
+  }
+
+  const checksum = weightedSum % 103;
+  values.push(checksum);
+  values.push(CODE128_STOP);
+
+  const pattern = values.map((v) => CODE128_PATTERNS[v]).join('');
+  let symbolModules = 0;
+  for (let i = 0; i < pattern.length; i++) {
+    symbolModules += pattern.charCodeAt(i) - 48;
+  }
+
+  return {
+    text,
+    values,
+    checksum,
+    pattern,
+    totalModules: symbolModules + CODE128_QUIET_ZONE_MODULES * 2,
+    quietZoneModules: CODE128_QUIET_ZONE_MODULES,
+  };
+}
+
+/**
+ * Generates a real, scanner-compliant ISO/IEC 15417 Code 128B SVG barcode
+ * with exact integer module widths, 10x quiet zones, and crisp edge rendering.
  */
 export function generateBarcodeSvg(
   barcodeText: string,
   width = 180,
   height = 45,
-  showText = true
+  showText = true,
+  moduleScale = 2
 ): string {
-  const clean = (barcodeText || '00000000').replace(/[^a-zA-Z0-9-]/g, '');
-  // Deterministic bar widths based on char codes
+  const encoded = encodeCode128B(barcodeText);
+  const scale = Math.max(1, Math.round(moduleScale));
+  const safeHeight = Math.max(16, Math.round(height));
+  const textAreaHeight = showText ? Math.min(14, Math.max(10, Math.round(safeHeight * 0.28))) : 0;
+  const barHeight = Math.max(12, safeHeight - textAreaHeight);
+
+  const totalSvgWidth = encoded.totalModules * scale;
+  let x = encoded.quietZoneModules * scale;
   let barsHtml = '';
-  let currentX = 6;
-  const barHeight = showText ? Math.max(12, height - 12) : height;
 
-  // Start guard
-  barsHtml += `<rect x="${currentX}" y="0" width="2" height="${barHeight}" fill="#000" />`;
-  barsHtml += `<rect x="${currentX + 3}" y="0" width="1" height="${barHeight}" fill="#000" />`;
-  currentX += 6;
-
-  for (let i = 0; i < clean.length; i++) {
-    const code = clean.charCodeAt(i);
-    const w1 = (code % 3) + 1;
-    const w2 = ((code >> 1) % 2) + 1;
-    const w3 = ((code >> 2) % 3) + 1;
-
-    barsHtml += `<rect x="${currentX}" y="0" width="${w1}" height="${barHeight}" fill="#000" />`;
-    currentX += w1 + 1.5;
-    barsHtml += `<rect x="${currentX}" y="0" width="${w2}" height="${barHeight}" fill="#000" />`;
-    currentX += w2 + 2;
-    barsHtml += `<rect x="${currentX}" y="0" width="${w3}" height="${barHeight}" fill="#000" />`;
-    currentX += w3 + 1.5;
+  for (let i = 0; i < encoded.pattern.length; i++) {
+    const w = (encoded.pattern.charCodeAt(i) - 48) * scale;
+    if (i % 2 === 0) {
+      barsHtml += `<rect x="${x}" y="0" width="${w}" height="${barHeight}" fill="#000"/>`;
+    }
+    x += w;
   }
 
-  // Stop guard
-  barsHtml += `<rect x="${currentX}" y="0" width="2" height="${barHeight}" fill="#000" />`;
-  barsHtml += `<rect x="${currentX + 3}" y="0" width="2" height="${barHeight}" fill="#000" />`;
-  const totalSvgWidth = Math.max(width, currentX + 6);
+  const fontSize = Math.max(8, Math.min(12, Math.round(textAreaHeight * 0.82)));
+  const maxAttrWidth = Number.isFinite(width) && width > 0 ? `width="${width}"` : '';
 
-  return `
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalSvgWidth} ${height}" preserveAspectRatio="none" style="width: 100%; height: 100%; display: block; margin: 0 auto;">
-      ${barsHtml}
-      ${
-        showText
-          ? `<text x="${totalSvgWidth / 2}" y="${height - 1}" text-anchor="middle" font-size="9" font-family="monospace" fill="#222" font-weight="bold">${escapeHtml(clean)}</text>`
-          : ''
-      }
-    </svg>
-  `;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalSvgWidth} ${safeHeight}" preserveAspectRatio="xMidYMid meet" shape-rendering="crispEdges" role="img" aria-label="Barcode ${escapeHtml(encoded.text)}" ${maxAttrWidth} style="width:100%;height:100%;max-height:${safeHeight}px;display:block;margin:0 auto;background:#fff;"><rect x="0" y="0" width="${totalSvgWidth}" height="${safeHeight}" fill="#fff"/>${barsHtml}${
+    showText
+      ? `<text x="${totalSvgWidth / 2}" y="${safeHeight - 1}" text-anchor="middle" font-size="${fontSize}" font-family="'Courier New',Courier,monospace" font-weight="700" fill="#000" letter-spacing="0.5">${escapeHtml(encoded.text)}</text>`
+      : ''
+  }</svg>`;
 }
 
 function escapeHtml(text?: string): string {
@@ -395,229 +875,214 @@ function escapeHtml(text?: string): string {
     .replace(/'/g, '&#039;');
 }
 
+function getCipherTextForFabric(
+  fabric: FabricItem,
+  settings: StoreSettings,
+  showCipher: boolean
+): string {
+  if (!showCipher) return '';
+  const cipherConfig = settings.barcodeCipher;
+  const targetPriceVal =
+    cipherConfig?.targetPrice === 'retail_price'
+      ? fabric.retailPrice
+      : cipherConfig?.targetPrice === 'wholesale_price'
+      ? fabric.wholesalePrice || fabric.retailPrice * 0.85
+      : fabric.costPrice;
+  return encodePriceToCipher(targetPriceVal, cipherConfig);
+}
+
+function getModuleScaleForLineWidth(lineWidth: 'thin' | 'medium' | 'thick'): number {
+  if (lineWidth === 'thin') return 1;
+  if (lineWidth === 'thick') return 3;
+  return 2;
+}
+
 /**
- * Generates the HTML for printable barcode labels based on selected preset and items
+ * Generates the standardized HTML for printable barcode labels based on selected preset,
+ * saved industrial barcode settings, and items.
  */
 export function generateBarcodesHtml(
   items: BarcodePrintItem[],
   options: BarcodePrintOptions,
   settings: StoreSettings,
-  location: Location
+  _location: Location
 ): string {
   const currency = getCurrencySymbol(settings);
-  const isZebra3 = options.styleName === 'Zebra3' || (options.columnsCount === 3 && Boolean(options.pageWidthMm));
-  const isSheet = options.preset === 'sheet_a4_24';
-  const is50x25 = options.preset === 'tag_50x25';
-  const is60x40 = options.preset === 'swatch_60x40';
-  const is100x60 = options.preset === 'bale_100x60';
-  const is38x25 = options.preset === 'tag_38x25';
-  const is50x35 = options.preset === 'tag_50x35';
-  const isCustom = options.preset === 'custom';
+  const resolved = resolveEffectiveBarcodeOptions(options, settings);
+  const cipherConfig = settings.barcodeCipher;
 
-  // Live pre-print parameters
-  const pageWidthMm = options.pageWidthMm || (isZebra3 ? 112 : 50);
-  const pageHeightMm = options.pageHeightMm || (isZebra3 ? 24.5 : 25);
-  const priceFontSize = options.priceFontSize ?? 4;
-  const barcodeHeightMm = options.barcodeHeight ?? 8;
-  const codeFontSize = options.codeFontSize ?? 3.2;
-  const nameFontSize = options.nameFontSize ?? 2.5;
-  const pcodeFontSize = options.pcodeFontSize ?? 3;
-  const bnameFontSize = options.bnameFontSize ?? 1.8;
-  const paddingMm = options.paddingMm ?? 2;
-
-  // Sizing styles
-  let labelWidth = isZebra3 ? `${pageWidthMm}mm` : '50mm';
-  let labelHeight = `${pageHeightMm}mm`;
-  let labelPadding = `${paddingMm}mm`;
-  let fontSize = '9px';
-
-  if (is60x40) {
-    labelWidth = '60mm';
-    labelHeight = '40mm';
-    labelPadding = '2.5mm';
-    fontSize = '10px';
-  } else if (is100x60) {
-    labelWidth = '100mm';
-    labelHeight = '60mm';
-    labelPadding = '4mm';
-    fontSize = '12px';
-  } else if (is38x25) {
-    labelWidth = '38mm';
-    labelHeight = '25mm';
-    labelPadding = '1.5mm';
-    fontSize = '8px';
-  } else if (is50x35) {
-    labelWidth = '50mm';
-    labelHeight = '35mm';
-    labelPadding = '2mm';
-    fontSize = '9px';
-  } else if (isCustom && options.customWidthMm && options.customHeightMm) {
-    labelWidth = `${options.customWidthMm}mm`;
-    labelHeight = `${options.customHeightMm}mm`;
-    labelPadding = options.customWidthMm < 40 ? '1.5mm' : '2.5mm';
-    fontSize = options.customWidthMm < 40 ? '8px' : '9.5px';
-  } else if (isSheet) {
-    labelWidth = '66mm';
-    labelHeight = '35mm';
-    labelPadding = '2mm';
-    fontSize = '9px';
-  }
-
-  // Expand all items based on their requested quantity
+  // Expand all items based on their requested quantity (consistent cap across all UI screens)
   const expandedList: FabricItem[] = [];
   items.forEach((it) => {
-    const count = Math.max(1, Math.min(100, it.quantity || 1));
+    const count = Math.max(1, Math.min(MAX_BARCODE_COPIES_PER_ITEM, Math.round(it.quantity || 1)));
     for (let c = 0; c < count; c++) {
       expandedList.push(it.fabric);
     }
   });
 
-  const cipherConfig = settings.barcodeCipher;
-  const showCipher = options.showPriceCipher !== false && cipherConfig?.enabled !== false;
-  const orgName =
-    options.organizationName ||
-    cipherConfig?.organizationNameInBarcode ||
-    settings.businessName ||
-    "";
-  const enableOrgName =
-    options.enableOrganizationName !== undefined
-      ? options.enableOrganizationName
-      : cipherConfig?.enableOrganizationName !== false;
-  const enablePriceCode =
-    options.enablePriceCode !== undefined
-      ? options.enablePriceCode
-      : cipherConfig?.enablePriceCode !== false;
-  const enableProductName =
-    options.enableProductName !== undefined
-      ? options.enableProductName
-      : cipherConfig?.enableProductName !== false;
+  const orgName = resolved.organizationName || cipherConfig?.organizationNameInBarcode || settings.businessName || '';
+  const moduleScale = getModuleScaleForLineWidth(resolved.barcodeLineWidth);
 
-  const columnsCount = options.columnsCount || (isZebra3 ? 3 : 1);
+  const borderCss =
+    resolved.borderStyle === 'solid_hairline'
+      ? 'border: 0.5px solid #666;'
+      : resolved.borderStyle === 'dashed'
+      ? 'border: 0.75px dashed #888;'
+      : 'border: none;';
 
-  // Render Zebra3 layout
-  if (isZebra3) {
-    // Group into rows of 3 labels
+  // Unified multi-column / positioned label renderer (handles 1, 2, or 3 columns properly!)
+  if (resolved.isMultiColumnRow && !resolved.isSheet) {
+    const cols = resolved.columnsCount;
+    const gapMm = resolved.horizontalGapMm;
     const rows: FabricItem[][] = [];
-    for (let i = 0; i < expandedList.length; i += 3) {
-      rows.push(expandedList.slice(i, i + 3));
+    for (let i = 0; i < expandedList.length; i += cols) {
+      rows.push(expandedList.slice(i, i + cols));
     }
 
+    const totalGapWidthMm = gapMm * Math.max(0, cols - 1);
+    const colWidthCss =
+      cols === 1
+        ? '100%'
+        : totalGapWidthMm > 0
+        ? `calc((100% - ${totalGapWidthMm}mm) / ${cols})`
+        : `calc(100% / ${cols})`;
+
     const rowsHtml = rows
-      .map((rowItems) => {
+      .map((rowItems, rowIndex) => {
+        const isLastRow = rowIndex === rows.length - 1;
         const labelsHtml = rowItems
           .map((fabric) => {
             const barcodeValue = fabric.barcode || fabric.code;
-            const barcodeSvg = generateBarcodeSvg(barcodeValue, 120, 24, false);
-
-            let cipherText = '';
-            if (showCipher) {
-              const targetPriceVal =
-                cipherConfig?.targetPrice === 'retail_price'
-                  ? fabric.retailPrice
-                  : cipherConfig?.targetPrice === 'wholesale_price'
-                  ? fabric.wholesalePrice || fabric.retailPrice * 0.85
-                  : fabric.costPrice;
-              cipherText = encodePriceToCipher(targetPriceVal, cipherConfig);
-            }
-
-            const formattedPrice = `${currency}${fabric.retailPrice.toLocaleString('en-IN', {
+            const barcodeSvg = generateBarcodeSvg(barcodeValue, 0, Math.round(resolved.barcodeHeight * 4), false, moduleScale);
+            const cipherText = getCipherTextForFabric(fabric, settings, resolved.showPriceCipher && resolved.enablePriceCode);
+            const formattedPrice = `${currency}${Number(fabric.retailPrice || 0).toLocaleString('en-IN', {
               minimumFractionDigits: 2,
               maximumFractionDigits: 2,
             })}`;
 
-            // Element position resolvers
-            const orgNamePos = options.orgNamePosition || settings.industrialBarcodeSettings?.orgNamePosition || 'left_vertical';
-            const pricePos = options.pricePosition || settings.industrialBarcodeSettings?.pricePosition || 'top_large';
-            const cipherPos = options.cipherPosition || settings.industrialBarcodeSettings?.cipherPosition || 'right_vertical';
-            const namePos = options.namePosition || settings.industrialBarcodeSettings?.namePosition || 'bottom';
-            const codePos = options.barcodeNumberPosition || settings.industrialBarcodeSettings?.humanTextPosition || 'below';
+            const {
+              orgNamePosition: orgNamePos,
+              pricePosition: pricePos,
+              cipherPosition: cipherPos,
+              namePosition: namePos,
+              barcodeNumberPosition: codePos,
+              priceFontSize,
+              barcodeHeight: barcodeHeightMm,
+              codeFontSize,
+              nameFontSize,
+              pcodeFontSize,
+              bnameFontSize,
+              paddingMm,
+              enableOrganizationName: enableOrgName,
+              enablePriceCode,
+              enableProductName,
+              showPrice,
+              showBarcodeNumber,
+            } = resolved;
 
             // Top items
             let topElements = '';
             if (orgNamePos === 'top_header' && enableOrgName && orgName) {
-              topElements += `<div style="text-align: center; font-size: ${bnameFontSize}mm; font-weight: 800; text-transform: uppercase; color: #000; letter-spacing: 0.4px; line-height: 1.1; margin-bottom: 0.2mm; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(orgName)}</div>`;
+              topElements += `<div style="text-align:center;font-size:${bnameFontSize}mm;font-weight:800;text-transform:uppercase;color:#000;letter-spacing:0.4px;line-height:1.1;margin-bottom:0.2mm;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(orgName)}</div>`;
             }
             if (namePos === 'top' && enableProductName) {
-              topElements += `<div style="text-align: center; font-size: ${nameFontSize}mm; font-weight: 700; line-height: 1.1; color: #000; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 0.2mm;">${escapeHtml(fabric.name)}</div>`;
+              topElements += `<div style="text-align:center;font-size:${nameFontSize}mm;font-weight:700;line-height:1.1;color:#000;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:0.2mm;">${escapeHtml(fabric.name)}</div>`;
             }
-            if (pricePos === 'top_large' && options.showPrice !== false) {
-              topElements += `
-                <div style="text-align: center; font-weight: 800; font-size: ${priceFontSize}mm; line-height: 1.1; color: #000; display: flex; align-items: center; justify-content: center; gap: 1.5mm;">
-                  <span>${formattedPrice}</span>
-                  ${cipherPos === 'top_badge' && enablePriceCode && cipherText ? `<span style="font-family: monospace; font-size: ${pcodeFontSize}mm; font-weight: 900; background: #000; color: #fff; padding: 0.1mm 1mm; border-radius: 0.4mm;">${escapeHtml(cipherText)}</span>` : ''}
-                </div>
-              `;
+            if (pricePos === 'top_large' && showPrice) {
+              topElements += `<div style="text-align:center;font-weight:800;font-size:${priceFontSize}mm;line-height:1.1;color:#000;display:flex;align-items:center;justify-content:center;gap:1.2mm;"><span>${formattedPrice}</span>${
+                cipherPos === 'top_badge' && enablePriceCode && cipherText
+                  ? `<span style="font-family:monospace;font-size:${pcodeFontSize}mm;font-weight:900;background:#000;color:#fff;padding:0.1mm 0.9mm;border-radius:0.4mm;">${escapeHtml(cipherText)}</span>`
+                  : ''
+              }</div>`;
             }
 
-            // Left side item
+            // Left side
             let leftElement = '';
             if (orgNamePos === 'left_vertical' && enableOrgName && orgName) {
-              leftElement = `<div style="writing-mode: vertical-rl; font-size: ${bnameFontSize}mm; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap; user-select: none;">${escapeHtml(orgName)}</div>`;
+              leftElement = `<div style="writing-mode:vertical-rl;font-size:${bnameFontSize}mm;font-weight:700;text-transform:uppercase;letter-spacing:0.3px;line-height:1;height:100%;display:flex;align-items:center;justify-content:center;color:#000;white-space:nowrap;">${escapeHtml(orgName)}</div>`;
             } else if (cipherPos === 'left_vertical' && enablePriceCode && cipherText) {
-              leftElement = `<div style="writing-mode: vertical-rl; font-size: ${pcodeFontSize}mm; font-weight: 800; font-family: monospace; letter-spacing: 0.5px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap;">${escapeHtml(cipherText)}</div>`;
+              leftElement = `<div style="writing-mode:vertical-rl;font-size:${pcodeFontSize}mm;font-weight:800;font-family:monospace;letter-spacing:0.4px;line-height:1;height:100%;display:flex;align-items:center;justify-content:center;color:#000;white-space:nowrap;">${escapeHtml(cipherText)}</div>`;
             }
 
-            // Center code
+            // Barcode text above/below
             let centerCodeAbove = '';
             let centerCodeBelow = '';
-            if (codePos === 'above' && options.showBarcodeNumber !== false) {
-              centerCodeAbove = `<div style="font-family: monospace; font-size: ${codeFontSize}mm; font-weight: 800; line-height: 1.1; text-align: center; color: #000; margin-bottom: 0.2mm; letter-spacing: 0.5px;">${escapeHtml(barcodeValue)}</div>`;
+            if (codePos === 'above' && showBarcodeNumber) {
+              centerCodeAbove = `<div style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;line-height:1.1;text-align:center;color:#000;margin-bottom:0.2mm;letter-spacing:0.4px;">${escapeHtml(barcodeValue)}</div>`;
             }
-            if (codePos === 'below' && options.showBarcodeNumber !== false) {
+            if (codePos === 'below' && showBarcodeNumber) {
               if (cipherPos === 'beside_code' && enablePriceCode && cipherText) {
-                centerCodeBelow = `<div style="display: flex; align-items: center; justify-content: center; gap: 1.2mm; margin-top: 0.2mm;"><span style="font-family: monospace; font-size: ${codeFontSize}mm; font-weight: 800; color: #000;">${escapeHtml(barcodeValue)}</span><span style="font-family: monospace; font-size: ${pcodeFontSize}mm; font-weight: 900; background: #000; color: #fff; padding: 0.1mm 0.8mm; border-radius: 0.4mm;">${escapeHtml(cipherText)}</span></div>`;
+                centerCodeBelow = `<div style="display:flex;align-items:center;justify-content:center;gap:1mm;margin-top:0.2mm;"><span style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;color:#000;">${escapeHtml(barcodeValue)}</span><span style="font-family:monospace;font-size:${pcodeFontSize}mm;font-weight:900;background:#000;color:#fff;padding:0.1mm 0.8mm;border-radius:0.4mm;">${escapeHtml(cipherText)}</span></div>`;
               } else {
-                centerCodeBelow = `<div style="font-family: monospace; font-size: ${codeFontSize}mm; font-weight: 800; line-height: 1.1; text-align: center; color: #000; margin-top: 0.2mm; letter-spacing: 0.5px;">${escapeHtml(barcodeValue)}</div>`;
+                centerCodeBelow = `<div style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;line-height:1.1;text-align:center;color:#000;margin-top:0.2mm;letter-spacing:0.4px;">${escapeHtml(barcodeValue)}</div>`;
               }
             }
 
-            // Right side item
+            // Right side
             let rightElement = '';
             if (cipherPos === 'right_vertical' && enablePriceCode && cipherText) {
-              rightElement = `<div style="writing-mode: vertical-rl; font-size: ${pcodeFontSize}mm; font-weight: 800; font-family: monospace; letter-spacing: 0.5px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap;">${escapeHtml(cipherText)}</div>`;
+              rightElement = `<div style="writing-mode:vertical-rl;font-size:${pcodeFontSize}mm;font-weight:800;font-family:monospace;letter-spacing:0.4px;line-height:1;height:100%;display:flex;align-items:center;justify-content:center;color:#000;white-space:nowrap;">${escapeHtml(cipherText)}</div>`;
             } else if (orgNamePos === 'right_vertical' && enableOrgName && orgName) {
-              rightElement = `<div style="writing-mode: vertical-rl; font-size: ${bnameFontSize}mm; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap; user-select: none;">${escapeHtml(orgName)}</div>`;
-            } else if (pricePos === 'right_vertical' && options.showPrice !== false) {
-              rightElement = `<div style="writing-mode: vertical-rl; font-size: ${priceFontSize}mm; font-weight: 800; line-height: 1; height: 100%; display: flex; align-items: center; justify-content: center; color: #000; white-space: nowrap;">${formattedPrice}</div>`;
+              rightElement = `<div style="writing-mode:vertical-rl;font-size:${bnameFontSize}mm;font-weight:700;text-transform:uppercase;letter-spacing:0.3px;line-height:1;height:100%;display:flex;align-items:center;justify-content:center;color:#000;white-space:nowrap;">${escapeHtml(orgName)}</div>`;
+            } else if (pricePos === 'right_vertical' && showPrice) {
+              rightElement = `<div style="writing-mode:vertical-rl;font-size:${priceFontSize}mm;font-weight:800;line-height:1;height:100%;display:flex;align-items:center;justify-content:center;color:#000;white-space:nowrap;">${formattedPrice}</div>`;
             }
+
+            // Optional compact metadata line (only when explicitly enabled & space permits)
+            const extraMetaParts: string[] = [];
+            if (resolved.showRollBatch && (fabric.rollId || fabric.batchNumber)) {
+              extraMetaParts.push(`R:${fabric.rollId || 'STD'}`);
+            }
+            if (resolved.showWidth && fabric.widthInches) {
+              extraMetaParts.push(`${fabric.widthInches}"W`);
+            }
+            if (resolved.showCategory && fabric.category) {
+              extraMetaParts.push(fabric.category);
+            }
+            if (resolved.showMfdExp && fabric.expiryDate) {
+              extraMetaParts.push(`EXP:${fabric.expiryDate}`);
+            }
+            const extraMetaHtml =
+              extraMetaParts.length > 0 && resolved.singleLabelHeightMm >= 28
+                ? `<div style="text-align:center;font-size:${Math.max(1.4, nameFontSize - 0.5)}mm;font-family:monospace;color:#222;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(extraMetaParts.join(' · '))}</div>`
+                : '';
 
             // Bottom items
             let bottomElements = '';
             if (namePos === 'bottom' && enableProductName) {
-              bottomElements += `<div style="text-align: center; font-size: ${nameFontSize}mm; font-weight: 700; line-height: 1.1; color: #000; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">${escapeHtml(fabric.name)}</div>`;
+              bottomElements += `<div style="text-align:center;font-size:${nameFontSize}mm;font-weight:700;line-height:1.1;color:#000;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(fabric.name)}</div>`;
             }
+            bottomElements += extraMetaHtml;
             if (pricePos === 'bottom_row' || cipherPos === 'bottom' || orgNamePos === 'bottom') {
-              bottomElements += `
-                <div style="display: flex; align-items: center; justify-content: space-between; gap: 1mm; margin-top: 0.2mm;">
-                  ${orgNamePos === 'bottom' && enableOrgName ? `<span style="font-size: ${bnameFontSize}mm; font-weight: 700; text-transform: uppercase;">${escapeHtml(orgName)}</span>` : '<span></span>'}
-                  ${cipherPos === 'bottom' && enablePriceCode && cipherText ? `<span style="font-family: monospace; font-size: ${pcodeFontSize}mm; font-weight: 900; background: #000; color: #fff; padding: 0.2mm 0.8mm; border-radius: 0.4mm;">${escapeHtml(cipherText)}</span>` : ''}
-                  ${pricePos === 'bottom_row' && options.showPrice !== false ? `<span style="font-weight: 800; font-size: ${priceFontSize}mm; color: #000;">${formattedPrice}</span>` : ''}
-                </div>
-              `;
+              bottomElements += `<div style="display:flex;align-items:center;justify-content:space-between;gap:1mm;margin-top:0.2mm;">${
+                orgNamePos === 'bottom' && enableOrgName && orgName
+                  ? `<span style="font-size:${bnameFontSize}mm;font-weight:700;text-transform:uppercase;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(orgName)}</span>`
+                  : '<span></span>'
+              }${
+                cipherPos === 'bottom' && enablePriceCode && cipherText
+                  ? `<span style="font-family:monospace;font-size:${pcodeFontSize}mm;font-weight:900;background:#000;color:#fff;padding:0.15mm 0.8mm;border-radius:0.4mm;">${escapeHtml(cipherText)}</span>`
+                  : ''
+              }${
+                pricePos === 'bottom_row' && showPrice
+                  ? `<span style="font-weight:800;font-size:${priceFontSize}mm;color:#000;">${formattedPrice}</span>`
+                  : ''
+              }</div>`;
             }
-
-            const colWidth = columnsCount === 3 ? 'calc((100% - 4mm) / 3)' : columnsCount === 2 ? 'calc((100% - 2mm) / 2)' : '100%';
 
             return `
-              <div class="zebra3-label" style="width: ${colWidth}; height: 100%; box-sizing: border-box; border: 0.5px solid #888; padding: ${paddingMm}mm; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; background: #fff;">
+              <div class="zebra3-label barcode-label" style="width:${colWidthCss};height:100%;box-sizing:border-box;${borderCss}padding:${paddingMm}mm;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;background:#fff;">
                 ${topElements}
-
-                <!-- MIDDLE ROW -->
-                <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; flex: 1; margin: 0.3mm 0; overflow: hidden;">
+                <div style="display:flex;align-items:center;justify-content:space-between;width:100%;flex:1;margin:0.3mm 0;overflow:hidden;min-height:0;">
                   ${leftElement}
-
-                  <!-- CENTER: BARCODE & CODE -->
-                  <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; flex: 1; min-width: 0; padding: 0 1mm; height: 100%;">
+                  <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;min-width:0;padding:0 0.6mm;height:100%;">
                     ${centerCodeAbove}
-                    <div style="height: ${barcodeHeightMm}mm; width: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden;">
+                    <div style="height:${barcodeHeightMm}mm;width:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;">
                       ${barcodeSvg}
                     </div>
                     ${centerCodeBelow}
                   </div>
-
                   ${rightElement}
                 </div>
-
                 ${bottomElements}
               </div>
             `;
@@ -625,135 +1090,120 @@ export function generateBarcodesHtml(
           .join('');
 
         return `
-          <div class="zebra3-page-row" style="width: ${pageWidthMm}mm; height: ${pageHeightMm}mm; display: flex; gap: 2mm; box-sizing: border-box; page-break-after: always; break-after: page; margin-bottom: 2mm;">
+          <div class="zebra3-page-row" style="width:${resolved.pageWidthMm}mm;height:${resolved.pageHeightMm}mm;display:flex;gap:${gapMm}mm;box-sizing:border-box;${
+            isLastRow ? '' : 'page-break-after:always;break-after:page;'
+          }margin-bottom:${isLastRow ? 0 : resolved.verticalGapMm}mm;">
             ${labelsHtml}
           </div>
         `;
       })
       .join('');
 
-    return `
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <meta charset="utf-8" />
-          <title>Zebra3 Barcode Labels - ${expandedList.length} tags</title>
-          <style>
-            @page {
-              size: ${pageWidthMm}mm ${pageHeightMm}mm;
-              margin: 0mm;
-            }
-            * {
-              box-sizing: border-box;
-              margin: 0;
-              padding: 0;
-            }
-            body {
-              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-              background: #fff;
-              color: #000;
-              -webkit-print-color-adjust: exact;
-              print-color-adjust: exact;
-            }
-            .zebra3-container {
-              display: flex;
-              flex-direction: column;
-            }
-            @media print {
-              body {
-                background: none;
-              }
-              .no-print {
-                display: none !important;
-              }
-              .zebra3-page-row {
-                margin-bottom: 0 !important;
-              }
-            }
-          </style>
-        </head>
-        <body>
-          <div class="zebra3-container">
-            ${rowsHtml}
-          </div>
-        </body>
-      </html>
-    `;
+    return `<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Barcode Labels - ${expandedList.length} tags (${resolved.styleName})</title>
+    <style>
+      @page {
+        size: ${resolved.pageWidthMm}mm ${resolved.pageHeightMm}mm;
+        margin: 0mm;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #fff;
+        color: #000;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .zebra3-container { display: flex; flex-direction: column; }
+      @media print {
+        body { background: none; }
+        .no-print { display: none !important; }
+        .zebra3-page-row { margin-bottom: 0 !important; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="zebra3-container">
+      ${rowsHtml}
+    </div>
+  </body>
+</html>`;
   }
+
+  // Standard single-label thermal roll & A4 24-sticker sheet layout
+  const labelWidthMm = resolved.singleLabelWidthMm;
+  const labelHeightMm = resolved.singleLabelHeightMm;
+  const barcodeHeightPx = Math.max(
+    18,
+    Math.round(resolved.barcodeHeight * (resolved.isSheet ? 3.5 : 3.2))
+  );
 
   const labelCardsHtml = expandedList
     .map((fabric) => {
       const barcodeValue = fabric.barcode || fabric.code;
       const barcodeSvg = generateBarcodeSvg(
         barcodeValue,
-        is100x60 ? 260 : is60x40 ? 190 : is38x25 ? 130 : 160,
-        is100x60 ? 55 : is60x40 ? 38 : is38x25 ? 24 : 28
+        0,
+        barcodeHeightPx,
+        resolved.showBarcodeNumber && resolved.barcodeNumberPosition !== 'hidden',
+        moduleScale
       );
-
-      // Calculate secret price cipher
-      let cipherText = '';
-      if (showCipher) {
-        const targetPriceVal =
-          cipherConfig?.targetPrice === 'retail_price'
-            ? fabric.retailPrice
-            : cipherConfig?.targetPrice === 'wholesale_price'
-            ? (fabric.wholesalePrice || fabric.retailPrice * 0.85)
-            : fabric.costPrice;
-        cipherText = encodePriceToCipher(targetPriceVal, cipherConfig);
-      }
+      const cipherText = getCipherTextForFabric(fabric, settings, resolved.showPriceCipher && resolved.enablePriceCode);
 
       return `
         <div class="barcode-label">
           ${
-            options.showStoreName
-              ? `<div class="store-header truncate">${escapeHtml(cipherConfig?.organizationNameInBarcode || settings.businessName || '')}</div>`
+            resolved.showStoreName && resolved.enableOrganizationName && orgName
+              ? `<div class="store-header truncate">${escapeHtml(orgName)}</div>`
               : ''
           }
-          <div class="fabric-title truncate">${escapeHtml(fabric.name)}</div>
-          
-          <div class="barcode-wrapper">
+          ${
+            resolved.enableProductName
+              ? `<div class="fabric-title truncate">${escapeHtml(fabric.name)}</div>`
+              : ''
+          }
+          <div class="barcode-wrapper" style="height:${resolved.barcodeHeight}mm;">
             ${barcodeSvg}
           </div>
-
           <div class="meta-row">
             <span class="code-badge">[${escapeHtml(fabric.code)}]</span>
-            ${options.showCategory ? `<span class="cat-badge">${escapeHtml(fabric.category)}</span>` : ''}
-            ${options.showWidth && fabric.widthInches ? `<span>${fabric.widthInches}" W</span>` : ''}
+            ${resolved.showCategory ? `<span class="cat-badge truncate">${escapeHtml(fabric.category)}</span>` : ''}
+            ${resolved.showWidth && fabric.widthInches ? `<span>${fabric.widthInches}" W</span>` : ''}
             ${cipherText ? `<span class="cipher-badge" title="Cost Code Cipher">${escapeHtml(cipherText)}</span>` : ''}
           </div>
           ${
-            options.showMfdExp && (fabric.mfdDate || fabric.expiryDate)
-              ? `<div class="meta-row" style="font-size: 72%; font-family: monospace; color: #111; margin-top: 0.5px;">${
+            resolved.showMfdExp && (fabric.mfdDate || fabric.expiryDate)
+              ? `<div class="meta-row" style="font-size:72%;font-family:monospace;color:#111;margin-top:0.5px;">${
                   fabric.mfdDate ? `<span>MFD:${escapeHtml(fabric.mfdDate)}</span>` : '<span></span>'
-                }${fabric.expiryDate ? `<span style="font-weight: 800;">EXP:${escapeHtml(fabric.expiryDate)}</span>` : ''}</div>`
+                }${fabric.expiryDate ? `<span style="font-weight:800;">EXP:${escapeHtml(fabric.expiryDate)}</span>` : ''}</div>`
               : ''
           }
-
           <div class="bottom-row">
             ${
-              options.showRollBatch
-                ? `<span class="roll-info">Roll: ${escapeHtml(fabric.rollId || 'STD')} • ${escapeHtml(fabric.batchNumber || 'B-01')}</span>`
-                : options.showColor
-                ? `<span class="roll-info">${escapeHtml(fabric.color || '')}</span>`
+              resolved.showRollBatch
+                ? `<span class="roll-info truncate">Roll:${escapeHtml(fabric.rollId || 'STD')} · ${escapeHtml(fabric.batchNumber || 'B-01')}</span>`
+                : resolved.showColor
+                ? `<span class="roll-info truncate">${escapeHtml(fabric.color || '')}</span>`
                 : '<span></span>'
             }
             <div class="price-side">
               ${
-                ((fabric.discountValue !== undefined && fabric.discountValue > 0) || Boolean(fabric.isOfferItem && fabric.offerDiscountPercent))
-                  ? `<span class="disc-pill" style="display: inline-block; background: #111; color: #fff; font-size: 75%; font-weight: 800; padding: 0.5px 3px; border-radius: 2px; margin-right: 2px;">${
+                (fabric.discountValue !== undefined && fabric.discountValue > 0) ||
+                Boolean(fabric.isOfferItem && fabric.offerDiscountPercent)
+                  ? `<span class="disc-pill">${
                       fabric.discountType === 'fixed'
-                        ? `-${currency}${fabric.discountValue?.toFixed(2)}`
+                        ? `-${currency}${Number(fabric.discountValue || 0).toFixed(2)}`
                         : `-${fabric.discountValue || fabric.offerDiscountPercent}%`
                     }</span>`
                   : ''
               }
               ${
-                options.showPrice
-                  ? `<span class="price-tag">${currency}${fabric.retailPrice.toFixed(2)}/${fabric.unit || 'm'}</span>`
-                  : ''
-              }
-              ${
-                !options.showPrice && cipherText
+                resolved.showPrice
+                  ? `<span class="price-tag">${currency}${Number(fabric.retailPrice || 0).toFixed(2)}/${escapeHtml(fabric.unit || 'm')}</span>`
+                  : !resolved.showPrice && cipherText
                   ? `<span class="cipher-tag">${escapeHtml(cipherText)}</span>`
                   : ''
               }
@@ -764,162 +1214,158 @@ export function generateBarcodesHtml(
     })
     .join('');
 
-  const borderStyleClass =
-    options.borderStyle === 'solid_hairline'
-      ? 'border: 0.5px solid #888;'
-      : options.borderStyle === 'dashed'
-      ? 'border: 1px dashed #aaa;'
-      : isSheet
-      ? 'border: 1px dashed #ccc;'
+  const pageSizeCss = resolved.isSheet
+    ? 'A4 portrait'
+    : `${labelWidthMm}mm ${labelHeightMm}mm`;
+  const pageMarginCss = resolved.isSheet
+    ? `${resolved.sheetMarginYMm}mm ${resolved.sheetMarginXMm}mm`
+    : '0mm';
+  const printBorderCss =
+    resolved.borderStyle === 'solid_hairline'
+      ? 'border: 0.5px solid #666;'
+      : resolved.borderStyle === 'dashed'
+      ? 'border: 0.75px dashed #888;'
       : 'border: none;';
 
-  return `
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <meta charset="utf-8" />
-        <title>Barcode Labels - ${expandedList.length} tags</title>
-        <style>
-          @page {
-            size: ${isSheet ? 'A4 portrait' : `${labelWidth} ${labelHeight}`};
-            margin: ${isSheet ? '8mm' : '0mm'};
-          }
-          * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-          }
-          body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            background: #fff;
-            color: #000;
-            font-size: ${fontSize};
-            -webkit-print-color-adjust: exact;
-            print-color-adjust: exact;
-          }
-          .labels-container {
-            display: flex;
-            flex-wrap: wrap;
-            gap: ${isSheet ? '2.5mm' : columnsCount > 1 ? '2mm' : '0'};
-            justify-content: ${isSheet ? 'center' : 'flex-start'};
-            align-content: flex-start;
-          }
-          .barcode-label {
-            width: ${labelWidth};
-            height: ${labelHeight};
-            padding: ${labelPadding};
-            background: #fff;
-            ${borderStyleClass}
-            page-break-inside: avoid;
-            display: flex;
-            flex-direction: column;
-            justify-content: space-between;
-            overflow: hidden;
-          }
-          .store-header {
-            font-size: 80%;
-            font-weight: 800;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-            color: #222;
-            text-align: center;
-            line-height: 1.1;
-          }
-          .fabric-title {
-            font-size: 95%;
-            font-weight: 700;
-            line-height: 1.15;
-            color: #000;
-            text-align: center;
-            margin-top: 1px;
-          }
-          .barcode-wrapper {
-            margin: 1px 0;
-            text-align: center;
-          }
-          .meta-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            font-size: 80%;
-            color: #222;
-            font-weight: 600;
-            line-height: 1.2;
-            gap: 2px;
-          }
-          .code-badge {
-            font-family: monospace;
-            font-weight: bold;
-          }
-          .cipher-badge {
-            font-family: monospace;
-            font-weight: 900;
-            letter-spacing: 0.6px;
-            background: #000;
-            color: #fff;
-            padding: 0.5px 3.5px;
-            border-radius: 2px;
-            font-size: 82%;
-            display: inline-block;
-          }
-          .bottom-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            border-top: 1px solid #111;
-            padding-top: 2px;
-            margin-top: 1px;
-            font-size: 85%;
-          }
-          .price-side {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-          }
-          .roll-info {
-            font-size: 80%;
-            color: #444;
-            font-family: monospace;
-          }
-          .price-tag {
-            font-weight: 800;
-            font-size: 110%;
-            color: #000;
-          }
-          .cipher-tag {
-            font-family: monospace;
-            font-weight: 800;
-            font-size: 95%;
-            background: #000;
-            color: #fff;
-            padding: 1px 4px;
-            border-radius: 2px;
-          }
-          .truncate {
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-          }
-          @media print {
-            body {
-              background: none;
-            }
-            .no-print {
-              display: none !important;
-            }
-            .barcode-label {
-              ${options.borderStyle === 'dashed' ? 'border: 1px dashed #aaa;' : 'border: none;'}
-            }
-          }
-        </style>
-      </head>
-      <body>
-        <div class="labels-container">
-          ${labelCardsHtml}
-        </div>
-      </body>
-    </html>
-  `;
+  return `<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Barcode Labels - ${expandedList.length} tags</title>
+    <style>
+      @page {
+        size: ${pageSizeCss};
+        margin: ${pageMarginCss};
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #fff;
+        color: #000;
+        font-size: ${resolved.fontSizePx}px;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .labels-container {
+        ${
+          resolved.isSheet
+            ? `display: grid;
+               grid-template-columns: repeat(${BARCODE_LABEL_PRESETS.sheet_a4_24.sheetCols || 3}, ${labelWidthMm}mm);
+               column-gap: ${resolved.horizontalGapMm}mm;
+               row-gap: ${resolved.verticalGapMm}mm;
+               justify-content: center;
+               align-content: start;`
+            : `display: flex;
+               flex-direction: column;`
+        }
+      }
+      .barcode-label {
+        width: ${labelWidthMm}mm;
+        height: ${labelHeightMm}mm;
+        padding: ${resolved.paddingMm}mm;
+        background: #fff;
+        ${resolved.borderStyle === 'none' && resolved.isSheet ? 'border: 0.4px dashed #cbd5e1;' : borderCss}
+        page-break-inside: avoid;
+        break-inside: avoid;
+        ${resolved.isSheet ? '' : 'page-break-after: always; break-after: page;'}
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        overflow: hidden;
+      }
+      ${resolved.isSheet ? '' : '.barcode-label:last-child { page-break-after: auto; break-after: auto; }'}
+      .store-header {
+        font-size: 80%;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.4px;
+        color: #111;
+        text-align: center;
+        line-height: 1.1;
+      }
+      .fabric-title {
+        font-size: 95%;
+        font-weight: 700;
+        line-height: 1.12;
+        color: #000;
+        text-align: center;
+      }
+      .barcode-wrapper {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        margin: 0.5mm 0;
+        overflow: hidden;
+      }
+      .meta-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 78%;
+        color: #111;
+        font-weight: 600;
+        line-height: 1.15;
+        gap: 2px;
+      }
+      .code-badge { font-family: monospace; font-weight: 700; }
+      .cat-badge { max-width: 45%; }
+      .cipher-badge {
+        font-family: monospace;
+        font-weight: 900;
+        letter-spacing: 0.5px;
+        background: #000;
+        color: #fff;
+        padding: 0.5px 3px;
+        border-radius: 2px;
+        font-size: 80%;
+        display: inline-block;
+      }
+      .bottom-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-top: 1px solid #111;
+        padding-top: 1.5px;
+        margin-top: 1px;
+        font-size: 85%;
+        gap: 2px;
+      }
+      .price-side { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+      .disc-pill {
+        display: inline-block;
+        background: #000;
+        color: #fff;
+        font-size: 74%;
+        font-weight: 800;
+        padding: 0.5px 3px;
+        border-radius: 2px;
+      }
+      .roll-info { font-size: 78%; color: #333; font-family: monospace; }
+      .price-tag { font-weight: 800; font-size: 108%; color: #000; white-space: nowrap; }
+      .cipher-tag {
+        font-family: monospace;
+        font-weight: 800;
+        font-size: 92%;
+        background: #000;
+        color: #fff;
+        padding: 1px 4px;
+        border-radius: 2px;
+      }
+      .truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      @media print {
+        body { background: none; }
+        .no-print { display: none !important; }
+        .barcode-label { ${printBorderCss} }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="labels-container">
+      ${labelCardsHtml}
+    </div>
+  </body>
+</html>`;
 }
 
 /**
@@ -940,8 +1386,18 @@ export function executePrintBarcodes(
   }
 }
 
+function dotsPerMm(dpi: 203 | 300 | 600): number {
+  if (dpi === 600) return 600 / 25.4;
+  if (dpi === 300) return 300 / 25.4;
+  return 8; // 203.2 DPI standard Zebra/TSC = 8 dots/mm
+}
+
+function mmToDots(mm: number, dpi: 203 | 300 | 600): number {
+  return Math.max(0, Math.round(mm * dotsPerMm(dpi)));
+}
+
 /**
- * Generates raw Zebra ZPL II programming command script for industrial direct printing
+ * Generates DPI-accurate raw Zebra ZPL II programming commands matching the resolved label layout.
  */
 export function generateZplScript(
   items: BarcodePrintItem[],
@@ -949,30 +1405,84 @@ export function generateZplScript(
   options: BarcodePrintOptions
 ): string {
   const currency = getCurrencySymbol(settings);
-  let zpl = '^XA\n^PW400\n^LL200\n^LH0,0\n';
+  const resolved = resolveEffectiveBarcodeOptions(options, settings);
+  const dpi = resolved.printerDpi;
+  const cols = resolved.isSheet ? 1 : resolved.columnsCount;
 
+  const pageWidthDots = mmToDots(resolved.pageWidthMm, dpi);
+  const pageHeightDots = mmToDots(resolved.pageHeightMm, dpi);
+  const singleWidthDots = mmToDots(resolved.singleLabelWidthMm, dpi);
+  const gapDots = mmToDots(resolved.horizontalGapMm, dpi);
+  const padDots = mmToDots(resolved.paddingMm, dpi);
+  const barcodeHeightDots = Math.max(24, mmToDots(resolved.barcodeHeight, dpi));
+  const scaleFactor = dpi === 600 ? 3 : dpi === 300 ? 1.5 : 1;
+  const moduleDots = Math.max(
+    1,
+    Math.round(getModuleScaleForLineWidth(resolved.barcodeLineWidth) * scaleFactor)
+  );
+  const fontSmall = Math.max(14, Math.round(18 * scaleFactor));
+  const fontMed = Math.max(18, Math.round(22 * scaleFactor));
+  const fontPrice = Math.max(20, Math.round(26 * scaleFactor));
+  const orgName = resolved.organizationName || settings.barcodeCipher?.organizationNameInBarcode || settings.businessName || '';
+
+  // Expand queue into rows of `cols` labels so multi-column rolls print accurately
+  const expanded: FabricItem[] = [];
   items.forEach(({ fabric, quantity }) => {
-    const barcodeVal = fabric.barcode || fabric.code;
-    const cipherVal = encodePriceToCipher(fabric.costPrice, settings.barcodeCipher);
-
-    zpl += `
-^FO20,15^A0N,20,20^FD${escapeZpl(settings.barcodeCipher?.organizationNameInBarcode || settings.businessName || '')}^FS
-^FO20,38^A0N,24,24^FD${escapeZpl(fabric.name)}^FS
-^FO20,68^BY2,2,40^BCN,40,Y,N,N^FD${escapeZpl(barcodeVal)}^FS
-^FO20,150^A0N,18,18^FD[${escapeZpl(fabric.code)}] ${fabric.widthInches ? `${fabric.widthInches}"W` : ''}^FS
-${cipherVal ? `^FO240,150^A0N,18,18^FD${escapeZpl(cipherVal)}^FS` : ''}
-^FO20,175^A0N,20,20^FDRoll:${escapeZpl(fabric.rollId || 'STD')}^FS
-^FO220,172^A0N,24,24^FD${currency}${fabric.retailPrice.toFixed(2)}^FS
-^PQ${quantity},0,1,Y
-`;
+    const qty = Math.max(1, Math.min(MAX_BARCODE_COPIES_PER_ITEM, Math.round(quantity || 1)));
+    for (let i = 0; i < qty; i++) expanded.push(fabric);
   });
 
-  zpl += '^XZ';
-  return zpl;
+  const blocks: string[] = [];
+  for (let i = 0; i < expanded.length; i += cols) {
+    const row = expanded.slice(i, i + cols);
+    let block = `^XA\n^CI28\n^PW${pageWidthDots}\n^LL${pageHeightDots}\n^LH0,0\n^MD${Math.round(resolved.darknessBurn)}\n^PR${Math.round(resolved.printSpeedIps)}\n`;
+
+    row.forEach((fabric, colIdx) => {
+      const originX = colIdx * (singleWidthDots + gapDots) + padDots;
+      const contentW = Math.max(80, singleWidthDots - padDots * 2);
+      const barcodeVal = String(fabric.barcode || fabric.code || '').trim();
+      const cipherVal = getCipherTextForFabric(fabric, settings, resolved.showPriceCipher && resolved.enablePriceCode);
+      const showHuman = resolved.showBarcodeNumber && resolved.barcodeNumberPosition !== 'hidden';
+      let cursorY = Math.max(6, padDots);
+
+      if (resolved.showStoreName && resolved.enableOrganizationName && orgName) {
+        block += `^FO${originX},${cursorY}^A0N,${fontSmall},${fontSmall}^FB${contentW},1,0,C^FD${escapeZpl(orgName)}^FS\n`;
+        cursorY += fontSmall + Math.round(3 * scaleFactor);
+      }
+      if (resolved.enableProductName) {
+        block += `^FO${originX},${cursorY}^A0N,${fontMed},${fontMed}^FB${contentW},1,0,C^FD${escapeZpl(fabric.name)}^FS\n`;
+        cursorY += fontMed + Math.round(4 * scaleFactor);
+      }
+
+      const maxBcH = Math.max(24, pageHeightDots - cursorY - (resolved.showPrice || resolved.showRollBatch ? fontPrice + fontSmall + Math.round(12 * scaleFactor) : Math.round(16 * scaleFactor)));
+      const effectiveBcH = Math.min(barcodeHeightDots, maxBcH);
+      block += `^FO${originX},${cursorY}^BY${moduleDots},2,${effectiveBcH}^BCN,${effectiveBcH},${showHuman ? 'Y' : 'N'},N,N^FD${escapeZpl(barcodeVal)}^FS\n`;
+      cursorY += effectiveBcH + (showHuman ? fontSmall + Math.round(6 * scaleFactor) : Math.round(6 * scaleFactor));
+
+      const metaLeft = `[${escapeZpl(fabric.code)}]${resolved.showWidth && fabric.widthInches ? ` ${fabric.widthInches}"W` : ''}`;
+      block += `^FO${originX},${cursorY}^A0N,${fontSmall},${fontSmall}^FD${metaLeft}^FS\n`;
+      if (cipherVal) {
+        block += `^FO${originX},${cursorY}^A0N,${fontSmall},${fontSmall}^FB${contentW},1,0,R^FD${escapeZpl(cipherVal)}^FS\n`;
+      }
+      cursorY += fontSmall + Math.round(4 * scaleFactor);
+
+      if (resolved.showRollBatch) {
+        block += `^FO${originX},${cursorY}^A0N,${fontSmall},${fontSmall}^FDRoll:${escapeZpl(fabric.rollId || 'STD')}^FS\n`;
+      }
+      if (resolved.showPrice) {
+        block += `^FO${originX},${cursorY}^A0N,${fontPrice},${fontPrice}^FB${contentW},1,0,R^FD${escapeZpl(`${currency}${Number(fabric.retailPrice || 0).toFixed(2)}`) }^FS\n`;
+      }
+    });
+
+    block += '^PQ1,0,1,Y\n^XZ';
+    blocks.push(block);
+  }
+
+  return blocks.join('\n');
 }
 
 /**
- * Generates raw TSC TSPL/TSPL2 programming commands for TSC printers
+ * Generates DPI-accurate raw TSC TSPL/TSPL2 programming commands matching the resolved label layout.
  */
 export function generateTsplScript(
   items: BarcodePrintItem[],
@@ -980,25 +1490,87 @@ export function generateTsplScript(
   options: BarcodePrintOptions
 ): string {
   const currency = getCurrencySymbol(settings);
-  let tspl = 'SIZE 50 mm, 25 mm\nGAP 2 mm, 0 mm\nDIRECTION 1\nCLS\n';
+  const resolved = resolveEffectiveBarcodeOptions(options, settings);
+  const dpi = resolved.printerDpi;
+  const cols = resolved.isSheet ? 1 : resolved.columnsCount;
 
+  const singleWidthDots = mmToDots(resolved.singleLabelWidthMm, dpi);
+  const pageHeightDots = mmToDots(resolved.pageHeightMm, dpi);
+  const gapDots = mmToDots(resolved.horizontalGapMm, dpi);
+  const padDots = mmToDots(resolved.paddingMm, dpi);
+  const barcodeHeightDots = Math.max(24, mmToDots(resolved.barcodeHeight, dpi));
+  const scaleFactor = dpi === 600 ? 3 : dpi === 300 ? 1.5 : 1;
+  const narrowDots = Math.max(
+    1,
+    Math.round(getModuleScaleForLineWidth(resolved.barcodeLineWidth) * scaleFactor)
+  );
+  const orgName = resolved.organizationName || settings.barcodeCipher?.organizationNameInBarcode || settings.businessName || '';
+  const showHuman = resolved.showBarcodeNumber && resolved.barcodeNumberPosition !== 'hidden' ? 1 : 0;
+  const lineStep = Math.round(22 * scaleFactor);
+
+  const expanded: FabricItem[] = [];
   items.forEach(({ fabric, quantity }) => {
-    const barcodeVal = fabric.barcode || fabric.code;
-    const cipherVal = encodePriceToCipher(fabric.costPrice, settings.barcodeCipher);
-
-    tspl += `
-TEXT 200,15,"0",0,1,1,"${escapeZpl(settings.barcodeCipher?.organizationNameInBarcode || settings.businessName || '')}"
-TEXT 200,38,"0",0,1,1,"${escapeZpl(fabric.name)}"
-BARCODE 50,68,"128",40,1,0,2,2,"${escapeZpl(barcodeVal)}"
-TEXT 30,150,"0",0,1,1,"[${escapeZpl(fabric.code)}] ${cipherVal}"
-TEXT 30,175,"0",0,1,1,"Roll: ${escapeZpl(fabric.rollId || 'STD')}  ${currency}${fabric.retailPrice.toFixed(2)}"
-PRINT ${quantity},1
-`;
+    const qty = Math.max(1, Math.min(MAX_BARCODE_COPIES_PER_ITEM, Math.round(quantity || 1)));
+    for (let i = 0; i < qty; i++) expanded.push(fabric);
   });
 
-  return tspl;
+  const header = [
+    `SIZE ${resolved.pageWidthMm} mm, ${resolved.pageHeightMm} mm`,
+    `GAP ${resolved.verticalGapMm} mm, 0 mm`,
+    `DENSITY ${Math.round(resolved.darknessBurn)}`,
+    `SPEED ${Math.round(resolved.printSpeedIps)}`,
+    'DIRECTION 1',
+    'REFERENCE 0,0',
+  ].join('\n');
+
+  const chunks: string[] = [];
+  for (let i = 0; i < expanded.length; i += cols) {
+    const row = expanded.slice(i, i + cols);
+    let body = 'CLS\n';
+
+    row.forEach((fabric, colIdx) => {
+      const originX = colIdx * (singleWidthDots + gapDots) + padDots;
+      const barcodeVal = String(fabric.barcode || fabric.code || '').trim();
+      const cipherVal = getCipherTextForFabric(fabric, settings, resolved.showPriceCipher && resolved.enablePriceCode);
+      let cursorY = Math.max(6, padDots);
+
+      if (resolved.showStoreName && resolved.enableOrganizationName && orgName) {
+        body += `TEXT ${originX},${cursorY},"0",0,1,1,"${escapeTspl(orgName)}"\n`;
+        cursorY += lineStep;
+      }
+      if (resolved.enableProductName) {
+        body += `TEXT ${originX},${cursorY},"0",0,1,1,"${escapeTspl(fabric.name)}"\n`;
+        cursorY += lineStep;
+      }
+
+      const maxBcH = Math.max(24, pageHeightDots - cursorY - lineStep * 2 - 12);
+      const effectiveBcH = Math.min(barcodeHeightDots, maxBcH);
+      body += `BARCODE ${originX},${cursorY},"128",${effectiveBcH},${showHuman},0,${narrowDots},${narrowDots * 2},"${escapeTspl(barcodeVal)}"\n`;
+      cursorY += effectiveBcH + (showHuman ? lineStep + 4 : 6);
+
+      const metaLine = `[${fabric.code}]${resolved.showWidth && fabric.widthInches ? ` ${fabric.widthInches}"W` : ''}${cipherVal ? ` ${cipherVal}` : ''}`;
+      body += `TEXT ${originX},${cursorY},"0",0,1,1,"${escapeTspl(metaLine)}"\n`;
+      cursorY += lineStep;
+
+      const footerParts: string[] = [];
+      if (resolved.showRollBatch) footerParts.push(`Roll:${fabric.rollId || 'STD'}`);
+      if (resolved.showPrice) footerParts.push(`${currency}${Number(fabric.retailPrice || 0).toFixed(2)}`);
+      if (footerParts.length > 0) {
+        body += `TEXT ${originX},${cursorY},"0",0,1,1,"${escapeTspl(footerParts.join('  '))}"\n`;
+      }
+    });
+
+    body += 'PRINT 1,1';
+    chunks.push(body);
+  }
+
+  return `${header}\n${chunks.join('\n')}\n`;
 }
 
 function escapeZpl(str: string): string {
-  return (str || '').replace(/[\^~]/g, '');
+  return String(str || '').replace(/[\^~\r\n]/g, ' ').trim();
+}
+
+function escapeTspl(str: string): string {
+  return String(str || '').replace(/["\r\n]/g, ' ').trim();
 }

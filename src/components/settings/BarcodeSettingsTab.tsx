@@ -24,9 +24,12 @@ import { StoreSettings, BarcodeCipherSettings, IndustrialBarcodeSettings, Fabric
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
   CIPHER_PRESET_DEFINITIONS,
+  BARCODE_LABEL_PRESETS,
   encodePriceToCipher,
   explainCipherEncoding,
+  resolveEffectiveBarcodeOptions,
   executePrintBarcodes,
+  generateBarcodeSvg,
   generateZplScript,
   generateTsplScript,
   BarcodePrintOptions,
@@ -342,24 +345,33 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
     };
   }, [fabrics, currentLocation.id]);
 
+  const buildStandardPrintOptions = (): BarcodePrintOptions =>
+    resolveEffectiveBarcodeOptions(
+      {
+        preset: industrial.labelPreset,
+        showPrice: industrial.defaultShowRetailPrice,
+        showWidth: industrial.defaultShowWidth,
+        showColor: industrial.defaultShowColor,
+        showCategory: industrial.defaultShowCategory,
+        showRollBatch: industrial.defaultShowRollBatch,
+        showHsnCode: industrial.defaultShowHsnCode,
+        showStoreName: industrial.defaultShowStoreName,
+        showBarcodeNumber: industrial.showHumanReadableText,
+        showPriceCipher: industrial.defaultShowPriceCipher && cipher.enabled,
+        customWidthMm: industrial.customWidthMm,
+        customHeightMm: industrial.customHeightMm,
+        columnsCount: industrial.columnsCount,
+        borderStyle: industrial.borderStyle,
+        horizontalGapMm: industrial.horizontalGapMm,
+        verticalGapMm: industrial.verticalGapMm,
+        barcodeLineWidth: industrial.barcodeLineWidth,
+      },
+      formSettings
+    );
+
   // Calibration test print handler
   const handleTestPrintCalibration = () => {
-    const printOptions: BarcodePrintOptions = {
-      preset: industrial.labelPreset,
-      showPrice: industrial.defaultShowRetailPrice,
-      showWidth: industrial.defaultShowWidth,
-      showColor: industrial.defaultShowColor,
-      showCategory: industrial.defaultShowCategory,
-      showRollBatch: industrial.defaultShowRollBatch,
-      showHsnCode: industrial.defaultShowHsnCode,
-      showStoreName: industrial.defaultShowStoreName,
-      showBarcodeNumber: industrial.showHumanReadableText,
-      showPriceCipher: industrial.defaultShowPriceCipher && cipher.enabled,
-      customWidthMm: industrial.customWidthMm,
-      customHeightMm: industrial.customHeightMm,
-      columnsCount: industrial.columnsCount,
-      borderStyle: industrial.borderStyle,
-    };
+    const printOptions = buildStandardPrintOptions();
 
     executePrintBarcodes(
       [{ fabric: sampleFabric, quantity: 1 }],
@@ -371,18 +383,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
   };
 
   const handleCopyScript = (type: 'zpl' | 'tspl') => {
-    const printOptions: BarcodePrintOptions = {
-      preset: industrial.labelPreset,
-      showPrice: industrial.defaultShowRetailPrice,
-      showWidth: industrial.defaultShowWidth,
-      showColor: industrial.defaultShowColor,
-      showCategory: industrial.defaultShowCategory,
-      showRollBatch: industrial.defaultShowRollBatch,
-      showHsnCode: industrial.defaultShowHsnCode,
-      showStoreName: industrial.defaultShowStoreName,
-      showBarcodeNumber: industrial.showHumanReadableText,
-      showPriceCipher: industrial.defaultShowPriceCipher && cipher.enabled,
-    };
+    const printOptions = buildStandardPrintOptions();
 
     const code =
       type === 'zpl'
@@ -1795,18 +1796,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
                   <span>Zebra ZPL II (Zebra ZD220 / ZD420 / ZT410)</span>
                   <span className="text-[10px] text-slate-400">Native Command</span>
                 </div>
-                <pre>{generateZplScript([{ fabric: sampleFabric, quantity: 1 }], formSettings, {
-                  preset: industrial.labelPreset,
-                  showPrice: industrial.defaultShowRetailPrice,
-                  showWidth: industrial.defaultShowWidth,
-                  showColor: industrial.defaultShowColor,
-                  showCategory: industrial.defaultShowCategory,
-                  showRollBatch: industrial.defaultShowRollBatch,
-                  showHsnCode: industrial.defaultShowHsnCode,
-                  showStoreName: industrial.defaultShowStoreName,
-                  showBarcodeNumber: industrial.showHumanReadableText,
-                  showPriceCipher: industrial.defaultShowPriceCipher && cipher.enabled,
-                })}</pre>
+                <pre>{generateZplScript([{ fabric: sampleFabric, quantity: 1 }], formSettings, buildStandardPrintOptions())}</pre>
               </div>
 
               <div className="bg-slate-950 text-slate-200 p-3 rounded-xl font-mono text-[11px] overflow-auto max-h-64 border border-slate-800">
@@ -1814,18 +1804,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
                   <span>TSC TSPL / TSPL2 (TSC TE244 / TTP-244 Pro / DA210)</span>
                   <span className="text-[10px] text-slate-400">Native Command</span>
                 </div>
-                <pre>{generateTsplScript([{ fabric: sampleFabric, quantity: 1 }], formSettings, {
-                  preset: industrial.labelPreset,
-                  showPrice: industrial.defaultShowRetailPrice,
-                  showWidth: industrial.defaultShowWidth,
-                  showColor: industrial.defaultShowColor,
-                  showCategory: industrial.defaultShowCategory,
-                  showRollBatch: industrial.defaultShowRollBatch,
-                  showHsnCode: industrial.defaultShowHsnCode,
-                  showStoreName: industrial.defaultShowStoreName,
-                  showBarcodeNumber: industrial.showHumanReadableText,
-                  showPriceCipher: industrial.defaultShowPriceCipher && cipher.enabled,
-                })}</pre>
+                <pre>{generateTsplScript([{ fabric: sampleFabric, quantity: 1 }], formSettings, buildStandardPrintOptions())}</pre>
               </div>
             </div>
           </div>
@@ -1841,7 +1820,7 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
               Live Scaled Label Visual Preview
             </span>
             <span className="text-[10px] font-mono text-slate-500">
-              ({industrial.labelPreset.replace('_', ' ')})
+              ({BARCODE_LABEL_PRESETS[industrial.labelPreset]?.label || industrial.labelPreset.replace('_', ' ')} • {industrial.printerDpi || 203} DPI)
             </span>
           </div>
 
@@ -1850,13 +1829,26 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
           </div>
         </div>
 
-        {/* Physical Tag Simulation */}
+        {/* Physical Tag Simulation (real aspect ratio & scannable Code 128B SVG) */}
         <div className="p-6 bg-slate-100 rounded-xl flex justify-center items-center">
+          {(() => {
+            const resolvedPreview = resolveEffectiveBarcodeOptions(buildStandardPrintOptions(), formSettings);
+            const previewScale = Math.min(4.2, 360 / Math.max(25, resolvedPreview.singleLabelWidthMm));
+            const previewW = Math.round(resolvedPreview.singleLabelWidthMm * previewScale);
+            const previewH = Math.round(resolvedPreview.singleLabelHeightMm * previewScale);
+            const barcodePxH = Math.max(28, Math.round(resolvedPreview.barcodeHeight * previewScale));
+            const moduleScale =
+              resolvedPreview.barcodeLineWidth === 'thin'
+                ? 1
+                : resolvedPreview.barcodeLineWidth === 'thick'
+                ? 3
+                : 2;
+            return (
           <div
             className="bg-white text-black p-3 shadow-md rounded-xs flex flex-col justify-between overflow-hidden border border-slate-300"
             style={{
-              width: industrial.labelPreset === 'bale_100x60' ? '360px' : industrial.labelPreset === 'swatch_60x40' ? '280px' : '230px',
-              minHeight: industrial.labelPreset === 'bale_100x60' ? '210px' : industrial.labelPreset === 'swatch_60x40' ? '170px' : '125px',
+              width: `${previewW}px`,
+              minHeight: `${previewH}px`,
             }}
           >
             {industrial.defaultShowStoreName && (
@@ -1871,28 +1863,20 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
               </div>
             )}
 
-            {/* Simulated Barcode Lines */}
-            <div className="my-1.5 text-center">
-              <div className="inline-flex items-center justify-center gap-0.5 bg-white px-2 py-1">
-                {/* SVG Barcode Representation */}
-                <div className="flex items-end h-8 gap-[1.5px]">
-                  {[3, 1, 2, 1, 3, 2, 1, 2, 3, 1, 1, 3, 2, 1, 3, 1, 2, 3, 1, 2, 3, 1, 1, 2, 3, 1, 2, 1, 3].map((w, i) => (
-                    <div
-                      key={i}
-                      className="bg-black"
-                      style={{
-                        width: `${w}px`,
-                        height: i % 4 === 0 ? '100%' : '88%',
-                      }}
-                    />
-                  ))}
-                </div>
-              </div>
-              {industrial.showHumanReadableText && (
-                <div className="text-[10px] font-mono font-bold text-slate-800 tracking-wider">
-                  {sampleFabric.barcode || sampleFabric.code}
-                </div>
-              )}
+            {/* Real Scannable Code 128B Barcode */}
+            <div className="my-1.5 flex items-center justify-center" style={{ height: `${barcodePxH}px` }}>
+              <div
+                className="w-full h-full flex items-center justify-center"
+                dangerouslySetInnerHTML={{
+                  __html: generateBarcodeSvg(
+                    sampleFabric.barcode || sampleFabric.code,
+                    0,
+                    barcodePxH,
+                    industrial.showHumanReadableText && industrial.humanTextPosition !== 'hidden',
+                    moduleScale
+                  ),
+                }}
+              />
             </div>
 
             {/* Meta Row: SKU, Category, Width, Secret Cost Code */}
@@ -1935,6 +1919,8 @@ export const BarcodeSettingsTab: React.FC<BarcodeSettingsTabProps> = ({
               )}
             </div>
           </div>
+            );
+          })()}
         </div>
       </div>
 

@@ -1,10 +1,13 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { FabricItem } from '../../types';
 import {
   BarcodePrintItem,
   BarcodePrintOptions,
   BarcodeLabelPreset,
+  BARCODE_LABEL_PRESETS,
+  MAX_BARCODE_COPIES_PER_ITEM,
+  resolveEffectiveBarcodeOptions,
   executePrintBarcodes,
   generateBarcodeSvg,
   encodePriceToCipher,
@@ -60,6 +63,9 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
     return map;
   });
 
+  // Raw draft strings while user is typing in a quantity box so clearing to type "12" doesn't snap to "1"
+  const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
+
   // Selected item IDs
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => {
     if (initialFabricId) {
@@ -68,6 +74,24 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
     // Default select first 4 fabrics
     return new Set(fabrics.slice(0, 4).map((f) => f.id));
   });
+
+  // Keep selection synced when navigating in with an initialFabricId or when fabrics finish loading async
+  useEffect(() => {
+    if (initialFabricId) {
+      setSelectedIds((prev) => {
+        if (prev.has(initialFabricId)) return prev;
+        return new Set([initialFabricId]);
+      });
+      setQuantities((prev) =>
+        prev[initialFabricId] !== undefined ? prev : { ...prev, [initialFabricId]: 1 }
+      );
+      return;
+    }
+    setSelectedIds((prev) => {
+      if (prev.size > 0 || fabrics.length === 0) return prev;
+      return new Set(fabrics.slice(0, 4).map((f) => f.id));
+    });
+  }, [initialFabricId, fabrics]);
 
   // Print Settings & Presets
   const [preset, setPreset] = useState<BarcodeLabelPreset>(
@@ -170,10 +194,37 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
     setSelectedIds(new Set());
   };
 
-  // Quantity updates
-  const setItemQty = (id: string, qty: number) => {
-    const safeQty = Math.max(1, Math.min(100, qty || 1));
+  // Quantity updates (auto-selects row so user can immediately add sticker count without checking first)
+  const setItemQty = (id: string, qty: number, autoSelect = true) => {
+    const safeQty = Math.max(1, Math.min(MAX_BARCODE_COPIES_PER_ITEM, Math.round(qty || 1)));
     setQuantities((prev) => ({ ...prev, [id]: safeQty }));
+    setQtyDrafts((prev) => {
+      if (prev[id] === undefined) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    if (autoSelect) {
+      setSelectedIds((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.add(id);
+        return next;
+      });
+    }
+  };
+
+  const setAllSelectedQty = (count: number) => {
+    const safeQty = Math.max(1, Math.min(MAX_BARCODE_COPIES_PER_ITEM, Math.round(count || 1)));
+    setQuantities((prev) => {
+      const next = { ...prev };
+      selectedIds.forEach((id) => {
+        next[id] = safeQty;
+      });
+      return next;
+    });
+    setQtyDrafts({});
+    triggerNotice(`Set ${selectedIds.size} selected item${selectedIds.size === 1 ? '' : 's'} to ${safeQty} sticker${safeQty === 1 ? '' : 's'} each.`, 'success');
   };
 
   // Build items array for printing
@@ -190,23 +241,40 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
     return itemsToPrint.reduce((sum, it) => sum + it.quantity, 0);
   }, [itemsToPrint]);
 
-  const printOptions: BarcodePrintOptions = {
-    preset,
-    showPrice,
-    showWidth,
-    showColor,
-    showCategory,
-    showRollBatch,
-    showHsnCode,
-    showStoreName,
-    showBarcodeNumber,
-    showPriceCipher: canSeePriceCipher && showPriceCipher,
-    showMfdExp,
-    columnsCount: storeSettings.industrialBarcodeSettings?.columnsCount || 1,
-    borderStyle: storeSettings.industrialBarcodeSettings?.borderStyle || 'none',
-    customWidthMm: storeSettings.industrialBarcodeSettings?.customWidthMm || 50,
-    customHeightMm: storeSettings.industrialBarcodeSettings?.customHeightMm || 25,
-  };
+  const printOptions: BarcodePrintOptions = useMemo(
+    () =>
+      resolveEffectiveBarcodeOptions(
+        {
+          preset,
+          showPrice,
+          showWidth,
+          showColor,
+          showCategory,
+          showRollBatch,
+          showHsnCode,
+          showStoreName,
+          showBarcodeNumber,
+          showPriceCipher: canSeePriceCipher && showPriceCipher,
+          showMfdExp,
+        },
+        storeSettings
+      ),
+    [
+      preset,
+      showPrice,
+      showWidth,
+      showColor,
+      showCategory,
+      showRollBatch,
+      showHsnCode,
+      showStoreName,
+      showBarcodeNumber,
+      canSeePriceCipher,
+      showPriceCipher,
+      showMfdExp,
+      storeSettings,
+    ]
+  );
 
   const handleExecutePrint = () => {
     if (itemsToPrint.length === 0) {
@@ -216,6 +284,8 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
     const success = executePrintBarcodes(itemsToPrint, printOptions, storeSettings, currentLocation);
     if (success) {
       triggerNotice(`Dispatched ${totalLabelCount} barcode label${totalLabelCount > 1 ? 's' : ''} to printer spooler!`, 'success');
+    } else {
+      triggerNotice('Print dialog was blocked by browser. Allow pop-ups or check downloaded HTML label sheet.', 'warning');
     }
   };
 
@@ -297,21 +367,36 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
               </button>
               <button
                 type="button"
-                id="btn-adjust-and-print-stickers"
-                onClick={() => {
-                  setPrePrintInitialTab('sides');
-                  setShowPrePrintModal(true);
-                }}
+                id="btn-direct-print-barcodes"
+                onClick={handleExecutePrint}
                 disabled={totalLabelCount === 0}
                 className={`px-4 py-2.5 font-black rounded-lg text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-all border ${
                   totalLabelCount > 0
                     ? 'bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white border-emerald-500 shadow-emerald-700/20 ring-2 ring-emerald-400/25 cursor-pointer'
                     : 'bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed'
                 }`}
-                title="Adjust sticker count, layout, and preview before printing"
+                title="Print queued barcode stickers immediately"
               >
                 <Printer className="w-4 h-4 text-emerald-100" />
-                <span>ADJUST & PREVIEW ({totalLabelCount} STICKERS)</span>
+                <span>PRINT ({totalLabelCount})</span>
+              </button>
+              <button
+                type="button"
+                id="btn-adjust-and-print-stickers"
+                onClick={() => {
+                  setPrePrintInitialTab('stickers_count');
+                  setShowPrePrintModal(true);
+                }}
+                disabled={totalLabelCount === 0}
+                className={`px-3.5 py-2.5 font-bold rounded-lg text-xs sm:text-sm flex items-center gap-1.5 shadow-xs transition-all border ${
+                  totalLabelCount > 0
+                    ? 'bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white border-indigo-500 cursor-pointer'
+                    : 'bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed'
+                }`}
+                title="Add sticker counts, adjust layout, and preview before printing"
+              >
+                <Layers className="w-4 h-4" />
+                <span>Add Count & Preview</span>
               </button>
             </>
           )}
@@ -360,8 +445,8 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
               </select>
             </div>
 
-            <div className="flex items-center justify-between text-xs text-slate-600 pt-1 border-t border-slate-100">
-              <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 pt-1 border-t border-slate-100">
+              <div className="flex items-center gap-2 flex-wrap">
                 <button
                   onClick={selectAll}
                   className="text-indigo-600 hover:text-indigo-800 font-semibold text-[11px] flex items-center gap-1"
@@ -377,6 +462,22 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
                   <Square className="w-3 h-3" />
                   Deselect All
                 </button>
+                {selectedIds.size > 0 && (
+                  <>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-[10px] font-bold text-slate-500 uppercase">Set Qty:</span>
+                    {[1, 2, 5, 10, 20].map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setAllSelectedQty(c)}
+                        className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-slate-100 hover:bg-indigo-100 hover:text-indigo-800 text-slate-700 border border-slate-200 cursor-pointer"
+                      >
+                        {c}
+                      </button>
+                    ))}
+                  </>
+                )}
               </div>
               <span className="text-[11px] text-slate-500">
                 Selected: <strong className="text-slate-800">{selectedIds.size}</strong> of {fabrics.length} fabrics
@@ -440,30 +541,55 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
                       </div>
                     </div>
 
-                    {/* Quantity controls */}
+                    {/* Quantity controls (always active — auto-selects row when adjusting sticker count) */}
                     <div className="flex items-center gap-1.5 shrink-0">
                       <span className="text-[10px] text-slate-400 uppercase font-bold">Qty:</span>
                       <div className="flex items-center border border-slate-200 rounded-md bg-white">
                         <button
-                          onClick={() => setItemQty(fabric.id, qty - 1)}
-                          disabled={!isSelected}
-                          className="px-1.5 py-0.5 text-xs text-slate-600 hover:bg-slate-100 rounded-l disabled:opacity-30"
+                          type="button"
+                          onClick={() => setItemQty(fabric.id, Math.max(1, qty - 1), true)}
+                          className="px-2 py-0.5 text-xs font-bold text-slate-700 hover:bg-slate-100 rounded-l cursor-pointer"
+                          title="Decrease sticker count"
                         >
                           -
                         </button>
                         <input
                           type="number"
                           min="1"
-                          max="99"
-                          value={qty}
-                          onChange={(e) => setItemQty(fabric.id, parseInt(e.target.value) || 1)}
-                          disabled={!isSelected}
-                          className="w-10 text-center text-xs py-0.5 font-bold font-mono focus:outline-none disabled:bg-slate-50 text-slate-800"
+                          max={MAX_BARCODE_COPIES_PER_ITEM}
+                          value={qtyDrafts[fabric.id] ?? String(qty)}
+                          onFocus={() => {
+                            setQtyDrafts((prev) => ({ ...prev, [fabric.id]: String(qty) }));
+                          }}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setQtyDrafts((prev) => ({ ...prev, [fabric.id]: raw }));
+                            const parsed = parseInt(raw, 10);
+                            if (Number.isFinite(parsed) && parsed >= 1) {
+                              setQuantities((prev) => ({
+                                ...prev,
+                                [fabric.id]: Math.min(MAX_BARCODE_COPIES_PER_ITEM, parsed),
+                              }));
+                              setSelectedIds((prev) => {
+                                if (prev.has(fabric.id)) return prev;
+                                const next = new Set(prev);
+                                next.add(fabric.id);
+                                return next;
+                              });
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = qtyDrafts[fabric.id];
+                            const parsed = raw !== undefined ? parseInt(raw, 10) : qty;
+                            setItemQty(fabric.id, Number.isFinite(parsed) && parsed >= 1 ? parsed : 1, isSelected);
+                          }}
+                          className="w-12 text-center text-xs py-0.5 font-bold font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500 text-slate-800"
                         />
                         <button
-                          onClick={() => setItemQty(fabric.id, qty + 1)}
-                          disabled={!isSelected}
-                          className="px-1.5 py-0.5 text-xs text-slate-600 hover:bg-slate-100 rounded-r disabled:opacity-30"
+                          type="button"
+                          onClick={() => setItemQty(fabric.id, (isSelected ? qty + 1 : Math.max(1, qty)), true)}
+                          className="px-2 py-0.5 text-xs font-bold text-slate-700 hover:bg-slate-100 rounded-r cursor-pointer"
+                          title="Increase sticker count (auto-selects row)"
                         >
                           +
                         </button>
@@ -488,77 +614,25 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
             </div>
 
             <div className="grid grid-cols-2 gap-2">
-              <button
-                onClick={() => setPreset('tag_50x25')}
-                className={`p-2 rounded-md border text-left text-xs transition-all ${
-                  preset === 'tag_50x25'
-                    ? 'border-indigo-600 bg-indigo-50/60 font-bold text-indigo-900'
-                    : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                }`}
-              >
-                <div>50mm × 25mm</div>
-                <div className="text-[10px] text-slate-500 font-normal">Standard Roll / Bolt Tag</div>
-              </button>
-
-              <button
-                onClick={() => setPreset('tag_38x25')}
-                className={`p-2 rounded-md border text-left text-xs transition-all ${
-                  preset === 'tag_38x25'
-                    ? 'border-indigo-600 bg-indigo-50/60 font-bold text-indigo-900'
-                    : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                }`}
-              >
-                <div>38mm × 25mm</div>
-                <div className="text-[10px] text-slate-500 font-normal">Compact 1.5" Shelf Tag</div>
-              </button>
-
-              <button
-                onClick={() => setPreset('tag_50x35')}
-                className={`p-2 rounded-md border text-left text-xs transition-all ${
-                  preset === 'tag_50x35'
-                    ? 'border-indigo-600 bg-indigo-50/60 font-bold text-indigo-900'
-                    : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                }`}
-              >
-                <div>50mm × 35mm</div>
-                <div className="text-[10px] text-slate-500 font-normal">Dual Wholesale Label</div>
-              </button>
-
-              <button
-                onClick={() => setPreset('swatch_60x40')}
-                className={`p-2 rounded-md border text-left text-xs transition-all ${
-                  preset === 'swatch_60x40'
-                    ? 'border-indigo-600 bg-indigo-50/60 font-bold text-indigo-900'
-                    : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                }`}
-              >
-                <div>60mm × 40mm</div>
-                <div className="text-[10px] text-slate-500 font-normal">Fabric Swatch Tag</div>
-              </button>
-
-              <button
-                onClick={() => setPreset('bale_100x60')}
-                className={`p-2 rounded-md border text-left text-xs transition-all ${
-                  preset === 'bale_100x60'
-                    ? 'border-indigo-600 bg-indigo-50/60 font-bold text-indigo-900'
-                    : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                }`}
-              >
-                <div>100mm × 60mm</div>
-                <div className="text-[10px] text-slate-500 font-normal">Master Carton / Bale</div>
-              </button>
-
-              <button
-                onClick={() => setPreset('sheet_a4_24')}
-                className={`p-2 rounded-md border text-left text-xs transition-all ${
-                  preset === 'sheet_a4_24'
-                    ? 'border-indigo-600 bg-indigo-50/60 font-bold text-indigo-900'
-                    : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                }`}
-              >
-                <div>A4 Sticker Sheet</div>
-                <div className="text-[10px] text-slate-500 font-normal">24 Stickers (3×8 Grid)</div>
-              </button>
+              {(['tag_50x25', 'tag_38x25', 'tag_50x35', 'swatch_60x40', 'bale_100x60', 'sheet_a4_24'] as BarcodeLabelPreset[]).map(
+                (presetKey) => {
+                  const spec = BARCODE_LABEL_PRESETS[presetKey];
+                  return (
+                    <button
+                      key={presetKey}
+                      onClick={() => setPreset(presetKey)}
+                      className={`p-2 rounded-md border text-left text-xs transition-all ${
+                        preset === presetKey
+                          ? 'border-indigo-600 bg-indigo-50/60 font-bold text-indigo-900'
+                          : 'border-slate-200 hover:border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      <div>{spec.label}</div>
+                      <div className="text-[10px] text-slate-500 font-normal">{spec.description}</div>
+                    </button>
+                  );
+                }
+              )}
             </div>
 
             {/* Field Toggles */}
@@ -664,16 +738,27 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
               </div>
             ) : (
               <div className="flex justify-center p-2 bg-slate-200/70 rounded border border-slate-300 overflow-x-auto">
-                {/* Visual rendering of single tag */}
+                {/* Visual rendering of single tag using canonical preset ratio & real Code 128B */}
                 {(() => {
                   const sampleFabric = itemsToPrint[0].fabric;
                   const barcodeValue = sampleFabric.barcode || sampleFabric.code;
+                  const activeSpec = BARCODE_LABEL_PRESETS[preset] || BARCODE_LABEL_PRESETS.tag_50x25;
+                  const previewScale = Math.min(3.8, 300 / activeSpec.widthMm);
+                  const previewW = Math.round(activeSpec.widthMm * previewScale);
+                  const previewH = Math.round(activeSpec.heightMm * previewScale);
+                  const barcodePxH = Math.max(24, Math.round(activeSpec.barcodeHeightMm * previewScale));
+                  const moduleScale =
+                    storeSettings.industrialBarcodeSettings?.barcodeLineWidth === 'thin'
+                      ? 1
+                      : storeSettings.industrialBarcodeSettings?.barcodeLineWidth === 'thick'
+                      ? 3
+                      : 2;
                   return (
                     <div
-                      className="bg-white border border-slate-400 shadow-md p-2 flex flex-col justify-between text-black select-none"
+                      className="bg-white border border-slate-400 shadow-md p-2 flex flex-col justify-between text-black select-none overflow-hidden"
                       style={{
-                        width: preset === 'bale_100x60' ? '280px' : preset === 'swatch_60x40' ? '220px' : '190px',
-                        minHeight: preset === 'bale_100x60' ? '160px' : preset === 'swatch_60x40' ? '135px' : '95px',
+                        width: `${previewW}px`,
+                        minHeight: `${previewH}px`,
                       }}
                     >
                       {showStoreName && (
@@ -686,11 +771,12 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
                         {sampleFabric.name}
                       </div>
 
-                      {/* Barcode representation */}
+                      {/* Real Scannable Code 128B Barcode */}
                       <div
-                        className="my-1"
+                        className="my-1 flex items-center justify-center"
+                        style={{ height: `${barcodePxH}px` }}
                         dangerouslySetInnerHTML={{
-                          __html: generateBarcodeSvg(barcodeValue, 180, 32),
+                          __html: generateBarcodeSvg(barcodeValue, 0, barcodePxH, showBarcodeNumber, moduleScale),
                         }}
                       />
 
@@ -773,6 +859,19 @@ export const BarcodePrinterManager: React.FC<BarcodePrinterManagerProps> = ({
         storeSettings={storeSettings}
         currentLocation={currentLocation}
         initialFocusTab={prePrintInitialTab}
+        activePreset={preset}
+        fieldToggles={{
+          showPrice,
+          showWidth,
+          showColor,
+          showCategory,
+          showRollBatch,
+          showHsnCode,
+          showStoreName,
+          showBarcodeNumber,
+          showPriceCipher: canSeePriceCipher && showPriceCipher,
+          showMfdExp,
+        }}
         onUpdateQuantities={(newMap) => {
           setQuantities((prev) => ({ ...prev, ...newMap }));
         }}
