@@ -362,7 +362,7 @@ export async function callAuthoritativeErpEndpoint<T = any>(
       headers,
       credentials: 'include',
       body: JSON.stringify({ ...payload, config }),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(20000),
     });
     const parsed = await res.json();
     if (res.ok && parsed.success) {

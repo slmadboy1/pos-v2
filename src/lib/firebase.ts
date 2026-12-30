@@ -372,7 +372,7 @@ async function callFirestoreServerEndpoint<T = any>(
 async function callAuthoritativeErpApi<T = any>(
   endpoint: string,
   payload: Record<string, any>,
-  timeoutMs = 5000
+  timeoutMs = 15000
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   const activeProvider = getActiveDatabaseProvider();
   if (activeProvider !== 'firestore' && activeProvider !== 'mysql') {
