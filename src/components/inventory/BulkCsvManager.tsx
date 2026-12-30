@@ -1066,7 +1066,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       } else if (!matchedFabric) {
         errors.push(`Fabric "${fabricCodeOrRollId}" does not exist in inventory.`);
       } else {
-        availableStock = matchedFabric.stockByLocation[fromLocationId] || 0;
+        availableStock = matchedFabric.stockByLocation?.[fromLocationId] || 0;
         if (availableStock < quantityMeters) {
           warnings.push(
             `Insufficient stock at origin (${fromLocObj?.name || 'Origin'}: has ${availableStock}m, transfer requests ${quantityMeters}m).`
@@ -1436,7 +1436,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
       const locStockByHeader: Record<string, string> = {};
       locations.forEach((l) => {
         const headerKey = `Stock_${getLocationReceiptShortCode(l, locations)}`;
-        locStockByHeader[headerKey] = (p.stockByLocation[l.id] || 0).toFixed(1);
+        locStockByHeader[headerKey] = (p.stockByLocation?.[l.id] || 0).toFixed(1);
       });
 
       const colorSizeSerialized = (p.variants || [])
@@ -2681,7 +2681,7 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                                     </div>
                                     <div className="flex flex-wrap justify-end gap-1 mt-0.5">
                                       {locations.map((loc) => {
-                                        const qty = p.stockByLocation[loc.id] || 0;
+                                        const qty = p.stockByLocation?.[loc.id] || 0;
                                         return (
                                           <span
                                             key={loc.id}
@@ -2941,14 +2941,14 @@ export const BulkCsvManager: React.FC<BulkCsvManagerProps> = ({
                         </div>
                         <div className="flex flex-wrap justify-end gap-1 mt-0.5">
                           {locations
-                            .filter((loc) => (p.stockByLocation[loc.id] || 0) > 0)
+                            .filter((loc) => (p.stockByLocation?.[loc.id] || 0) > 0)
                             .map((loc) => (
                               <span
                                 key={loc.id}
                                 className="text-[9px] font-mono px-1 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200"
                                 title={loc.name}
                               >
-                                {getLocationReceiptShortCode(loc, locations)}: {p.stockByLocation[loc.id]}
+                                {getLocationReceiptShortCode(loc, locations)}: {p.stockByLocation?.[loc.id] || 0}
                               </span>
                             ))}
                         </div>

@@ -3100,7 +3100,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             .then((payload) => {
               if (!isMounted || !payload?.success || !Array.isArray(payload.data)) return;
               if (payload.data.length > 0) {
-                setFabrics(payload.data as FabricItem[]);
+                const normalizedPublic = (payload.data as FabricItem[]).map((f) => ({
+                  ...f,
+                  stockByLocation: f?.stockByLocation && typeof f.stockByLocation === 'object' ? f.stockByLocation : {},
+                }));
+                setFabrics(normalizedPublic);
               }
             })
             .catch(() => {});
@@ -3118,8 +3122,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             queryErpScopeFromServer<{ rows?: FabricItem[]; fabrics?: FabricItem[] }>('/api/erp/query/fabrics', { limit: 200 }).then((res) => {
               const items = res.success ? (res.data?.rows || res.data?.fabrics) : null;
               if (isMounted && items && items.length > 0) {
-                setFabrics(items);
-                safeLocalStorageSet('textile_fabrics', JSON.stringify(items));
+                const normalizedItems = items.map((f) => ({
+                  ...f,
+                  stockByLocation: f?.stockByLocation && typeof f.stockByLocation === 'object' ? f.stockByLocation : {},
+                }));
+                setFabrics(normalizedItems);
+                safeLocalStorageSet('textile_fabrics', JSON.stringify(normalizedItems));
               }
             });
           queryErpScopeFromServer<{ rows: StaffUser[] }>('/api/erp/query/staff', { limit: 200 }).then(async (res) => {
@@ -5373,7 +5381,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         setStaffUsers(mergedStaff);
       }
-      if (parsed.fabrics && Array.isArray(parsed.fabrics)) setFabrics(parsed.fabrics);
+      if (parsed.fabrics && Array.isArray(parsed.fabrics)) {
+        setFabrics(parsed.fabrics.map((f: FabricItem) => ({
+          ...f,
+          stockByLocation: f?.stockByLocation && typeof f.stockByLocation === 'object' ? f.stockByLocation : {},
+        })));
+      }
       if (parsed.suppliers && Array.isArray(parsed.suppliers)) setSuppliers(parsed.suppliers);
       if (parsed.supplierTransactions && Array.isArray(parsed.supplierTransactions)) setSupplierTransactions(parsed.supplierTransactions);
       if (parsed.supplierPaymentReminders && Array.isArray(parsed.supplierPaymentReminders)) setSupplierPaymentReminders(parsed.supplierPaymentReminders);
@@ -5698,7 +5711,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (newFabric.sourceType === 'supplier' && newFabric.supplierId && supplierBilling?.recordInAccount) {
       const supplier = suppliers.find((s) => s.id === newFabric.supplierId);
       const supplierName = supplier?.name || newFabric.supplierName || 'Supplier';
-      const totalUnits = Object.values(newFabric.stockByLocation).reduce((sum, qty) => sum + (qty || 0), 0) || 1;
+      const totalUnits = Object.values(newFabric.stockByLocation || {}).reduce((sum, qty) => sum + (qty || 0), 0) || 1;
       const costAmount = supplierBilling.totalCost ?? Number((newFabric.costPrice * totalUnits).toFixed(2));
       const billRef = supplierBilling.billRef || newFabric.purchaseBillRef || `PB-${Date.now().toString().slice(-6)}`;
       const isPaid = supplierBilling.paymentStatus === 'paid';
@@ -9756,12 +9769,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           prev.map((f) => {
             const delta = deltaMap[f.id];
             if (delta !== undefined) {
-              const currentLocStock = f.stockByLocation[locId] ?? 0;
+              const currentLocStock = f.stockByLocation?.[locId] ?? 0;
               const newLocStock = Math.max(0, currentLocStock - delta);
               const updatedFabric = {
                 ...f,
                 stockByLocation: {
-                  ...f.stockByLocation,
+                  ...(f.stockByLocation || {}),
                   [locId]: newLocStock,
                 },
               };
@@ -12246,11 +12259,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((f) => {
         const item = po.items.find((i) => i.fabricId === f.id);
         if (item) {
-          const currentQty = f.stockByLocation[po.locationId] || 0;
+          const currentQty = f.stockByLocation?.[po.locationId] || 0;
           const updatedFab: FabricItem = {
             ...f,
             stockByLocation: {
-              ...f.stockByLocation,
+              ...(f.stockByLocation || {}),
               [po.locationId]: currentQty + item.quantity,
             },
           };
@@ -12304,11 +12317,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((f) => {
         const item = newRtv.items.find((it) => it.fabricId === f.id);
         if (item) {
-          const currentQty = f.stockByLocation[newRtv.locationId] || 0;
+          const currentQty = f.stockByLocation?.[newRtv.locationId] || 0;
           const updatedFabric: FabricItem = {
             ...f,
             stockByLocation: {
-              ...f.stockByLocation,
+              ...(f.stockByLocation || {}),
               [newRtv.locationId]: Math.max(0, currentQty - item.metersOrUnits),
             },
           };
@@ -12528,8 +12541,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         else if (op === 'delete' && id) setLocations((prev) => prev.filter((l) => l.id !== id));
       } else if (entity === 'fabric') {
         if (op === 'add' && data) {
-          setFabrics((prev) => [data, ...prev]);
-          ensureRemoteWrite('approval.addFabric', saveFabricToFirestore(data));
+          const safeData = {
+            ...data,
+            stockByLocation: data?.stockByLocation && typeof data.stockByLocation === 'object' ? data.stockByLocation : {},
+          };
+          setFabrics((prev) => [safeData, ...prev]);
+          ensureRemoteWrite('approval.addFabric', saveFabricToFirestore(safeData));
         } else if (op === 'update' && id) {
           setFabrics((prev) => {
             const next = prev.map((f) => (f.id === id ? { ...f, ...data } : f));
@@ -13002,13 +13019,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const fabric = fabrics.find((f) => f.id === fabricId);
     if (!fabric) throw new Error('Fabric not found');
 
-    const currentStock = fabric.stockByLocation[operationalLocationId] || 0;
+    const currentStock = fabric.stockByLocation?.[operationalLocationId] || 0;
     const newStock = Math.max(0, currentStock - meters);
     updateFabric(
       fabricId,
       {
         stockByLocation: {
-          ...fabric.stockByLocation,
+          ...(fabric.stockByLocation || {}),
           [operationalLocationId]: newStock,
         },
       },

@@ -911,7 +911,7 @@ export const StockTransferManager: React.FC = () => {
                       >
                         {fabrics.map((f) => (
                           <option key={f.id} value={f.id}>
-                            {f.name} ({f.code}) — Avail: {f.stockByLocation[sourceLocationId] || 0}m
+                            {f.name} ({f.code}) — Avail: {f.stockByLocation?.[sourceLocationId] || 0}m
                           </option>
                         ))}
                       </select>

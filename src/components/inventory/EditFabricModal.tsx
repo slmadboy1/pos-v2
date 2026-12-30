@@ -1697,7 +1697,7 @@ export const EditFabricModal: React.FC<EditFabricModalProps> = ({
                   {locations.map((loc) => {
                     const branchKey = getLocationStockCsvHeader(loc, locations);
                     if (!isFieldVisible(branchKey) && !isFieldVisible('Quantity')) return null;
-                    const qty = formData.stockByLocation[loc.id] || 0;
+                    const qty = formData.stockByLocation?.[loc.id] || 0;
                     return (
                       <div
                         key={loc.id}

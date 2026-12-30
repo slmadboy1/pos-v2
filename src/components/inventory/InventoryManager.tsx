@@ -293,7 +293,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
   };
 
   const handleSaveInlineStock = async (fabric: FabricItem, locationId: string, value: number) => {
-    const currentVal = Number(fabric.stockByLocation[locationId] || 0);
+    const currentVal = Number(fabric.stockByLocation?.[locationId] || 0);
     const newVal = parseFloat(Number(value || 0).toFixed(2));
     const actualDelta = Number((newVal - currentVal).toFixed(2));
     if (Math.abs(actualDelta) <= 0.0001) {
@@ -1158,7 +1158,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
     const fabric = fabrics.find((f) => f.id === transferFabricId);
     if (!fabric) return;
 
-    const sourceStock = fabric.stockByLocation[transferFromLoc] || 0;
+    const sourceStock = fabric.stockByLocation?.[transferFromLoc] || 0;
     if (transferMeters > sourceStock) {
       setTransferError(`Cannot transfer ${transferMeters}m. Available stock at source is only ${sourceStock}m.`);
       return;
@@ -2459,10 +2459,10 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
             const activeLoc = locations.find((l) => l.id === selectedLocation);
             if (!activeLoc) return null;
 
-            const locItems = fabrics.filter((f) => (f.stockByLocation[activeLoc.id] || 0) > 0);
-            const totalMetersInBranch = fabrics.reduce((sum, f) => sum + (f.stockByLocation[activeLoc.id] || 0), 0);
-            const totalCostInBranch = fabrics.reduce((sum, f) => sum + (f.stockByLocation[activeLoc.id] || 0) * (f.costPrice || 0), 0);
-            const totalRetailInBranch = fabrics.reduce((sum, f) => sum + (f.stockByLocation[activeLoc.id] || 0) * (f.retailPrice || 0), 0);
+            const locItems = fabrics.filter((f) => (f.stockByLocation?.[activeLoc.id] || 0) > 0);
+            const totalMetersInBranch = fabrics.reduce((sum, f) => sum + (f.stockByLocation?.[activeLoc.id] || 0), 0);
+            const totalCostInBranch = fabrics.reduce((sum, f) => sum + (f.stockByLocation?.[activeLoc.id] || 0) * (f.costPrice || 0), 0);
+            const totalRetailInBranch = fabrics.reduce((sum, f) => sum + (f.stockByLocation?.[activeLoc.id] || 0) * (f.retailPrice || 0), 0);
 
             return (
               <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-4 rounded-xl border border-indigo-400/40 shadow-sm space-y-3">
@@ -3748,7 +3748,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ onOpenBarcod
                   className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-medium focus:outline-none focus:bg-white"
                 >
                   {fabrics.map((fab) => {
-                    const sourceQty = fab.stockByLocation[transferFromLoc] || 0;
+                    const sourceQty = fab.stockByLocation?.[transferFromLoc] || 0;
                     return (
                       <option key={fab.id} value={fab.id}>
                         {fab.name} (Avail: {sourceQty}m)

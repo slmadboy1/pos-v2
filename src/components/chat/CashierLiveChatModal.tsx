@@ -581,7 +581,7 @@ export const CashierLiveChatModal: React.FC<CashierLiveChatModalProps> = ({
                         </span>
                         {matchedFabric && (
                           <span className="text-[10px] px-1.5 py-0.2 rounded font-bold bg-slate-200 text-slate-700">
-                            Stock: {(matchedFabric.stockByLocation[currentLocation?.id || 'loc_main'] || 0).toFixed(1)}m
+                            Stock: {(matchedFabric.stockByLocation?.[currentLocation?.id || 'loc_main'] || 0).toFixed(1)}m
                           </span>
                         )}
                       </div>

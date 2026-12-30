@@ -215,7 +215,7 @@ export const BoltSettlementModal: React.FC<BoltSettlementModalProps> = ({
 
   if (!isOpen || !fabric) return null;
 
-  const currentBranchStock = fabric.stockByLocation[currentLocation.id] || 0;
+  const currentBranchStock = fabric.stockByLocation?.[currentLocation.id] || 0;
   const costPerMeter = fabric.costPrice || 0;
   const totalLossValue = Number((wastageMeters * costPerMeter).toFixed(2));
 
@@ -462,7 +462,7 @@ export const InterBranchStockModal: React.FC<InterBranchStockModalProps> = ({
           </span>
           <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden max-h-60 overflow-y-auto">
             {locations.map((loc) => {
-              const stock = fabric.stockByLocation[loc.id] || 0;
+              const stock = fabric.stockByLocation?.[loc.id] || 0;
               const isCurrent = loc.id === currentLocation.id;
 
               return (

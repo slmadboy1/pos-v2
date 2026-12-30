@@ -340,7 +340,7 @@ export const FabricRemnantsManager: React.FC = () => {
                 >
                   {fabrics.map((f) => (
                     <option key={f.id} value={f.id}>
-                      {f.name} ({f.code}) — Stock: {f.stockByLocation[currentLocation.id] || 0}m @ {currency}{f.retailPrice}/m
+                      {f.name} ({f.code}) — Stock: {f.stockByLocation?.[currentLocation.id] || 0}m @ {currency}{f.retailPrice}/m
                     </option>
                   ))}
                 </select>
@@ -355,7 +355,7 @@ export const FabricRemnantsManager: React.FC = () => {
                     type="number"
                     step="0.05"
                     min="0.1"
-                    max={selectedFabric ? (selectedFabric.stockByLocation[currentLocation.id] || 10) : 10}
+                    max={selectedFabric ? (selectedFabric.stockByLocation?.[currentLocation.id] || 10) : 10}
                     value={remnantMeters}
                     onChange={(e) => setRemnantMeters(parseFloat(e.target.value) || 0)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500"
