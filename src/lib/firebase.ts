@@ -2836,20 +2836,24 @@ export async function fetchWholesaleOrdersFromFirestore(): Promise<WholesaleOrde
 }
 
 export async function saveWholesaleOrderToFirestore(order: WholesaleOrder): Promise<boolean> {
-  if (isMySqlActive()) {
-    const res = await callOperationalCommitEndpoint({
-      operations: [{ op: 'set', collection: WHOLESALE_COLLECTION, docId: order.id, data: sanitizeFirestorePayload(order), merge: true }],
-    });
-    return res.ok;
+  const res = await callOperationalCommitEndpoint({
+    operations: [{ op: 'set', collection: WHOLESALE_COLLECTION, docId: order.id, data: sanitizeFirestorePayload(order), merge: true }],
+  });
+  if (!res.ok) {
+    console.warn('[Operational DB] saveWholesaleOrder error:', res.error);
   }
-  try {
-    const docRef = doc(db, WHOLESALE_COLLECTION, order.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] saveWholesaleOrder error:', err);
-    return false;
+  return res.ok;
+}
+
+export async function deleteWholesaleOrderFromFirestore(orderId: string): Promise<{ ok: boolean; error?: string }> {
+  const res = await callOperationalCommitEndpoint({
+    operations: [{ op: 'delete', collection: WHOLESALE_COLLECTION, docId: orderId }],
+  });
+  if (!res.ok) {
+    console.warn('[Operational DB] deleteWholesaleOrder error:', res.error);
+    return { ok: false, error: res.error || 'Failed to delete wholesale order.' };
   }
+  return { ok: true };
 }
 
 export async function fetchPurchaseOrdersFromFirestore(): Promise<PurchaseOrder[] | null> {
@@ -2865,20 +2869,24 @@ export async function fetchPurchaseOrdersFromFirestore(): Promise<PurchaseOrder[
 }
 
 export async function savePurchaseOrderToFirestore(order: PurchaseOrder): Promise<boolean> {
-  if (isMySqlActive()) {
-    const res = await callOperationalCommitEndpoint({
-      operations: [{ op: 'set', collection: PURCHASE_ORDERS_COLLECTION, docId: order.id, data: sanitizeFirestorePayload(order), merge: true }],
-    });
-    return res.ok;
+  const res = await callOperationalCommitEndpoint({
+    operations: [{ op: 'set', collection: PURCHASE_ORDERS_COLLECTION, docId: order.id, data: sanitizeFirestorePayload(order), merge: true }],
+  });
+  if (!res.ok) {
+    console.warn('[Operational DB] savePurchaseOrder error:', res.error);
   }
-  try {
-    const docRef = doc(db, PURCHASE_ORDERS_COLLECTION, order.id);
-    await withTimeout(setDoc(docRef, sanitizeFirestorePayload(order), { merge: true }), 3500);
-    return true;
-  } catch (err) {
-    console.warn('[Firestore DB] savePurchaseOrder error:', err);
-    return false;
+  return res.ok;
+}
+
+export async function deletePurchaseOrderFromFirestore(orderId: string): Promise<{ ok: boolean; error?: string }> {
+  const res = await callOperationalCommitEndpoint({
+    operations: [{ op: 'delete', collection: PURCHASE_ORDERS_COLLECTION, docId: orderId }],
+  });
+  if (!res.ok) {
+    console.warn('[Operational DB] deletePurchaseOrder error:', res.error);
+    return { ok: false, error: res.error || 'Failed to delete purchase order.' };
   }
+  return { ok: true };
 }
 
 export async function fetchInwardPurchaseOrdersFromFirestore(): Promise<InwardPurchaseOrder[] | null> {

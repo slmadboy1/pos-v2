@@ -4186,6 +4186,8 @@ const ALLOWED_OPERATIONAL_COLLECTIONS = new Set([
   'posShifts',
   'fabrics',
   'pricingRules',
+  'wholesaleOrders',
+  'purchaseOrders',
 ]);
 
 const MANAGER_OR_ADMIN_ROLES = new Set(['super_admin', 'branch_admin', 'store_manager']);

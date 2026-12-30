@@ -138,8 +138,10 @@ import {
   deleteHandExchangeFromFirestore,
   fetchWholesaleOrdersFromFirestore,
   saveWholesaleOrderToFirestore,
+  deleteWholesaleOrderFromFirestore,
   fetchPurchaseOrdersFromFirestore,
   savePurchaseOrderToFirestore,
+  deletePurchaseOrderFromFirestore,
   fetchInwardPurchaseOrdersFromFirestore,
   saveInwardPurchaseOrderToFirestore,
   fetchGoodsReceivedNotesFromFirestore,
@@ -910,10 +912,13 @@ interface AppContextType {
   addWholesaleOrder: (order: Omit<WholesaleOrder, 'id' | 'orderNumber' | 'orderDate'>) => WholesaleOrder;
   updateWholesaleOrder: (id: string, updates: Partial<WholesaleOrder>) => void;
   updateWholesaleStatus: (id: string, status: WholesaleOrder['status'], tracking?: string, transporter?: string) => void;
+  deleteWholesaleOrder: (id: string) => Promise<{ success: boolean; error?: string }>;
 
   purchaseOrders: PurchaseOrder[];
   addPurchaseOrder: (po: Omit<PurchaseOrder, 'id' | 'poNumber' | 'orderDate'>) => void;
+  updatePurchaseOrder: (id: string, updates: Partial<PurchaseOrder>) => void;
   receivePurchaseOrder: (poId: string) => void;
+  deletePurchaseOrder: (id: string) => Promise<{ success: boolean; error?: string }>;
 
   // Vendor Returns & Debit Notes (RTV)
   vendorReturns: VendorReturn[];
@@ -12229,6 +12234,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const deleteWholesaleOrder = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await deleteWholesaleOrderFromFirestore(id);
+    if (!res.ok) {
+      return { success: false, error: res.error || 'Failed to delete wholesale order.' };
+    }
+    setWholesaleOrders((prev) => {
+      const updated = prev.filter((o) => o.id !== id);
+      localStorage.setItem('textile_wholesale_orders', JSON.stringify(updated));
+      return updated;
+    });
+    return { success: true };
+  };
+
+  const deletePurchaseOrder = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await deletePurchaseOrderFromFirestore(id);
+    if (!res.ok) {
+      return { success: false, error: res.error || 'Failed to delete purchase order.' };
+    }
+    setPurchaseOrders((prev) => {
+      const updated = prev.filter((p) => p.id !== id);
+      localStorage.setItem('textile_purchase_orders', JSON.stringify(updated));
+      return updated;
+    });
+    return { success: true };
+  };
+
   // Purchase Orders & Receiving
   const addPurchaseOrder = (poData: Omit<PurchaseOrder, 'id' | 'poNumber' | 'orderDate'>) => {
     const poNumber = `PO-2026-${Math.floor(400 + Math.random() * 500)}`;
@@ -12247,6 +12278,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     savePurchaseOrderToFirestore(newPo).catch((err) =>
       console.warn('Firestore savePurchaseOrder error:', err)
     );
+  };
+
+  const updatePurchaseOrder = (id: string, updates: Partial<PurchaseOrder>) => {
+    setPurchaseOrders((prev) => {
+      const updated = prev.map((po) => {
+        if (po.id !== id) return po;
+        const merged: PurchaseOrder = {
+          ...po,
+          ...updates,
+          locationId: updates.locationId || po.locationId || operationalLocationId,
+        };
+        savePurchaseOrderToFirestore(merged).catch((err) =>
+          console.warn('Purchase order update sync error:', err)
+        );
+        return merged;
+      });
+      localStorage.setItem('textile_purchase_orders', JSON.stringify(updated));
+      return updated;
+    });
   };
 
   const receivePurchaseOrder = (poId: string) => {
@@ -15122,9 +15172,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addWholesaleOrder,
         updateWholesaleOrder,
         updateWholesaleStatus,
+        deleteWholesaleOrder,
         purchaseOrders,
         addPurchaseOrder,
+        updatePurchaseOrder,
         receivePurchaseOrder,
+        deletePurchaseOrder,
         vendorReturns,
         createVendorReturn,
         updateVendorReturnStatus,

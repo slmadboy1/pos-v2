@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
-import { WholesaleOrder, SaleTransaction, CartItem, PaymentBreakdown } from '../../types';
+import { WholesaleOrder, PurchaseOrder, SaleTransaction, CartItem, PaymentBreakdown } from '../../types';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { getFabricBranchStock } from '../../utils/productInventoryUtils';
 import {
@@ -15,6 +15,7 @@ import {
   Share2,
   Search,
   Trash2,
+  Pencil,
   Receipt,
   Printer,
   AlertCircle,
@@ -38,9 +39,12 @@ export const WholesaleManager: React.FC = () => {
     addWholesaleOrder,
     updateWholesaleOrder,
     updateWholesaleStatus,
+    deleteWholesaleOrder,
     purchaseOrders,
     addPurchaseOrder,
+    updatePurchaseOrder,
     receivePurchaseOrder,
+    deletePurchaseOrder,
     sendWhatsAppNotification,
     storeSettings,
     navigationTarget,
@@ -114,6 +118,8 @@ export const WholesaleManager: React.FC = () => {
   // Modals
   const [showNewWholesaleModal, setShowNewWholesaleModal] = useState(false);
   const [showNewPOModal, setShowNewPOModal] = useState(false);
+  const [editingWholesaleOrderId, setEditingWholesaleOrderId] = useState<string | null>(null);
+  const [editingPOId, setEditingPOId] = useState<string | null>(null);
   const [selectedOrderForDispatch, setSelectedOrderForDispatch] = useState<WholesaleOrder | null>(null);
   const [billingOrder, setBillingOrder] = useState<WholesaleOrder | null>(null);
   const [invoiceOrder, setInvoiceOrder] = useState<WholesaleOrder | null>(null);
@@ -133,6 +139,30 @@ export const WholesaleManager: React.FC = () => {
   const [billNotes, setBillNotes] = useState('');
   const [isBilling, setIsBilling] = useState(false);
   const [billError, setBillError] = useState<string | null>(null);
+
+  // Delete Confirmation Modal State
+  const [deleteTarget, setDeleteTarget] = useState<{ kind: 'wholesale' | 'po'; id: string; label: string } | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setIsDeleting(true);
+    setDeleteError(null);
+    try {
+      const res =
+        deleteTarget.kind === 'wholesale'
+          ? await deleteWholesaleOrder(deleteTarget.id)
+          : await deletePurchaseOrder(deleteTarget.id);
+      if (!res.success) {
+        setDeleteError(res.error || 'Delete failed. Please try again.');
+        return;
+      }
+      setDeleteTarget(null);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   // Helper: Resolve wholesale unit price matching server rule (saleSecurityEngine.ts)
   const getWholesaleUnitRate = (fabricId: string): { unitPrice: number; isWholesaleTier: boolean; retailPrice: number } => {
@@ -266,7 +296,7 @@ export const WholesaleManager: React.FC = () => {
 
     if (validItems.length === 0) return;
 
-    addWholesaleOrder({
+    const orderPayload = {
       locationId: newOrder.locationId || operationalLocation?.id || locations[0]?.id,
       customerId: newOrder.customerId || undefined,
       buyerName: newOrder.buyerName.trim(),
@@ -275,19 +305,28 @@ export const WholesaleManager: React.FC = () => {
       email: newOrder.email.trim() || `${(newOrder.buyerName || 'buyer').toLowerCase().replace(/\s+/g, '')}@buyer.com`,
       destinationCity: newOrder.destinationCity.trim() || operationalLocation?.name || '',
       deliveryDueDate: newOrder.deliveryDueDate,
-      status: 'confirmed',
       items: validItems,
       subtotal: draftTotals.subtotal,
       taxAmount: draftTotals.taxAmount,
       shippingCharges: draftTotals.freight,
       totalAmount: draftTotals.grandTotal,
-      paidAmount: 0,
-      paymentStatus: 'unpaid',
       baleCount: newOrder.baleCount,
       notes: newOrder.notes.trim() || undefined,
-    });
+    };
+
+    if (editingWholesaleOrderId) {
+      updateWholesaleOrder(editingWholesaleOrderId, orderPayload);
+    } else {
+      addWholesaleOrder({
+        ...orderPayload,
+        status: 'confirmed',
+        paidAmount: 0,
+        paymentStatus: 'unpaid',
+      });
+    }
 
     setShowNewWholesaleModal(false);
+    setEditingWholesaleOrderId(null);
     setDraftLines([{ fabricId: fabrics[0]?.id || '', quantity: 10 }]);
     setNewOrder((prev) => ({
       ...prev,
@@ -301,6 +340,32 @@ export const WholesaleManager: React.FC = () => {
       shippingCharges: 0,
       notes: '',
     }));
+  };
+
+  const openEditWholesaleOrder = (order: WholesaleOrder) => {
+    setEditingWholesaleOrderId(order.id);
+    setNewOrder({
+      customerId: order.customerId || '',
+      locationId: order.locationId || operationalLocation?.id || locations[0]?.id || '',
+      buyerName: order.buyerName || '',
+      companyName: order.companyName || '',
+      phone: order.phone || '',
+      email: order.email || '',
+      destinationCity: order.destinationCity || '',
+      deliveryDueDate: order.deliveryDueDate || new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      baleCount: Number(order.baleCount || 1),
+      shippingCharges: Number(order.shippingCharges || 0),
+      notes: order.notes || '',
+    });
+    setDraftLines(
+      (order.items || []).length > 0
+        ? order.items.map((it) => ({
+            fabricId: it.fabricId,
+            quantity: Number(it.metersOrRolls || 1),
+          }))
+        : [{ fabricId: fabrics[0]?.id || '', quantity: 10 }]
+    );
+    setShowNewWholesaleModal(true);
   };
 
   // Open Billing Modal for an unbilled WholesaleOrder
@@ -456,12 +521,11 @@ export const WholesaleManager: React.FC = () => {
 
     const total = newPO.quantity * newPO.costPrice;
 
-    addPurchaseOrder({
+    const poPayload = {
       supplierName: newPO.supplierName,
       millLocation: newPO.millLocation,
       contactPerson: newPO.contactPerson,
       expectedDate: newPO.expectedDate,
-      status: 'ordered',
       locationId: newPO.locationId,
       items: [
         {
@@ -473,8 +537,17 @@ export const WholesaleManager: React.FC = () => {
         },
       ],
       totalAmount: total,
-      paidAmount: 0,
-    });
+    };
+
+    if (editingPOId) {
+      updatePurchaseOrder(editingPOId, poPayload);
+    } else {
+      addPurchaseOrder({
+        ...poPayload,
+        status: 'ordered',
+        paidAmount: 0,
+      });
+    }
 
     setNewPO({
       supplierName: '',
@@ -486,7 +559,24 @@ export const WholesaleManager: React.FC = () => {
       quantity: 50,
       costPrice: fabrics[0]?.costPrice || 0,
     });
+    setEditingPOId(null);
     setShowNewPOModal(false);
+  };
+
+  const openEditPO = (po: PurchaseOrder) => {
+    const firstItem = po.items?.[0];
+    setEditingPOId(po.id);
+    setNewPO({
+      supplierName: po.supplierName || '',
+      millLocation: po.millLocation || '',
+      contactPerson: po.contactPerson || '',
+      expectedDate: po.expectedDate || new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      locationId: po.locationId || locations[0]?.id || '',
+      fabricId: firstItem?.fabricId || fabrics[0]?.id || '',
+      quantity: Number(firstItem?.quantity || 50),
+      costPrice: Number(firstItem?.costPrice ?? fabrics[0]?.costPrice ?? 0),
+    });
+    setShowNewPOModal(true);
   };
 
   // Dispatch Wholesale Order
@@ -634,7 +724,20 @@ export const WholesaleManager: React.FC = () => {
 
         <div className="flex items-center gap-2">
           <button
-            onClick={() => setShowNewPOModal(true)}
+            onClick={() => {
+              setEditingPOId(null);
+              setNewPO({
+                supplierName: '',
+                millLocation: '',
+                contactPerson: '',
+                expectedDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+                locationId: locations[0]?.id || '',
+                fabricId: fabrics[0]?.id || '',
+                quantity: 50,
+                costPrice: fabrics[0]?.costPrice || 0,
+              });
+              setShowNewPOModal(true);
+            }}
             className="px-2.5 py-1 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded text-xs flex items-center gap-1 shadow-xs transition-colors"
           >
             <Building2 className="w-3.5 h-3.5 text-amber-400" />
@@ -642,7 +745,24 @@ export const WholesaleManager: React.FC = () => {
           </button>
 
           <button
-            onClick={() => setShowNewWholesaleModal(true)}
+            onClick={() => {
+              setEditingWholesaleOrderId(null);
+              setDraftLines([{ fabricId: fabrics[0]?.id || '', quantity: 10 }]);
+              setNewOrder({
+                customerId: '',
+                locationId: operationalLocation?.id || locations[0]?.id || '',
+                buyerName: '',
+                companyName: '',
+                phone: '',
+                email: '',
+                destinationCity: '',
+                deliveryDueDate: new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+                baleCount: 1,
+                shippingCharges: 0,
+                notes: '',
+              });
+              setShowNewWholesaleModal(true);
+            }}
             className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs flex items-center gap-1 shadow-xs transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -863,6 +983,36 @@ export const WholesaleManager: React.FC = () => {
                           <Share2 className="w-3 h-3" />
                           WhatsApp
                         </button>
+
+                        {!isBilled && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditWholesaleOrder(order)}
+                              title="Edit unbilled wholesale order"
+                              className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold rounded text-xs transition-colors flex items-center gap-1"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setDeleteTarget({
+                                  kind: 'wholesale',
+                                  id: order.id,
+                                  label: `Wholesale Order #${order.orderNumber}`,
+                                });
+                              }}
+                              title="Delete unbilled wholesale order"
+                              className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold rounded text-xs transition-colors flex items-center gap-1"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -953,13 +1103,40 @@ export const WholesaleManager: React.FC = () => {
                           </td>
                           <td className="py-2 px-3 text-right">
                             {po.status !== 'received_full' && (
-                              <button
-                                onClick={() => receivePurchaseOrder(po.id)}
-                                className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs transition-colors flex items-center gap-1 ml-auto shadow-xs"
-                              >
-                                <PackageCheck className="w-3 h-3" />
-                                Receive
-                              </button>
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  onClick={() => receivePurchaseOrder(po.id)}
+                                  className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-xs transition-colors flex items-center gap-1 shadow-xs"
+                                >
+                                  <PackageCheck className="w-3 h-3" />
+                                  Receive
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditPO(po)}
+                                  title="Edit unreceived purchase order"
+                                  className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold rounded text-xs transition-colors flex items-center gap-1"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDeleteError(null);
+                                    setDeleteTarget({
+                                      kind: 'po',
+                                      id: po.id,
+                                      label: `Purchase Order #${po.poNumber}`,
+                                    });
+                                  }}
+                                  title="Delete unreceived purchase order"
+                                  className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold rounded text-xs transition-colors flex items-center gap-1"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  Delete
+                                </button>
+                              </div>
                             )}
                           </td>
                         </tr>
@@ -978,8 +1155,16 @@ export const WholesaleManager: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
           <div className="bg-white rounded-xl max-w-xl w-full p-4 shadow-xl border border-slate-200 space-y-3 my-4">
             <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-              <h3 className="font-bold text-slate-900 text-sm">New Wholesale Bulk Order</h3>
-              <button onClick={() => setShowNewWholesaleModal(false)} className="p-1 text-slate-400 hover:text-slate-600 rounded">
+              <h3 className="font-bold text-slate-900 text-sm">
+                {editingWholesaleOrderId ? 'Edit Wholesale Bulk Order' : 'New Wholesale Bulk Order'}
+              </h3>
+              <button
+                onClick={() => {
+                  setShowNewWholesaleModal(false);
+                  setEditingWholesaleOrderId(null);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1192,7 +1377,10 @@ export const WholesaleManager: React.FC = () => {
               <div className="pt-1 flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowNewWholesaleModal(false)}
+                  onClick={() => {
+                    setShowNewWholesaleModal(false);
+                    setEditingWholesaleOrderId(null);
+                  }}
                   className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50"
                 >
                   Cancel
@@ -1201,7 +1389,7 @@ export const WholesaleManager: React.FC = () => {
                   type="submit"
                   className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs shadow-xs"
                 >
-                  Save Wholesale Order
+                  {editingWholesaleOrderId ? 'Update Order' : 'Save Wholesale Order'}
                 </button>
               </div>
             </form>
@@ -1484,8 +1672,16 @@ export const WholesaleManager: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
           <div className="bg-white rounded-lg max-w-md w-full p-4 shadow-lg border border-slate-200 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-              <h3 className="font-bold text-slate-900 text-sm">New Mill Raw Material PO</h3>
-              <button onClick={() => setShowNewPOModal(false)} className="p-1 text-slate-400 hover:text-slate-600 rounded">
+              <h3 className="font-bold text-slate-900 text-sm">
+                {editingPOId ? 'Edit Mill Purchase Order' : 'New Mill Raw Material PO'}
+              </h3>
+              <button
+                onClick={() => {
+                  setShowNewPOModal(false);
+                  setEditingPOId(null);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1579,7 +1775,10 @@ export const WholesaleManager: React.FC = () => {
               <div className="pt-2 flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowNewPOModal(false)}
+                  onClick={() => {
+                    setShowNewPOModal(false);
+                    setEditingPOId(null);
+                  }}
                   className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50"
                 >
                   Cancel
@@ -1588,7 +1787,7 @@ export const WholesaleManager: React.FC = () => {
                   type="submit"
                   className="flex-1 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded text-xs shadow-xs"
                 >
-                  Issue PO
+                  {editingPOId ? 'Update PO' : 'Issue PO'}
                 </button>
               </div>
             </form>
@@ -1655,6 +1854,56 @@ export const WholesaleManager: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE CONFIRMATION */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3">
+          <div className="bg-white rounded-xl max-w-sm w-full p-4 shadow-xl border border-slate-200 space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <h3 className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
+                <Trash2 className="w-4 h-4 text-rose-600" />
+                Delete {deleteTarget.kind === 'wholesale' ? 'Wholesale Order' : 'Purchase Order'}
+              </h3>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeleteTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Are you sure you want to permanently delete <strong>{deleteTarget.label}</strong>? This removes it from your active database ({storeSettings.databaseConfig?.activeProvider === 'mysql' ? 'MySQL' : 'Firestore'}).
+            </p>
+            {deleteError && (
+              <div className="p-2 rounded bg-rose-50 border border-rose-200 text-rose-800 text-[11px] flex items-start gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeleteTarget(null)}
+                className="flex-1 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={handleConfirmDelete}
+                className="flex-1 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white font-bold rounded text-xs flex items-center justify-center gap-1"
+              >
+                {isDeleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                {isDeleting ? 'Deleting...' : 'Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}
