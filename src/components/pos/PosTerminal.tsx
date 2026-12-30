@@ -113,6 +113,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     allFabrics,
     cart,
     addToCart,
+    repriceCartForMode,
     updateCartItemQty,
     updateCartItemDiscount,
     updateCartItemLineTotal,
@@ -168,6 +169,41 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
   const [quickWalkInError, setQuickWalkInError] = useState<string | null>(null);
   const [nonInvError, setNonInvError] = useState<string | null>(null);
   const [customerFormError, setCustomerFormError] = useState<string | null>(null);
+  const [saleMode, setSaleMode] = useState<'retail' | 'wholesale'>('retail');
+
+  const getPosUnitPrice = (
+    fabric: FabricItem,
+    variant?: { retailPrice?: number; wholesalePrice?: number } | null,
+    priceOpt?: { retailPrice?: number; wholesalePrice?: number } | null
+  ): { unitPrice: number; appliedTier: 'retail' | 'wholesale' } => {
+    const retail = Number(priceOpt?.retailPrice ?? variant?.retailPrice ?? fabric.retailPrice ?? 0);
+    const wholesale = Number(priceOpt?.wholesalePrice ?? variant?.wholesalePrice ?? fabric.wholesalePrice ?? 0);
+    if (saleMode === 'wholesale' && wholesale > 0 && wholesale < retail) {
+      return { unitPrice: wholesale, appliedTier: 'wholesale' };
+    }
+    return { unitPrice: retail, appliedTier: 'retail' };
+  };
+
+  const handleToggleSaleMode = (nextMode: 'retail' | 'wholesale') => {
+    if (nextMode === saleMode) return;
+    setSaleMode(nextMode);
+    if (cart.length > 0) {
+      const updatedCount = repriceCartForMode(nextMode);
+      triggerPrintToast(
+        nextMode === 'wholesale'
+          ? `Switched to Wholesale mode (${updatedCount} cart item${updatedCount === 1 ? '' : 's'} updated).`
+          : `Switched to Retail mode (${updatedCount} cart item${updatedCount === 1 ? '' : 's'} updated).`,
+        'success'
+      );
+    } else {
+      triggerPrintToast(
+        nextMode === 'wholesale'
+          ? 'Wholesale billing active — products use wholesalePrice.'
+          : 'Retail billing active — products use retailPrice.',
+        'success'
+      );
+    }
+  };
 
   // Website-to-Cashier Live Chat Modal
   const [showCashierChatModal, setShowCashierChatModal] = useState(false);
@@ -578,12 +614,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
       );
     }
 
+    const activePriceInfo = getPosUnitPrice(fabric);
     // Provide instant staff feedback with price and confidential price code (cipher)
     setScannedFeedback({
       name: fabric.name,
       code: fabric.code,
       cipherCode,
-      price: fabric.retailPrice,
+      price: activePriceInfo.unitPrice,
       unit: fabric.unit,
     });
 
@@ -605,12 +642,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     if (doesFabricRequireScanPicker(fabric)) {
       setVariantModalItems([fabric]);
       setVariantModalQty(quantity);
+    } else if (activePriceInfo.appliedTier === 'wholesale') {
+      addToCart(fabric, quantity, activePriceInfo.unitPrice, 'Wholesale Rate', undefined, 'wholesale');
     } else {
       const promo = evaluateCartLinePricing(fabric, quantity, fabric.retailPrice, currentLocation.id);
       if (promo.appliedRuleName && promo.effectiveUnitPrice < fabric.retailPrice) {
-        addToCart(fabric, quantity, promo.effectiveUnitPrice, `Promo: ${promo.appliedRuleName}`);
+        addToCart(fabric, quantity, promo.effectiveUnitPrice, `Promo: ${promo.appliedRuleName}`, undefined, 'retail');
       } else {
-        addToCart(fabric, quantity);
+        addToCart(fabric, quantity, fabric.retailPrice, undefined, undefined, 'retail');
       }
     }
   };
@@ -1293,11 +1332,26 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
     const finalCustomNotes = (notesPrefix + (customBillNotes.trim() || '')).trim() || undefined;
 
     try {
+      const itemsForSale = cartWithAllocations.map((it) => {
+        if (it.isReturn || it.isReturnVoucherRedemption) return it;
+        const matchedVariant = it.selectedVariantId && Array.isArray(it.fabric?.variants)
+          ? it.fabric.variants.find((v) => v.id === it.selectedVariantId)
+          : undefined;
+        const baseRetail = Number(matchedVariant?.retailPrice ?? it.fabric?.retailPrice ?? 0);
+        const baseWs = Number(matchedVariant?.wholesalePrice ?? it.fabric?.wholesalePrice ?? 0);
+        const isWsItem = saleMode === 'wholesale' && baseWs > 0 && baseWs < baseRetail;
+        return {
+          ...it,
+          priceType: isWsItem ? ('wholesale' as const) : ('retail' as const),
+          pricingTierApplied: isWsItem ? ('wholesale' as const) : ('retail' as const),
+        };
+      });
       const saleRecord = await completeSale({
         customerId: selectedCustomer?.id,
         customerName: selectedCustomer ? selectedCustomer.name : 'Walk In Customer',
         customerPhone: selectedCustomer ? selectedCustomer.phone : '+1 (555) 000-0000',
-        items: [...cartWithAllocations],
+        items: itemsForSale,
+        saleChannel: saleMode === 'wholesale' ? 'WHOLESALE' : 'RETAIL',
         subtotal,
         discountTotal: totalDiscounts,
         additionalDiscount: additionalDiscount || undefined,
@@ -1334,6 +1388,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
           ? `Credit Note Return Adjustment: ${currency} ${creditAppliedAmount.toFixed(2)} deducted from customer credit balance${remainingCashRefund > 0 ? ` + ${currency} ${remainingCashRefund.toFixed(2)} cash refund` : ''}`
           : isRefundTransaction
           ? `POS Sale with Net Refund Out of ${currency} ${refundDue.toFixed(2)}`
+          : saleMode === 'wholesale'
+          ? `POS Wholesale Sale (${paymentMethod.toUpperCase()})`
           : `POS Terminal Sale (${paymentMethod.toUpperCase()})`,
         customNotes: finalCustomNotes,
       });
@@ -2399,10 +2455,18 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
 
                       <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between">
                         <div className="flex flex-col">
-                          <span className="font-black font-mono text-slate-900 text-xs">
-                            {currency} {Number(fabric.retailPrice || 0).toFixed(2)}
-                            <span className="text-[10px] font-normal text-slate-500 ml-0.5">/{fabric.unit === 'pieces' ? 'pc' : 'm'}</span>
-                          </span>
+                          {(() => {
+                            const cardPrice = getPosUnitPrice(fabric);
+                            return (
+                              <span className={`font-black font-mono text-xs flex items-center gap-1 ${cardPrice.appliedTier === 'wholesale' ? 'text-indigo-700' : 'text-slate-900'}`}>
+                                {currency} {Number(cardPrice.unitPrice || 0).toFixed(2)}
+                                <span className="text-[10px] font-normal text-slate-500">/{fabric.unit === 'pieces' ? 'pc' : 'm'}</span>
+                                {cardPrice.appliedTier === 'wholesale' && (
+                                  <span className="text-[9px] font-bold px-1 rounded bg-indigo-100 text-indigo-700">WS</span>
+                                )}
+                              </span>
+                            );
+                          })()}
                           {cipherCode && (
                             <span className="text-[9px] font-mono text-amber-800">
                               {cipherCode}
@@ -2921,6 +2985,34 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
           {/* Card 1: User & Customer Info (Modern Minimal) */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs p-4 relative overflow-hidden">
             <div className="space-y-2.5 text-xs">
+              <div className="flex items-center justify-between pb-1.5 border-b border-slate-100">
+                <span className="text-slate-500 font-medium">Sale Mode:</span>
+                <div className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSaleMode('retail')}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                      saleMode === 'retail'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Retail
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSaleMode('wholesale')}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                      saleMode === 'wholesale'
+                        ? 'bg-indigo-600 text-white shadow-2xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Wholesale
+                  </button>
+                </div>
+              </div>
+
               <div className="flex items-center justify-between">
                 <span className="text-slate-500 font-medium">User:</span>
                 <span className="text-slate-900 font-bold">{currentUser.name || 'Admin'}</span>
@@ -4462,9 +4554,17 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
 
                     <div className="pt-2 mt-2 border-t border-slate-100 flex items-center justify-between">
                       <div>
-                        <span className="font-bold font-mono text-xs text-slate-900 block leading-tight">
-                          {currency} {Number(fabric.retailPrice || 0).toFixed(2)}/{fabric.unit === 'pieces' ? 'pc' : 'm'}
-                        </span>
+                        {(() => {
+                          const pInfo = getPosUnitPrice(fabric);
+                          return (
+                            <span className={`font-bold font-mono text-xs flex items-center gap-1 leading-tight ${pInfo.appliedTier === 'wholesale' ? 'text-indigo-700' : 'text-slate-900'}`}>
+                              {currency} {Number(pInfo.unitPrice || 0).toFixed(2)}/{fabric.unit === 'pieces' ? 'pc' : 'm'}
+                              {pInfo.appliedTier === 'wholesale' && (
+                                <span className="text-[9px] font-bold px-1 rounded bg-indigo-100 text-indigo-700">WS</span>
+                              )}
+                            </span>
+                          );
+                        })()}
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -4988,8 +5088,17 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
               <div className="w-9 h-9 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto">
                 <CheckCircle2 className="w-5 h-5" />
               </div>
-              <h3 className="font-bold text-slate-900 text-base">Sale Processed</h3>
-              <p className="text-xs text-slate-500 font-mono">Invoice #{completedInvoice.invoiceNumber}</p>
+              <h3 className="font-bold text-slate-900 text-base">
+                {completedInvoice.saleChannel === 'WHOLESALE' ? 'Wholesale Sale Processed' : 'Sale Processed'}
+              </h3>
+              <p className="text-xs text-slate-500 font-mono">
+                Invoice #{completedInvoice.invoiceNumber}
+                {completedInvoice.saleChannel === 'WHOLESALE' && (
+                  <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold uppercase align-middle">
+                    Wholesale
+                  </span>
+                )}
+              </p>
             </div>
 
             {/* Thermal Slip Receipt */}
@@ -5673,12 +5782,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                       type="button"
                                       disabled={isOut}
                                       onClick={() => {
+                                        const vPrice = getPosUnitPrice(modalItem, v);
                                         addToCart(
                                           modalItem,
                                           variantModalQty,
-                                          baseUnitPrice,
-                                          `${v.color}${v.size ? ' / ' + v.size : ''} · Standard`,
-                                          { id: v.id, color: v.color, size: v.size }
+                                          vPrice.unitPrice,
+                                          `${v.color}${v.size ? ' / ' + v.size : ''} · ${vPrice.appliedTier === 'wholesale' ? 'Wholesale' : 'Standard'}`,
+                                          { id: v.id, color: v.color, size: v.size },
+                                          vPrice.appliedTier
                                         );
                                         setVariantModalItems([]);
                                       }}
@@ -5688,9 +5799,11 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                           : 'border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/40 cursor-pointer'
                                       }`}
                                     >
-                                      <span className="text-xs font-medium text-slate-700">Standard Rate</span>
+                                      <span className="text-xs font-medium text-slate-700">
+                                        {getPosUnitPrice(modalItem, v).appliedTier === 'wholesale' ? 'Wholesale Rate' : 'Standard Rate'}
+                                      </span>
                                       <span className="font-mono font-bold text-xs text-slate-900 tabular-nums">
-                                        {currency} {Number(baseUnitPrice || 0).toFixed(2)}
+                                        {currency} {Number(getPosUnitPrice(modalItem, v).unitPrice || 0).toFixed(2)}
                                       </span>
                                     </button>
                                     {variantPriceOpts.map((opt) => (
@@ -5699,12 +5812,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                         type="button"
                                         disabled={isOut}
                                         onClick={() => {
+                                          const oPrice = getPosUnitPrice(modalItem, v, opt);
                                           addToCart(
                                             modalItem,
                                             variantModalQty,
-                                            opt.retailPrice,
-                                            `${v.color}${v.size ? ' / ' + v.size : ''} · ${opt.label}`,
-                                            { id: v.id, color: v.color, size: v.size }
+                                            oPrice.unitPrice,
+                                            `${v.color}${v.size ? ' / ' + v.size : ''} · ${opt.label}${oPrice.appliedTier === 'wholesale' ? ' (WS)' : ''}`,
+                                            { id: v.id, color: v.color, size: v.size },
+                                            oPrice.appliedTier
                                           );
                                           setVariantModalItems([]);
                                         }}
@@ -5716,7 +5831,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                       >
                                         <span className="text-xs font-semibold text-indigo-700 truncate pr-2">{opt.label}</span>
                                         <span className="font-mono font-bold text-xs text-slate-900 tabular-nums shrink-0">
-                                          {currency} {Number(opt.retailPrice || 0).toFixed(2)}
+                                          {currency} {Number(getPosUnitPrice(modalItem, v, opt).unitPrice || 0).toFixed(2)}
                                         </span>
                                       </button>
                                     ))}
@@ -5731,12 +5846,14 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                 type="button"
                                 disabled={isOut}
                                 onClick={() => {
+                                  const vPrice = getPosUnitPrice(modalItem, v);
                                   addToCart(
                                     modalItem,
                                     variantModalQty,
-                                    baseUnitPrice,
-                                    `${v.color}${v.size ? ' / ' + v.size : ''}`,
-                                    { id: v.id, color: v.color, size: v.size }
+                                    vPrice.unitPrice,
+                                    `${v.color}${v.size ? ' / ' + v.size : ''}${vPrice.appliedTier === 'wholesale' ? ' (WS)' : ''}`,
+                                    { id: v.id, color: v.color, size: v.size },
+                                    vPrice.appliedTier
                                   );
                                   setVariantModalItems([]);
                                 }}
@@ -5763,7 +5880,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                 </div>
                                 <div className="text-right">
                                   <div className="font-mono font-bold text-sm text-slate-900 tabular-nums">
-                                    {currency} {Number(baseUnitPrice || 0).toFixed(2)}
+                                    {currency} {Number(getPosUnitPrice(modalItem, v).unitPrice || 0).toFixed(2)}
                                   </div>
                                   <span className="text-[10px] font-semibold text-indigo-600">
                                     {isOut ? 'Out of Stock' : 'Select →'}
@@ -5781,7 +5898,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                 type="button"
                                 disabled={itemOut}
                                 onClick={() => {
-                                  addToCart(modalItem, variantModalQty, modalItem.retailPrice, 'Standard Base');
+                                  const bPrice = getPosUnitPrice(modalItem);
+                                  addToCart(
+                                    modalItem,
+                                    variantModalQty,
+                                    bPrice.unitPrice,
+                                    bPrice.appliedTier === 'wholesale' ? 'Wholesale Base' : 'Standard Base',
+                                    undefined,
+                                    bPrice.appliedTier
+                                  );
                                   setVariantModalItems([]);
                                 }}
                                 className={`w-full p-2.5 rounded-lg border text-left transition-colors flex items-center justify-between ${
@@ -5791,11 +5916,13 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                 }`}
                               >
                                 <div>
-                                  <div className="font-semibold text-xs text-slate-900">Standard Base Price</div>
+                                  <div className="font-semibold text-xs text-slate-900">
+                                    {getPosUnitPrice(modalItem).appliedTier === 'wholesale' ? 'Wholesale Base Price' : 'Standard Base Price'}
+                                  </div>
                                   <div className="text-[11px] text-slate-500">Default catalog rate</div>
                                 </div>
                                 <div className="font-mono font-bold text-sm text-slate-900 tabular-nums">
-                                  {currency} {Number(modalItem.retailPrice || 0).toFixed(2)}
+                                  {currency} {Number(getPosUnitPrice(modalItem).unitPrice || 0).toFixed(2)}
                                 </div>
                               </button>
                             )}
@@ -5805,7 +5932,15 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                 type="button"
                                 disabled={itemOut}
                                 onClick={() => {
-                                  addToCart(modalItem, variantModalQty, pv.retailPrice, pv.label);
+                                  const pvPrice = getPosUnitPrice(modalItem, null, pv);
+                                  addToCart(
+                                    modalItem,
+                                    variantModalQty,
+                                    pvPrice.unitPrice,
+                                    `${pv.label}${pvPrice.appliedTier === 'wholesale' ? ' (WS)' : ''}`,
+                                    undefined,
+                                    pvPrice.appliedTier
+                                  );
                                   setVariantModalItems([]);
                                 }}
                                 className={`w-full p-2.5 rounded-lg border text-left transition-colors flex items-center justify-between ${
@@ -5823,7 +5958,7 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                                 </div>
                                 <div className="text-right">
                                   <div className="font-mono font-bold text-sm text-indigo-700 tabular-nums">
-                                    {currency} {Number(pv.retailPrice || 0).toFixed(2)}
+                                    {currency} {Number(getPosUnitPrice(modalItem, null, pv).unitPrice || 0).toFixed(2)}
                                   </div>
                                   <span className="text-[10px] font-semibold text-indigo-600">Select →</span>
                                 </div>
@@ -5838,7 +5973,8 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({ onExit, onOpenBarcodeP
                             type="button"
                             disabled={itemOut}
                             onClick={() => {
-                              addToCart(modalItem, variantModalQty, modalItem.retailPrice);
+                              const fPrice = getPosUnitPrice(modalItem);
+                              addToCart(modalItem, variantModalQty, fPrice.unitPrice, fPrice.appliedTier === 'wholesale' ? 'Wholesale Rate' : undefined, undefined, fPrice.appliedTier);
                               setVariantModalItems([]);
                             }}
                             className={`w-full p-2.5 rounded-lg border text-left transition-colors flex items-center justify-between ${

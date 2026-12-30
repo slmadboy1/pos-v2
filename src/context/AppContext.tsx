@@ -674,6 +674,7 @@ interface AppContextType {
       originLocationName: string;
     }>;
     returnVoucherCreditUsed?: number;
+    saleChannel?: 'RETAIL' | 'WHOLESALE';
   }) => Promise<SaleTransaction>;
   addBillTrackingLog: (invoiceNumber: string, note: string) => void;
   deleteSale: (saleId: string, reason?: string) => Promise<{ success: boolean; error?: string }>;
@@ -907,6 +908,7 @@ interface AppContextType {
 
   wholesaleOrders: WholesaleOrder[];
   addWholesaleOrder: (order: Omit<WholesaleOrder, 'id' | 'orderNumber' | 'orderDate'>) => WholesaleOrder;
+  updateWholesaleOrder: (id: string, updates: Partial<WholesaleOrder>) => void;
   updateWholesaleStatus: (id: string, status: WholesaleOrder['status'], tracking?: string, transporter?: string) => void;
 
   purchaseOrders: PurchaseOrder[];
@@ -946,8 +948,10 @@ interface AppContextType {
     quantity?: number,
     customUnitPrice?: number,
     variantLabel?: string,
-    variant?: { id: string; color: string; size: string }
+    variant?: { id: string; color: string; size: string },
+    priceType?: 'retail' | 'wholesale'
   ) => void;
+  repriceCartForMode: (mode: 'retail' | 'wholesale') => number;
   addReturnItemToCart: (
     fabric: FabricItem,
     quantity?: number,
@@ -5429,7 +5433,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     quantity: number = 1,
     customUnitPrice?: number,
     variantLabel?: string,
-    variant?: { id: string; color: string; size: string }
+    variant?: { id: string; color: string; size: string },
+    priceType?: 'retail' | 'wholesale'
   ) => {
     const validQty = sanitizeNumber(quantity, 1, 0.01, 100000);
     const validUnitPrice = sanitizeNumber(
@@ -5445,7 +5450,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           item.fabric.id === fabric.id &&
           (variantLabel ? item.selectedPriceVariantLabel === variantLabel : !item.selectedPriceVariantLabel) &&
           (variant?.id ? item.selectedVariantId === variant.id : !item.selectedVariantId) &&
-          item.unitPrice === validUnitPrice
+          item.unitPrice === validUnitPrice &&
+          (item.priceType || 'retail') === (priceType || 'retail')
       );
       
       const hasAutoDiscount = (fabric.discountValue !== undefined && fabric.discountValue > 0) || Boolean(fabric.isOfferItem && fabric.offerDiscountPercent && fabric.offerDiscountPercent > 0);
@@ -5467,7 +5473,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let discountAmount = 0;
       let discountType: 'percent' | 'fixed' = 'percent';
 
-      if (hasAutoDiscount && autoDiscVal > 0) {
+      // Skip auto retail offer discount when billing at wholesale tier price
+      if (hasAutoDiscount && autoDiscVal > 0 && priceType !== 'wholesale') {
         if (autoDiscType === 'fixed') {
           discountType = 'fixed';
           discountAmount = Number((autoDiscVal * validQty).toFixed(2));
@@ -5494,9 +5501,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           selectedVariantId: variant?.id,
           selectedVariantColor: variant?.color,
           selectedVariantSize: variant?.size,
+          ...(priceType ? { priceType, pricingTierApplied: priceType } : {}),
         },
       ];
     });
+  };
+
+  const repriceCartForMode = (mode: 'retail' | 'wholesale'): number => {
+    let changedCount = 0;
+    setCart((prev) =>
+      prev.map((item) => {
+        if (item.isReturn || item.isReturnVoucherRedemption) return item;
+        const fab = item.fabric;
+        const matchedVariant = item.selectedVariantId && Array.isArray(fab.variants)
+          ? fab.variants.find((v) => v.id === item.selectedVariantId)
+          : undefined;
+        const baseRetail = Number(matchedVariant?.retailPrice ?? fab.retailPrice ?? 0);
+        const baseWholesale = Number(matchedVariant?.wholesalePrice ?? fab.wholesalePrice ?? 0);
+        const useWholesale = mode === 'wholesale' && baseWholesale > 0 && baseWholesale < baseRetail;
+        const targetPrice = useWholesale ? baseWholesale : baseRetail;
+        if (item.unitPrice !== targetPrice || item.priceType !== mode) {
+          changedCount += 1;
+        }
+        return {
+          ...item,
+          unitPrice: targetPrice,
+          lockedUnitPriceAfterDiscount: undefined,
+          customLineTotal: undefined,
+          priceType: mode,
+          pricingTierApplied: useWholesale ? 'wholesale' : 'retail',
+          ...(useWholesale ? { discountPercent: 0, discountAmount: 0 } : {}),
+        };
+      })
+    );
+    return changedCount;
   };
 
   const addReturnItemToCart = (
@@ -10890,6 +10928,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       originLocationName: string;
     }>;
     returnVoucherCreditUsed?: number;
+    saleChannel?: 'RETAIL' | 'WHOLESALE';
   }): Promise<SaleTransaction> => {
     const returnCheck = validatePosCartReturns({
       saleData,
@@ -12100,6 +12139,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: `ws_${Date.now()}`,
       orderNumber,
       orderDate,
+      locationId: orderData.locationId || operationalLocationId,
     };
     setWholesaleOrders((prev) => {
       const updated = [newOrder, ...prev];
@@ -12107,7 +12147,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updated;
     });
     saveWholesaleOrderToFirestore(newOrder).catch((err) =>
-      console.warn('Firestore saveWholesaleOrder error:', err)
+      console.warn('Wholesale order sync error:', err)
     );
 
     sendWhatsAppNotification(
@@ -12122,18 +12162,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newOrder;
   };
 
+  const updateWholesaleOrder = (id: string, updates: Partial<WholesaleOrder>) => {
+    setWholesaleOrders((prev) => {
+      const updated = prev.map((order) => {
+        if (order.id !== id) return order;
+        const merged: WholesaleOrder = {
+          ...order,
+          ...updates,
+          locationId: updates.locationId || order.locationId || operationalLocationId,
+        };
+        saveWholesaleOrderToFirestore(merged).catch((err) =>
+          console.warn('Wholesale order update sync error:', err)
+        );
+        return merged;
+      });
+      localStorage.setItem('textile_wholesale_orders', JSON.stringify(updated));
+      return updated;
+    });
+  };
+
   const updateWholesaleStatus = (id: string, status: WholesaleOrder['status'], tracking?: string, transporter?: string) => {
     setWholesaleOrders((prev) => {
       const updated = prev.map((order) => {
         if (order.id === id) {
-          const updatedOrder = {
+          const updatedOrder: WholesaleOrder = {
             ...order,
             status,
+            locationId: order.locationId || operationalLocationId,
             trackingNumber: tracking || order.trackingNumber,
             transporterName: transporter || order.transporterName,
           };
           saveWholesaleOrderToFirestore(updatedOrder).catch((err) =>
-            console.warn('Firestore updateWholesaleStatus error:', err)
+            console.warn('Wholesale status sync error:', err)
           );
           return updatedOrder;
         }
@@ -15043,6 +15103,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteHandExchange,
         wholesaleOrders,
         addWholesaleOrder,
+        updateWholesaleOrder,
         updateWholesaleStatus,
         purchaseOrders,
         addPurchaseOrder,
@@ -15061,6 +15122,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         clearWhatsAppNotifications,
         cart,
         addToCart,
+        repriceCartForMode,
         addReturnItemToCart,
         updateCartItemQty,
         updateCartItemDiscount,

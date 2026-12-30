@@ -265,6 +265,8 @@ export interface CartItem {
   appliedReturnVoucherId?: string;
   appliedReturnVoucherNumber?: string;
   costAtSale?: number; // Frozen branch AVCO unit cost at transaction time
+  priceType?: 'retail' | 'wholesale';
+  pricingTierApplied?: 'retail' | 'wholesale' | 'offer' | 'promo';
 }
 
 export interface AdditionalDiscountConfig {
@@ -702,6 +704,11 @@ export interface WholesaleOrder {
   transporterName?: string;
   baleCount?: number;
   trackingNumber?: string;
+  locationId?: string;
+  customerId?: string;
+  saleId?: string;
+  invoiceNumber?: string;
+  notes?: string;
 }
 
 export interface PurchaseOrder {
