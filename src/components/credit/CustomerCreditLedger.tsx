@@ -6,7 +6,10 @@ import { getOrgNameFontInlineCssString } from '../../utils/customFontManager';
 import { printHtmlDocument } from '../../utils/printReceipt';
 import { buildAdaptiveDocumentCss, resolveDocumentPaperProfile } from '../../utils/documentPaperUtils';
 import { computePartyPendingChequeTotals } from '../../utils/chequeAccountingUtils';
+import { resolveSaleLineItems, resolveReturnLineItems } from '../../utils/vendorLedgerUtils';
 import {
+  ChevronDown,
+  ChevronRight,
   CreditCard,
   Search,
   Plus,
@@ -42,6 +45,8 @@ export const CustomerCreditLedger: React.FC = () => {
     customers,
     bankAccounts,
     cheques = [],
+    sales = [],
+    returns = [],
     currentLocation,
     recordCustomerCreditPayment,
     addCheque,
@@ -81,6 +86,8 @@ export const CustomerCreditLedger: React.FC = () => {
     }
   }, [navigationTarget, clearNavigationTarget]);
   const [selectedCustomerForHistory, setSelectedCustomerForHistory] = useState<CustomerCreditAccount | null>(null);
+  const [expandedCreditTxIds, setExpandedCreditTxIds] = useState<Record<string, boolean>>({});
+  const [historyModalView, setHistoryModalView] = useState<'ledger' | 'sales_bills'>('ledger');
   const [paymentModalAccount, setPaymentModalAccount] = useState<CustomerCreditAccount | null>(null);
   const [editTermsAccount, setEditTermsAccount] = useState<CustomerCreditAccount | null>(null);
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
@@ -1481,8 +1488,131 @@ export const CustomerCreditLedger: React.FC = () => {
               </div>
             </div>
 
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setHistoryModalView('ledger')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                  historyModalView === 'ledger'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                Credit Ledger ({customerTxsWithRunningBalance.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryModalView('sales_bills')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                  historyModalView === 'sales_bills'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                All Sales Bills (
+                {sales.filter((s) => {
+                  const custId = selectedCustomerForHistory.customerId;
+                  const custPhone = String(selectedCustomerForHistory.customerPhone || '').replace(/\D/g, '').replace(/^0+/, '');
+                  const salePhone = String(s.customerPhone || '').replace(/\D/g, '').replace(/^0+/, '');
+                  if (custId && s.customerId === custId) return true;
+                  if (custPhone.length >= 7 && salePhone.length >= 7 && (salePhone === custPhone || salePhone.endsWith(custPhone) || custPhone.endsWith(salePhone))) return true;
+                  return false;
+                }).length}
+                )
+              </button>
+              <span className="text-[10px] text-slate-400 ml-auto hidden sm:inline">
+                Click any bill row to view products
+              </span>
+            </div>
+
             <div className="overflow-y-auto flex-1 divide-y divide-slate-100 dark:divide-slate-800 pr-1">
-              {customerTxsWithRunningBalance.length === 0 ? (
+              {historyModalView === 'sales_bills' ? (() => {
+                const custId = selectedCustomerForHistory.customerId;
+                const custPhone = String(selectedCustomerForHistory.customerPhone || '').replace(/\D/g, '').replace(/^0+/, '');
+                const custSales = sales
+                  .filter((s) => {
+                    const salePhone = String(s.customerPhone || '').replace(/\D/g, '').replace(/^0+/, '');
+                    if (custId && s.customerId === custId) return true;
+                    if (custPhone.length >= 7 && salePhone.length >= 7 && (salePhone === custPhone || salePhone.endsWith(custPhone) || custPhone.endsWith(salePhone))) return true;
+                    return false;
+                  })
+                  .slice()
+                  .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+                if (custSales.length === 0) {
+                  return (
+                    <div className="text-center py-12 text-slate-400 text-xs">
+                      <FileText className="w-8 h-8 mx-auto mb-2 text-slate-300 dark:text-slate-600" />
+                      No POS sales bills found for this customer yet.
+                    </div>
+                  );
+                }
+                return custSales.map((sale) => {
+                  const key = `sb_${sale.id}`;
+                  const isExpanded = !!expandedCreditTxIds[key];
+                  const items = resolveSaleLineItems(sale);
+                  const isVoided = sale.status === 'VOIDED' || sale.paymentStatus === 'VOIDED';
+                  return (
+                    <div key={sale.id} className={`py-2.5 px-2 rounded-lg transition-colors ${isVoided ? 'opacity-60' : ''}`}>
+                      <div
+                        onClick={() => setExpandedCreditTxIds((prev) => ({ ...prev, [key]: !prev[key] }))}
+                        className="flex items-center justify-between text-xs cursor-pointer hover:bg-indigo-50/40 dark:hover:bg-slate-800/40 p-1 rounded"
+                      >
+                        <div className="flex items-center gap-2">
+                          {isExpanded ? <ChevronDown className="w-3.5 h-3.5 text-indigo-600 shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+                          <div>
+                            <div className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono">#{sale.invoiceNumber}</span>
+                              <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                {isVoided ? 'VOIDED' : sale.paymentStatus || 'PAID'}
+                              </span>
+                              <span className="text-[9px] font-sans font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                {items.length} product{items.length === 1 ? '' : 's'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-400 font-mono">{sale.date}</div>
+                          </div>
+                        </div>
+                        <div className="font-black font-mono text-sm text-slate-900 dark:text-slate-100">
+                          {currency}{Number(sale.grandTotal || 0).toFixed(2)}
+                        </div>
+                      </div>
+                      {isExpanded && (
+                        <div className="mt-2 ml-5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+                          {items.length > 0 ? (
+                            <table className="w-full text-left text-[11px]">
+                              <thead className="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold uppercase text-[9px]">
+                                <tr>
+                                  <th className="py-1.5 px-2">#</th>
+                                  <th className="py-1.5 px-2">Product</th>
+                                  <th className="py-1.5 px-2">Code</th>
+                                  <th className="py-1.5 px-2 text-right">Qty</th>
+                                  <th className="py-1.5 px-2 text-right">Price</th>
+                                  <th className="py-1.5 px-2 text-right">Total</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700">
+                                {items.map((li, idx) => (
+                                  <tr key={`${sale.id}-it-${idx}`}>
+                                    <td className="py-1 px-2 font-mono text-slate-400">{idx + 1}</td>
+                                    <td className="py-1 px-2 font-semibold text-slate-900 dark:text-slate-100">{li.fabricName}</td>
+                                    <td className="py-1 px-2 font-mono text-slate-500">{li.fabricCode || '-'}</td>
+                                    <td className="py-1 px-2 text-right font-mono">{li.quantity} {li.unit || ''}</td>
+                                    <td className="py-1 px-2 text-right font-mono">{currency}{Number(li.unitCost || 0).toFixed(2)}</td>
+                                    <td className="py-1 px-2 text-right font-mono font-bold">{currency}{Number(li.totalCost || 0).toFixed(2)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          ) : (
+                            <div className="p-2 text-[11px] text-slate-500 italic">No line items recorded on this bill.</div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                });
+              })() : customerTxsWithRunningBalance.length === 0 ? (
                 <div className="text-center py-12 text-slate-400 text-xs">
                   <History className="w-8 h-8 mx-auto mb-2 text-slate-300 dark:text-slate-600" />
                   No recorded ledger transactions for this account yet.
@@ -1495,9 +1625,26 @@ export const CustomerCreditLedger: React.FC = () => {
                   const isPendingZeroNotice = tx.type === 'adjustment' && !isBounceIncrease && Number(tx.amount || 0) === 0;
                   const isAdjustmentReduction = tx.type === 'adjustment' && !isBounceIncrease && Number(tx.amount || 0) > 0;
                   const isCreditReduction = isCreditNote || isPayment || isAdjustmentReduction;
+                  const matchedSale = sales.find(
+                    (s) => (tx.saleId && s.id === tx.saleId) || (tx.invoiceNumber && s.invoiceNumber === tx.invoiceNumber)
+                  );
+                  const matchedReturn = returns.find(
+                    (r) =>
+                      (tx.returnNumber && r.returnNumber === tx.returnNumber) ||
+                      (isCreditNote && tx.invoiceNumber && r.originalInvoiceNumber === tx.invoiceNumber)
+                  );
+                  const expandedItems = isCreditNote
+                    ? resolveReturnLineItems(matchedReturn)
+                    : resolveSaleLineItems(matchedSale);
+                  const canExpand = !isPayment && (expandedItems.length > 0 || tx.type === 'sale_credit' || isCreditNote);
+                  const isExpanded = !!expandedCreditTxIds[tx.id];
 
                   return (
-                    <div key={tx.id} className="py-3 flex items-center justify-between text-xs hover:bg-slate-50/50 dark:hover:bg-slate-800/30 px-2 rounded-lg transition-colors">
+                    <div key={tx.id} className="py-3 hover:bg-slate-50/50 dark:hover:bg-slate-800/30 px-2 rounded-lg transition-colors">
+                      <div
+                        onClick={() => canExpand && setExpandedCreditTxIds((prev) => ({ ...prev, [tx.id]: !prev[tx.id] }))}
+                        className={`flex items-center justify-between text-xs ${canExpand ? 'cursor-pointer' : ''}`}
+                      >
                       <div className="flex items-start gap-3">
                         <div
                           className={`p-2 rounded-xl shrink-0 ${
@@ -1600,7 +1747,48 @@ export const CustomerCreditLedger: React.FC = () => {
                           Bal: {currency}{Number(tx.computedRunningBalance || 0).toFixed(2)}
                         </div>
                         <div className="text-[10px] text-slate-400">By: {tx.handledBy}</div>
+                        {canExpand && (
+                          <div className="text-[9.5px] font-bold text-indigo-600 mt-0.5 flex items-center justify-end gap-0.5">
+                            {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                            <span>{expandedItems.length > 0 ? `${expandedItems.length} item${expandedItems.length === 1 ? '' : 's'}` : 'Details'}</span>
+                          </div>
+                        )}
                       </div>
+                      </div>
+                      {isExpanded && canExpand && (
+                        <div className="mt-2 ml-9 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+                          {expandedItems.length > 0 ? (
+                            <table className="w-full text-left text-[11px]">
+                              <thead className="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold uppercase text-[9px]">
+                                <tr>
+                                  <th className="py-1.5 px-2">#</th>
+                                  <th className="py-1.5 px-2">Product</th>
+                                  <th className="py-1.5 px-2">Code</th>
+                                  <th className="py-1.5 px-2 text-right">Qty</th>
+                                  <th className="py-1.5 px-2 text-right">Unit Price</th>
+                                  <th className="py-1.5 px-2 text-right">Total</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700">
+                                {expandedItems.map((li, idx) => (
+                                  <tr key={`${tx.id}-eli-${idx}`}>
+                                    <td className="py-1 px-2 font-mono text-slate-400">{idx + 1}</td>
+                                    <td className="py-1 px-2 font-semibold text-slate-900 dark:text-slate-100">{li.fabricName}</td>
+                                    <td className="py-1 px-2 font-mono text-slate-500">{li.fabricCode || '-'}</td>
+                                    <td className="py-1 px-2 text-right font-mono">{li.quantity} {li.unit || ''}</td>
+                                    <td className="py-1 px-2 text-right font-mono">{currency}{Number(li.unitCost || 0).toFixed(2)}</td>
+                                    <td className="py-1 px-2 text-right font-mono font-bold">{currency}{Number(li.totalCost || 0).toFixed(2)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          ) : (
+                            <div className="p-2 text-[11px] text-slate-500 italic">
+                              {tx.notes || 'No individual product line items found for this bill.'}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })

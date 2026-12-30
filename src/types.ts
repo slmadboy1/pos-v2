@@ -1799,6 +1799,7 @@ export interface CustomerCreditTransaction {
   type: 'sale_credit' | 'payment_received' | 'credit_note_return' | 'adjustment';
   amount: number;
   balanceAfter: number;
+  saleId?: string;
   invoiceNumber?: string;
   returnNumber?: string;
   receiptNumber?: string;

@@ -12,6 +12,7 @@ import {
 } from '../../utils/chequeAccountingUtils';
 import { aggregateAuthoritativeTaxSchedule } from '../../erp/taxEngine';
 import { ErpIntegrityReport } from '../../erp/integrityChecker';
+import { groupSupplierLedgerTransactions, safeParseArray } from '../../utils/vendorLedgerUtils';
 import {
   Banknote,
   Users,
@@ -54,6 +55,8 @@ import {
   SortAsc,
   AlertTriangle,
   Cloud,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 
 
@@ -236,6 +239,9 @@ export const AccountingDashboard: React.FC = () => {
     getRegisterBalance,
     shifts,
     suppliers,
+    supplierInvoices = [],
+    inwardPurchaseOrders = [],
+    vendorReturns = [],
     bankAccounts,
     updateBankAccountBalance,
     sendWhatsAppNotification,
@@ -436,10 +442,26 @@ export const AccountingDashboard: React.FC = () => {
 
   // Purchase Deletion & Modals
   const [supplierTxToDelete, setSupplierTxToDelete] = useState<any | null>(null);
+  const [expandedPurchaseTxIds, setExpandedPurchaseTxIds] = useState<Record<string, boolean>>({});
   const [showClearAllPurchasesConfirm, setShowClearAllPurchasesConfirm] = useState(false);
   const [isDeletingSupplierTx, setIsDeletingSupplierTx] = useState(false);
   const [isClearingAllPurchases, setIsClearingAllPurchases] = useState(false);
   const [purchasesDeletionError, setPurchasesDeletionError] = useState<string | null>(null);
+
+  const enrichedPurchaseByTxId = useMemo(() => {
+    const grouped = groupSupplierLedgerTransactions(supplierTransactions, vendorReturns, storeSettings.currencySymbol || 'Rs', {
+      suppliers,
+      supplierInvoices,
+      inwardPurchaseOrders,
+      fabrics,
+    });
+    const map = new Map<string, ReturnType<typeof groupSupplierLedgerTransactions>[number]>();
+    grouped.forEach((g) => {
+      map.set(g.id, g);
+      g.sourceTransactionIds.forEach((id) => map.set(id, g));
+    });
+    return map;
+  }, [supplierTransactions, vendorReturns, storeSettings.currencySymbol, suppliers, supplierInvoices, inwardPurchaseOrders, fabrics]);
 
   // Modals
   const [showAddChequeModal, setShowAddChequeModal] = useState(false);
@@ -2519,7 +2541,7 @@ export const AccountingDashboard: React.FC = () => {
                   ) : (
                     filteredSales.map((sale) => {
                       const saleLoc = locations.find((l) => l.id === sale.locationId);
-                      const safeItems = Array.isArray(sale.items) ? sale.items : [];
+                      const safeItems = safeParseArray<any>(sale.items);
                       const totalMeters = safeItems.reduce((sum, it) => sum + Number(it?.quantity || 0), 0);
                       const vendorNames = Array.from(
                         new Set(
@@ -2541,7 +2563,12 @@ export const AccountingDashboard: React.FC = () => {
 
                       const isVoided = sale.status === 'VOIDED' || sale.paymentStatus === 'VOIDED';
                       return (
-                        <tr key={sale.id} className={`hover:bg-slate-50/70 transition-colors ${isVoided ? 'opacity-70 bg-rose-50/30' : ''}`}>
+                        <tr
+                          key={sale.id}
+                          onClick={() => setSelectedSaleForSlip({ ...sale, items: safeItems })}
+                          title="Click to view sold products and receipt details"
+                          className={`cursor-pointer hover:bg-indigo-50/40 transition-colors ${isVoided ? 'opacity-70 bg-rose-50/30' : ''}`}
+                        >
                           <td className="py-2 px-3">
                             <div className="flex items-center gap-1.5">
                               <span className={`font-mono font-bold px-2 py-0.5 rounded text-[11px] border ${
@@ -2634,7 +2661,7 @@ export const AccountingDashboard: React.FC = () => {
                             </div>
                           </td>
 
-                          <td className="py-2 px-3 text-right">
+                          <td className="py-2 px-3 text-right" onClick={(e) => e.stopPropagation()}>
                             <div className="flex items-center justify-end gap-1">
                               {/* Print Receipt Button */}
                               <button
@@ -2879,68 +2906,158 @@ export const AccountingDashboard: React.FC = () => {
                       </td>
                     </tr>
                   ) : (
-                    filteredPurchases.map((tx) => (
-                      <tr key={tx.id} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="py-2 px-3 text-slate-600 font-mono text-[11px] whitespace-nowrap">
-                          {tx.date}
-                        </td>
-                        <td className="py-2 px-3">
-                          <span className="font-mono font-bold text-slate-800 bg-slate-100 px-2 py-0.5 rounded text-[11px]">
-                            {tx.referenceNumber || 'N/A'}
-                          </span>
-                        </td>
-                        <td className="py-2 px-3 font-semibold text-slate-900">
-                          {tx.supplierName}
-                        </td>
-                        <td className="py-2 px-3">
-                          {tx.type === 'purchase_bill' ? (
-                            <span className="px-2 py-0.5 rounded-full text-rose-800 bg-rose-100 font-bold text-[10px] border border-rose-200">
-                              Stock Purchase Bill
-                            </span>
-                          ) : tx.type === 'payment_made' ? (
-                            <span className="px-2 py-0.5 rounded-full text-emerald-800 bg-emerald-100 font-bold text-[10px] border border-emerald-200">
-                              Payment Made
-                            </span>
-                          ) : tx.type === 'cheque_bounce_reversal' ? (
-                            <span className="px-2 py-0.5 rounded-full text-rose-800 bg-rose-100 font-bold text-[10px] border border-rose-300">
-                              Cheque Bounced (+Payable)
-                            </span>
-                          ) : (
-                            <span className="px-2 py-0.5 rounded-full text-indigo-800 bg-indigo-100 font-bold text-[10px] border border-indigo-200">
-                              Debit Note
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2 px-3">
-                          <span className="px-2 py-0.5 bg-slate-100 text-slate-700 font-mono font-semibold rounded text-[10px] uppercase">
-                            {tx.paymentMethod ? tx.paymentMethod.replace('_', ' ') : 'Credit'}
-                          </span>
-                        </td>
-                        <td className="py-2 px-3 text-slate-700">
-                          <div className="font-medium text-slate-800">{tx.itemsSummary || tx.notes || 'Purchased fabric stock'}</div>
-                          {tx.notes && tx.itemsSummary && (
-                            <div className="text-[10px] text-slate-500 italic truncate max-w-[200px]">
-                              {tx.notes}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2 px-3 text-right font-bold font-mono text-xs">
-                          <span className={tx.type === 'purchase_bill' || tx.type === 'cheque_bounce_reversal' ? 'text-rose-700' : 'text-emerald-700'}>
-                            {tx.type === 'purchase_bill' || tx.type === 'cheque_bounce_reversal' ? '-' : '+ '}{currency} {Number(tx.amount || 0).toFixed(2)}
-                          </span>
-                        </td>
-                        <td className="py-2 px-3 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => setSupplierTxToDelete(tx)}
-                            title="Delete voucher from database"
-                            className="p-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded text-xs transition-colors border border-rose-200 cursor-pointer"
+                    filteredPurchases.map((tx) => {
+                      const enriched = enrichedPurchaseByTxId.get(tx.id);
+                      const lineItems = enriched?.resolvedLineItems || [];
+                      const canExpand =
+                        tx.type === 'purchase_bill' ||
+                        tx.type === 'debit_note' ||
+                        lineItems.length > 0 ||
+                        Boolean(tx.notes) ||
+                        Boolean(enriched?.linkedInvoice);
+                      const isExpanded = !!expandedPurchaseTxIds[tx.id];
+                      const resolvedSupplierName =
+                        tx.supplierName ||
+                        enriched?.supplierName ||
+                        suppliers.find((s) => s.id === tx.supplierId)?.name ||
+                        'Supplier';
+                      return (
+                        <React.Fragment key={tx.id}>
+                          <tr
+                            onClick={() =>
+                              canExpand &&
+                              setExpandedPurchaseTxIds((prev) => ({ ...prev, [tx.id]: !prev[tx.id] }))
+                            }
+                            className={`transition-colors ${canExpand ? 'cursor-pointer hover:bg-indigo-50/40' : 'hover:bg-slate-50/70'} ${isExpanded ? 'bg-indigo-50/40' : ''}`}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                            <td className="py-2 px-3 text-slate-600 font-mono text-[11px] whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1">
+                                {canExpand && (
+                                  isExpanded ? (
+                                    <ChevronDown className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                  )
+                                )}
+                                {tx.date}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3">
+                              <span className="font-mono font-bold text-slate-800 bg-slate-100 px-2 py-0.5 rounded text-[11px]">
+                                {tx.referenceNumber || 'N/A'}
+                              </span>
+                              {lineItems.length > 0 && (
+                                <span className="ml-1 text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700">
+                                  {lineItems.length} item{lineItems.length === 1 ? '' : 's'}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-semibold text-slate-900">
+                              {resolvedSupplierName}
+                            </td>
+                            <td className="py-2 px-3">
+                              {tx.type === 'purchase_bill' ? (
+                                <span className="px-2 py-0.5 rounded-full text-rose-800 bg-rose-100 font-bold text-[10px] border border-rose-200">
+                                  Stock Purchase Bill
+                                </span>
+                              ) : tx.type === 'payment_made' ? (
+                                <span className="px-2 py-0.5 rounded-full text-emerald-800 bg-emerald-100 font-bold text-[10px] border border-emerald-200">
+                                  Payment Made
+                                </span>
+                              ) : tx.type === 'cheque_bounce_reversal' ? (
+                                <span className="px-2 py-0.5 rounded-full text-rose-800 bg-rose-100 font-bold text-[10px] border border-rose-300">
+                                  Cheque Bounced (+Payable)
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full text-indigo-800 bg-indigo-100 font-bold text-[10px] border border-indigo-200">
+                                  Debit Note
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3">
+                              <span className="px-2 py-0.5 bg-slate-100 text-slate-700 font-mono font-semibold rounded text-[10px] uppercase">
+                                {tx.paymentMethod ? tx.paymentMethod.replace('_', ' ') : 'Credit'}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-slate-700">
+                              <div className="font-medium text-slate-800">
+                                {tx.itemsSummary || enriched?.itemsSummary || tx.notes || 'Purchased fabric stock'}
+                              </div>
+                              {tx.notes && (tx.itemsSummary || enriched?.itemsSummary) && (
+                                <div className="text-[10px] text-slate-500 italic truncate max-w-[200px]">
+                                  {tx.notes}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-right font-bold font-mono text-xs">
+                              <span className={tx.type === 'purchase_bill' || tx.type === 'cheque_bounce_reversal' ? 'text-rose-700' : 'text-emerald-700'}>
+                                {tx.type === 'purchase_bill' || tx.type === 'cheque_bounce_reversal' ? '-' : '+ '}{currency} {Number(tx.amount || 0).toFixed(2)}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                onClick={() => setSupplierTxToDelete(tx)}
+                                title="Delete voucher from database"
+                                className="p-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded text-xs transition-colors border border-rose-200 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                          {isExpanded && canExpand && (
+                            <tr className="bg-slate-50">
+                              <td colSpan={8} className="p-3 border-t border-slate-200">
+                                <div className="bg-white rounded-lg border border-slate-200 p-2.5 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                    <span className="font-bold text-slate-800">
+                                      Purchased / Returned Products — Ref #{tx.referenceNumber || tx.id}
+                                    </span>
+                                    {enriched?.linkedInvoice && (
+                                      <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold">
+                                        Invoice: {enriched.linkedInvoice.status?.replace(/_/g, ' ').toUpperCase()} • Due: {currency} {Number(enriched.linkedInvoice.balanceDue || 0).toFixed(2)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {lineItems.length > 0 ? (
+                                    <div className="overflow-x-auto rounded border border-slate-200">
+                                      <table className="w-full text-left text-[11px]">
+                                        <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[9.5px]">
+                                          <tr>
+                                            <th className="py-1.5 px-2">#</th>
+                                            <th className="py-1.5 px-2">Product</th>
+                                            <th className="py-1.5 px-2">Code / SKU</th>
+                                            <th className="py-1.5 px-2 text-right">Qty</th>
+                                            <th className="py-1.5 px-2 text-right">Unit Cost</th>
+                                            <th className="py-1.5 px-2 text-right">Total Cost</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                          {lineItems.map((li, idx) => (
+                                            <tr key={`${tx.id}-apli-${idx}`}>
+                                              <td className="py-1 px-2 font-mono text-slate-400">{idx + 1}</td>
+                                              <td className="py-1 px-2 font-semibold text-slate-900">{li.fabricName}</td>
+                                              <td className="py-1 px-2 font-mono text-slate-500">{li.fabricCode || '-'}</td>
+                                              <td className="py-1 px-2 text-right font-mono">{li.quantity} {li.unit || ''}</td>
+                                              <td className="py-1 px-2 text-right font-mono">{currency} {Number(li.unitCost || 0).toFixed(2)}</td>
+                                              <td className="py-1 px-2 text-right font-mono font-bold">{currency} {Number(li.totalCost || 0).toFixed(2)}</td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  ) : (
+                                    <div className="text-[11px] text-slate-600 italic">
+                                      {tx.notes || tx.itemsSummary || 'No individual product line items recorded for this voucher.'}
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

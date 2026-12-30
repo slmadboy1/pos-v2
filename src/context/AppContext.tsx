@@ -3151,8 +3151,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           queryErpScopeFromServer<{ rows: SaleTransaction[] }>('/api/erp/query/sales', { limit: 200 }).then((res) => {
             const saleList = res.success ? res.data?.rows : null;
             if (isMounted && saleList && saleList.length > 0) {
-              setSales(saleList);
-              safeLocalStorageSet('textile_sales', JSON.stringify(saleList));
+              const normalizedSales = saleList.map((s: any) => {
+                let items = s.items;
+                if (typeof items === 'string') {
+                  try { items = JSON.parse(items); } catch { items = []; }
+                }
+                let payments = s.payments;
+                if (typeof payments === 'string') {
+                  try { payments = JSON.parse(payments); } catch { payments = {}; }
+                }
+                let taxBreakdown = s.taxBreakdown;
+                if (typeof taxBreakdown === 'string') {
+                  try { taxBreakdown = JSON.parse(taxBreakdown); } catch { taxBreakdown = []; }
+                }
+                return {
+                  ...s,
+                  subtotal: Number(s.subtotal || 0),
+                  discountTotal: Number(s.discountTotal || 0),
+                  taxTotal: Number(s.taxTotal || 0),
+                  grandTotal: Number(s.grandTotal || 0),
+                  paidAmount: s.paidAmount !== undefined ? Number(s.paidAmount || 0) : undefined,
+                  balanceDue: s.balanceDue !== undefined ? Number(s.balanceDue || 0) : undefined,
+                  items: Array.isArray(items) ? items : [],
+                  payments: payments && typeof payments === 'object' ? payments : {},
+                  taxBreakdown: Array.isArray(taxBreakdown) ? taxBreakdown : [],
+                } as SaleTransaction;
+              });
+              setSales(normalizedSales);
+              safeLocalStorageSet('textile_sales', JSON.stringify(normalizedSales));
             }
           });
           queryErpScopeFromServer<{

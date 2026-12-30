@@ -53,6 +53,9 @@ import {
   groupSupplierLedgerTransactions,
   GroupedLedgerEntry,
   computeVendorLedgerStatement,
+  resolveCustomerVendorData,
+  computeCustomerVendorLedgerStatement,
+  CustomerVendorResolvedData,
 } from '../../utils/vendorLedgerUtils';
 import {
   SupplierFormState,
@@ -99,6 +102,13 @@ export const VendorManager: React.FC = () => {
     goodsReceivedNotes = [],
     fabrics = [],
     cheques = [],
+    customers = [],
+    customerCreditAccounts = [],
+    customerCreditTxs = [],
+    sales = [],
+    returns = [],
+    recordCustomerCreditPayment,
+    navigateTo,
     currentUser,
     checkModuleFeature,
   } = useApp();
@@ -197,6 +207,21 @@ export const VendorManager: React.FC = () => {
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
   const paymentSubmitLockRef = useRef(false);
+  const [collectCustomerModal, setCollectCustomerModal] = useState<{
+    supplier: Supplier;
+    customerId: string;
+    customerName: string;
+    customerPhone: string;
+    outstandingBalance: number;
+  } | null>(null);
+  const [collectAmount, setCollectAmount] = useState<number>(0);
+  const [collectMode, setCollectMode] = useState<'cash' | 'upi' | 'card' | 'bank_transfer'>('cash');
+  const [collectBankId, setCollectBankId] = useState<string>('');
+  const [collectRef, setCollectRef] = useState<string>('');
+  const [collectNotes, setCollectNotes] = useState<string>('');
+  const [collectError, setCollectError] = useState<string | null>(null);
+  const [isCollectingPayment, setIsCollectingPayment] = useState(false);
+  const collectSubmitLockRef = useRef(false);
   const [showLedgerModal, setShowLedgerModal] = useState(false);
   const [showPrintLedgerModal, setShowPrintLedgerModal] = useState(false);
   const [printLedgerSupplier, setPrintLedgerSupplier] = useState<Supplier | null>(null);
@@ -618,6 +643,86 @@ export const VendorManager: React.FC = () => {
     return groupedLedgerEntries.filter((tx) => tx.supplierId === selectedSupplier.id);
   }, [groupedLedgerEntries, selectedSupplier]);
 
+  // Synced Customer-Vendor resolved balances & unified statements (e.g. POS customers listed under category 'Customer')
+  const customerVendorDataById = useMemo(() => {
+    const map = new Map<string, CustomerVendorResolvedData>();
+    suppliers.forEach((s) => {
+      map.set(
+        s.id,
+        resolveCustomerVendorData(s, {
+          customers,
+          customerCreditAccounts,
+          customerCreditTxs,
+          sales,
+          returns,
+          supplierEntries: groupedLedgerEntries,
+        })
+      );
+    });
+    return map;
+  }, [suppliers, customers, customerCreditAccounts, customerCreditTxs, sales, returns, groupedLedgerEntries]);
+
+  const handleOpenCollectCustomerModal = (supplier: Supplier, cv: CustomerVendorResolvedData) => {
+    const custId = cv.match?.customerId;
+    if (!custId) {
+      showVendorToast(`No linked POS customer account found for "${supplier.name}".`);
+      return;
+    }
+    setCollectCustomerModal({
+      supplier,
+      customerId: custId,
+      customerName: cv.match?.customerName || supplier.name,
+      customerPhone: cv.match?.customerPhone || supplier.phone || '',
+      outstandingBalance: cv.outstandingReceivable,
+    });
+    setCollectAmount(cv.outstandingReceivable > 0 ? cv.outstandingReceivable : 0);
+    setCollectMode('cash');
+    setCollectBankId(bankAccounts[0]?.id || '');
+    setCollectRef(`REC-${Date.now().toString().slice(-5)}`);
+    setCollectNotes(`Customer payment via Vendors tab (${supplier.name})`);
+    setCollectError(null);
+  };
+
+  const handleExecuteCollectCustomerPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!collectCustomerModal || collectSubmitLockRef.current) return;
+    if (collectAmount <= 0) {
+      setCollectError('Please enter a valid collection amount (> 0).');
+      return;
+    }
+    setCollectError(null);
+    collectSubmitLockRef.current = true;
+    setIsCollectingPayment(true);
+    try {
+      const destType = collectMode === 'cash' ? 'cash_drawer' : 'bank_account';
+      const selectedBank = bankAccounts.find((b) => b.id === collectBankId);
+      const res = await recordCustomerCreditPayment(
+        collectCustomerModal.customerId,
+        collectAmount,
+        collectMode,
+        collectRef.trim() || `REC-${Date.now().toString().slice(-5)}`,
+        collectNotes.trim() || 'Balance settlement',
+        destType,
+        destType === 'bank_account' ? collectBankId : undefined,
+        `${collectCustomerModal.customerName} (${collectCustomerModal.customerPhone || 'Customer'})`,
+        destType === 'bank_account' && selectedBank
+          ? `${selectedBank.bankName} - A/C ...${(selectedBank.accountNumber || (selectedBank as any).accountNumberMasked || '****').slice(-4)}`
+          : `POS Cash Drawer (${activeBranch?.name || 'Store'})`
+      );
+      if (!res.success) {
+        setCollectError(res.error || 'Unable to collect customer payment.');
+        return;
+      }
+      setCollectCustomerModal(null);
+      showVendorToast(
+        `Collected ${currency} ${Number(collectAmount || 0).toFixed(2)} from "${collectCustomerModal.customerName}"`
+      );
+    } finally {
+      collectSubmitLockRef.current = false;
+      setIsCollectingPayment(false);
+    }
+  };
+
   const vendorCategoryOptions = useMemo(() => {
     const base = storeSettings?.vendorCategories || [
       'Weaving Mill',
@@ -644,6 +749,15 @@ export const VendorManager: React.FC = () => {
     if (!showPrintLedgerModal || !printLedgerSupplier) return null;
     const effectiveFrom = ledgerPrintFromDate || '1970-01-01';
     const effectiveTo = ledgerPrintToDate || new Date().toISOString().slice(0, 10);
+    const cv = customerVendorDataById.get(printLedgerSupplier.id);
+    if (cv?.isCustomerVendor && cv.supplierPurchases === 0 && cv.supplierPayable === 0) {
+      return computeCustomerVendorLedgerStatement(
+        printLedgerSupplier,
+        cv,
+        effectiveFrom,
+        effectiveTo
+      );
+    }
     return computeVendorLedgerStatement(
       printLedgerSupplier,
       supplierTransactions,
@@ -654,6 +768,7 @@ export const VendorManager: React.FC = () => {
     showPrintLedgerModal,
     printLedgerSupplier,
     supplierTransactions,
+    customerVendorDataById,
     ledgerPrintFromDate,
     ledgerPrintToDate,
   ]);
@@ -866,7 +981,17 @@ export const VendorManager: React.FC = () => {
 
         const renderSupplierRows = (list: Supplier[], showCategoryCol: boolean) =>
           list.map((supplier) => {
+            const cv = customerVendorDataById.get(supplier.id);
+            const isCustomerLinked = Boolean(cv?.isCustomerVendor);
             const hasPayable = Number(supplier.outstandingPayable || 0) > 0;
+            const hasReceivable = isCustomerLinked && Number(cv?.outstandingReceivable || 0) > 0;
+            const custChequeStats =
+              isCustomerLinked && cv?.match?.customerId
+                ? partyChequeTotals.customerPendingById[cv.match.customerId]
+                : undefined;
+            const supChequeStats = partyChequeTotals.supplierPendingById[supplier.id];
+            const showCollectButton =
+              isCustomerLinked && Boolean(cv?.match?.customerId) && (hasReceivable || !hasPayable);
             return (
               <tr key={supplier.id} className="hover:bg-slate-50/70 transition-colors">
                 <td className="py-2.5 px-3">
@@ -878,7 +1003,9 @@ export const VendorManager: React.FC = () => {
                   )}
                   {typeof supplier.paymentTermsDays === 'number' && (
                     <span className="text-[10px] text-slate-500">
-                      {supplier.paymentTermsDays === 0
+                      {isCustomerLinked && cv?.match?.creditAccount
+                        ? `Credit Term: ${cv.match.creditAccount.creditPeriodDays || 30} Days`
+                        : supplier.paymentTermsDays === 0
                         ? 'Terms: Cash / Advance'
                         : `Terms: ${supplier.paymentTermsDays} Days Credit`}
                     </span>
@@ -924,40 +1051,107 @@ export const VendorManager: React.FC = () => {
                 </td>
 
                 <td className="py-2.5 px-3 text-right font-mono">
-                  <div className="font-bold text-slate-900">{currency} {Number(supplier.totalPurchases || 0).toFixed(2)}</div>
-                  <div className="text-[10px] text-emerald-600">Paid: {currency} {Number(supplier.paidAmount || 0).toFixed(2)}</div>
+                  {isCustomerLinked ? (
+                    <>
+                      <div className="font-bold text-slate-900">
+                        Sales: {currency} {Number(cv?.totalSalesBilled || 0).toFixed(2)}
+                      </div>
+                      <div className="text-[10px] text-emerald-600">
+                        Paid: {currency} {Number(cv?.totalCollected || 0).toFixed(2)}
+                      </div>
+                      {Number(supplier.totalPurchases || 0) > 0 && (
+                        <div className="text-[9.5px] text-slate-500">
+                          Supp Bill: {currency} {Number(supplier.totalPurchases || 0).toFixed(2)}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className="font-bold text-slate-900">
+                        {currency} {Number(supplier.totalPurchases || 0).toFixed(2)}
+                      </div>
+                      <div className="text-[10px] text-emerald-600">
+                        Paid: {currency} {Number(supplier.paidAmount || 0).toFixed(2)}
+                      </div>
+                    </>
+                  )}
                 </td>
 
                 <td className="py-2.5 px-3 text-right font-mono">
-                  <div
-                    className={`font-black text-xs ${
-                      hasPayable ? 'text-rose-600' : 'text-slate-500'
-                    }`}
-                  >
-                    {currency} {Number(supplier.outstandingPayable || 0).toFixed(2)}
-                  </div>
+                  {isCustomerLinked ? (
+                    <>
+                      <div
+                        className={`font-black text-xs ${
+                          hasReceivable ? 'text-rose-600' : hasPayable ? 'text-amber-700' : 'text-slate-500'
+                        }`}
+                      >
+                        {currency}{' '}
+                        {hasReceivable
+                          ? Number(cv?.outstandingReceivable || 0).toFixed(2)
+                          : Number(supplier.outstandingPayable || 0).toFixed(2)}
+                      </div>
+                      <div className="flex flex-col items-end gap-0.5 mt-0.5">
+                        {hasReceivable ? (
+                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200">
+                            Receivable Due
+                          </span>
+                        ) : null}
+                        {hasPayable ? (
+                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-amber-50 text-amber-800 border border-amber-200">
+                            Payable: {currency} {Number(supplier.outstandingPayable || 0).toFixed(2)}
+                          </span>
+                        ) : null}
+                        {!hasReceivable && !hasPayable && (
+                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            Settled
+                          </span>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div
+                        className={`font-black text-xs ${
+                          hasPayable ? 'text-rose-600' : 'text-slate-500'
+                        }`}
+                      >
+                        {currency} {Number(supplier.outstandingPayable || 0).toFixed(2)}
+                      </div>
+                      <div className="flex flex-col items-end gap-0.5 mt-0.5">
+                        {hasPayable ? (
+                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200">
+                            Due
+                          </span>
+                        ) : (
+                          <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            Settled
+                          </span>
+                        )}
+                      </div>
+                    </>
+                  )}
                   <div className="flex flex-col items-end gap-0.5 mt-0.5">
-                    {hasPayable ? (
-                      <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-50 text-rose-700 border border-rose-200">
-                        Due
-                      </span>
-                    ) : (
-                      <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        Settled
-                      </span>
-                    )}
-                    {partyChequeTotals.supplierPendingById[supplier.id]?.totalPending > 0 && (
+                    {(supChequeStats?.totalPending || 0) > 0 && (
                       <span
                         className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-amber-50 text-amber-800 border border-amber-200"
-                        title={`Pending cheques: ${partyChequeTotals.supplierPendingById[supplier.id].ownCount} own, ${partyChequeTotals.supplierPendingById[supplier.id].thirdPartyCount} 3rd-party`}
+                        title={`Pending cheques: ${supChequeStats.ownCount} own, ${supChequeStats.thirdPartyCount} 3rd-party`}
                       >
-                        Chq Pend: {currency}{' '}
-                        {partyChequeTotals.supplierPendingById[supplier.id].totalPending.toFixed(0)}
+                        Chq Pend: {currency} {supChequeStats.totalPending.toFixed(0)}
                       </span>
                     )}
-                    {partyChequeTotals.supplierPendingById[supplier.id]?.bouncedCount > 0 && (
+                    {(supChequeStats?.bouncedCount || 0) > 0 && (
                       <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-100 text-rose-800 border border-rose-300">
-                        {partyChequeTotals.supplierPendingById[supplier.id].bouncedCount} Bounced Chq
+                        {supChequeStats.bouncedCount} Bounced Chq
+                      </span>
+                    )}
+                    {(custChequeStats?.totalPending || 0) > 0 && (
+                      <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-amber-50 text-amber-800 border border-amber-200">
+                        Cust Chq: {currency} {custChequeStats!.totalPending.toFixed(0)}
+                      </span>
+                    )}
+                    {(custChequeStats?.bouncedCount || 0) > 0 && (
+                      <span className="inline-block px-1.5 py-0.2 text-[9px] font-bold rounded bg-rose-100 text-rose-800 border border-rose-300">
+                        {custChequeStats!.bouncedCount} Bounced Cust Chq
                       </span>
                     )}
                   </div>
@@ -969,21 +1163,35 @@ export const VendorManager: React.FC = () => {
                       <button
                         id={`btn-rtv-${supplier.id}`}
                         onClick={() => {
+                          if (isCustomerLinked && !hasPayable && Number(supplier.totalPurchases || 0) === 0) {
+                            navigateTo('pos', {
+                              filter: cv?.match?.customerPhone || supplier.phone || supplier.name,
+                            });
+                            return;
+                          }
                           setSelectedSupplier(supplier);
                           setShowReturnModal(true);
                         }}
                         className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                        title="Return Goods & Issue Debit Note"
+                        title={
+                          isCustomerLinked && !hasPayable && Number(supplier.totalPurchases || 0) === 0
+                            ? 'Open POS for Customer Return / Exchange'
+                            : 'Return Goods & Issue Debit Note'
+                        }
                       >
                         <RotateCcw className="w-3 h-3 text-rose-600" />
-                        <span>Return (RTV)</span>
+                        <span>
+                          {isCustomerLinked && !hasPayable && Number(supplier.totalPurchases || 0) === 0
+                            ? 'Return'
+                            : 'Return (RTV)'}
+                        </span>
                       </button>
                     )}
                     <button
                       id={`btn-ledger-${supplier.id}`}
                       onClick={() => handleOpenLedgerModal(supplier)}
-                      className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors"
-                      title="View Statement & History"
+                      className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                      title="View Statement & Product Details"
                     >
                       <FileText className="w-3 h-3 text-slate-500" />
                       <span>Ledger</span>
@@ -1002,9 +1210,26 @@ export const VendorManager: React.FC = () => {
                       <button
                         id={`btn-remind-${supplier.id}`}
                         onClick={() => {
+                          if (isCustomerLinked && hasReceivable && (cv?.match?.customerPhone || supplier.phone)) {
+                            const phone = cv?.match?.customerPhone || supplier.phone || '';
+                            const due = Number(cv?.outstandingReceivable || 0);
+                            sendWhatsAppNotification(
+                              supplier.name,
+                              phone,
+                              'reminder',
+                              `*PAYMENT REMINDER*\nDear ${supplier.name},\nFriendly reminder regarding your outstanding balance of *${currency} ${due.toFixed(2)}* with ${storeSettings.businessName || 'our store'}.\nThank you!`,
+                              `REM-${cv?.match?.customerId || supplier.id}`,
+                              true
+                            );
+                            showVendorToast(`WhatsApp payment reminder prepared for "${supplier.name}" (${currency} ${due.toFixed(2)})`);
+                            return;
+                          }
+                          const remindAmt = isCustomerLinked
+                            ? Number(cv?.outstandingReceivable || supplier.outstandingPayable || 0)
+                            : Number(supplier.outstandingPayable || 0);
                           setNewReminderData({
                             supplierId: supplier.id,
-                            amount: supplier.outstandingPayable > 0 ? supplier.outstandingPayable : 500,
+                            amount: remindAmt > 0 ? remindAmt : 500,
                             reminderType: 'specific_date',
                             specificDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
                             recurringFrequency: 'monthly',
@@ -1014,22 +1239,42 @@ export const VendorManager: React.FC = () => {
                           setShowAddReminderModal(true);
                         }}
                         className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                        title="Set Payment Reminder"
+                        title={
+                          isCustomerLinked && hasReceivable
+                            ? 'Send WhatsApp Balance Reminder to Customer'
+                            : 'Set Payment Reminder'
+                        }
                       >
                         <Bell className="w-3 h-3 text-amber-600" />
                         <span>Remind</span>
                       </button>
                     )}
                     {canVendorPayments && (
-                      <button
-                        id={`btn-pay-${supplier.id}`}
-                        onClick={() => handleOpenPaymentModal(supplier)}
-                        className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors"
-                        title="Disburse Payment"
-                      >
-                        <DollarSign className="w-3 h-3" />
-                        <span>Disburse Pay</span>
-                      </button>
+                      showCollectButton ? (
+                        <button
+                          id={`btn-collect-${supplier.id}`}
+                          onClick={() => cv && handleOpenCollectCustomerModal(supplier, cv)}
+                          className={`px-2 py-1 font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors cursor-pointer ${
+                            hasReceivable
+                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              : 'bg-slate-200 hover:bg-slate-300 text-slate-700'
+                          }`}
+                          title="Collect Customer Payment (synced to Customer Credit Ledger)"
+                        >
+                          <DollarSign className="w-3 h-3" />
+                          <span>Collect Pay</span>
+                        </button>
+                      ) : (
+                        <button
+                          id={`btn-pay-${supplier.id}`}
+                          onClick={() => handleOpenPaymentModal(supplier)}
+                          className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[11px] flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                          title="Disburse Payment"
+                        >
+                          <DollarSign className="w-3 h-3" />
+                          <span>Disburse Pay</span>
+                        </button>
+                      )
                     )}
                     {canManageVendors && (
                       <button
@@ -1186,14 +1431,27 @@ export const VendorManager: React.FC = () => {
                     (s) => (s.category || 'Uncategorized') === catName
                   );
                   if (searchQuery.trim() && catSuppliers.length === 0) return null;
+                  const isCustomerCat = catName === 'Customer';
                   const catPurchases = catSuppliers.reduce(
-                    (sum, s) => sum + (s.totalPurchases || 0),
+                    (sum, s) => sum + Number(s.totalPurchases || 0),
                     0
                   );
                   const catPayable = catSuppliers.reduce(
-                    (sum, s) => sum + (s.outstandingPayable || 0),
+                    (sum, s) => sum + Number(s.outstandingPayable || 0),
                     0
                   );
+                  const catCustSales = isCustomerCat
+                    ? catSuppliers.reduce(
+                        (sum, s) => sum + Number(customerVendorDataById.get(s.id)?.totalSalesBilled || 0),
+                        0
+                      )
+                    : 0;
+                  const catCustReceivable = isCustomerCat
+                    ? catSuppliers.reduce(
+                        (sum, s) => sum + Number(customerVendorDataById.get(s.id)?.outstandingReceivable || 0),
+                        0
+                      )
+                    : 0;
                   return (
                     <div
                       key={catName}
@@ -1206,8 +1464,9 @@ export const VendorManager: React.FC = () => {
                             {catSuppliers.length} {catSuppliers.length === 1 ? 'vendor' : 'vendors'}
                           </span>
                           <span className="text-[10px] text-slate-500 font-mono">
-                            Purchases: {currency} {catPurchases.toFixed(2)} • Payable: {currency}{' '}
-                            {catPayable.toFixed(2)}
+                            {isCustomerCat
+                              ? `Sales: ${currency} ${catCustSales.toFixed(2)} • Receivable Due: ${currency} ${catCustReceivable.toFixed(2)}`
+                              : `Purchases: ${currency} ${catPurchases.toFixed(2)} • Payable: ${currency} ${catPayable.toFixed(2)}`}
                           </span>
                         </div>
                         {canManageVendors && (
@@ -2671,14 +2930,18 @@ export const VendorManager: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL: SUPPLIER LEDGER STATEMENT */}
-      {showLedgerModal && selectedSupplier && (
+      {/* MODAL: SUPPLIER / CUSTOMER-VENDOR LEDGER STATEMENT */}
+      {showLedgerModal && selectedSupplier && (() => {
+        const selectedCv = customerVendorDataById.get(selectedSupplier.id);
+        const isCustModal = Boolean(selectedCv?.isCustomerVendor);
+        const unifiedRows = selectedCv?.unifiedEntries || [];
+        return (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
-          <div className="bg-white rounded-xl max-w-2xl w-full p-4 shadow-xl border border-slate-200 space-y-3 animate-in zoom-in duration-150 max-h-[90vh] flex flex-col">
+          <div className="bg-white rounded-xl max-w-3xl w-full p-4 shadow-xl border border-slate-200 space-y-3 animate-in zoom-in duration-150 max-h-[90vh] flex flex-col">
             <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
               <div>
                 <h3 className="font-bold text-slate-900 text-sm">
-                  STATEMENT OF ACCOUNT: {selectedSupplier.name}
+                  {isCustModal ? 'CUSTOMER / VENDOR STATEMENT OF ACCOUNT' : 'STATEMENT OF ACCOUNT'}: {selectedSupplier.name}
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   {selectedSupplier.category} • {selectedSupplier.city || 'No city'} • Contact: {selectedSupplier.contactPerson || 'Direct'} ({selectedSupplier.phone || 'N/A'})
@@ -2695,7 +2958,7 @@ export const VendorManager: React.FC = () => {
                 </button>
                 <button
                   onClick={() => setShowLedgerModal(false)}
-                  className="p-1 rounded text-slate-400 hover:text-slate-600"
+                  className="p-1 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -2703,26 +2966,54 @@ export const VendorManager: React.FC = () => {
             </div>
 
             {/* Summary metrics header */}
-            <div className="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-lg border border-slate-200 text-xs">
-              <div>
-                <span className="text-[10px] text-slate-500 block">TOTAL PURCHASES</span>
-                <span className="font-bold font-mono text-slate-900 text-sm">
-                  {currency} {Number(selectedSupplier.totalPurchases || 0).toFixed(2)}
-                </span>
+            {isCustModal && selectedCv ? (
+              <div className="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-lg border border-slate-200 text-xs">
+                <div>
+                  <span className="text-[10px] text-slate-500 block">TOTAL SALES BILLED</span>
+                  <span className="font-bold font-mono text-slate-900 text-sm">
+                    {currency} {Number(selectedCv.totalSalesBilled || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-500 block">AMOUNT COLLECTED</span>
+                  <span className="font-bold font-mono text-emerald-600 text-sm">
+                    {currency} {Number(selectedCv.totalCollected || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-500 block">RECEIVABLE BALANCE</span>
+                  <span className="font-black font-mono text-rose-600 text-sm">
+                    {currency} {Number(selectedCv.outstandingReceivable || 0).toFixed(2)}
+                  </span>
+                  {selectedCv.supplierPayable > 0 && (
+                    <span className="text-[9.5px] font-mono text-amber-700 block">
+                      Supplier Payable: {currency} {selectedCv.supplierPayable.toFixed(2)}
+                    </span>
+                  )}
+                </div>
               </div>
-              <div>
-                <span className="text-[10px] text-slate-500 block">AMOUNT CLEARED</span>
-                <span className="font-bold font-mono text-emerald-600 text-sm">
-                  {currency} {Number(selectedSupplier.paidAmount || 0).toFixed(2)}
-                </span>
+            ) : (
+              <div className="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-lg border border-slate-200 text-xs">
+                <div>
+                  <span className="text-[10px] text-slate-500 block">TOTAL PURCHASES</span>
+                  <span className="font-bold font-mono text-slate-900 text-sm">
+                    {currency} {Number(selectedSupplier.totalPurchases || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-500 block">AMOUNT CLEARED</span>
+                  <span className="font-bold font-mono text-emerald-600 text-sm">
+                    {currency} {Number(selectedSupplier.paidAmount || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-500 block">OUTSTANDING BALANCE</span>
+                  <span className="font-black font-mono text-rose-600 text-sm">
+                    {currency} {Number(selectedSupplier.outstandingPayable || 0).toFixed(2)}
+                  </span>
+                </div>
               </div>
-              <div>
-                <span className="text-[10px] text-slate-500 block">OUTSTANDING BALANCE</span>
-                <span className="font-black font-mono text-rose-600 text-sm">
-                  {currency} {Number(selectedSupplier.outstandingPayable || 0).toFixed(2)}
-                </span>
-              </div>
-            </div>
+            )}
 
             {/* Transaction List (Bill-Wise Expandable) */}
             <div className="overflow-y-auto flex-1 rounded-lg border border-slate-200">
@@ -2739,7 +3030,135 @@ export const VendorManager: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {supplierTransactionsList.length === 0 ? (
+                  {isCustModal ? (
+                    unifiedRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-6 text-center text-slate-400 italic">
+                          No sales bills, payments, or transactions recorded for this customer/vendor yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      unifiedRows.map((entry) => {
+                        const modalKey = `cmodal_${entry.id}`;
+                        const isExpanded = !!expandedTxIds[modalKey];
+                        const hasDetails =
+                          entry.lineItems.length > 0 ||
+                          Boolean(entry.notes) ||
+                          entry.kind === 'sale_bill' ||
+                          entry.kind === 'sale_credit' ||
+                          entry.kind === 'purchase_bill' ||
+                          entry.kind === 'customer_return' ||
+                          entry.kind === 'debit_note';
+                        const isPositive = entry.signedDelta > 0 || entry.kind === 'sale_bill' || entry.kind === 'purchase_bill';
+                        const isPayment = entry.kind === 'payment_received' || entry.kind === 'payment_made';
+                        const isRet = entry.kind === 'customer_return' || entry.kind === 'debit_note';
+                        return (
+                          <React.Fragment key={entry.id}>
+                            <tr
+                              onClick={() => hasDetails && toggleExpandTx(modalKey)}
+                              className={`transition-colors ${hasDetails ? 'cursor-pointer hover:bg-indigo-50/40' : 'hover:bg-slate-50'} ${entry.isVoided ? 'opacity-60' : ''}`}
+                            >
+                              <td className="py-2 px-2 text-center">
+                                {hasDetails && (
+                                  isExpanded ? (
+                                    <ChevronDown className="w-3.5 h-3.5 text-indigo-600 inline" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 inline" />
+                                  )
+                                )}
+                              </td>
+                              <td className="py-2 px-3 font-mono text-slate-600 text-[11px]">{entry.date}</td>
+                              <td className="py-2 px-3 font-mono font-semibold text-slate-900">
+                                {entry.referenceNumber}
+                                {entry.lineItems.length > 0 && (
+                                  <span className="ml-1 text-[9px] font-sans px-1 py-0.5 rounded bg-slate-100 text-slate-600">
+                                    {entry.lineItems.length} item{entry.lineItems.length === 1 ? '' : 's'}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3">
+                                <span
+                                  className={`inline-block px-1.5 py-0.2 rounded text-[9px] font-bold ${
+                                    isRet
+                                      ? 'bg-purple-100 text-purple-800'
+                                      : isPayment
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : entry.kind === 'sale_bill' || entry.kind === 'sale_credit'
+                                      ? 'bg-indigo-100 text-indigo-800'
+                                      : entry.kind === 'purchase_bill'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-rose-100 text-rose-800'
+                                  }`}
+                                >
+                                  {entry.label}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 text-slate-700 text-[11px]">{entry.description || entry.notes || '—'}</td>
+                              <td
+                                className={`py-2 px-3 text-right font-mono font-bold text-xs ${
+                                  isPayment
+                                    ? 'text-emerald-600'
+                                    : isRet
+                                    ? 'text-purple-700'
+                                    : 'text-slate-900'
+                                }`}
+                              >
+                                {isPayment || isRet ? '- ' : isPositive ? '+ ' : ''}
+                                {currency} {Number(entry.amount || 0).toFixed(2)}
+                              </td>
+                              <td
+                                className={`py-2 px-3 text-right font-mono font-bold text-xs ${
+                                  Number(entry.runningBalance || 0) > 0 ? 'text-rose-700' : 'text-emerald-700'
+                                }`}
+                              >
+                                {currency} {Number(entry.runningBalance || 0).toFixed(2)}
+                              </td>
+                            </tr>
+                            {isExpanded && hasDetails && (
+                              <tr className="bg-slate-50">
+                                <td colSpan={7} className="p-2.5 border-t border-slate-200">
+                                  {entry.lineItems.length > 0 ? (
+                                    <div className="bg-white rounded border border-slate-200 overflow-hidden">
+                                      <table className="w-full text-left text-[10.5px]">
+                                        <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[9px]">
+                                          <tr>
+                                            <th className="py-1 px-2">#</th>
+                                            <th className="py-1 px-2">Product</th>
+                                            <th className="py-1 px-2">Code</th>
+                                            <th className="py-1 px-2 text-right">Qty</th>
+                                            <th className="py-1 px-2 text-right">
+                                              {entry.source === 'customer' ? 'Unit Price' : 'Unit Cost'}
+                                            </th>
+                                            <th className="py-1 px-2 text-right">Total</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                          {entry.lineItems.map((li, idx) => (
+                                            <tr key={`${entry.id}-li-${idx}`}>
+                                              <td className="py-1 px-2 font-mono text-slate-400">{idx + 1}</td>
+                                              <td className="py-1 px-2 font-semibold text-slate-900">{li.fabricName}</td>
+                                              <td className="py-1 px-2 font-mono text-slate-500">{li.fabricCode || '-'}</td>
+                                              <td className="py-1 px-2 text-right font-mono">{li.quantity} {li.unit || ''}</td>
+                                              <td className="py-1 px-2 text-right font-mono">{currency} {Number(li.unitCost || 0).toFixed(2)}</td>
+                                              <td className="py-1 px-2 text-right font-mono font-bold">{currency} {Number(li.totalCost || 0).toFixed(2)}</td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] text-slate-600 italic">
+                                      {entry.notes || entry.description || 'No individual product line items recorded for this voucher.'}
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })
+                    )
+                  ) : supplierTransactionsList.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-6 text-center text-slate-400 italic">
                         No transactions recorded for this supplier yet.
@@ -2926,16 +3345,20 @@ export const VendorManager: React.FC = () => {
                 <button
                   onClick={() => {
                     if (selectedSupplier.phone) {
+                      const summaryText =
+                        isCustModal && selectedCv
+                          ? `Statement Summary for ${selectedSupplier.name}: Total Sales: ${currency} ${selectedCv.totalSalesBilled.toFixed(2)}, Amount Collected: ${currency} ${selectedCv.totalCollected.toFixed(2)}, Current Balance Due: ${currency} ${selectedCv.outstandingReceivable.toFixed(2)}.`
+                          : `Statement Summary for ${selectedSupplier.name}: Total Purchases: ${currency} ${Number(selectedSupplier.totalPurchases || 0).toFixed(2)}, Amount Paid: ${currency} ${Number(selectedSupplier.paidAmount || 0).toFixed(2)}, Current Outstanding Balance: ${currency} ${Number(selectedSupplier.outstandingPayable || 0).toFixed(2)}.`;
                       sendWhatsAppNotification(
                         selectedSupplier.contactPerson || selectedSupplier.name,
                         selectedSupplier.phone,
                         'invoice',
-                        `Statement Summary for ${selectedSupplier.name}: Total Purchases: ${currency} ${Number(selectedSupplier.totalPurchases || 0).toFixed(2)}, Amount Paid: ${currency} ${Number(selectedSupplier.paidAmount || 0).toFixed(2)}, Current Outstanding Balance: ${currency} ${Number(selectedSupplier.outstandingPayable || 0).toFixed(2)}.`,
+                        summaryText,
                         selectedSupplier.id,
                         true
                       );
                     } else {
-                      showVendorToast('No phone number on record for this supplier.');
+                      showVendorToast('No phone number on record for this account.');
                     }
                   }}
                   className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1 cursor-pointer"
@@ -2956,25 +3379,39 @@ export const VendorManager: React.FC = () => {
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setShowLedgerModal(false)}
-                  className="px-3 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50"
+                  className="px-3 py-1.5 border border-slate-300 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-50 cursor-pointer"
                 >
                   Close
                 </button>
-                <button
-                  onClick={() => {
-                    setShowLedgerModal(false);
-                    handleOpenPaymentModal(selectedSupplier);
-                  }}
-                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1"
-                >
-                  <DollarSign className="w-3.5 h-3.5" />
-                  <span>Disburse Payment</span>
-                </button>
+                {isCustModal && selectedCv?.match?.customerId && (selectedCv.outstandingReceivable > 0 || selectedCv.supplierPayable <= 0) ? (
+                  <button
+                    onClick={() => {
+                      setShowLedgerModal(false);
+                      handleOpenCollectCustomerModal(selectedSupplier, selectedCv);
+                    }}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs flex items-center gap-1 cursor-pointer"
+                  >
+                    <DollarSign className="w-3.5 h-3.5" />
+                    <span>Collect Payment</span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => {
+                      setShowLedgerModal(false);
+                      handleOpenPaymentModal(selectedSupplier);
+                    }}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center gap-1 cursor-pointer"
+                  >
+                    <DollarSign className="w-3.5 h-3.5" />
+                    <span>Disburse Payment</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* MODAL: PRINT VENDOR LEDGER SUMMARY (DATE-RANGE STATEMENT) */}
       {showPrintLedgerModal && printLedgerSupplier && liveLedgerStatement && (
@@ -4629,6 +5066,127 @@ export const VendorManager: React.FC = () => {
                   }`}
                 >
                   {bankAdjustState.mode === 'deposit' ? 'Confirm Deposit' : 'Confirm Withdrawal'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {collectCustomerModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+          <div className="bg-white rounded-xl max-w-md w-full p-4 shadow-xl border border-slate-200 space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">
+                  Collect Customer Payment
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {collectCustomerModal.customerName} ({collectCustomerModal.customerPhone || 'No phone'})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCollectCustomerModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-between text-xs">
+              <span className="font-semibold text-rose-800">Current Receivable Due:</span>
+              <span className="font-mono font-black text-rose-700 text-sm">
+                {currency} {Number(collectCustomerModal.outstandingBalance || 0).toFixed(2)}
+              </span>
+            </div>
+
+            {collectError && (
+              <div className="p-2 rounded bg-rose-100 border border-rose-300 text-rose-800 text-xs font-semibold">
+                {collectError}
+              </div>
+            )}
+
+            <form onSubmit={handleExecuteCollectCustomerPayment} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Amount Received ({currency}) *</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  value={collectAmount}
+                  onChange={(e) => setCollectAmount(parseFloat(e.target.value) || 0)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono font-bold text-slate-900 text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Payment Method</label>
+                  <select
+                    value={collectMode}
+                    onChange={(e) => setCollectMode(e.target.value as any)}
+                    className="w-full px-2.5 py-2 border border-slate-300 rounded-lg font-semibold text-slate-800 bg-white"
+                  >
+                    <option value="cash">Cash Drawer</option>
+                    <option value="bank_transfer">Bank Transfer</option>
+                    <option value="upi">UPI / Online</option>
+                    <option value="card">Card</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Receipt Ref #</label>
+                  <input
+                    type="text"
+                    value={collectRef}
+                    onChange={(e) => setCollectRef(e.target.value)}
+                    className="w-full px-2.5 py-2 border border-slate-300 rounded-lg font-mono text-slate-900"
+                  />
+                </div>
+              </div>
+
+              {collectMode !== 'cash' && (
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Destination Bank Account</label>
+                  <select
+                    value={collectBankId}
+                    onChange={(e) => setCollectBankId(e.target.value)}
+                    className="w-full px-2.5 py-2 border border-slate-300 rounded-lg font-semibold text-slate-800 bg-white"
+                  >
+                    {bankAccounts.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.bankName} (...{(b.accountNumber || (b as any).accountNumberMasked || '****').slice(-4)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Notes</label>
+                <input
+                  type="text"
+                  value={collectNotes}
+                  onChange={(e) => setCollectNotes(e.target.value)}
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded-lg text-slate-900"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setCollectCustomerModal(null)}
+                  className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isCollectingPayment}
+                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold rounded-lg shadow-xs cursor-pointer"
+                >
+                  {isCollectingPayment ? 'Recording...' : 'Confirm Collection'}
                 </button>
               </div>
             </form>

@@ -1,7 +1,11 @@
 import {
   Customer,
+  CustomerCreditAccount,
+  CustomerCreditTransaction,
   FabricItem,
   InwardPurchaseOrder,
+  ReturnExchangeRecord,
+  SaleTransaction,
   Supplier,
   SupplierTransaction,
   SupplierTransactionLineItem,
@@ -24,7 +28,7 @@ export interface VendorLedgerFallbackSources {
   fabrics?: FabricItem[];
 }
 
-function safeParseArray<T>(val: unknown): T[] {
+export function safeParseArray<T>(val: unknown): T[] {
   if (Array.isArray(val)) return val as T[];
   if (typeof val === 'string' && val.trim().startsWith('[')) {
     try {
@@ -35,6 +39,21 @@ function safeParseArray<T>(val: unknown): T[] {
     }
   }
   return [];
+}
+
+export function safeParseObject<T extends Record<string, any>>(val: unknown, fallback: T): T {
+  if (val && typeof val === 'object' && !Array.isArray(val)) return val as T;
+  if (typeof val === 'string' && val.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(val);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as T;
+      }
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
 }
 
 export function stripUndefinedFields<T>(value: T): T {
@@ -569,5 +588,547 @@ export function buildCustomerVendorPayloadIfMissing(
     address: branchName ? `Quick Loyalty Registration (${branchName})` : 'Quick Loyalty Registration',
     paymentTermsDays: 0,
     notes: `Linked POS Customer ID: ${customer.id}`,
+  };
+}
+
+function normalizePhoneCore(phone?: string): string {
+  return String(phone || '').replace(/\D/g, '').replace(/^0+/, '');
+}
+
+function phonesMatch(a?: string, b?: string): boolean {
+  const ca = normalizePhoneCore(a);
+  const cb = normalizePhoneCore(b);
+  if (ca.length >= 7 && cb.length >= 7) {
+    return ca === cb || ca.endsWith(cb) || cb.endsWith(ca);
+  }
+  const ta = String(a || '').trim().toLowerCase();
+  const tb = String(b || '').trim().toLowerCase();
+  return Boolean(ta && tb && ta === tb);
+}
+
+export interface LinkedCustomerMatch {
+  customer?: Customer;
+  creditAccount?: CustomerCreditAccount;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+}
+
+export function findLinkedCustomerForVendor(
+  supplier: Supplier,
+  customers: Customer[] = [],
+  customerCreditAccounts: CustomerCreditAccount[] = []
+): LinkedCustomerMatch | null {
+  if (!supplier) return null;
+  const linkedMatch = supplier.notes?.match(/Linked POS Customer ID:\s*([^\s|]+)/);
+  const linkedIdFromNotes = linkedMatch?.[1]?.trim();
+
+  let customer: Customer | undefined;
+  let creditAccount: CustomerCreditAccount | undefined;
+
+  if (linkedIdFromNotes) {
+    customer = customers.find((c) => c.id === linkedIdFromNotes);
+    creditAccount = customerCreditAccounts.find((a) => a.customerId === linkedIdFromNotes);
+  }
+
+  if (!customer && supplier.category === 'Customer') {
+    if (supplier.phone?.trim()) {
+      customer = customers.find((c) => phonesMatch(c.phone, supplier.phone));
+    }
+    if (!customer && !supplier.phone?.trim() && supplier.name?.trim()) {
+      const targetName = supplier.name.trim().toLowerCase();
+      customer = customers.find((c) => (c.name || '').trim().toLowerCase() === targetName);
+    }
+  }
+
+  if (!creditAccount && customer) {
+    creditAccount = customerCreditAccounts.find((a) => a.customerId === customer!.id);
+  }
+
+  if (!creditAccount && supplier.category === 'Customer' && supplier.phone?.trim()) {
+    creditAccount = customerCreditAccounts.find((a) => phonesMatch(a.customerPhone, supplier.phone));
+  }
+
+  if (!customer && !creditAccount && !linkedIdFromNotes) return null;
+
+  const customerId = customer?.id || creditAccount?.customerId || linkedIdFromNotes || '';
+  if (!customerId) return null;
+
+  return {
+    customer,
+    creditAccount,
+    customerId,
+    customerName: customer?.name || creditAccount?.customerName || supplier.name || '',
+    customerPhone: customer?.phone || creditAccount?.customerPhone || supplier.phone || '',
+  };
+}
+
+export function resolveSaleLineItems(sale: SaleTransaction | undefined | null): SupplierTransactionLineItem[] {
+  if (!sale) return [];
+  const rawItems = safeParseArray<any>(sale.items);
+  return rawItems.map((it) => {
+    const qty = Number(it?.quantity ?? 0);
+    const unitPrice = Number(it?.unitPrice ?? it?.price ?? it?.fabric?.retailPrice ?? 0);
+    const lineTotal = Number(it?.customLineTotal ?? it?.total ?? qty * unitPrice);
+    const variantSuffix = [it?.selectedVariantColor, it?.selectedVariantSize].filter(Boolean).join(' / ');
+    const baseName = it?.fabric?.name || it?.fabricName || it?.name || 'Item';
+    return {
+      fabricId: it?.fabric?.id || it?.fabricId,
+      fabricName: variantSuffix ? `${baseName} (${variantSuffix})` : baseName,
+      fabricCode: it?.fabric?.code || it?.fabricCode || '',
+      quantity: qty,
+      unit: it?.fabric?.unit || it?.unit || '',
+      unitCost: unitPrice,
+      totalCost: Number(lineTotal.toFixed(2)),
+      reason: it?.isReturn ? `Return${it?.returnReason ? `: ${it.returnReason}` : ''}` : undefined,
+    };
+  });
+}
+
+export function resolveReturnLineItems(ret: ReturnExchangeRecord | undefined | null): SupplierTransactionLineItem[] {
+  if (!ret) return [];
+  const rawItems = safeParseArray<any>(ret.returnedItems);
+  return rawItems.map((it) => ({
+    fabricId: it?.fabricId,
+    fabricName: it?.fabricName || 'Returned Item',
+    fabricCode: it?.fabricCode || '',
+    quantity: Number(it?.quantity ?? 0),
+    unitCost: Number(it?.unitPrice ?? 0),
+    totalCost: Number(it?.refundAmount ?? Number(it?.quantity || 0) * Number(it?.unitPrice || 0)),
+    reason: ret.type ? `Customer ${ret.type.replace(/_/g, ' ')}` : 'Customer Return',
+  }));
+}
+
+export interface CustomerVendorUnifiedEntry {
+  id: string;
+  date: string;
+  referenceNumber: string;
+  source: 'customer' | 'supplier';
+  kind:
+    | 'sale_bill'
+    | 'sale_credit'
+    | 'payment_received'
+    | 'customer_return'
+    | 'adjustment'
+    | 'purchase_bill'
+    | 'payment_made'
+    | 'debit_note'
+    | 'cheque_bounce_reversal';
+  label: string;
+  paymentMethod?: string;
+  description: string;
+  amount: number;
+  signedDelta: number; // + increases balance owed, - reduces balance owed
+  runningBalance: number;
+  isVoided?: boolean;
+  lineItems: SupplierTransactionLineItem[];
+  notes?: string;
+  sale?: SaleTransaction;
+  customerReturn?: ReturnExchangeRecord;
+  supplierEntry?: GroupedLedgerEntry;
+}
+
+export interface CustomerVendorResolvedData {
+  isCustomerVendor: boolean;
+  match: LinkedCustomerMatch | null;
+  totalSalesBilled: number;
+  totalCollected: number;
+  outstandingReceivable: number;
+  supplierPurchases: number;
+  supplierPaid: number;
+  supplierPayable: number;
+  linkedSales: SaleTransaction[];
+  linkedReturns: ReturnExchangeRecord[];
+  linkedCreditTxs: CustomerCreditTransaction[];
+  unifiedEntries: CustomerVendorUnifiedEntry[];
+}
+
+export function resolveCustomerVendorData(
+  supplier: Supplier,
+  sources: {
+    customers?: Customer[];
+    customerCreditAccounts?: CustomerCreditAccount[];
+    customerCreditTxs?: CustomerCreditTransaction[];
+    sales?: SaleTransaction[];
+    returns?: ReturnExchangeRecord[];
+    supplierEntries?: GroupedLedgerEntry[];
+  }
+): CustomerVendorResolvedData {
+  const customers = sources.customers || [];
+  const customerCreditAccounts = sources.customerCreditAccounts || [];
+  const customerCreditTxs = sources.customerCreditTxs || [];
+  const sales = sources.sales || [];
+  const returns = sources.returns || [];
+  const supplierEntries = (sources.supplierEntries || []).filter((e) => e.supplierId === supplier.id);
+
+  const match = findLinkedCustomerForVendor(supplier, customers, customerCreditAccounts);
+  const isCustomerVendor = supplier.category === 'Customer' || Boolean(match);
+
+  const supplierPurchases = Number(supplier.totalPurchases || 0);
+  const supplierPaid = Number(supplier.paidAmount || 0);
+  const supplierPayable = Number(supplier.outstandingPayable || 0);
+
+  if (!isCustomerVendor) {
+    return {
+      isCustomerVendor: false,
+      match: null,
+      totalSalesBilled: 0,
+      totalCollected: 0,
+      outstandingReceivable: 0,
+      supplierPurchases,
+      supplierPaid,
+      supplierPayable,
+      linkedSales: [],
+      linkedReturns: [],
+      linkedCreditTxs: [],
+      unifiedEntries: [],
+    };
+  }
+
+  const custId = match?.customerId || '';
+  const custPhone = match?.customerPhone || supplier.phone || '';
+  const custNameLower = (match?.customerName || supplier.name || '').trim().toLowerCase();
+
+  const matchesParty = (recCustId?: string, recPhone?: string, recName?: string): boolean => {
+    if (custId && recCustId && recCustId === custId) return true;
+    if (custPhone && recPhone && phonesMatch(recPhone, custPhone)) return true;
+    if (!custPhone && custNameLower && recName && recName.trim().toLowerCase() === custNameLower) return true;
+    return false;
+  };
+
+  const linkedSales = sales
+    .filter((s) => matchesParty(s.customerId, s.customerPhone, s.customerName))
+    .slice()
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  const linkedReturns = returns
+    .filter((r) => matchesParty(r.customerId, r.customerPhone, r.customerName))
+    .slice()
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  const linkedCreditTxs = customerCreditTxs
+    .filter((t) => {
+      if (custId && t.customerId === custId) return true;
+      return false;
+    })
+    .slice()
+    .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+
+  const nonVoidedSalesTotal = linkedSales
+    .filter((s) => s.status !== 'VOIDED' && s.paymentStatus !== 'VOIDED')
+    .reduce((sum, s) => sum + Number(s.grandTotal || 0), 0);
+
+  const rawCustTotalPurchases = Number(match?.customer?.totalPurchases || 0);
+  const rawCreditSales = Number(match?.creditAccount?.totalCreditSales || 0);
+  const rawCreditPaid = Number(match?.creditAccount?.totalPaymentsReceived || 0);
+
+  const totalSalesBilled = Number(
+    Math.max(nonVoidedSalesTotal, rawCustTotalPurchases, rawCreditSales).toFixed(2)
+  );
+  const outstandingReceivable = Number(
+    Math.max(
+      0,
+      Number(
+        match?.customer?.outstandingBalance !== undefined && match.customer.outstandingBalance !== null
+          ? match.customer.outstandingBalance
+          : match?.creditAccount?.outstandingBalance || 0
+      )
+    ).toFixed(2)
+  );
+  const totalCollected = Number(
+    Math.max(0, rawCreditPaid, totalSalesBilled - outstandingReceivable).toFixed(2)
+  );
+
+  // Build unified entries combining Customer bills/payments/returns (+ any supplier-side bills/payments)
+  const rawEntries: CustomerVendorUnifiedEntry[] = [];
+  const coveredInvoiceNos = new Set<string>();
+  const coveredReturnNos = new Set<string>();
+
+  linkedCreditTxs.forEach((tx) => {
+    const amt = Math.max(0, Number(tx.amount || 0));
+    const isBounceIncrease =
+      tx.type === 'adjustment' &&
+      (String(tx.notes || '').toLowerCase().includes('bounc') ||
+        String(tx.receiptNumber || '').toUpperCase().startsWith('CHQ-BNC-'));
+    const isCreditReduction =
+      tx.type === 'payment_received' ||
+      tx.type === 'credit_note_return' ||
+      (tx.type === 'adjustment' && !isBounceIncrease && amt > 0);
+    const isPendingZeroNotice = tx.type === 'adjustment' && !isBounceIncrease && amt === 0;
+
+    const matchedSale = linkedSales.find(
+      (s) =>
+        (tx.saleId && s.id === tx.saleId) ||
+        (tx.invoiceNumber && s.invoiceNumber === tx.invoiceNumber)
+    );
+    const matchedRet = linkedReturns.find(
+      (r) =>
+        (tx.returnNumber && r.returnNumber === tx.returnNumber) ||
+        (tx.invoiceNumber && r.originalInvoiceNumber === tx.invoiceNumber && tx.type === 'credit_note_return')
+    );
+
+    if (matchedSale?.invoiceNumber) coveredInvoiceNos.add(matchedSale.invoiceNumber);
+    if (tx.invoiceNumber && tx.type === 'sale_credit') coveredInvoiceNos.add(tx.invoiceNumber);
+    if (matchedRet?.returnNumber) coveredReturnNos.add(matchedRet.returnNumber);
+    if (tx.returnNumber) coveredReturnNos.add(tx.returnNumber);
+
+    const lineItems =
+      tx.type === 'credit_note_return'
+        ? resolveReturnLineItems(matchedRet)
+        : matchedSale
+        ? resolveSaleLineItems(matchedSale)
+        : [];
+
+    const summary =
+      lineItems.length > 0
+        ? `${lineItems.length} item${lineItems.length === 1 ? '' : 's'} (${lineItems
+            .slice(0, 3)
+            .map((i) => i.fabricName)
+            .join(', ')}${lineItems.length > 3 ? '...' : ''})`
+        : tx.notes || (tx.type === 'payment_received' ? 'Customer payment received' : tx.invoiceNumber || '');
+
+    rawEntries.push({
+      id: `cctx_${tx.id}`,
+      date: tx.date,
+      referenceNumber: tx.receiptNumber || tx.returnNumber || tx.invoiceNumber || tx.id,
+      source: 'customer',
+      kind:
+        tx.type === 'payment_received'
+          ? 'payment_received'
+          : tx.type === 'credit_note_return'
+          ? 'customer_return'
+          : tx.type === 'adjustment'
+          ? 'adjustment'
+          : 'sale_credit',
+      label:
+        tx.type === 'payment_received'
+          ? 'Payment Received'
+          : tx.type === 'credit_note_return'
+          ? 'Customer Return (CN)'
+          : isBounceIncrease
+          ? 'Cheque Bounced (+Due)'
+          : isPendingZeroNotice
+          ? 'Cheque Pending'
+          : tx.type === 'adjustment'
+          ? 'Adjustment'
+          : 'Credit Sale Bill',
+      paymentMethod: tx.paymentMode,
+      description: summary,
+      amount: amt,
+      signedDelta: isPendingZeroNotice ? 0 : isCreditReduction ? -amt : amt,
+      runningBalance: 0,
+      lineItems,
+      notes: tx.notes,
+      sale: matchedSale,
+      customerReturn: matchedRet,
+    });
+  });
+
+  // Include non-credit / cash / card / wholesale POS sales bills not already in creditTxs
+  linkedSales.forEach((sale) => {
+    if (coveredInvoiceNos.has(sale.invoiceNumber)) return;
+    const isVoided = sale.status === 'VOIDED' || sale.paymentStatus === 'VOIDED';
+    const items = resolveSaleLineItems(sale);
+    const payments = safeParseObject<any>(sale.payments, {});
+    let pm = 'cash';
+    if (Number(payments.card || 0) > 0) pm = 'card';
+    else if (Number(payments.upiOnline || 0) > 0) pm = 'upi';
+    else if (Number(payments.cheque || 0) > 0) pm = 'cheque';
+    else if (Number(payments.creditHandExchange || 0) > 0) pm = 'credit';
+
+    rawEntries.push({
+      id: `sale_${sale.id}`,
+      date: sale.date,
+      referenceNumber: sale.invoiceNumber || sale.id,
+      source: 'customer',
+      kind: 'sale_bill',
+      label: isVoided ? 'Sales Bill (Voided)' : `Sales Bill (${sale.paymentStatus || pm})`,
+      paymentMethod: pm,
+      description:
+        items.length > 0
+          ? `${items.length} item${items.length === 1 ? '' : 's'} (${items
+              .slice(0, 3)
+              .map((i) => i.fabricName)
+              .join(', ')}${items.length > 3 ? '...' : ''})`
+          : sale.customNotes || sale.notes || 'POS Sales Bill',
+      amount: Number(sale.grandTotal || 0),
+      signedDelta: 0, // Settled cash/card sale (unless credit already tracked in customerCreditTxs)
+      runningBalance: 0,
+      isVoided,
+      lineItems: items,
+      notes: sale.customNotes || sale.notes,
+      sale,
+    });
+  });
+
+  // Include customer returns not already in creditTxs
+  linkedReturns.forEach((ret) => {
+    if (coveredReturnNos.has(ret.returnNumber)) return;
+    const items = resolveReturnLineItems(ret);
+    rawEntries.push({
+      id: `ret_${ret.id}`,
+      date: ret.date,
+      referenceNumber: ret.returnNumber || ret.originalInvoiceNumber || ret.id,
+      source: 'customer',
+      kind: 'customer_return',
+      label: `Return (${String(ret.type || 'refund').replace(/_/g, ' ')})`,
+      paymentMethod: ret.type,
+      description:
+        items.length > 0
+          ? `${items.length} item${items.length === 1 ? '' : 's'} returned (${items
+              .slice(0, 3)
+              .map((i) => i.fabricName)
+              .join(', ')}${items.length > 3 ? '...' : ''})`
+          : `Return for #${ret.originalInvoiceNumber}`,
+      amount: Number(ret.totalRefundValue || 0),
+      signedDelta: 0,
+      runningBalance: 0,
+      lineItems: items,
+      notes: ret.notes,
+      customerReturn: ret,
+    });
+  });
+
+  // Compute running balance for customer-side entries anchored to outstandingReceivable
+  const custChrono = rawEntries.slice().sort((a, b) => {
+    const da = normalizeDateStr(a.date);
+    const db = normalizeDateStr(b.date);
+    if (da !== db) return da.localeCompare(db);
+    return a.id.localeCompare(b.id);
+  });
+  const custSignedNet = custChrono.reduce((s, e) => s + e.signedDelta, 0);
+  let custRunning = Number((outstandingReceivable - custSignedNet).toFixed(2));
+  custChrono.forEach((e) => {
+    custRunning = Number((custRunning + e.signedDelta).toFixed(2));
+    e.runningBalance = custRunning;
+  });
+
+  // Append any supplier-side transactions if this customer-vendor ALSO supplies goods
+  supplierEntries.forEach((se) => {
+    const isBill = se.type === 'purchase_bill';
+    const isReturn = se.type === 'debit_note';
+    const isBounce = se.type === 'cheque_bounce_reversal';
+    rawEntries.push({
+      id: `sup_${se.id}`,
+      date: se.date,
+      referenceNumber: se.referenceNumber || se.id,
+      source: 'supplier',
+      kind: se.type,
+      label: isBill
+        ? 'Purchase Bill'
+        : isReturn
+        ? 'Debit Note / RTV'
+        : isBounce
+        ? 'Cheque Bounced (+Payable)'
+        : 'Payment Disbursed',
+      paymentMethod: se.paymentMethod,
+      description: se.itemsSummary || se.notes || '',
+      amount: Number(se.amount || 0),
+      signedDelta: isBill || isBounce ? Number(se.amount || 0) : -Number(se.amount || 0),
+      runningBalance: Number(se.runningBalance ?? 0),
+      lineItems: se.resolvedLineItems,
+      notes: se.notes,
+      supplierEntry: se,
+    });
+  });
+
+  const sortedNewest = rawEntries.sort((a, b) => {
+    const cmp = (b.date || '').localeCompare(a.date || '');
+    if (cmp !== 0) return cmp;
+    return (b.id || '').localeCompare(a.id || '');
+  });
+
+  return {
+    isCustomerVendor: true,
+    match,
+    totalSalesBilled,
+    totalCollected,
+    outstandingReceivable,
+    supplierPurchases,
+    supplierPaid,
+    supplierPayable,
+    linkedSales,
+    linkedReturns,
+    linkedCreditTxs,
+    unifiedEntries: sortedNewest,
+  };
+}
+
+export function computeCustomerVendorLedgerStatement(
+  supplier: Supplier,
+  resolved: CustomerVendorResolvedData,
+  fromDate: string,
+  toDate: string
+): VendorLedgerStatement {
+  const safeFrom = normalizeDateStr(fromDate) || '1970-01-01';
+  const safeTo = normalizeDateStr(toDate) || new Date().toISOString().slice(0, 10);
+
+  const custEntries = resolved.unifiedEntries
+    .filter((e) => e.source === 'customer')
+    .slice()
+    .sort((a, b) => {
+      const da = normalizeDateStr(a.date);
+      const db = normalizeDateStr(b.date);
+      if (da !== db) return da.localeCompare(db);
+      return a.id.localeCompare(b.id);
+    });
+
+  const allNet = custEntries.reduce((s, e) => s + e.signedDelta, 0);
+  const currentBalance = resolved.outstandingReceivable;
+  const historicalOffset = Number((currentBalance - allNet).toFixed(2));
+  const priorNet = custEntries
+    .filter((e) => normalizeDateStr(e.date) < safeFrom)
+    .reduce((s, e) => s + e.signedDelta, 0);
+  const openingBalance = Number((historicalOffset + priorNet).toFixed(2));
+
+  let running = openingBalance;
+  let periodPurchases = 0;
+  let periodPayments = 0;
+  let periodReturns = 0;
+
+  const rows: VendorLedgerSummaryRow[] = custEntries
+    .filter((e) => {
+      const d = normalizeDateStr(e.date);
+      return d >= safeFrom && d <= safeTo;
+    })
+    .map((e) => {
+      running = Number((running + e.signedDelta).toFixed(2));
+      const isSale = e.kind === 'sale_bill' || e.kind === 'sale_credit';
+      const isPay = e.kind === 'payment_received';
+      const isRet = e.kind === 'customer_return';
+      if (isSale && !e.isVoided) periodPurchases = Number((periodPurchases + e.amount).toFixed(2));
+      else if (isPay) periodPayments = Number((periodPayments + e.amount).toFixed(2));
+      else if (isRet) periodReturns = Number((periodReturns + e.amount).toFixed(2));
+
+      return {
+        id: e.id,
+        date: normalizeDateStr(e.date),
+        referenceNumber: e.referenceNumber,
+        type: isRet ? 'debit_note' : isPay ? 'payment_made' : 'purchase_bill',
+        typeLabel: e.label,
+        paymentMethodLabel: (e.paymentMethod || 'CASH').replace(/_/g, ' ').toUpperCase(),
+        particulars: e.notes || e.description || e.referenceNumber,
+        purchaseAmount: isSale ? e.amount : 0,
+        creditOrPaidAmount: isPay || isRet ? e.amount : 0,
+        runningBalance: running,
+      };
+    });
+
+  return {
+    supplier: {
+      ...supplier,
+      totalPurchases: resolved.totalSalesBilled,
+      paidAmount: resolved.totalCollected,
+      outstandingPayable: resolved.outstandingReceivable,
+    },
+    fromDate: safeFrom,
+    toDate: safeTo,
+    openingBalance,
+    closingBalance: running,
+    currentBalance,
+    periodPurchases,
+    periodPayments,
+    periodReturns,
+    rows,
   };
 }
