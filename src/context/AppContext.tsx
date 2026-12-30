@@ -3161,26 +3161,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             supplierTransactions?: SupplierTransaction[];
           }>('/api/erp/query/suppliers', { limit: 200 }).then((res) => {
             if (!isMounted || !res.success || !res.data) return;
+            const supplierNameMap = new Map<string, string>();
             if (Array.isArray(res.data.suppliers) && res.data.suppliers.length > 0) {
-              const normalizedSuppliers = res.data.suppliers.map((s) => ({
-                ...s,
-                totalPurchases: Number(s.totalPurchases || 0),
-                paidAmount: Number(s.paidAmount || 0),
-                outstandingPayable: Number(s.outstandingPayable || 0),
-                paymentTermsDays: Number(s.paymentTermsDays || 0),
-              }));
+              const normalizedSuppliers = res.data.suppliers.map((s) => {
+                if (s?.id && s?.name) supplierNameMap.set(s.id, s.name);
+                return {
+                  ...s,
+                  totalPurchases: Number(s.totalPurchases || 0),
+                  paidAmount: Number(s.paidAmount || 0),
+                  outstandingPayable: Number(s.outstandingPayable || 0),
+                  paymentTermsDays: Number(s.paymentTermsDays || 0),
+                };
+              });
               setSuppliers(normalizedSuppliers);
               safeLocalStorageSet('textile_suppliers', JSON.stringify(normalizedSuppliers));
             }
             if (Array.isArray(res.data.supplierTransactions) && res.data.supplierTransactions.length > 0) {
               const normalizedTxs = res.data.supplierTransactions.map((tx) => ({
                 ...tx,
+                supplierName: tx.supplierName || supplierNameMap.get(tx.supplierId) || '',
                 amount: Number(tx.amount || 0),
               }));
               setSupplierTransactions(normalizedTxs);
             }
             if (Array.isArray(res.data.supplierInvoices) && res.data.supplierInvoices.length > 0) {
-              setSupplierInvoices(res.data.supplierInvoices);
+              const normalizedInvoices = res.data.supplierInvoices.map((inv) => {
+                let parsedLines = inv.lines;
+                if (typeof parsedLines === 'string') {
+                  try {
+                    parsedLines = JSON.parse(parsedLines);
+                  } catch {
+                    parsedLines = [];
+                  }
+                }
+                return {
+                  ...inv,
+                  subtotal: Number(inv.subtotal || 0),
+                  taxTotal: Number(inv.taxTotal || 0),
+                  grandTotal: Number(inv.grandTotal || 0),
+                  paidAmount: Number(inv.paidAmount || 0),
+                  balanceDue: Number(inv.balanceDue || 0),
+                  lines: Array.isArray(parsedLines) ? parsedLines : [],
+                };
+              });
+              setSupplierInvoices(normalizedInvoices);
             }
           });
           queryErpScopeFromServer<{

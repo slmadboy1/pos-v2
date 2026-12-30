@@ -1,15 +1,40 @@
 import {
   Customer,
+  FabricItem,
+  InwardPurchaseOrder,
   Supplier,
   SupplierTransaction,
   SupplierTransactionLineItem,
   VendorReturn,
 } from '../types';
+import { SupplierInvoice } from '../types/erp';
 
 export interface GroupedLedgerEntry extends SupplierTransaction {
   sourceTransactionIds: string[];
   resolvedLineItems: SupplierTransactionLineItem[];
   linkedReturn?: VendorReturn;
+  linkedInvoice?: SupplierInvoice;
+  runningBalance?: number;
+}
+
+export interface VendorLedgerFallbackSources {
+  suppliers?: Supplier[];
+  supplierInvoices?: SupplierInvoice[];
+  inwardPurchaseOrders?: InwardPurchaseOrder[];
+  fabrics?: FabricItem[];
+}
+
+function safeParseArray<T>(val: unknown): T[] {
+  if (Array.isArray(val)) return val as T[];
+  if (typeof val === 'string' && val.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? (parsed as T[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
 }
 
 export function stripUndefinedFields<T>(value: T): T {
@@ -72,8 +97,38 @@ function parseLineItemsFromSummary(
 export function groupSupplierLedgerTransactions(
   supplierTransactions: SupplierTransaction[],
   vendorReturns: VendorReturn[] = [],
-  currencySymbol = 'Rs'
+  currencySymbol = 'Rs',
+  fallbackSources?: VendorLedgerFallbackSources
 ): GroupedLedgerEntry[] {
+  const suppliersById = new Map<string, Supplier>();
+  (fallbackSources?.suppliers || []).forEach((s) => {
+    if (s?.id) suppliersById.set(s.id, s);
+  });
+
+  const invoicesByRef = new Map<string, SupplierInvoice>();
+  (fallbackSources?.supplierInvoices || []).forEach((inv) => {
+    if (!inv) return;
+    [inv.supplierBillNumber, inv.invoiceNumber, inv.poNumber].forEach((ref) => {
+      const norm = String(ref || '').trim().toLowerCase();
+      if (norm) invoicesByRef.set(norm, inv);
+    });
+  });
+
+  const posByRef = new Map<string, InwardPurchaseOrder>();
+  (fallbackSources?.inwardPurchaseOrders || []).forEach((po) => {
+    const norm = String(po?.poNumber || '').trim().toLowerCase();
+    if (norm) posByRef.set(norm, po);
+  });
+
+  const fabricsByBillRef = new Map<string, FabricItem[]>();
+  (fallbackSources?.fabrics || []).forEach((f) => {
+    const norm = String(f?.purchaseBillRef || '').trim().toLowerCase();
+    if (!norm) return;
+    const arr = fabricsByBillRef.get(norm) || [];
+    arr.push(f);
+    fabricsByBillRef.set(norm, arr);
+  });
+
   const resolveLinkedReturn = (tx: SupplierTransaction): VendorReturn | undefined => {
     if (tx.vendorReturnId) {
       const byId = vendorReturns.find((vr) => vr.id === tx.vendorReturnId);
@@ -88,29 +143,105 @@ export function groupSupplierLedgerTransactions(
     return undefined;
   };
 
+  const resolveLinkedInvoice = (tx: SupplierTransaction): SupplierInvoice | undefined => {
+    const refNorm = String(tx.referenceNumber || '').trim().toLowerCase();
+    if (!refNorm) return undefined;
+    return invoicesByRef.get(refNorm);
+  };
+
   const resolveItemsForTx = (
     tx: SupplierTransaction,
-    linkedReturn?: VendorReturn
+    linkedReturn?: VendorReturn,
+    linkedInvoice?: SupplierInvoice
   ): SupplierTransactionLineItem[] => {
-    if (tx.lineItems && tx.lineItems.length > 0) {
-      return tx.lineItems;
+    const explicitLines = safeParseArray<SupplierTransactionLineItem>(tx.lineItems);
+    if (explicitLines.length > 0) {
+      return explicitLines;
     }
     if (linkedReturn && linkedReturn.items && linkedReturn.items.length > 0) {
       return linkedReturn.items.map((it) => ({
         fabricId: it.fabricId,
         fabricName: it.fabricName,
         fabricCode: it.fabricCode,
-        quantity: it.metersOrUnits,
+        quantity: Number(it.metersOrUnits || 0),
         unit: it.unit,
-        unitCost: it.unitCostPrice,
-        totalCost: it.totalDebitAmount,
+        unitCost: Number(it.unitCostPrice || 0),
+        totalCost: Number(it.totalDebitAmount || 0),
         reason: it.returnReason,
       }));
     }
+    const invoiceLines = linkedInvoice ? safeParseArray<any>(linkedInvoice.lines) : [];
+    if (invoiceLines.length > 0) {
+      return invoiceLines.map((ln) => {
+        const qty = Number(ln.billedQty ?? ln.grnAcceptedQty ?? ln.quantity ?? 0);
+        const unitCost = Number(ln.billedUnitCost ?? ln.poUnitCost ?? ln.unitCost ?? 0);
+        return {
+          fabricId: ln.fabricId,
+          fabricName: ln.fabricName || 'Item',
+          fabricCode: ln.fabricCode || '',
+          quantity: qty,
+          unitCost,
+          totalCost: Number(ln.lineTotal ?? qty * unitCost),
+        };
+      });
+    }
+    const refNorm = String(tx.referenceNumber || '').trim().toLowerCase();
+    if (tx.type === 'purchase_bill' && refNorm) {
+      const matchedPo = posByRef.get(refNorm);
+      const poItems = matchedPo ? safeParseArray<any>(matchedPo.items) : [];
+      if (poItems.length > 0) {
+        return poItems.map((it) => {
+          const qty = Number(it.receivedMeters ?? it.orderedMeters ?? it.quantity ?? 0);
+          const unitCost = Number(it.unitCostRate ?? it.unitCost ?? 0);
+          return {
+            fabricId: it.fabricId,
+            fabricName: it.fabricName || 'Item',
+            fabricCode: it.fabricCode || '',
+            quantity: qty,
+            unitCost,
+            totalCost: Number(it.lineTotal ?? qty * unitCost),
+          };
+        });
+      }
+      const matchedFabrics = (fabricsByBillRef.get(refNorm) || []).filter(
+        (f) => !tx.supplierId || !f.supplierId || f.supplierId === tx.supplierId
+      );
+      if (matchedFabrics.length > 0) {
+        return matchedFabrics.map((f) => {
+          const stockQty = Object.values(f.stockByLocation || {}).reduce(
+            (sum, q) => sum + Number(q || 0),
+            0
+          );
+          const unitCost = Number(f.costPrice || 0);
+          return {
+            fabricId: f.id,
+            fabricName: f.name || 'Product',
+            fabricCode: f.code || '',
+            quantity: Number(stockQty.toFixed(2)),
+            unit: f.unit || '',
+            unitCost,
+            totalCost: Number((stockQty * unitCost).toFixed(2)),
+            reason: 'Matched via bill ref',
+          };
+        });
+      }
+    }
     if (tx.type === 'purchase_bill' && tx.itemsSummary) {
-      return parseLineItemsFromSummary(tx.itemsSummary, tx.amount || 0, currencySymbol);
+      return parseLineItemsFromSummary(tx.itemsSummary, Number(tx.amount || 0), currencySymbol);
     }
     return [];
+  };
+
+  const buildSummaryFallback = (
+    items: SupplierTransactionLineItem[],
+    existingSummary?: string
+  ): string | undefined => {
+    if (existingSummary && existingSummary.trim()) return existingSummary;
+    if (items.length === 0) return existingSummary;
+    return `${items.length} item${items.length === 1 ? '' : 's'} (${items
+      .slice(0, 3)
+      .map((i) => i.fabricName)
+      .join(', ')}${items.length > 3 ? '...' : ''})`;
   };
 
   const buckets = new Map<string, SupplierTransaction[]>();
@@ -147,11 +278,23 @@ export function groupSupplierLedgerTransactions(
     if (group.length === 1 && !key.startsWith('batch::')) {
       const tx = group[0];
       const linkedReturn = resolveLinkedReturn(tx);
+      const linkedInvoice = resolveLinkedInvoice(tx);
+      const resolvedLineItems = resolveItemsForTx(tx, linkedReturn, linkedInvoice);
+      const resolvedSupplierName =
+        (tx.supplierName && tx.supplierName.trim()) ||
+        suppliersById.get(tx.supplierId)?.name ||
+        linkedInvoice?.supplierName ||
+        linkedReturn?.supplierName ||
+        '';
       result.push({
         ...tx,
+        supplierName: resolvedSupplierName,
+        amount: Number(tx.amount || 0),
+        itemsSummary: buildSummaryFallback(resolvedLineItems, tx.itemsSummary),
         sourceTransactionIds: [tx.id],
-        resolvedLineItems: resolveItemsForTx(tx, linkedReturn),
+        resolvedLineItems,
         linkedReturn,
+        linkedInvoice,
       });
     } else {
       const first = group[0];
@@ -160,16 +303,25 @@ export function groupSupplierLedgerTransactions(
         group.reduce((sum, item) => sum + Number(item.amount || 0), 0).toFixed(2)
       );
       const mergedLineItems: SupplierTransactionLineItem[] = [];
+      let linkedInvoice: SupplierInvoice | undefined;
       group.forEach((item) => {
         const lr = resolveLinkedReturn(item);
-        mergedLineItems.push(...resolveItemsForTx(item, lr));
+        const li = resolveLinkedInvoice(item);
+        if (!linkedInvoice && li) linkedInvoice = li;
+        mergedLineItems.push(...resolveItemsForTx(item, lr, li));
       });
       const summaryParts = group
         .map((item) => item.itemsSummary || item.notes)
         .filter(Boolean);
+      const resolvedSupplierName =
+        (first.supplierName && first.supplierName.trim()) ||
+        suppliersById.get(first.supplierId)?.name ||
+        linkedInvoice?.supplierName ||
+        '';
       result.push({
         ...first,
         id: first.id,
+        supplierName: resolvedSupplierName,
         referenceNumber: batchPrefix || first.referenceNumber,
         amount: totalAmount,
         itemsSummary:
@@ -181,11 +333,45 @@ export function groupSupplierLedgerTransactions(
             : summaryParts.join(' | '),
         sourceTransactionIds: group.map((g) => g.id),
         resolvedLineItems: mergedLineItems,
+        linkedInvoice,
       });
     }
   }
 
-  return result.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  // Compute chronological running payable balance per supplier (anchored to supplier.outstandingPayable when available)
+  const entriesBySupplier = new Map<string, GroupedLedgerEntry[]>();
+  result.forEach((entry) => {
+    const arr = entriesBySupplier.get(entry.supplierId) || [];
+    arr.push(entry);
+    entriesBySupplier.set(entry.supplierId, arr);
+  });
+
+  entriesBySupplier.forEach((entries, supId) => {
+    const chronological = entries.slice().sort((a, b) => {
+      const da = normalizeDateStr(a.date);
+      const db = normalizeDateStr(b.date);
+      if (da !== db) return da.localeCompare(db);
+      return a.id.localeCompare(b.id);
+    });
+    const allTxNet = chronological.reduce((sum, e) => sum + getTxSignedDelta(e), 0);
+    const sup = suppliersById.get(supId);
+    const targetCurrent =
+      sup && sup.outstandingPayable !== undefined && sup.outstandingPayable !== null
+        ? Number(Number(sup.outstandingPayable).toFixed(2))
+        : Number(allTxNet.toFixed(2));
+    const historicalOffset = Number((targetCurrent - allTxNet).toFixed(2));
+    let running = historicalOffset;
+    chronological.forEach((entry) => {
+      running = Number((running + getTxSignedDelta(entry)).toFixed(2));
+      entry.runningBalance = running;
+    });
+  });
+
+  return result.sort((a, b) => {
+    const cmp = (b.date || '').localeCompare(a.date || '');
+    if (cmp !== 0) return cmp;
+    return (b.id || '').localeCompare(a.id || '');
+  });
 }
 
 export interface VendorLedgerSummaryRow {

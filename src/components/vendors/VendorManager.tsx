@@ -74,6 +74,7 @@ export const VendorManager: React.FC = () => {
     addVendorCategory,
     deleteSupplier,
     supplierTransactions,
+    supplierInvoices = [],
     deleteSupplierTransaction,
     recordSupplierPayment,
     bankAccounts,
@@ -572,8 +573,13 @@ export const VendorManager: React.FC = () => {
 
   // Grouped Bill-Wise Ledger Entries (Purchases, Payments, Returns / Debit Notes)
   const groupedLedgerEntries = useMemo(() => {
-    return groupSupplierLedgerTransactions(supplierTransactions, vendorReturns, currency);
-  }, [supplierTransactions, vendorReturns, currency]);
+    return groupSupplierLedgerTransactions(supplierTransactions, vendorReturns, currency, {
+      suppliers,
+      supplierInvoices,
+      inwardPurchaseOrders,
+      fabrics,
+    });
+  }, [supplierTransactions, vendorReturns, currency, suppliers, supplierInvoices, inwardPurchaseOrders, fabrics]);
 
   const filteredGroupedLedgerEntries = useMemo(() => {
     const q = ledgerSearchQuery.trim().toLowerCase();
@@ -860,7 +866,7 @@ export const VendorManager: React.FC = () => {
 
         const renderSupplierRows = (list: Supplier[], showCategoryCol: boolean) =>
           list.map((supplier) => {
-            const hasPayable = (supplier.outstandingPayable || 0) > 0;
+            const hasPayable = Number(supplier.outstandingPayable || 0) > 0;
             return (
               <tr key={supplier.id} className="hover:bg-slate-50/70 transition-colors">
                 <td className="py-2.5 px-3">
@@ -1324,7 +1330,7 @@ export const VendorManager: React.FC = () => {
             </div>
 
             {/* Summary KPIs */}
-            <div className="grid grid-cols-3 gap-2.5 text-xs">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
               <div className="p-2.5 rounded-lg bg-amber-50/70 border border-amber-200">
                 <span className="text-[10px] font-bold uppercase text-amber-700 block">Total Purchases</span>
                 <span className="font-mono font-black text-slate-900 text-sm">{currency} {purchasesTotal.toFixed(2)}</span>
@@ -1336,6 +1342,12 @@ export const VendorManager: React.FC = () => {
               <div className="p-2.5 rounded-lg bg-purple-50/70 border border-purple-200">
                 <span className="text-[10px] font-bold uppercase text-purple-700 block">Total Returns / Debit Notes</span>
                 <span className="font-mono font-black text-purple-700 text-sm">{currency} {returnsTotal.toFixed(2)}</span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-rose-50/70 border border-rose-200">
+                <span className="text-[10px] font-bold uppercase text-rose-700 block">Total Balance Payable</span>
+                <span className="font-mono font-black text-rose-700 text-sm">
+                  {currency} {suppliers.reduce((sum, s) => sum + Number(s.outstandingPayable || 0), 0).toFixed(2)}
+                </span>
               </div>
             </div>
 
@@ -1387,13 +1399,14 @@ export const VendorManager: React.FC = () => {
                     <th className="py-2.5 px-3">Payment Method</th>
                     <th className="py-2.5 px-3">Particulars / Bill Summary</th>
                     <th className="py-2.5 px-3 text-right">Amount</th>
+                    <th className="py-2.5 px-3 text-right">Balance</th>
                     <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 font-mono">
                   {paginatedLedgerEntries.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-8 text-center text-slate-400 italic font-sans">
+                      <td colSpan={10} className="py-8 text-center text-slate-400 italic font-sans">
                         No ledger transactions match the selected filter.
                       </td>
                     </tr>
@@ -1403,7 +1416,7 @@ export const VendorManager: React.FC = () => {
                       const isReturn = tx.type === 'debit_note';
                       const isBounce = tx.type === 'cheque_bounce_reversal';
                       const isExpanded = !!expandedTxIds[tx.id];
-                      const hasDetails = tx.resolvedLineItems.length > 0 || Boolean(tx.linkedReturn);
+                      const hasDetails = isBill || isReturn || isBounce || tx.resolvedLineItems.length > 0 || Boolean(tx.linkedReturn) || Boolean(tx.linkedInvoice) || Boolean(tx.notes);
                       const subTotalPages = Math.max(1, Math.ceil(tx.resolvedLineItems.length / EXPANDED_ITEMS_PAGE_SIZE));
                       const subPage = Math.min(expandedItemPageMap[tx.id] || 1, subTotalPages);
                       const visibleSubItems = tx.resolvedLineItems.slice(
@@ -1479,6 +1492,13 @@ export const VendorManager: React.FC = () => {
                                 ? `+ ${currency} ${Number(tx.amount || 0).toFixed(2)}`
                                 : `- ${currency} ${Number(tx.amount || 0).toFixed(2)}`}
                             </td>
+                            <td
+                              className={`py-2 px-3 text-right font-mono font-bold text-xs ${
+                                Number(tx.runningBalance ?? 0) > 0 ? 'text-rose-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {currency} {Number(tx.runningBalance ?? 0).toFixed(2)}
+                            </td>
                             <td className="py-2 px-3 text-right" onClick={(e) => e.stopPropagation()}>
                               <button
                                 type="button"
@@ -1494,17 +1514,28 @@ export const VendorManager: React.FC = () => {
                           {/* Expanded Product Breakdown Sub-Table */}
                           {isExpanded && hasDetails && (
                             <tr className="bg-slate-50/90 font-sans">
-                              <td colSpan={9} className="p-3 border-t border-slate-200">
+                              <td colSpan={10} className="p-3 border-t border-slate-200">
                                 <div className="bg-white rounded-lg border border-slate-200 p-2.5 space-y-2 shadow-2xs">
                                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                                     <span className="font-bold text-slate-800">
                                       Detailed Breakdown — Voucher #{tx.referenceNumber || tx.id}
                                     </span>
-                                    {tx.linkedReturn && (
-                                      <span className="text-[10px] px-2 py-0.5 rounded bg-purple-100 text-purple-900 font-bold">
-                                        RTV Settlement: {String(tx.linkedReturn.settlementType || '').replace(/_/g, ' ') || 'N/A'} • Status: {tx.linkedReturn.status}
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {tx.linkedInvoice && (
+                                        <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold">
+                                          Invoice: {tx.linkedInvoice.status?.replace(/_/g, ' ').toUpperCase()} • Due: {currency} {Number(tx.linkedInvoice.balanceDue || 0).toFixed(2)}
+                                          {tx.linkedInvoice.dueDate ? ` (${tx.linkedInvoice.dueDate})` : ''}
+                                        </span>
+                                      )}
+                                      {tx.linkedReturn && (
+                                        <span className="text-[10px] px-2 py-0.5 rounded bg-purple-100 text-purple-900 font-bold">
+                                          RTV Settlement: {String(tx.linkedReturn.settlementType || '').replace(/_/g, ' ') || 'N/A'} • Status: {tx.linkedReturn.status}
+                                        </span>
+                                      )}
+                                      <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-mono font-bold">
+                                        Balance After: {currency} {Number(tx.runningBalance ?? 0).toFixed(2)}
                                       </span>
-                                    )}
+                                    </div>
                                   </div>
 
                                   {tx.resolvedLineItems.length > 0 ? (
@@ -1577,7 +1608,14 @@ export const VendorManager: React.FC = () => {
                                       )}
                                     </div>
                                   ) : (
-                                    <p className="text-[11px] text-slate-600 italic">{tx.notes || tx.itemsSummary}</p>
+                                    <div className="text-[11px] text-slate-600 space-y-1">
+                                      <p className="italic">{tx.notes || tx.itemsSummary || 'No individual product line items recorded for this voucher.'}</p>
+                                      <div className="flex flex-wrap gap-3 text-[10.5px] font-mono text-slate-500 pt-1">
+                                        <span>Supplier: <strong className="text-slate-800 font-sans">{tx.supplierName || '—'}</strong></span>
+                                        <span>Method: <strong className="text-slate-800 uppercase">{tx.paymentMethod || (isReturn ? 'Debit Note' : 'Credit')}</strong></span>
+                                        <span>Amount: <strong className="text-slate-800">{currency} {Number(tx.amount || 0).toFixed(2)}</strong></span>
+                                      </div>
+                                    </div>
                                   )}
                                 </div>
                               </td>
@@ -2697,12 +2735,13 @@ export const VendorManager: React.FC = () => {
                     <th className="py-2 px-3">Type</th>
                     <th className="py-2 px-3">Description</th>
                     <th className="py-2 px-3 text-right">Amount</th>
+                    <th className="py-2 px-3 text-right">Balance</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
                   {supplierTransactionsList.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-6 text-center text-slate-400 italic">
+                      <td colSpan={7} className="py-6 text-center text-slate-400 italic">
                         No transactions recorded for this supplier yet.
                       </td>
                     </tr>
@@ -2713,7 +2752,7 @@ export const VendorManager: React.FC = () => {
                       const isBounce = tx.type === 'cheque_bounce_reversal';
                       const modalKey = `modal_${tx.id}`;
                       const isExpanded = !!expandedTxIds[modalKey];
-                      const hasDetails = tx.resolvedLineItems.length > 0 || Boolean(tx.linkedReturn);
+                      const hasDetails = isBill || isReturn || isBounce || tx.resolvedLineItems.length > 0 || Boolean(tx.linkedReturn) || Boolean(tx.linkedInvoice) || Boolean(tx.notes);
                       const subTotalPages = Math.max(1, Math.ceil(tx.resolvedLineItems.length / EXPANDED_ITEMS_PAGE_SIZE));
                       const subPage = Math.min(expandedItemPageMap[modalKey] || 1, subTotalPages);
                       const visibleSubItems = tx.resolvedLineItems.slice(
@@ -2785,10 +2824,25 @@ export const VendorManager: React.FC = () => {
                                 ? `+ ${currency} ${Number(tx.amount || 0).toFixed(2)}`
                                 : `- ${currency} ${Number(tx.amount || 0).toFixed(2)}`}
                             </td>
+                            <td
+                              className={`py-2 px-3 text-right font-mono font-bold text-xs ${
+                                Number(tx.runningBalance ?? 0) > 0 ? 'text-rose-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {currency} {Number(tx.runningBalance ?? 0).toFixed(2)}
+                            </td>
                           </tr>
                           {isExpanded && hasDetails && (
                             <tr className="bg-slate-50">
-                              <td colSpan={6} className="p-2.5 border-t border-slate-200">
+                              <td colSpan={7} className="p-2.5 border-t border-slate-200">
+                                {tx.linkedInvoice && (
+                                  <div className="mb-2 flex flex-wrap items-center gap-2 text-[10px]">
+                                    <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold">
+                                      Invoice: {tx.linkedInvoice.status?.replace(/_/g, ' ').toUpperCase()} • Due: {currency} {Number(tx.linkedInvoice.balanceDue || 0).toFixed(2)}
+                                      {tx.linkedInvoice.dueDate ? ` (${tx.linkedInvoice.dueDate})` : ''}
+                                    </span>
+                                  </div>
+                                )}
                                 {tx.resolvedLineItems.length > 0 ? (
                                   <div className="bg-white rounded border border-slate-200 overflow-hidden">
                                     <table className="w-full text-left text-[10.5px]">
@@ -2851,7 +2905,9 @@ export const VendorManager: React.FC = () => {
                                     )}
                                   </div>
                                 ) : (
-                                  <span className="text-[11px] text-slate-500 italic">{tx.notes}</span>
+                                  <span className="text-[11px] text-slate-600 italic">
+                                    {tx.notes || tx.itemsSummary || 'No individual product line items recorded for this voucher.'}
+                                  </span>
                                 )}
                               </td>
                             </tr>
