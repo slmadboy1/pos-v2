@@ -60,13 +60,18 @@ describe('Barcode Printing Standardization', () => {
     expect(encoded.totalModules).toBe(expectedModules);
   });
 
-  it('renders crisp, undistorted ISO/IEC 15417 Code 128B SVG with quiet zones and no stretch distortion', () => {
-    const svg = generateBarcodeSvg('8901234567890', 0, 40, true, 2);
-    expect(svg).toContain('shape-rendering="crispEdges"');
-    expect(svg).toContain('preserveAspectRatio="xMidYMid meet"');
-    expect(svg).not.toContain('preserveAspectRatio="none"');
-    expect(svg).toContain('8901234567890');
-    expect(svg).toContain('<rect x="20" y="0"'); // Left quiet zone: 10 * moduleScale(2) = 20
+  it('renders crisp full-height ISO/IEC 15417 Code 128B bars with quiet zones and unstretched text', () => {
+    const barsOnly = generateBarcodeSvg('8901234567890', 0, 40, false, 2);
+    expect(barsOnly).toContain('shape-rendering="crispEdges"');
+    expect(barsOnly).toContain('preserveAspectRatio="none"');
+    expect(barsOnly).toContain('height:40px');
+    expect(barsOnly).toContain('<rect x="20" y="0"'); // Left quiet zone: 10 * moduleScale(2) = 20
+    expect(barsOnly).not.toContain('<text');
+
+    const withText = generateBarcodeSvg('8901234567890', 0, 40, true, 2);
+    expect(withText).toContain('shape-rendering="crispEdges"');
+    expect(withText).toContain('8901234567890');
+    expect(withText).not.toContain('<text'); // Rendered as crisp unstretched HTML below bars
   });
 
   it('keeps sheet_a4_24 strictly within A4 physical bounds (210mm x 297mm)', () => {

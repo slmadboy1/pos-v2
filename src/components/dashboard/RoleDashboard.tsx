@@ -151,6 +151,10 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       : 'operations'
   );
 
+  React.useEffect(() => {
+    setDashboardView(canViewExecutiveIntelligence ? 'executive' : 'operations');
+  }, [canViewExecutiveIntelligence, userRole]);
+
   // Dashboard RBAC Controls (granular per role / per feature matrix)
   const canViewSalesKpi = checkModuleFeature('dashboard', 'view_sales_kpi');
   const canViewInventoryKpi = checkModuleFeature('dashboard', 'view_inventory_kpi') && isInventoryEnabled;

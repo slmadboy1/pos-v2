@@ -53,6 +53,7 @@ export interface VerifiedFirestoreStaff {
   assignedLocationId: string;
   active: boolean;
   sessionVersion: number;
+  isDummyAdmin?: boolean;
 }
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_.\-:]+$/;
@@ -432,6 +433,7 @@ export async function resolveFirestoreLiveStaff(
     assignedLocationId: normalizeAssignedBranch(String(data.role || 'staff'), data.assignedLocationId),
     active: true,
     sessionVersion: Number(data.sessionVersion ?? 1) || 1,
+    isDummyAdmin: data.isDummyAdmin === true || data.customPermissions?.isDummyAdmin === true,
   };
 }
 

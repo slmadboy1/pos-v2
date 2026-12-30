@@ -61,23 +61,29 @@ export const DummyAdminTab: React.FC = () => {
   );
 
   const handleSaveAndSync = (): StaffUser | undefined => {
-    // 1. Update store settings
+    // 1. Update store settings without storing plaintext password or PIN
     updateStoreSettings({
       dummyAdminSettings: {
         ...config,
+        password: '',
+        pin: '',
       },
     });
 
-    // 2. Ensure user account in staff list exists or updates
+    // 2. Ensure user account in staff list exists or updates (credentials are hashed server-side)
     let targetUser: StaffUser | undefined;
     if (matchedStaffUser) {
       const updates: Partial<StaffUser> = {
         name: config.name,
         username: config.username,
-        password: config.password,
-        pin: config.pin,
+        ...(config.password ? { password: config.password } : {}),
+        ...(config.pin ? { pin: config.pin } : {}),
         role: 'branch_admin',
         isDummyAdmin: true,
+        customPermissions: {
+          ...(matchedStaffUser.customPermissions || {}),
+          isDummyAdmin: true,
+        },
         assignedLocationId: config.assignedLocationId || 'all',
         active: config.enabled,
       };
@@ -93,6 +99,9 @@ export const DummyAdminTab: React.FC = () => {
         assignedLocationId: config.assignedLocationId || 'all',
         active: config.enabled,
         isDummyAdmin: true,
+        customPermissions: {
+          isDummyAdmin: true,
+        },
         email: 'audit@royalsilkmills.com',
         phone: '+94 77 123 4567',
       });

@@ -129,8 +129,12 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
     styleName: industrial?.printStyleName || 'Zebra3',
   });
 
-  // Applied parameters (synced on Apply or changes)
+  // Applied parameters update live as controls change so preview always matches printed output immediately
   const [appliedParams, setAppliedParams] = useState(params);
+
+  useEffect(() => {
+    setAppliedParams(params);
+  }, [params]);
 
   // Additional System Settings
   const [showSystemSettings, setShowSystemSettings] = useState(false);
@@ -944,14 +948,26 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
                     <div>
-                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Height (mm)</label>
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center justify-between">
+                        <span>Height (mm)</span>
+                        <span className="text-indigo-700 font-mono">{params.barcodeHeight}mm</span>
+                      </label>
+                      <input
+                        type="range"
+                        min="3"
+                        max="25"
+                        step="0.5"
+                        value={params.barcodeHeight}
+                        onChange={(e) => setParams({ ...params, barcodeHeight: parseFloat(e.target.value) || 8 })}
+                        className="w-full h-1.5 accent-indigo-600 cursor-pointer mb-1"
+                      />
                       <input
                         type="number"
                         step="0.5"
                         min="3"
                         max="25"
                         value={params.barcodeHeight}
-                        onChange={(e) => setParams({ ...params, barcodeHeight: parseFloat(e.target.value) || 8 })}
+                        onChange={(e) => setParams({ ...params, barcodeHeight: Math.max(3, Math.min(25, parseFloat(e.target.value) || 8)) })}
                         className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded font-bold text-slate-900 text-xs text-center focus:bg-white"
                       />
                     </div>
@@ -1160,13 +1176,24 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
               </div>
 
               {/* Barcode H */}
-              <div className="flex items-center gap-1">
-                <label className="font-bold text-slate-800 whitespace-nowrap">Barcode H:</label>
+              <div className="flex items-center gap-1.5">
+                <label className="font-bold text-slate-800 whitespace-nowrap">Barcode H (mm):</label>
                 <input
-                  type="number"
+                  type="range"
+                  min="3"
+                  max="25"
                   step="0.5"
                   value={params.barcodeHeight}
                   onChange={(e) => setParams({ ...params, barcodeHeight: parseFloat(e.target.value) || 8 })}
+                  className="w-20 h-1.5 accent-blue-600 cursor-pointer"
+                />
+                <input
+                  type="number"
+                  step="0.5"
+                  min="3"
+                  max="25"
+                  value={params.barcodeHeight}
+                  onChange={(e) => setParams({ ...params, barcodeHeight: Math.max(3, Math.min(25, parseFloat(e.target.value) || 8)) })}
                   className="w-14 px-2 py-1 bg-white border border-slate-300 rounded font-bold text-slate-900 text-center focus:ring-1 focus:ring-blue-500"
                 />
               </div>
@@ -1529,14 +1556,14 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                         </div>
                       ) : null}
 
-                      {/* Center: Barcode graphic & Code */}
-                      <div className="flex flex-col items-center justify-center flex-1 px-1 min-w-0">
+                      {/* Center: Barcode graphic & Code (1:1 vertical fill, tight text gap) */}
+                      <div className="flex flex-col items-stretch justify-center flex-1 px-0.5 min-w-0 gap-0">
                         {enableBarcodeNumber && barcodeNumberPosition === 'above' && (
                           <div
-                            className="font-mono font-bold text-slate-900 text-center tracking-wider mb-0.5"
+                            className="font-mono font-bold text-slate-900 text-center tracking-wide mb-[1px]"
                             style={{
                               fontSize: `${appliedParams.codeFontSize * scale * 0.9}px`,
-                              lineHeight: 1.1,
+                              lineHeight: 1,
                             }}
                           >
                             {tagBarcode}
@@ -1544,15 +1571,15 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                         )}
 
                         <div
-                          className="w-full flex items-center justify-center overflow-hidden"
+                          className="w-full overflow-hidden leading-none shrink-0"
                           style={{
-                            height: `${appliedParams.barcodeHeight * scale * 0.9}px`,
+                            height: `${appliedParams.barcodeHeight * scale}px`,
                           }}
                           dangerouslySetInnerHTML={{
                             __html: generateBarcodeSvg(
                               tagBarcode,
                               0,
-                              Math.round(appliedParams.barcodeHeight * scale * 0.9),
+                              Math.round(appliedParams.barcodeHeight * scale),
                               false,
                               barcodeLineWidth === 'thin' ? 1 : barcodeLineWidth === 'thick' ? 3 : 2
                             ),
@@ -1561,19 +1588,21 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
 
                         {enableBarcodeNumber && barcodeNumberPosition === 'below' && (
                           cipherPosition === 'beside_code' && enablePriceCode ? (
-                            <div className="flex items-center justify-center gap-1.5 mt-0.5">
+                            <div className="flex items-center justify-center gap-1 mt-[1px]" style={{ lineHeight: 1 }}>
                               <span
-                                className="font-mono font-bold text-slate-900 text-center tracking-wider"
+                                className="font-mono font-bold text-slate-900 text-center tracking-wide"
                                 style={{
                                   fontSize: `${appliedParams.codeFontSize * scale * 0.9}px`,
+                                  lineHeight: 1,
                                 }}
                               >
                                 {tagBarcode}
                               </span>
                               <span
-                                className="font-mono font-black bg-slate-900 text-white px-1 py-0.2 rounded"
+                                className="font-mono font-black bg-slate-900 text-white px-1 rounded"
                                 style={{
-                                  fontSize: `${appliedParams.pcodeFontSize * scale * 0.8}px`,
+                                  fontSize: `${appliedParams.pcodeFontSize * scale * 0.78}px`,
+                                  lineHeight: 1.1,
                                 }}
                               >
                                 {sampleCipher}
@@ -1581,10 +1610,10 @@ export const PrePrintAdjusterModal: React.FC<PrePrintAdjusterModalProps> = ({
                             </div>
                           ) : (
                             <div
-                              className="font-mono font-bold text-slate-900 text-center tracking-wider mt-0.5"
+                              className="font-mono font-bold text-slate-900 text-center tracking-wide mt-[1px]"
                               style={{
                                 fontSize: `${appliedParams.codeFontSize * scale * 0.9}px`,
-                                lineHeight: 1.1,
+                                lineHeight: 1,
                               }}
                             >
                               {tagBarcode}

@@ -608,6 +608,7 @@ export interface LiveMySqlStaffRecord {
   assignedLocationId: string;
   active: boolean;
   sessionVersion: number;
+  isDummyAdmin?: boolean;
 }
 
 /**
@@ -637,17 +638,29 @@ export async function resolveMySqlLiveStaff(
   let rows: any[] = [];
   try {
     const [res]: any = await conn.query(
-      'SELECT id, username, name, role, assignedLocationId, active, sessionVersion FROM `staff_users` WHERE id = ? LIMIT 1',
+      'SELECT id, username, name, role, assignedLocationId, active, sessionVersion, customPermissions FROM `staff_users` WHERE id = ? LIMIT 1',
       [staffId]
     );
     rows = res || [];
   } catch (err: any) {
     if (err?.code === 'ER_BAD_FIELD_ERROR') {
-      const [res]: any = await conn.query(
-        'SELECT id, username, name, role, assignedLocationId, active FROM `staff_users` WHERE id = ? LIMIT 1',
-        [staffId]
-      );
-      rows = res || [];
+      try {
+        const [res]: any = await conn.query(
+          'SELECT id, username, name, role, assignedLocationId, active, sessionVersion FROM `staff_users` WHERE id = ? LIMIT 1',
+          [staffId]
+        );
+        rows = res || [];
+      } catch (err2: any) {
+        if (err2?.code === 'ER_BAD_FIELD_ERROR') {
+          const [res]: any = await conn.query(
+            'SELECT id, username, name, role, assignedLocationId, active FROM `staff_users` WHERE id = ? LIMIT 1',
+            [staffId]
+          );
+          rows = res || [];
+        } else {
+          throw err2;
+        }
+      }
     } else {
       throw err;
     }
@@ -681,6 +694,17 @@ export async function resolveMySqlLiveStaff(
     };
   }
 
+  let parsedCustomPerms: Record<string, any> = {};
+  if (userRow.customPermissions && typeof userRow.customPermissions === 'object' && !Array.isArray(userRow.customPermissions)) {
+    parsedCustomPerms = userRow.customPermissions;
+  } else if (typeof userRow.customPermissions === 'string' && userRow.customPermissions.trim().startsWith('{')) {
+    try {
+      parsedCustomPerms = JSON.parse(userRow.customPermissions);
+    } catch {
+      parsedCustomPerms = {};
+    }
+  }
+
   return {
     ok: true,
     user: {
@@ -691,6 +715,7 @@ export async function resolveMySqlLiveStaff(
       assignedLocationId: normalizeAssignedBranch(String(userRow.role || 'staff'), userRow.assignedLocationId),
       active: true,
       sessionVersion: dbSessionVersion,
+      isDummyAdmin: Boolean(userRow.isDummyAdmin === true || userRow.isDummyAdmin === 1 || parsedCustomPerms?.isDummyAdmin === true),
     },
   };
 }
@@ -1008,6 +1033,7 @@ export async function upsertMySqlStaffWithCredentials(params: {
     email?: string;
     active?: boolean;
     customPermissions?: Record<string, any>;
+    isDummyAdmin?: boolean;
     sessionVersion?: number;
   };
   password?: string;
@@ -1071,6 +1097,18 @@ export async function upsertMySqlStaffWithCredentials(params: {
       ? prevVersion
       : Number(staffUser.sessionVersion ?? 1) || 1;
 
+    const mergedCustomPerms: Record<string, any> = {
+      ...(staffUser.customPermissions && typeof staffUser.customPermissions === 'object' && !Array.isArray(staffUser.customPermissions)
+        ? staffUser.customPermissions
+        : {}),
+    };
+    if (staffUser.isDummyAdmin === true) {
+      mergedCustomPerms.isDummyAdmin = true;
+    } else if (staffUser.isDummyAdmin === false) {
+      delete mergedCustomPerms.isDummyAdmin;
+    }
+    const customPermsJson = JSON.stringify(mergedCustomPerms);
+
     if (hasSessionVersionCol) {
       if (existingRow) {
         await conn.query(
@@ -1084,7 +1122,7 @@ export async function upsertMySqlStaffWithCredentials(params: {
             staffUser.email || '',
             nextActive ? 1 : 0,
             nextSessionVersion,
-            JSON.stringify(staffUser.customPermissions || {}),
+            customPermsJson,
             staffUser.id,
           ]
         );
@@ -1101,7 +1139,7 @@ export async function upsertMySqlStaffWithCredentials(params: {
             staffUser.email || '',
             nextActive ? 1 : 0,
             nextSessionVersion,
-            JSON.stringify(staffUser.customPermissions || {}),
+            customPermsJson,
           ]
         );
       }
@@ -1116,7 +1154,7 @@ export async function upsertMySqlStaffWithCredentials(params: {
           staffUser.phone || '',
           staffUser.email || '',
           nextActive ? 1 : 0,
-          JSON.stringify(staffUser.customPermissions || {}),
+          customPermsJson,
           staffUser.id,
         ]
       );
@@ -1132,7 +1170,7 @@ export async function upsertMySqlStaffWithCredentials(params: {
           staffUser.phone || '',
           staffUser.email || '',
           nextActive ? 1 : 0,
-          JSON.stringify(staffUser.customPermissions || {}),
+          customPermsJson,
         ]
       );
     }

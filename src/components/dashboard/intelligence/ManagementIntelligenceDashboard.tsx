@@ -89,6 +89,9 @@ export const ManagementIntelligenceDashboard: React.FC<ManagementIntelligenceDas
   const [fromDate, setFromDate] = useState(initialRange.fromDate);
   const [toDate, setToDate] = useState(initialRange.toDate);
   const [branchId, setBranchId] = useState<string>(defaultBranchId || 'all');
+  useEffect(() => {
+    setBranchId(defaultBranchId || 'all');
+  }, [defaultBranchId]);
   const [channel, setChannel] = useState<AnalyticsChannelFilter>('ALL');
   const [category, setCategory] = useState('');
   const [brand, setBrand] = useState('');

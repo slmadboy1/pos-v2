@@ -3276,6 +3276,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               databaseConfig: prev.databaseConfig,
             }));
           });
+          queryErpScopeFromServer<{
+            returns?: ReturnExchangeRecord[];
+            cheques?: ChequeRecord[];
+            wholesaleOrders?: WholesaleOrder[];
+            tailoringOrders?: TailoringOrder[];
+            stockTransfers?: StockTransfer[];
+            floatDiscrepancyAlerts?: FloatDiscrepancyAlert[];
+            activityLogs?: ActivityLog[];
+          }>('/api/erp/query/operations', { limit: 200 }).then((res) => {
+            if (!isMounted || !res.success || !res.data) return;
+            if (Array.isArray(res.data.returns) && res.data.returns.length > 0) {
+              setReturns(res.data.returns);
+            }
+            if (Array.isArray(res.data.cheques) && res.data.cheques.length > 0) {
+              setCheques(res.data.cheques);
+            }
+            if (Array.isArray(res.data.wholesaleOrders) && res.data.wholesaleOrders.length > 0) {
+              setWholesaleOrders(res.data.wholesaleOrders);
+            }
+            if (Array.isArray(res.data.tailoringOrders) && res.data.tailoringOrders.length > 0) {
+              setTailoringOrders(res.data.tailoringOrders);
+            }
+            if (Array.isArray(res.data.stockTransfers) && res.data.stockTransfers.length > 0) {
+              setStockTransfers(res.data.stockTransfers);
+            }
+            if (Array.isArray(res.data.floatDiscrepancyAlerts) && res.data.floatDiscrepancyAlerts.length > 0) {
+              setFloatDiscrepancyAlerts(res.data.floatDiscrepancyAlerts);
+            }
+            if (Array.isArray(res.data.activityLogs) && res.data.activityLogs.length > 0) {
+              setActivityLogs(res.data.activityLogs);
+            }
+          });
           fetchErpCollection<ChartOfAccount>('chartOfAccounts').then((rows) => { if (isMounted && rows && rows.length > 0) setChartOfAccounts(rows); });
           fetchErpCollection<FiscalPeriod>('fiscalPeriods').then((rows) => { if (isMounted && rows && rows.length > 0) setFiscalPeriods(rows); });
           fetchErpCollection<JournalEntry>('journalEntries').then((rows) => { if (isMounted && rows && rows.length > 0) setJournalEntries(rows); });

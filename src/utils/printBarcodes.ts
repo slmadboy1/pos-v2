@@ -828,7 +828,12 @@ export function encodeCode128B(rawText: string): EncodedCode128 {
 
 /**
  * Generates a real, scanner-compliant ISO/IEC 15417 Code 128B SVG barcode
- * with exact integer module widths, 10x quiet zones, and crisp edge rendering.
+ * with exact integer module widths, 10x quiet zones, and full vertical bar fill.
+ *
+ * For 1D linear barcodes, vertical height is independent of horizontal X-dimension ratios:
+ * `preserveAspectRatio="none"` on pure bar rects guarantees bars fill 100% of the requested
+ * height with zero letterboxing/gaps while preserving exact horizontal bar:space ratios.
+ * When `showText` is true, human-readable text is rendered in crisp unstretched HTML right below.
  */
 export function generateBarcodeSvg(
   barcodeText: string,
@@ -839,30 +844,35 @@ export function generateBarcodeSvg(
 ): string {
   const encoded = encodeCode128B(barcodeText);
   const scale = Math.max(1, Math.round(moduleScale));
-  const safeHeight = Math.max(16, Math.round(height));
-  const textAreaHeight = showText ? Math.min(14, Math.max(10, Math.round(safeHeight * 0.28))) : 0;
-  const barHeight = Math.max(12, safeHeight - textAreaHeight);
+  const safeHeight = Math.max(12, Math.round(height));
+  const textAreaHeight = showText ? Math.min(13, Math.max(9, Math.round(safeHeight * 0.24))) : 0;
+  const barHeight = Math.max(10, safeHeight - textAreaHeight);
 
   const totalSvgWidth = encoded.totalModules * scale;
+  const viewBoxHeight = 100;
   let x = encoded.quietZoneModules * scale;
   let barsHtml = '';
 
   for (let i = 0; i < encoded.pattern.length; i++) {
     const w = (encoded.pattern.charCodeAt(i) - 48) * scale;
     if (i % 2 === 0) {
-      barsHtml += `<rect x="${x}" y="0" width="${w}" height="${barHeight}" fill="#000"/>`;
+      barsHtml += `<rect x="${x}" y="0" width="${w}" height="${viewBoxHeight}" fill="#000"/>`;
     }
     x += w;
   }
 
-  const fontSize = Math.max(8, Math.min(12, Math.round(textAreaHeight * 0.82)));
-  const maxAttrWidth = Number.isFinite(width) && width > 0 ? `width="${width}"` : '';
+  const maxAttrWidth = !showText && Number.isFinite(width) && width > 0 ? `width="${width}"` : '';
+  const barsSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalSvgWidth} ${viewBoxHeight}" preserveAspectRatio="none" shape-rendering="crispEdges" role="img" aria-label="Barcode ${escapeHtml(encoded.text)}" ${maxAttrWidth} style="width:100%;height:${showText ? '100%' : `${safeHeight}px`};max-height:${showText ? `${barHeight}px` : '100%'};display:block;margin:0;background:#fff;"><rect x="0" y="0" width="${totalSvgWidth}" height="${viewBoxHeight}" fill="#fff"/>${barsHtml}</svg>`;
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalSvgWidth} ${safeHeight}" preserveAspectRatio="xMidYMid meet" shape-rendering="crispEdges" role="img" aria-label="Barcode ${escapeHtml(encoded.text)}" ${maxAttrWidth} style="width:100%;height:100%;max-height:${safeHeight}px;display:block;margin:0 auto;background:#fff;"><rect x="0" y="0" width="${totalSvgWidth}" height="${safeHeight}" fill="#fff"/>${barsHtml}${
-    showText
-      ? `<text x="${totalSvgWidth / 2}" y="${safeHeight - 1}" text-anchor="middle" font-size="${fontSize}" font-family="'Courier New',Courier,monospace" font-weight="700" fill="#000" letter-spacing="0.5">${escapeHtml(encoded.text)}</text>`
-      : ''
-  }</svg>`;
+  if (!showText) {
+    return barsSvg;
+  }
+
+  const fontSize = Math.max(8, Math.min(11, Math.round(textAreaHeight * 0.9)));
+  return `<div style="width:100%;height:100%;max-height:${safeHeight}px;display:flex;flex-direction:column;align-items:stretch;justify-content:center;gap:1px;background:#fff;line-height:1;">` +
+    `<div style="flex:1 1 auto;min-height:10px;height:${barHeight}px;width:100%;overflow:hidden;">${barsSvg}</div>` +
+    `<div style="flex:0 0 auto;text-align:center;font-size:${fontSize}px;line-height:1;font-family:'Courier New',Courier,monospace;font-weight:700;color:#000;letter-spacing:0.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(encoded.text)}</div>` +
+    `</div>`;
 }
 
 function escapeHtml(text?: string): string {
@@ -1004,17 +1014,17 @@ export function generateBarcodesHtml(
               leftElement = `<div style="writing-mode:vertical-rl;font-size:${pcodeFontSize}mm;font-weight:800;font-family:monospace;letter-spacing:0.4px;line-height:1;height:100%;display:flex;align-items:center;justify-content:center;color:#000;white-space:nowrap;">${escapeHtml(cipherText)}</div>`;
             }
 
-            // Barcode text above/below
+            // Barcode text above/below (tight gap directly against bars)
             let centerCodeAbove = '';
             let centerCodeBelow = '';
             if (codePos === 'above' && showBarcodeNumber) {
-              centerCodeAbove = `<div style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;line-height:1.1;text-align:center;color:#000;margin-bottom:0.2mm;letter-spacing:0.4px;">${escapeHtml(barcodeValue)}</div>`;
+              centerCodeAbove = `<div style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;line-height:1;text-align:center;color:#000;margin-bottom:0.25mm;letter-spacing:0.3px;">${escapeHtml(barcodeValue)}</div>`;
             }
             if (codePos === 'below' && showBarcodeNumber) {
               if (cipherPos === 'beside_code' && enablePriceCode && cipherText) {
-                centerCodeBelow = `<div style="display:flex;align-items:center;justify-content:center;gap:1mm;margin-top:0.2mm;"><span style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;color:#000;">${escapeHtml(barcodeValue)}</span><span style="font-family:monospace;font-size:${pcodeFontSize}mm;font-weight:900;background:#000;color:#fff;padding:0.1mm 0.8mm;border-radius:0.4mm;">${escapeHtml(cipherText)}</span></div>`;
+                centerCodeBelow = `<div style="display:flex;align-items:center;justify-content:center;gap:0.8mm;margin-top:0.25mm;line-height:1;"><span style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;color:#000;">${escapeHtml(barcodeValue)}</span><span style="font-family:monospace;font-size:${pcodeFontSize}mm;font-weight:900;background:#000;color:#fff;padding:0.1mm 0.7mm;border-radius:0.4mm;">${escapeHtml(cipherText)}</span></div>`;
               } else {
-                centerCodeBelow = `<div style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;line-height:1.1;text-align:center;color:#000;margin-top:0.2mm;letter-spacing:0.4px;">${escapeHtml(barcodeValue)}</div>`;
+                centerCodeBelow = `<div style="font-family:monospace;font-size:${codeFontSize}mm;font-weight:800;line-height:1;text-align:center;color:#000;margin-top:0.25mm;letter-spacing:0.3px;">${escapeHtml(barcodeValue)}</div>`;
               }
             }
 
@@ -1072,11 +1082,11 @@ export function generateBarcodesHtml(
             return `
               <div class="zebra3-label barcode-label" style="width:${colWidthCss};height:100%;box-sizing:border-box;${borderCss}padding:${paddingMm}mm;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;background:#fff;">
                 ${topElements}
-                <div style="display:flex;align-items:center;justify-content:space-between;width:100%;flex:1;margin:0.3mm 0;overflow:hidden;min-height:0;">
+                <div style="display:flex;align-items:center;justify-content:space-between;width:100%;flex:1;margin:0.2mm 0;overflow:hidden;min-height:0;">
                   ${leftElement}
-                  <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;min-width:0;padding:0 0.6mm;height:100%;">
+                  <div style="display:flex;flex-direction:column;align-items:stretch;justify-content:center;flex:1;min-width:0;padding:0 0.4mm;height:100%;gap:0;">
                     ${centerCodeAbove}
-                    <div style="height:${barcodeHeightMm}mm;width:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;">
+                    <div style="height:${barcodeHeightMm}mm;width:100%;flex:0 0 auto;display:block;overflow:hidden;line-height:0;">
                       ${barcodeSvg}
                     </div>
                     ${centerCodeBelow}

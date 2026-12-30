@@ -130,6 +130,51 @@ import {
   resolveIntelligencePermissions,
   resolveReturnChannel,
 } from './managementIntelligenceEngine';
+import { isItemVisibleToDummyAdmin } from '../utils/dummyAdminUtils';
+
+function sanitizeDummyAdminSettings(raw: unknown): Record<string, any> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const src = raw as Record<string, any>;
+  const rawPct = Number(src.salesVisibilityPercentage);
+  const clampedPct = Number.isFinite(rawPct) ? Math.min(100, Math.max(1, Math.round(rawPct))) : 45;
+  return {
+    enabled: Boolean(src.enabled),
+    username: typeof src.username === 'string' ? src.username.trim().slice(0, 64) : '',
+    name: typeof src.name === 'string' ? src.name.trim().slice(0, 120) : '',
+    salesVisibilityPercentage: clampedPct,
+    maskReportsRevenue: src.maskReportsRevenue !== false,
+    assignedLocationId:
+      typeof src.assignedLocationId === 'string' && src.assignedLocationId.trim()
+        ? src.assignedLocationId.trim().slice(0, 64)
+        : 'all',
+    password: '',
+    pin: '',
+  };
+}
+
+function resolveDummyAdminFromSettings(
+  settings: Record<string, any> | null | undefined,
+  liveUser: { username?: string; isDummyAdmin?: boolean }
+): {
+  isDummyAdmin: boolean;
+  percentage: number;
+  maskReportsRevenue: boolean;
+  settings: Record<string, any> | null;
+} {
+  const safeDummy = sanitizeDummyAdminSettings(settings?.dummyAdminSettings);
+  const usernameLower = String(liveUser?.username || '').trim().toLowerCase();
+  const cfgUsernameLower = String(safeDummy?.username || '').trim().toLowerCase();
+  const matchesConfigured = Boolean(
+    safeDummy?.enabled === true && cfgUsernameLower && usernameLower && usernameLower === cfgUsernameLower
+  );
+  const isDummy = liveUser?.isDummyAdmin === true || matchesConfigured;
+  return {
+    isDummyAdmin: isDummy,
+    percentage: safeDummy?.salesVisibilityPercentage ?? 45,
+    maskReportsRevenue: safeDummy ? safeDummy.maskReportsRevenue !== false : true,
+    settings: safeDummy,
+  };
+}
 import {
   createCustomerCreditTxSql,
   insertActivityLogAppendOnlySql,
@@ -9061,7 +9106,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         throw new RedTeamSecurityError('RBAC_FORBIDDEN', 'Only Super Admin can update global store settings.', 403);
       }
       const clean: Record<string, any> = sanitizePlainForDb(rawSettings);
-      delete clean.dummyAdminSettings;
+      if (clean.dummyAdminSettings !== undefined) {
+        const safeDummy = sanitizeDummyAdminSettings(clean.dummyAdminSettings);
+        if (safeDummy) {
+          clean.dummyAdminSettings = safeDummy;
+        } else {
+          delete clean.dummyAdminSettings;
+        }
+      }
       delete clean.apiKeys;
       delete clean.internalSecrets;
       if (clean.databaseConfig && typeof clean.databaseConfig === 'object') {
@@ -9628,12 +9680,17 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
   // 3. Scoped Server-Side Query / Report Endpoints
   //    Replaces broad client reads with role, branch, field, pagination & date-range gates
   // -------------------------------------------------------------
-  function parseScopedQueryParams(req: express.Request, liveUser: { role: string; assignedLocationId: string }) {
+  function parseScopedQueryParams(
+    req: express.Request,
+    liveUser: { role: string; assignedLocationId: string; isDummyAdmin?: boolean }
+  ) {
     const body = req.body || {};
     const assigned = typeof liveUser.assignedLocationId === 'string' ? liveUser.assignedLocationId.trim() : '';
     const isGlobalReader =
       liveUser.role === 'super_admin' ||
-      ((liveUser.role === 'accountant' || liveUser.role === 'auditor') && assigned === 'all');
+      (liveUser.isDummyAdmin === true && assigned === 'all') ||
+      (['accountant', 'auditor', 'wholesale_manager', 'inventory_manager'].includes(liveUser.role) &&
+        assigned === 'all');
 
     const requestedBranch = typeof body.branchId === 'string' ? body.branchId.trim() : '';
     let effectiveBranch: string | null = null;
@@ -9722,7 +9779,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     handler: (ctx: {
       conn: mysql.Connection | null;
       fsDb: FirestoreAdminLike | null;
-      liveUser: { id: string; username: string; name: string; role: string; assignedLocationId: string; sessionVersion: number };
+      liveUser: { id: string; username: string; name: string; role: string; assignedLocationId: string; sessionVersion: number; isDummyAdmin?: boolean };
       scope: ReturnType<typeof parseScopedQueryParams>;
     }) => Promise<Record<string, any>>
   ) {
@@ -10455,18 +10512,25 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
       }
 
-      const projected = paged.rows.map((u) => ({
-        id: u.id,
-        name: u.name,
-        username: u.username,
-        role: u.role,
-        assignedLocationId: u.assignedLocationId ? String(u.assignedLocationId).trim() : u.role === 'super_admin' ? 'all' : '',
-        active: u.active !== 0 && u.active !== false,
-        sessionVersion: Number(u.sessionVersion ?? 1) || 1,
-        phone: u.phone || '',
-        email: u.email || '',
-        customPermissions: u.customPermissions || {},
-      }));
+      const projected = paged.rows.map((u) => {
+        const customPerms =
+          u.customPermissions && typeof u.customPermissions === 'object' && !Array.isArray(u.customPermissions)
+            ? u.customPermissions
+            : {};
+        return {
+          id: u.id,
+          name: u.name,
+          username: u.username,
+          role: u.role,
+          assignedLocationId: u.assignedLocationId ? String(u.assignedLocationId).trim() : u.role === 'super_admin' ? 'all' : '',
+          active: u.active !== 0 && u.active !== false,
+          sessionVersion: Number(u.sessionVersion ?? 1) || 1,
+          phone: u.phone || '',
+          email: u.email || '',
+          customPermissions: customPerms,
+          isDummyAdmin: Boolean(u.isDummyAdmin === true || u.isDummyAdmin === 1 || customPerms.isDummyAdmin === true),
+        };
+      });
       return { rows: projected, total: paged.total, limit: paged.limit, offset: paged.offset, hasMore: paged.hasMore };
     });
   });
@@ -10657,9 +10721,14 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
 
       // Always scrub credentials / sensitive secrets from any API response
+      const dummySession = resolveDummyAdminFromSettings(raw, liveUser);
       const sanitizeDbAndSecrets = (s: Record<string, any>) => {
         const copy = { ...s };
-        delete copy.dummyAdminSettings;
+        if (dummySession.settings && liveUser.role === 'super_admin' && !dummySession.isDummyAdmin) {
+          copy.dummyAdminSettings = dummySession.settings;
+        } else {
+          delete copy.dummyAdminSettings;
+        }
         delete copy.apiKeys;
         delete copy.internalSecrets;
         if (copy.databaseConfig && typeof copy.databaseConfig === 'object') {
@@ -10674,7 +10743,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return copy;
       };
 
-      if (liveUser.role === 'super_admin') {
+      if (liveUser.role === 'super_admin' && !dummySession.isDummyAdmin) {
         return { settings: sanitizeDbAndSecrets(raw), projection: 'super_admin' };
       }
 
@@ -10710,6 +10779,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         customUnits: raw.customUnits || [],
         customPaymentMethods: raw.customPaymentMethods || [],
         customTaxSlabs: raw.customTaxSlabs || [],
+        ...(dummySession.isDummyAdmin && dummySession.settings ? { dummyAdminSettings: dummySession.settings } : {}),
       };
 
       if (['branch_admin', 'store_manager', 'accountant', 'auditor'].includes(liveUser.role)) {
@@ -10732,6 +10802,174 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
 
       return { settings: publicSafeFields, projection: 'pos_operational' };
+    });
+  });
+
+  // Role-restricted, branch-scoped operational hydration for Role Dashboards (MySQL + Firestore parity)
+  app.post('/api/erp/query/operations', apiRateLimiter, async (req, res) => {
+    const allowed = [
+      'super_admin',
+      'branch_admin',
+      'store_manager',
+      'inventory_manager',
+      'cashier',
+      'accountant',
+      'wholesale_manager',
+      'cutting_master',
+      'tailor_master',
+      'auditor',
+      'staff',
+    ] as const;
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
+      if ('error' in scope) return {};
+      const r = liveUser.role;
+      const canReturns = ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor', 'wholesale_manager'].includes(r);
+      const canCheques = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'].includes(r);
+      const canWholesale = ['super_admin', 'branch_admin', 'store_manager', 'wholesale_manager', 'accountant', 'auditor'].includes(r);
+      const canTailoring = ['super_admin', 'branch_admin', 'store_manager', 'cutting_master', 'tailor_master', 'cashier'].includes(r);
+      const canTransfers = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant', 'auditor'].includes(r);
+      const canFloatAlerts = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'].includes(r);
+      const canActivityLogs = ['super_admin', 'branch_admin', 'store_manager', 'auditor'].includes(r);
+      const hideCosts = ['cashier', 'staff', 'cutting_master', 'tailor_master'].includes(r);
+      const limit = Math.min(Math.max(1, scope.limit || 200), 200);
+      const branch = scope.effectiveBranch || '';
+
+      const safeMysqlList = async (
+        table: string,
+        opts: { whereSql?: string; params?: any[]; orderBySql?: string; maxRows?: number } = {}
+      ): Promise<Record<string, any>[]> => {
+        if (!conn) return [];
+        try {
+          const where = opts.whereSql ? `WHERE ${opts.whereSql}` : '';
+          const order = opts.orderBySql ? `ORDER BY ${opts.orderBySql}` : 'ORDER BY `id` DESC';
+          const [rows]: any = await conn.query(
+            `SELECT * FROM \`${table}\` ${where} ${order} LIMIT ?`,
+            [...(opts.params || []), opts.maxRows || limit]
+          );
+          return Array.isArray(rows) ? rows.map(parseRowJsonFields) : [];
+        } catch (err: any) {
+          if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') {
+            return [];
+          }
+          throw err;
+        }
+      };
+
+      const safeFsList = async (
+        collection: string,
+        filters: Array<{ field: string; op: string; value: any }>
+      ): Promise<Record<string, any>[]> => {
+        if (!fsDb) return [];
+        try {
+          return await queryFirestoreFiltered(fsDb, collection, filters, { maxDocs: limit });
+        } catch {
+          return [];
+        }
+      };
+
+      let returnsOut: Record<string, any>[] = [];
+      let chequesOut: Record<string, any>[] = [];
+      let wholesaleOut: Record<string, any>[] = [];
+      let tailoringOut: Record<string, any>[] = [];
+      let transfersOut: Record<string, any>[] = [];
+      let floatAlertsOut: Record<string, any>[] = [];
+      let activityLogsOut: Record<string, any>[] = [];
+
+      if (conn) {
+        const locWhere = branch ? '`locationId` = ?' : '';
+        const locParams = branch ? [branch] : [];
+        const transferWhere = branch ? '(`fromLocationId` = ? OR `toLocationId` = ?)' : '';
+        const transferParams = branch ? [branch, branch] : [];
+
+        const [rets, chqs, ws, tail, xfers, floats, logs] = await Promise.all([
+          canReturns
+            ? safeMysqlList('returns', { whereSql: locWhere, params: locParams, orderBySql: '`date` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canCheques
+            ? safeMysqlList('cheques', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          canWholesale
+            ? safeMysqlList('wholesale_orders', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          canTailoring
+            ? safeMysqlList('tailoring_orders', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          canTransfers
+            ? safeMysqlList('stock_transfers', { whereSql: transferWhere, params: transferParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          canFloatAlerts
+            ? safeMysqlList('float_discrepancy_alerts', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          canActivityLogs
+            ? safeMysqlList('activity_logs', { whereSql: locWhere, params: locParams, orderBySql: '`timestamp` DESC, `id` DESC', maxRows: Math.min(limit, 200) })
+            : Promise.resolve([]),
+        ]);
+
+        returnsOut = rets;
+        chequesOut = chqs;
+        wholesaleOut = ws;
+        tailoringOut = tail;
+        transfersOut = xfers;
+        floatAlertsOut = floats;
+        activityLogsOut = logs;
+      } else if (fsDb) {
+        const locFilter = branch ? [{ field: 'locationId', op: '==', value: branch }] : [];
+        const [rets, chqs, ws, tail, xfers, floats, logs] = await Promise.all([
+          canReturns ? safeFsList('returns', locFilter) : Promise.resolve([]),
+          canCheques ? safeFsList('cheques', locFilter) : Promise.resolve([]),
+          canWholesale ? safeFsList('wholesaleOrders', locFilter) : Promise.resolve([]),
+          canTailoring ? safeFsList('tailoringOrders', locFilter) : Promise.resolve([]),
+          canTransfers ? safeFsList('stockTransfers', []) : Promise.resolve([]),
+          canFloatAlerts ? safeFsList('floatDiscrepancyAlerts', locFilter) : Promise.resolve([]),
+          canActivityLogs ? safeFsList('activityLogs', locFilter) : Promise.resolve([]),
+        ]);
+
+        returnsOut = rets;
+        chequesOut = chqs;
+        wholesaleOut = ws;
+        tailoringOut = tail;
+        transfersOut = xfers.filter(
+          (t) => !branch || t.fromLocationId === branch || t.toLocationId === branch
+        );
+        floatAlertsOut = floats;
+        activityLogsOut = logs;
+      }
+
+      // Apply strict numeric normalization & role-based cost redaction
+      returnsOut = returnsOut.map((row) => {
+        const n = coerceNumericFields(row, ['totalRefundValue', 'taxReversedTotal', 'differenceAmount']);
+        if (!hideCosts) return n;
+        const { costReversedTotal: _c, cogsReversed: _g, unitCost: _u, ...safeRow } = n;
+        return safeRow;
+      });
+      chequesOut = chequesOut.map((row) => coerceNumericFields(row, ['amount']));
+      wholesaleOut = wholesaleOut.map((row) => coerceNumericFields(row, ['totalAmount', 'paidAmount', 'balanceDue']));
+      tailoringOut = tailoringOut.map((row) => {
+        const n = coerceNumericFields(row, [
+          'fabricMetersConsumed',
+          'metersConsumed',
+          'actualMaterialCost',
+          'materialUnitCostAtConsumption',
+          'totalAmount',
+          'advancePaid',
+        ]);
+        if (!hideCosts) return n;
+        const { actualMaterialCost: _a, materialUnitCostAtConsumption: _m, ...safeRow } = n;
+        return safeRow;
+      });
+      floatAlertsOut = floatAlertsOut.map((row) => coerceNumericFields(row, ['amount', 'expectedCash', 'declaredFloat', 'discrepancyAmount']));
+      activityLogsOut = activityLogsOut.map((row) => coerceNumericFields(row, ['amount']));
+
+      return {
+        returns: returnsOut,
+        cheques: chequesOut,
+        wholesaleOrders: wholesaleOut,
+        tailoringOrders: tailoringOut,
+        stockTransfers: transfersOut,
+        floatDiscrepancyAlerts: floatAlertsOut,
+        activityLogs: activityLogsOut,
+        branchFilter: branch || 'all',
+      };
     });
   });
 
@@ -10776,7 +11014,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           `SELECT * FROM \`${table}\` ${where} ${order} LIMIT ? OFFSET ?`,
           [...(opts.params || []), take, offset]
         );
-        const batch = Array.isArray(rows) ? rows : [];
+        const batch = Array.isArray(rows) ? rows.map(parseRowJsonFields) : [];
         all.push(...batch);
         if (batch.length < take) {
           return { rows: all, truncated: false };
@@ -10897,11 +11135,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const perms = resolveIntelligencePermissions(liveUser.role);
       const authorizedBranchId =
         liveUser.role === 'super_admin' ||
+        (liveUser.isDummyAdmin === true && liveUser.assignedLocationId === 'all') ||
         (['accountant', 'auditor', 'wholesale_manager', 'inventory_manager'].includes(liveUser.role) &&
           liveUser.assignedLocationId === 'all')
           ? ''
           : String(liveUser.assignedLocationId || '').trim();
-      const effectiveBranch = authorizedBranchId || scope.effectiveBranch || '';
+      const rawEffectiveBranch = scope.effectiveBranch || authorizedBranchId || '';
+      const effectiveBranch = rawEffectiveBranch === 'all' ? '' : rawEffectiveBranch;
 
       let dataset: Record<string, any> = {
         sales: [],
@@ -10930,11 +11170,22 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       if (conn) {
         const locWhere = effectiveBranch ? '`locationId` = ?' : '';
         const locParams = effectiveBranch ? [effectiveBranch] : [];
+        const sharedLocWhere = effectiveBranch
+          ? "(`locationId` = ? OR `locationId` IS NULL OR `locationId` = '' OR `locationId` = 'all')"
+          : '';
+        const sharedLocParams = effectiveBranch ? [effectiveBranch] : [];
         const saleWhereParts: string[] = ['LEFT(`date`, 10) >= ?', 'LEFT(`date`, 10) <= ?'];
         const saleParams: any[] = [prevFrom, toDate];
+        const cashWhereParts: string[] = [
+          "LEFT(COALESCE(NULLIF(`date`, ''), `timestamp`), 10) >= ?",
+          "LEFT(COALESCE(NULLIF(`date`, ''), `timestamp`), 10) <= ?",
+        ];
+        const cashParams: any[] = [prevFrom, toDate];
         if (effectiveBranch) {
           saleWhereParts.push('`locationId` = ?');
           saleParams.push(effectiveBranch);
+          cashWhereParts.push('`locationId` = ?');
+          cashParams.push(effectiveBranch);
         }
         const [
           salesR,
@@ -10966,16 +11217,16 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             ? queryAllMysqlRowsPaged(conn, 'customer_credit_accounts', { orderBySql: '`customerId` ASC' })
             : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
-            ? queryAllMysqlRowsPaged(conn, 'suppliers', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` ASC' })
+            ? queryAllMysqlRowsPaged(conn, 'suppliers', { whereSql: sharedLocWhere || undefined, params: sharedLocParams, orderBySql: '`id` ASC' })
             : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
             ? queryAllMysqlRowsPaged(conn, 'supplier_invoices', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` ASC' })
             : Promise.resolve(emptyRes),
           perms.canViewTreasuryAndSuppliers
-            ? queryAllMysqlRowsPaged(conn, 'bank_accounts', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` ASC', pageSize: 200 })
+            ? queryAllMysqlRowsPaged(conn, 'bank_accounts', { whereSql: sharedLocWhere || undefined, params: sharedLocParams, orderBySql: '`id` ASC', pageSize: 200 })
             : Promise.resolve(emptyRes),
           perms.canViewCashPos
-            ? queryAllMysqlRowsPaged(conn, 'cash_transactions', { whereSql: saleWhereParts.join(' AND '), params: saleParams, orderBySql: '`date` DESC, `id` ASC' })
+            ? queryAllMysqlRowsPaged(conn, 'cash_transactions', { whereSql: cashWhereParts.join(' AND '), params: cashParams, orderBySql: '`date` DESC, `id` ASC' })
             : Promise.resolve(emptyRes),
           perms.canViewCashPos
             ? queryAllMysqlRowsPaged(conn, 'pos_shifts', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` ASC' })
@@ -10983,7 +11234,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           perms.canViewAccounting
             ? queryAllMysqlRowsPaged(conn, 'journal_entries', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`postingDate` DESC, `id` ASC' })
             : Promise.resolve(emptyRes),
-          queryAllMysqlRowsPaged(conn, 'store_settings', { whereSql: '`id` = ?', params: ['global_config'], pageSize: 10, maxSafetyRows: 10 }),
+          queryAllMysqlRowsPaged(conn, 'store_settings', { whereSql: "`id` IN ('global_config', 'store_main')", pageSize: 10, maxSafetyRows: 10 }),
         ]);
 
         const journalEntries = track('journalEntries', journalEntriesR);
@@ -11041,6 +11292,27 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           }
         }
 
+        const rawSettingRow =
+          settingsR.rows.find((s) => s.id === 'global_config') ||
+          settingsR.rows.find((s) => s.id === 'store_main') ||
+          settingsR.rows[0] ||
+          null;
+        const unwrappedSettings = rawSettingRow
+          ? {
+              ...(rawSettingRow.settingsJson &&
+              typeof rawSettingRow.settingsJson === 'object' &&
+              !Array.isArray(rawSettingRow.settingsJson)
+                ? rawSettingRow.settingsJson
+                : rawSettingRow),
+              ...(rawSettingRow.featureModules !== undefined
+                ? { featureModules: rawSettingRow.featureModules }
+                : {}),
+              ...(rawSettingRow.updatedAt !== undefined
+                ? { updatedAt: rawSettingRow.updatedAt }
+                : {}),
+            }
+          : null;
+
         dataset = {
           sales: periodSales,
           returns: periodReturns,
@@ -11055,7 +11327,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           posShifts: track('posShifts', posShiftsR),
           journalEntries,
           journalLines,
-          storeSettings: settingsR.rows[0] || null,
+          storeSettings: unwrappedSettings,
         };
       } else if (fsDb) {
         const branchFilter = effectiveBranch ? [{ field: 'locationId', op: '==', value: effectiveBranch }] : [];
@@ -11139,6 +11411,33 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         };
       }
 
+      const dummySession = resolveDummyAdminFromSettings(dataset.storeSettings, liveUser);
+      if (dataset.storeSettings && typeof dataset.storeSettings === 'object') {
+        const cleanSettingsCopy = { ...dataset.storeSettings };
+        delete cleanSettingsCopy.dummyAdminSettings;
+        dataset.storeSettings = cleanSettingsCopy;
+      }
+      if (dummySession.isDummyAdmin) {
+        const pct = dummySession.percentage;
+        dataset.sales = (dataset.sales || []).filter((s: any) =>
+          isItemVisibleToDummyAdmin(s?.invoiceNumber || s?.id, pct)
+        );
+        dataset.returns = (dataset.returns || []).filter((r: any) =>
+          isItemVisibleToDummyAdmin(r?.returnNumber || r?.originalInvoiceNumber || r?.id, pct)
+        );
+        dataset.fabrics = (dataset.fabrics || []).filter((f: any) =>
+          isItemVisibleToDummyAdmin(f?.code || f?.id || f?.barcode, pct)
+        );
+        dataset.cashTransactions = (dataset.cashTransactions || []).filter((c: any) =>
+          isItemVisibleToDummyAdmin(c?.id || c?.description, pct)
+        );
+        if (dummySession.maskReportsRevenue !== false) {
+          dataset.journalEntries = [];
+          dataset.journalLines = [];
+          dataset.posShifts = [];
+        }
+      }
+
       const completeness = {
         isComplete: truncatedCollections.length === 0,
         truncatedCollections,
@@ -11177,6 +11476,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         authorizedBranchId,
         completeness,
       });
+
+      if (dummySession.isDummyAdmin) {
+        (result as any).meta = {
+          ...((result as any).meta || {}),
+          isDummyMasked: true,
+        };
+      }
 
       return result;
     });
@@ -11233,6 +11539,31 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
       const branchFilter = effectiveBranch ? [{ field: 'locationId', op: '==', value: effectiveBranch }] : [];
 
+      let drilldownSettings: Record<string, any> | null = null;
+      if (conn) {
+        try {
+          const [sRows]: any = await conn.query(
+            'SELECT * FROM `store_settings` WHERE `id` IN (?, ?) LIMIT 2',
+            ['global_config', 'store_main']
+          );
+          const list = Array.isArray(sRows) ? sRows.map(parseRowJsonFields) : [];
+          const chosen = list.find((r) => r.id === 'global_config') || list.find((r) => r.id === 'store_main') || list[0];
+          if (chosen) {
+            drilldownSettings =
+              chosen.settingsJson && typeof chosen.settingsJson === 'object' && !Array.isArray(chosen.settingsJson)
+                ? chosen.settingsJson
+                : chosen;
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+      } else if (fsDb) {
+        const snap = await fsDb.collection('storeSettings').doc('global_config').get();
+        drilldownSettings = snap.exists ? (snap.data() || null) : null;
+      }
+      const dummySession = resolveDummyAdminFromSettings(drilldownSettings, liveUser);
+      const maskedFlag = dummySession.isDummyAdmin ? { isDummyMasked: true } : {};
+
       if (type === 'sales') {
         const salesRes = conn
           ? await queryAllMysqlRowsPaged(conn, 'sales', {
@@ -11251,6 +11582,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         const filtered = salesRes.rows.filter((s) => {
           if (!s || isSaleVoided(s)) return false;
+          if (dummySession.isDummyAdmin && !isItemVisibleToDummyAdmin(s.invoiceNumber || s.id, dummySession.percentage)) {
+            return false;
+          }
           const dk = String(s.date || '').slice(0, 10);
           if (!dk || dk < fromDate || dk > toDate) return false;
           if (effectiveBranch && String(s.locationId || '') !== effectiveBranch) return false;
@@ -11326,6 +11660,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           offset,
           hasMore: offset + limit < filtered.length,
           isComplete: !salesRes.truncated,
+          ...maskedFlag,
           summary: {
             grossSales: sumGross,
             discounts: sumDiscounts,
@@ -11373,6 +11708,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           if (s?.invoiceNumber) salesByInvoice.set(String(s.invoiceNumber).trim().toUpperCase(), s);
         }
         const filtered = retRes.rows.filter((r) => {
+          if (dummySession.isDummyAdmin && !isItemVisibleToDummyAdmin(r.returnNumber || r.originalInvoiceNumber || r.id, dummySession.percentage)) {
+            return false;
+          }
           if (effectiveBranch && String(r.locationId || '') !== effectiveBranch) return false;
           const dk = String(r.date || '').slice(0, 10);
           if (!dk || dk < fromDate || dk > toDate) return false;
@@ -11406,6 +11744,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           offset,
           hasMore: offset + limit < filtered.length,
           isComplete: !retRes.truncated && !salesRes.truncated,
+          ...maskedFlag,
           summary: {
             totalRefundValue: roundMoney(totalRefund),
             totalRefundExTax: roundMoney(totalRefundExTax),
@@ -11416,7 +11755,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       if (type === 'suppliers') {
         const supRes = conn
           ? await queryAllMysqlRowsPaged(conn, 'suppliers', {
-              whereSql: effectiveBranch ? '`locationId` = ?' : undefined,
+              whereSql: effectiveBranch
+                ? "(`locationId` = ? OR `locationId` IS NULL OR `locationId` = '' OR `locationId` = 'all')"
+                : undefined,
               params: effectiveBranch ? [effectiveBranch] : [],
               orderBySql: '`id` ASC',
             })
@@ -11446,11 +11787,24 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
 
       if (type === 'journal') {
+        if (dummySession.isDummyAdmin && dummySession.maskReportsRevenue !== false) {
+          return {
+            type,
+            rows: [],
+            total: 0,
+            limit,
+            offset,
+            hasMore: false,
+            isComplete: true,
+            isDummyMasked: true,
+            summary: { totalDebit: 0, totalCredit: 0 },
+          };
+        }
         const jeRes = conn
           ? await queryAllMysqlRowsPaged(conn, 'journal_entries', {
               whereSql: [
-                '`postingDate` >= ?',
-                '`postingDate` <= ?',
+                'LEFT(`postingDate`, 10) >= ?',
+                'LEFT(`postingDate`, 10) <= ?',
                 ...(effectiveBranch ? ['`locationId` = ?'] : []),
               ].join(' AND '),
               params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
@@ -11501,7 +11855,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           : fsDb
           ? await queryAllFirestoreDocsPaged(fsDb, 'fabrics', [])
           : { rows: [], truncated: false };
-        const filtered = fabRes.rows.filter((f) => !productId || String(f.id) === productId);
+        const filtered = fabRes.rows.filter((f) => {
+          if (productId && String(f.id) !== productId) return false;
+          if (dummySession.isDummyAdmin && !isItemVisibleToDummyAdmin(f.code || f.id || f.barcode, dummySession.percentage)) {
+            return false;
+          }
+          return true;
+        });
         let totalQty = 0;
         let totalVal = 0;
         for (const f of filtered) {
@@ -11567,6 +11927,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           offset,
           hasMore: offset + limit < filtered.length,
           isComplete: !fabRes.truncated,
+          ...maskedFlag,
           summary: {
             totalUnits: Math.round(totalQty * 10000) / 10000,
             ...(perms.canViewInventoryValuation ? { totalStockValue: totalVal } : {}),
@@ -11578,8 +11939,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         const cashRes = conn
           ? await queryAllMysqlRowsPaged(conn, 'cash_transactions', {
               whereSql: [
-                'LEFT(`date`, 10) >= ?',
-                'LEFT(`date`, 10) <= ?',
+                "LEFT(COALESCE(NULLIF(`date`, ''), `timestamp`), 10) >= ?",
+                "LEFT(COALESCE(NULLIF(`date`, ''), `timestamp`), 10) <= ?",
                 ...(effectiveBranch ? ['`locationId` = ?'] : []),
               ].join(' AND '),
               params: [fromDate, toDate, ...(effectiveBranch ? [effectiveBranch] : [])],
@@ -11589,6 +11950,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           ? await queryAllFirestoreDocsPaged(fsDb, 'cashTransactions', branchFilter)
           : { rows: [], truncated: false };
         const filtered = cashRes.rows.filter((c) => {
+          if (dummySession.isDummyAdmin && !isItemVisibleToDummyAdmin(c.id || c.description, dummySession.percentage)) {
+            return false;
+          }
           if (effectiveBranch && String(c.locationId || '') !== effectiveBranch) return false;
           const dk = String(c.date || c.timestamp || '').slice(0, 10);
           return Boolean(dk) && dk >= fromDate && dk <= toDate;
@@ -11617,6 +11981,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           offset,
           hasMore: offset + limit < filtered.length,
           isComplete: !cashRes.truncated,
+          ...maskedFlag,
           summary: {
             totalCashIn: roundMoney(totalIn),
             totalCashOut: roundMoney(totalOut),
