@@ -1572,10 +1572,21 @@ export function downloadHtmlDocument(html: string, filename: string = 'document.
     const link = document.createElement('a');
     link.href = url;
     link.download = filename;
+    link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    setTimeout(() => {
+      try {
+        if (link.parentNode) link.parentNode.removeChild(link);
+      } catch {
+        // Ignore
+      }
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore
+      }
+    }, 2000);
   } catch (err) {
     console.error('Failed to download HTML document:', err);
   }

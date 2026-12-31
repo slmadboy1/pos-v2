@@ -21,7 +21,12 @@ import {
   Lock,
   ChevronRight,
   Info,
+  Download,
+  Printer,
 } from 'lucide-react';
+import { buildCsvRow, downloadCsvFile } from '../../../utils/csvHelpers';
+import { printHtmlDocument } from '../../../utils/printReceipt';
+import { escapeHtml } from '../../../utils/securityUtils';
 import type { ActiveTab } from '../../../types';
 import {
   AnalyticsChannelFilter,
@@ -274,6 +279,154 @@ export const ManagementIntelligenceDashboard: React.FC<ManagementIntelligenceDas
 
   const isBranchLocked = Boolean(data?.meta?.authorizedBranchId && data.meta.authorizedBranchId !== 'all');
 
+  const handleExportExecutiveCsv = () => {
+    if (!data) return;
+    const lines: string[] = [
+      buildCsvRow(['Management Intelligence Executive Export', `${fromDate} to ${toDate}`, `Channel: ${channel}`, `Branch: ${branchId}`]),
+      '',
+      buildCsvRow(['KPI Metric', 'Value', 'Previous Value', 'Delta %']),
+      ...data.kpis.map((k) =>
+        buildCsvRow([
+          k.label,
+          k.formattedValue ?? (k.value ?? 'Restricted'),
+          k.previousValue ?? '',
+          typeof k.changePercent === 'number' ? `${k.changePercent.toFixed(1)}%` : '',
+        ])
+      ),
+    ];
+
+    if (data.retailVsWholesale) {
+      lines.push('', buildCsvRow(['Channel', 'Gross Sales', 'Discounts', 'Returns', 'Net Sales', 'Gross Profit', 'Margin %', 'Transactions', 'Units']));
+      for (const [label, row] of [
+        ['Retail', data.retailVsWholesale.retail],
+        ['Wholesale', data.retailVsWholesale.wholesale],
+        ['Unclassified', data.retailVsWholesale.unknown],
+        ['Total', data.retailVsWholesale.total],
+      ] as const) {
+        lines.push(
+          buildCsvRow([
+            label,
+            Number(row.grossSales || 0).toFixed(2),
+            Number(row.discounts || 0).toFixed(2),
+            Number(row.returns || 0).toFixed(2),
+            Number(row.netSales || 0).toFixed(2),
+            row.grossProfit === null ? 'Restricted' : Number(row.grossProfit || 0).toFixed(2),
+            row.marginPercent === null ? 'Restricted' : `${Number(row.marginPercent || 0).toFixed(1)}%`,
+            row.transactions || 0,
+            row.units || 0,
+          ])
+        );
+      }
+    }
+
+    if (data.productPerformance?.length) {
+      lines.push('', buildCsvRow(['Product', 'Code', 'Category', 'Brand', 'Units', 'Sales', 'Returns', 'Discounts', 'COGS', 'Gross Profit', 'Margin %']));
+      data.productPerformance.forEach((p) => {
+        lines.push(
+          buildCsvRow([
+            p.name,
+            p.code,
+            p.category,
+            p.brand,
+            p.quantity,
+            Number(p.sales || 0).toFixed(2),
+            Number(p.returns || 0).toFixed(2),
+            Number(p.discounts || 0).toFixed(2),
+            p.cogs === null ? 'Restricted' : Number(p.cogs || 0).toFixed(2),
+            p.grossProfit === null ? 'Restricted' : Number(p.grossProfit || 0).toFixed(2),
+            p.marginPercent === null ? 'Restricted' : `${Number(p.marginPercent || 0).toFixed(1)}%`,
+          ])
+        );
+      });
+    }
+
+    if (data.branchPerformance?.length) {
+      lines.push('', buildCsvRow(['Branch', 'Gross Sales', 'Net Sales', 'COGS', 'Profit', 'Margin %', 'Transactions', 'Stock Units', 'Stock Value']));
+      data.branchPerformance.forEach((b) => {
+        lines.push(
+          buildCsvRow([
+            b.branchName,
+            Number(b.sales || 0).toFixed(2),
+            Number(b.netSales || 0).toFixed(2),
+            Number(b.cogs || 0).toFixed(2),
+            Number(b.profit || 0).toFixed(2),
+            `${Number(b.marginPercent || 0).toFixed(1)}%`,
+            b.transactions,
+            b.stockUnits,
+            Number(b.stockValue || 0).toFixed(2),
+          ])
+        );
+      });
+    }
+
+    if (data.cashPos) {
+      lines.push('', buildCsvRow(['Cash & POS Reconciliation', 'Amount (' + currency + ')']));
+      lines.push(
+        buildCsvRow(['Cash Received', Number(data.cashPos.cashReceived || 0).toFixed(2)]),
+        buildCsvRow(['Cash Paid', Number(data.cashPos.cashPaid || 0).toFixed(2)]),
+        buildCsvRow(['Expected Cash', Number(data.cashPos.expectedCash || 0).toFixed(2)]),
+        buildCsvRow(['Actual Cash', Number(data.cashPos.actualCash || 0).toFixed(2)]),
+        buildCsvRow(['Cash Variance', Number(data.cashPos.cashVariance || 0).toFixed(2)]),
+        buildCsvRow(['Open Shifts', data.cashPos.openShifts]),
+        buildCsvRow(['Closed Shifts', data.cashPos.closedShifts])
+      );
+    }
+
+    downloadCsvFile(`Management_Intelligence_${fromDate}_to_${toDate}.csv`, lines);
+  };
+
+  const handlePrintExecutiveSummary = () => {
+    if (!data) return;
+    const kpiRows = data.kpis
+      .map(
+        (k) =>
+          `<tr><td>${escapeHtml(k.label)}</td><td class="num">${escapeHtml(String(k.formattedValue ?? k.value ?? 'Restricted'))}</td><td class="num">${typeof k.changePercent === 'number' ? `${k.changePercent >= 0 ? '+' : ''}${k.changePercent.toFixed(1)}%` : '—'}</td></tr>`
+      )
+      .join('');
+    const branchRows = (data.branchPerformance || [])
+      .map(
+        (b) =>
+          `<tr><td>${escapeHtml(b.branchName)}</td><td class="num">${escapeHtml(currency)} ${Number(b.netSales || 0).toFixed(2)}</td><td class="num">${escapeHtml(currency)} ${Number(b.profit || 0).toFixed(2)}</td><td class="num">${Number(b.marginPercent || 0).toFixed(1)}%</td><td class="num">${b.transactions}</td></tr>`
+      )
+      .join('');
+    const html = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Management Intelligence Summary (${escapeHtml(fromDate)} to ${escapeHtml(toDate)})</title>
+  <style>
+    @page { size: A4 portrait; margin: 14mm; }
+    body { font-family: Inter, system-ui, sans-serif; color: #0f172a; font-size: 11px; }
+    h1 { font-size: 16px; margin: 0 0 4px; }
+    .meta { color: #475569; margin-bottom: 14px; }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; margin: 14px 0 6px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
+    th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid #e2e8f0; }
+    th.num, td.num { text-align: right; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <h1>Management Intelligence Executive Summary</h1>
+  <div class="meta">Period: ${escapeHtml(fromDate)} to ${escapeHtml(toDate)} · Channel: ${escapeHtml(channel)} · Generated: ${escapeHtml(new Date().toLocaleString())}</div>
+  <h2>Key Performance Indicators</h2>
+  <table>
+    <thead><tr><th>Metric</th><th class="num">Value</th><th class="num">Change</th></tr></thead>
+    <tbody>${kpiRows}</tbody>
+  </table>
+  ${
+    branchRows
+      ? `<h2>Branch Performance</h2>
+         <table>
+           <thead><tr><th>Branch</th><th class="num">Net Sales</th><th class="num">Profit</th><th class="num">Margin</th><th class="num">Txns</th></tr></thead>
+           <tbody>${branchRows}</tbody>
+         </table>`
+      : ''
+  }
+</body>
+</html>`;
+    printHtmlDocument(html, `Management_Intelligence_${fromDate}_to_${toDate}`);
+  };
+
   return (
     <div className="space-y-5">
       {/* Global Filter Toolbar */}
@@ -306,6 +459,24 @@ export const ManagementIntelligenceDashboard: React.FC<ManagementIntelligenceDas
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              onClick={handleExportExecutiveCsv}
+              disabled={loading || !data}
+              className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </button>
+            <button
+              type="button"
+              onClick={handlePrintExecutiveSummary}
+              disabled={loading || !data}
+              className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Print</span>
+            </button>
             <button
               type="button"
               onClick={loadIntelligence}

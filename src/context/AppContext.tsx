@@ -187,6 +187,7 @@ import {
   dispatchMySqlMutation,
   fetchTableFromMySql,
   queryErpScopeFromServer,
+  queryAllErpPagesFromServer,
   syncMySqlTerminalSession,
   clearMySqlTerminalSession,
   refreshErpSession,
@@ -3128,8 +3129,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           (async () => {
             await syncMySqlTerminalSession(currentUser);
             if (!isMounted) return;
-            queryErpScopeFromServer<{ rows?: FabricItem[]; fabrics?: FabricItem[] }>('/api/erp/query/fabrics', { limit: 200 }).then((res) => {
-              const items = res.success ? (res.data?.rows || res.data?.fabrics) : null;
+            queryAllErpPagesFromServer<FabricItem>('/api/erp/query/fabrics', {
+              pageSize: 200,
+              maxPages: 25,
+              extractRows: (d) => d?.rows || d?.fabrics || [],
+            }).then((res) => {
+              const items = res.success ? res.rows : null;
               if (isMounted && items && items.length > 0) {
                 const normalizedItems = items.map((f) => ({
                   ...f,
@@ -3148,8 +3153,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               safeLocalStorageSet('textile_staff_users', JSON.stringify(stripped));
             }
           });
-          queryErpScopeFromServer<{ rows: SaleTransaction[] }>('/api/erp/query/sales', { limit: 200 }).then((res) => {
-            const saleList = res.success ? res.data?.rows : null;
+          queryAllErpPagesFromServer<SaleTransaction>('/api/erp/query/sales', {
+            pageSize: 200,
+            maxPages: 25,
+          }).then((res) => {
+            const saleList = res.success ? res.rows : null;
             if (isMounted && saleList && saleList.length > 0) {
               const normalizedSales = saleList.map((s: any) => {
                 let items = s.items;
@@ -3181,15 +3189,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               safeLocalStorageSet('textile_sales', JSON.stringify(normalizedSales));
             }
           });
-          queryErpScopeFromServer<{
-            suppliers?: Supplier[];
-            supplierInvoices?: SupplierInvoice[];
-            supplierTransactions?: SupplierTransaction[];
-          }>('/api/erp/query/suppliers', { limit: 200 }).then((res) => {
-            if (!isMounted || !res.success || !res.data) return;
+          queryAllErpPagesFromServer<SupplierInvoice>('/api/erp/query/suppliers', {
+            pageSize: 200,
+            maxPages: 15,
+            extractRows: (d) => d?.supplierInvoices || d?.rows || [],
+          }).then((res) => {
+            if (!isMounted || !res.success || !res.firstPage) return;
+            const supplierMap = new Map<string, Supplier>();
+            const supplierTxMap = new Map<string, SupplierTransaction>();
+            const ipoMap = new Map<string, InwardPurchaseOrder>();
+            const grnMap = new Map<string, GoodsReceivedNote>();
+            res.pages.forEach((pg: any) => {
+              if (Array.isArray(pg?.suppliers)) {
+                pg.suppliers.forEach((s: Supplier) => {
+                  if (s?.id && !supplierMap.has(s.id)) supplierMap.set(s.id, s);
+                });
+              }
+              if (Array.isArray(pg?.supplierTransactions)) {
+                pg.supplierTransactions.forEach((tx: SupplierTransaction) => {
+                  if (tx?.id && !supplierTxMap.has(tx.id)) supplierTxMap.set(tx.id, tx);
+                });
+              }
+              if (Array.isArray(pg?.inwardPurchaseOrders)) {
+                pg.inwardPurchaseOrders.forEach((po: InwardPurchaseOrder) => {
+                  if (po?.id && !ipoMap.has(po.id)) ipoMap.set(po.id, po);
+                });
+              }
+              if (Array.isArray(pg?.goodsReceivedNotes)) {
+                pg.goodsReceivedNotes.forEach((grn: GoodsReceivedNote) => {
+                  if (grn?.id && !grnMap.has(grn.id)) grnMap.set(grn.id, grn);
+                });
+              }
+            });
+
             const supplierNameMap = new Map<string, string>();
-            if (Array.isArray(res.data.suppliers) && res.data.suppliers.length > 0) {
-              const normalizedSuppliers = res.data.suppliers.map((s) => {
+            const mergedSuppliers = Array.from(supplierMap.values());
+            if (mergedSuppliers.length > 0) {
+              const normalizedSuppliers = mergedSuppliers.map((s) => {
                 if (s?.id && s?.name) supplierNameMap.set(s.id, s.name);
                 return {
                   ...s,
@@ -3202,16 +3238,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               setSuppliers(normalizedSuppliers);
               safeLocalStorageSet('textile_suppliers', JSON.stringify(normalizedSuppliers));
             }
-            if (Array.isArray(res.data.supplierTransactions) && res.data.supplierTransactions.length > 0) {
-              const normalizedTxs = res.data.supplierTransactions.map((tx) => ({
+            const mergedTxs = Array.from(supplierTxMap.values());
+            if (mergedTxs.length > 0) {
+              const normalizedTxs = mergedTxs.map((tx) => ({
                 ...tx,
                 supplierName: tx.supplierName || supplierNameMap.get(tx.supplierId) || '',
                 amount: Number(tx.amount || 0),
               }));
               setSupplierTransactions(normalizedTxs);
+              // Reconstruct VendorReturn entries from authoritative debit_note transactions if local/remote list empty
+              const synthesizedReturns: VendorReturn[] = normalizedTxs
+                .filter((tx) => tx.type === 'debit_note')
+                .map((tx) => {
+                  const lines = Array.isArray(tx.lineItems) ? tx.lineItems : [];
+                  const totalAmt = Number(tx.amount || 0);
+                  return {
+                    id: tx.vendorReturnId || `rtv_${tx.id}`,
+                    returnNumber: tx.referenceNumber || tx.id,
+                    debitNoteNumber: tx.referenceNumber || tx.id,
+                    supplierId: tx.supplierId,
+                    supplierName: tx.supplierName || 'Supplier',
+                    locationId: tx.locationId || 'all',
+                    locationName: tx.locationId || 'All Locations',
+                    originalBillNumber: '',
+                    date: tx.date,
+                    settlementType:
+                      tx.paymentMethod === 'bank_transfer'
+                        ? 'bank_refund'
+                        : 'debit_note_payable_deduction',
+                    totalMeters: lines.reduce((sum, l) => sum + Number(l.quantity || 0), 0),
+                    subtotal: totalAmt,
+                    taxAdjustment: 0,
+                    totalDebitAmount: totalAmt,
+                    status: 'settled' as const,
+                    notes: tx.notes || tx.itemsSummary || '',
+                    createdBy: (tx as any).handledBy || 'System',
+                    items: lines.map((l) => ({
+                      fabricId: l.fabricId || '',
+                      fabricName: l.fabricName || 'Item',
+                      fabricCode: l.fabricCode || '',
+                      metersOrUnits: Number(l.quantity || 0),
+                      unit: l.unit || 'm',
+                      unitCostPrice: Number(l.unitCost || 0),
+                      totalDebitAmount: Number(l.totalCost || 0),
+                      returnReason: ((l as any).reason as VendorReturn['items'][number]['returnReason']) || 'manufacturing_defect',
+                    })),
+                  };
+                });
+              if (synthesizedReturns.length > 0) {
+                setVendorReturns((prev) => {
+                  const existingIds = new Set(prev.map((r) => r.id));
+                  const additions = synthesizedReturns.filter((r) => !existingIds.has(r.id));
+                  return additions.length > 0 ? [...prev, ...additions] : prev;
+                });
+              }
             }
-            if (Array.isArray(res.data.supplierInvoices) && res.data.supplierInvoices.length > 0) {
-              const normalizedInvoices = res.data.supplierInvoices.map((inv) => {
+            if (res.rows.length > 0) {
+              const normalizedInvoices = res.rows.map((inv) => {
                 let parsedLines = inv.lines;
                 if (typeof parsedLines === 'string') {
                   try {
@@ -3232,34 +3315,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               });
               setSupplierInvoices(normalizedInvoices);
             }
-          });
-          queryErpScopeFromServer<{
-            rows?: Customer[];
-            creditAccounts?: CustomerCreditAccount[];
-          }>('/api/erp/query/customers', { limit: 200 }).then((res) => {
-            if (!isMounted || !res.success || !res.data) return;
-            if (Array.isArray(res.data.rows) && res.data.rows.length > 0) {
-              setCustomers(res.data.rows);
-              safeLocalStorageSet('textile_customers', JSON.stringify(res.data.rows));
+            const mergedIpos = Array.from(ipoMap.values());
+            if (mergedIpos.length > 0) {
+              setInwardPurchaseOrders(mergedIpos);
             }
-            if (Array.isArray(res.data.creditAccounts) && res.data.creditAccounts.length > 0) {
-              setCustomerCreditAccounts(res.data.creditAccounts);
+            const mergedGrns = Array.from(grnMap.values());
+            if (mergedGrns.length > 0) {
+              setGoodsReceivedNotes(mergedGrns);
             }
           });
-          queryErpScopeFromServer<{
-            cashTransactions?: CashTransaction[];
-            bankAccounts?: Array<BankAccount & { accountNumberMasked?: string; balance?: number }>;
-          }>('/api/erp/query/cash-treasury', { limit: 200 }).then((res) => {
-            if (!isMounted || !res.success || !res.data) return;
-            if (Array.isArray(res.data.cashTransactions) && res.data.cashTransactions.length > 0) {
-              const normalizedCash = res.data.cashTransactions.map((ct) => ({
+          queryAllErpPagesFromServer<Customer>('/api/erp/query/customers', {
+            pageSize: 200,
+            maxPages: 15,
+          }).then((res) => {
+            if (!isMounted || !res.success) return;
+            if (res.rows.length > 0) {
+              setCustomers(res.rows);
+              safeLocalStorageSet('textile_customers', JSON.stringify(res.rows));
+            }
+            const creditAccMap = new Map<string, CustomerCreditAccount>();
+            const creditTxMap = new Map<string, CustomerCreditTransaction>();
+            res.pages.forEach((pg: any) => {
+              if (Array.isArray(pg?.creditAccounts)) {
+                pg.creditAccounts.forEach((acc: CustomerCreditAccount) => {
+                  if (acc?.customerId && !creditAccMap.has(acc.customerId)) {
+                    creditAccMap.set(acc.customerId, acc);
+                  }
+                });
+              }
+              if (Array.isArray(pg?.customerCreditTxs)) {
+                pg.customerCreditTxs.forEach((tx: CustomerCreditTransaction) => {
+                  if (tx?.id && !creditTxMap.has(tx.id)) {
+                    creditTxMap.set(tx.id, tx);
+                  }
+                });
+              }
+            });
+            const mergedCreditAccounts = Array.from(creditAccMap.values());
+            if (mergedCreditAccounts.length > 0) {
+              setCustomerCreditAccounts(mergedCreditAccounts);
+            }
+            const mergedCreditTxs = Array.from(creditTxMap.values());
+            if (mergedCreditTxs.length > 0) {
+              setCustomerCreditTxs(mergedCreditTxs);
+              safeLocalStorageSet('textile_customer_credit_txs', JSON.stringify(mergedCreditTxs));
+            }
+          });
+          queryAllErpPagesFromServer<CashTransaction>('/api/erp/query/cash-treasury', {
+            pageSize: 200,
+            maxPages: 25,
+            extractRows: (d) => d?.cashTransactions || d?.rows || [],
+          }).then((res) => {
+            if (!isMounted || !res.success) return;
+            if (res.rows.length > 0) {
+              const normalizedCash = res.rows.map((ct) => ({
                 ...ct,
                 amount: Number(ct.amount || 0),
               }));
               setCashTransactions(normalizedCash);
             }
-            if (Array.isArray(res.data.bankAccounts) && res.data.bankAccounts.length > 0) {
-              const normalizedBanks: BankAccount[] = res.data.bankAccounts.map((b) => ({
+            const bankAccounts = res.firstPage?.bankAccounts;
+            if (Array.isArray(bankAccounts) && bankAccounts.length > 0) {
+              const normalizedBanks: BankAccount[] = bankAccounts.map((b: any) => ({
                 ...b,
                 accountNumber: b.accountNumber || b.accountNumberMasked || '****',
                 currentBalance: Number(b.currentBalance ?? b.balance ?? 0),
@@ -3282,8 +3399,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             wholesaleOrders?: WholesaleOrder[];
             tailoringOrders?: TailoringOrder[];
             stockTransfers?: StockTransfer[];
+            stockTransferNotes?: StockTransferNote[];
             floatDiscrepancyAlerts?: FloatDiscrepancyAlert[];
             activityLogs?: ActivityLog[];
+            handExchanges?: HandExchange[];
+            shifts?: PosShift[];
+            storefrontSessions?: StorefrontVisitorSession[];
+            systemAlerts?: SystemAlertRecord[];
           }>('/api/erp/query/operations', { limit: 200 }).then((res) => {
             if (!isMounted || !res.success || !res.data) return;
             if (Array.isArray(res.data.returns) && res.data.returns.length > 0) {
@@ -3301,11 +3423,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (Array.isArray(res.data.stockTransfers) && res.data.stockTransfers.length > 0) {
               setStockTransfers(res.data.stockTransfers);
             }
+            if (Array.isArray(res.data.stockTransferNotes) && res.data.stockTransferNotes.length > 0) {
+              setStockTransferNotes(res.data.stockTransferNotes);
+            }
             if (Array.isArray(res.data.floatDiscrepancyAlerts) && res.data.floatDiscrepancyAlerts.length > 0) {
               setFloatDiscrepancyAlerts(res.data.floatDiscrepancyAlerts);
             }
             if (Array.isArray(res.data.activityLogs) && res.data.activityLogs.length > 0) {
               setActivityLogs(res.data.activityLogs);
+            }
+            if (Array.isArray(res.data.handExchanges) && res.data.handExchanges.length > 0) {
+              setHandExchanges(res.data.handExchanges);
+            }
+            if (Array.isArray(res.data.shifts) && res.data.shifts.length > 0) {
+              setShifts(res.data.shifts);
+            }
+            if (Array.isArray(res.data.storefrontSessions) && res.data.storefrontSessions.length > 0) {
+              setStorefrontSessions(res.data.storefrontSessions);
+            }
+            if (Array.isArray(res.data.systemAlerts) && res.data.systemAlerts.length > 0) {
+              setSystemAlerts(res.data.systemAlerts);
             }
           });
           fetchErpCollection<ChartOfAccount>('chartOfAccounts').then((rows) => { if (isMounted && rows && rows.length > 0) setChartOfAccounts(rows); });

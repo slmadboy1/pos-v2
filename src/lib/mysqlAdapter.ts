@@ -816,6 +816,67 @@ export async function queryErpScopeFromServer<T = Record<string, any>>(
   }
 }
 
+/**
+ * Fetches all pages sequentially from a paginated `/api/erp/query/*` endpoint
+ * (up to `maxPages`, default 25 -> 5,000 rows) so reports and ledger statements
+ * do not silently truncate at the 200-row page ceiling.
+ */
+export async function queryAllErpPagesFromServer<TRow = Record<string, any>>(
+  endpoint: string,
+  opts?: {
+    branchId?: string;
+    fromDate?: string;
+    toDate?: string;
+    search?: string;
+    pageSize?: number;
+    maxPages?: number;
+    extractRows?: (data: any) => TRow[];
+  }
+): Promise<{ success: boolean; rows: TRow[]; pages: any[]; firstPage?: any; error?: string }> {
+  const pageSize = Math.min(Math.max(1, opts?.pageSize || 200), 200);
+  const maxPages = Math.min(Math.max(1, opts?.maxPages || 25), 50);
+  const extract =
+    opts?.extractRows ||
+    ((d: any) => (Array.isArray(d?.rows) ? d.rows : Array.isArray(d?.fabrics) ? d.fabrics : []));
+
+  const collected: TRow[] = [];
+  const pages: any[] = [];
+  let offset = 0;
+
+  for (let p = 0; p < maxPages; p++) {
+    const res = await queryErpScopeFromServer<any>(endpoint, {
+      branchId: opts?.branchId,
+      fromDate: opts?.fromDate,
+      toDate: opts?.toDate,
+      search: opts?.search,
+      limit: pageSize,
+      offset,
+    });
+    if (!res.success || !res.data) {
+      if (p === 0) {
+        return { success: false, rows: [], pages: [], error: res.error };
+      }
+      break;
+    }
+    pages.push(res.data);
+    const batch = extract(res.data);
+    if (Array.isArray(batch) && batch.length > 0) {
+      collected.push(...batch);
+    }
+    if (!res.data.hasMore || !Array.isArray(batch) || batch.length === 0) {
+      break;
+    }
+    offset += batch.length;
+  }
+
+  return {
+    success: true,
+    rows: collected,
+    pages,
+    firstPage: pages[0],
+  };
+}
+
 async function safeParseResponse(res: Response): Promise<{ success: boolean; [key: string]: any }> {
   try {
     const text = await res.text();

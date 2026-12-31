@@ -2,10 +2,14 @@ import React, { useState, useMemo, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { ChequeRecord, HandExchange, Customer, CashTransaction, SaleTransaction, CashTransactionPartyType, CustomerCreditAccount } from '../../types';
 import { LOYALTY_TIERS } from '../../data/initialData';
-import { executePrintReceipt } from '../../utils/printReceipt';
+import { executePrintReceipt, printHtmlDocument } from '../../utils/printReceipt';
+import { buildCsvRow, downloadCsvFile } from '../../utils/csvHelpers';
+import { escapeHtml } from '../../utils/securityUtils';
+import { buildAdaptiveDocumentCss, resolveDocumentPaperProfile } from '../../utils/documentPaperUtils';
+import { getActiveDatabaseProvider } from '../../lib/databaseRouter';
 import { generateStandardInvoiceNumber } from '../../utils/invoiceNumberUtils';
 import { getOrgNameFontCssStyle } from '../../utils/customFontManager';
-import { computePnlMetrics } from '../../utils/profitCalculation';
+import { computePnlMetrics, isSaleVoided } from '../../utils/profitCalculation';
 import {
   computePartyPendingChequeTotals,
   isChequeAvailableForThirdPartyEndorsement,
@@ -57,6 +61,7 @@ import {
   Cloud,
   ChevronDown,
   ChevronRight,
+  Download,
 } from 'lucide-react';
 
 
@@ -2358,7 +2363,7 @@ export const AccountingDashboard: React.FC = () => {
                   Showing {filteredSales.length} of {sales.length} bills
                 </span>
                 <span className="px-2 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-md font-bold font-mono">
-                  Total: {currency} {filteredSales.filter((s) => s.status !== 'VOIDED' && s.paymentStatus !== 'VOIDED').reduce((acc, s) => acc + Number(s.grandTotal || 0), 0).toFixed(2)}
+                  Total: {currency} {filteredSales.filter((s) => !isSaleVoided(s)).reduce((acc, s) => acc + Number(s.grandTotal || 0), 0).toFixed(2)}
                 </span>
               </div>
             </div>
@@ -2561,7 +2566,7 @@ export const AccountingDashboard: React.FC = () => {
                         (sale.returnStatus && sale.returnStatus !== 'none') ||
                         returns.some((r) => r.originalInvoiceNumber === sale.invoiceNumber);
 
-                      const isVoided = sale.status === 'VOIDED' || sale.paymentStatus === 'VOIDED';
+                      const isVoided = isSaleVoided(sale);
                       return (
                         <tr
                           key={sale.id}
@@ -4021,20 +4026,148 @@ export const AccountingDashboard: React.FC = () => {
       )}
 
       {/* 5. INTEGRATED FINANCIAL REPORTS */}
-      {activeTab === 'reports' && (
+      {activeTab === 'reports' && (() => {
+        const isDesktopOffline = typeof window !== 'undefined' && Boolean((window as any).desktopApi?.isDesktop);
+        const activeDbProvider = getActiveDatabaseProvider();
+        const dbBannerTitle =
+          isDesktopOffline || activeDbProvider === 'sqlite'
+            ? 'Offline SQLite Engine Financial Statements'
+            : activeDbProvider === 'mysql'
+              ? 'MySQL Enterprise Financial Statements'
+              : activeDbProvider === 'postgresql'
+                ? 'PostgreSQL Financial Statements'
+                : 'Cloud Firestore Financial Statements';
+        const taxScheduleForExport = aggregateAuthoritativeTaxSchedule(
+          sales,
+          returns,
+          isGlobalLocation ? 'all' : currentLocation.id
+        );
+
+        const handleExportStatementsCsv = () => {
+          const lines: string[] = [
+            buildCsvRow(['RAZT Financial Statements', storeSettings?.storeName || 'RAZT POS & ERP', new Date().toISOString().slice(0, 10)]),
+            buildCsvRow(['Database Engine', dbBannerTitle, 'Scope', isGlobalLocation ? 'Global (All Branches)' : currentLocation.name]),
+            '',
+            buildCsvRow(['PROFIT & LOSS STATEMENT', 'Amount (' + currency + ')']),
+            buildCsvRow(['Gross Sales (Before Discounts & Returns)', Number(financialSummary.grossSales || 0).toFixed(2)]),
+            buildCsvRow(['Less: Discounts & Loyalty Redemptions', (-Number(financialSummary.totalDiscounts || 0)).toFixed(2)]),
+            buildCsvRow(['Less: Product Returns & Credit Adjustments', (-Number(financialSummary.totalReturns || 0)).toFixed(2)]),
+            buildCsvRow(['Net Sales Revenue (Excl. Tax)', Number(financialSummary.totalSalesRevenue || 0).toFixed(2)]),
+            buildCsvRow(['Sales Tax Collected (Remitted Separately)', Number(financialSummary.totalTaxCollected || 0).toFixed(2)]),
+            buildCsvRow(['Less: Net Cost of Goods Sold (COGS)', (-Number(financialSummary.estimatedCOGS || 0)).toFixed(2)]),
+            buildCsvRow(['Gross Profit', Number(financialSummary.grossProfit || 0).toFixed(2)]),
+            buildCsvRow(['Less: Operating & Petty Store Expenses', (-Number(financialSummary.operatingExpenses || 0)).toFixed(2)]),
+            buildCsvRow(['NET OPERATING PROFIT', Number(financialSummary.netProfit || 0).toFixed(2)]),
+            '',
+            buildCsvRow(['CONSOLIDATED BALANCE SHEET', 'Amount (' + currency + ')']),
+            buildCsvRow(['Asset: Cash in Register & Petty Drawer', Number(financialSummary.cashInRegister || 0).toFixed(2)]),
+            buildCsvRow(['Asset: Bank Balances', Number(financialSummary.totalBankLiquidity || 0).toFixed(2)]),
+            buildCsvRow(['Asset: Cheques in Hand (Pending)', Number(financialSummary.totalChequesInHand || 0).toFixed(2)]),
+            buildCsvRow(['Asset: Accounts Receivable', Number(financialSummary.totalReceivables || 0).toFixed(2)]),
+            buildCsvRow(['Asset: Hand Exchanges Lent', Number(financialSummary.handExchangeLentOutstanding || 0).toFixed(2)]),
+            buildCsvRow(['Asset: Inventory Asset (Cost Valuation)', Number(financialSummary.inventoryAssetValue || 0).toFixed(2)]),
+            buildCsvRow(['TOTAL ASSETS', Number(financialSummary.totalAssets || 0).toFixed(2)]),
+            buildCsvRow(['Liability: Accounts Payable (Suppliers)', Number(financialSummary.totalSupplierPayables || 0).toFixed(2)]),
+            buildCsvRow(['Liability: Cheques Issued (Pending)', Number(financialSummary.totalChequesIssued || 0).toFixed(2)]),
+            buildCsvRow(['Liability: Hand Exchanges Borrowed', Number(financialSummary.handExchangeBorrowedOutstanding || 0).toFixed(2)]),
+            buildCsvRow(['TOTAL LIABILITIES', Number(financialSummary.totalLiabilities || 0).toFixed(2)]),
+            buildCsvRow(['NET EQUITY (Capital)', Number(financialSummary.netOwnerEquity || 0).toFixed(2)]),
+            '',
+            buildCsvRow(['AUTHORITATIVE TAX & GST / VAT SCHEDULE', 'Taxable Base', 'Tax Amount', 'Net Tax Due']),
+            ...taxScheduleForExport.slabs.map((slab) =>
+              buildCsvRow([
+                slab.label || `GST ${slab.taxRate}%`,
+                Number(slab.taxableAmount || 0).toFixed(2),
+                Number(slab.taxAmount || 0).toFixed(2),
+                Number(slab.taxAmount || 0).toFixed(2),
+              ])
+            ),
+            buildCsvRow([
+              'Net Authoritative Tax Liability (After Return Reversals)',
+              Number(taxScheduleForExport.totalTaxableAmount || 0).toFixed(2),
+              Number(taxScheduleForExport.totalOutputTax || 0).toFixed(2),
+              Number(taxScheduleForExport.netTaxLiabilityToRemit || 0).toFixed(2),
+            ]),
+          ];
+          downloadCsvFile(`Financial_Statements_${new Date().toISOString().slice(0, 10)}.csv`, lines);
+        };
+
+        const handlePrintStatements = () => {
+          const paperProfile = resolveDocumentPaperProfile(storeSettings, 'reports', operationalLocation);
+          const adaptiveCss = buildAdaptiveDocumentCss(paperProfile);
+          const html = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Financial Statements — ${escapeHtml(storeSettings?.storeName || 'RAZT')}</title>
+  <style>${adaptiveCss}
+    body { font-family: Inter, system-ui, sans-serif; color: #0f172a; padding: 16px; }
+    h1 { font-size: 16px; margin: 0 0 4px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .meta { font-size: 11px; color: #475569; margin-bottom: 14px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 12px; }
+    .card h2 { font-size: 12px; text-transform: uppercase; margin: 0 0 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }
+    table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    td { padding: 4px 2px; border-bottom: 1px solid #f1f5f9; }
+    td.num { text-align: right; font-family: monospace; font-weight: 600; }
+    tr.total td { border-top: 1px solid #0f172a; font-weight: 700; padding-top: 6px; }
+  </style>
+</head>
+<body>
+  <h1>${escapeHtml(storeSettings?.storeName || 'RAZT POS & ERP')} — Financial Statements</h1>
+  <div class="meta">${escapeHtml(dbBannerTitle)} · Scope: ${escapeHtml(isGlobalLocation ? 'Global (All Branches)' : currentLocation.name)} · Generated: ${escapeHtml(new Date().toLocaleString())}</div>
+  <div class="grid">
+    <div class="card">
+      <h2>Profit &amp; Loss Statement</h2>
+      <table>
+        <tr><td>Gross Sales</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.grossSales || 0).toFixed(2)}</td></tr>
+        <tr><td>Less: Discounts</td><td class="num">-${escapeHtml(currency)} ${Number(financialSummary.totalDiscounts || 0).toFixed(2)}</td></tr>
+        <tr><td>Less: Returns</td><td class="num">-${escapeHtml(currency)} ${Number(financialSummary.totalReturns || 0).toFixed(2)}</td></tr>
+        <tr class="total"><td>Net Sales Revenue (Excl. Tax)</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalSalesRevenue || 0).toFixed(2)}</td></tr>
+        <tr><td>Sales Tax Collected</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalTaxCollected || 0).toFixed(2)}</td></tr>
+        <tr><td>Less: Net COGS</td><td class="num">-${escapeHtml(currency)} ${Number(financialSummary.estimatedCOGS || 0).toFixed(2)}</td></tr>
+        <tr class="total"><td>Gross Profit</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.grossProfit || 0).toFixed(2)}</td></tr>
+        <tr><td>Less: Operating Expenses</td><td class="num">-${escapeHtml(currency)} ${Number(financialSummary.operatingExpenses || 0).toFixed(2)}</td></tr>
+        <tr class="total"><td>NET OPERATING PROFIT</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.netProfit || 0).toFixed(2)}</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Consolidated Balance Sheet</h2>
+      <table>
+        <tr><td>Cash in Register &amp; Petty Drawer</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.cashInRegister || 0).toFixed(2)}</td></tr>
+        <tr><td>Bank Balances</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalBankLiquidity || 0).toFixed(2)}</td></tr>
+        <tr><td>Cheques in Hand (Pending)</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalChequesInHand || 0).toFixed(2)}</td></tr>
+        <tr><td>Accounts Receivable</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalReceivables || 0).toFixed(2)}</td></tr>
+        <tr><td>Hand Exchanges Lent</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.handExchangeLentOutstanding || 0).toFixed(2)}</td></tr>
+        <tr><td>Inventory Asset (Cost)</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.inventoryAssetValue || 0).toFixed(2)}</td></tr>
+        <tr class="total"><td>TOTAL ASSETS</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalAssets || 0).toFixed(2)}</td></tr>
+        <tr><td>Accounts Payable (Suppliers)</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalSupplierPayables || 0).toFixed(2)}</td></tr>
+        <tr><td>Cheques Issued (Pending)</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalChequesIssued || 0).toFixed(2)}</td></tr>
+        <tr><td>Hand Exchanges Borrowed</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.handExchangeBorrowedOutstanding || 0).toFixed(2)}</td></tr>
+        <tr class="total"><td>TOTAL LIABILITIES</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.totalLiabilities || 0).toFixed(2)}</td></tr>
+        <tr class="total"><td>NET EQUITY (Capital)</td><td class="num">${escapeHtml(currency)} ${Number(financialSummary.netOwnerEquity || 0).toFixed(2)}</td></tr>
+      </table>
+    </div>
+  </div>
+</body>
+</html>`;
+          printHtmlDocument(html, `Financial_Statements_${new Date().toISOString().slice(0, 10)}`);
+        };
+
+        return (
         <div className="space-y-3">
-          {/* Cloud Database Ledger Sync Banner */}
+          {/* Database Ledger Sync Banner */}
           <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-2.5">
             <div>
               <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
                 <Cloud className="w-3.5 h-3.5 text-indigo-600" />
-                <span>Cloud Firestore Financial Statements</span>
+                <span>{dbBannerTitle}</span>
               </h3>
               <p className="text-[11px] text-slate-500">
-                P&L, Balance Sheet, and GST returns calculate dynamically from verified persistent database transactions.
+                P&amp;L, Balance Sheet, and GST returns calculate dynamically from verified persistent database transactions.
               </p>
             </div>
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="px-2 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-md font-bold text-[11px] flex items-center gap-1">
                 <Cloud className="w-3.5 h-3.5 text-emerald-600" />
                 <span>Live DB Connected</span>
@@ -4042,6 +4175,22 @@ export const AccountingDashboard: React.FC = () => {
               <span className="px-2 py-1 bg-slate-100 text-slate-700 rounded-md font-mono text-[11px]">
                 {sales.length} Sales | {supplierTransactions.length} Purchases | {cashTransactions.length} Expenses
               </span>
+              <button
+                type="button"
+                onClick={handleExportStatementsCsv}
+                className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-md font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Statements CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={handlePrintStatements}
+                className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-md font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Statements</span>
+              </button>
             </div>
           </div>
 
@@ -4061,7 +4210,7 @@ export const AccountingDashboard: React.FC = () => {
             <div className="bg-white rounded-lg border border-slate-200 p-3.5 shadow-xs space-y-2.5">
               <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                 <div>
-                  <h3 className="font-bold text-slate-900 text-xs uppercase tracking-wider">PROFIT & LOSS STATEMENT</h3>
+                  <h3 className="font-bold text-slate-900 text-xs uppercase tracking-wider">PROFIT &amp; LOSS STATEMENT</h3>
                   <p className="text-[11px] text-slate-500">Accrual basis accounting for current period</p>
                 </div>
                 <TrendingUp className="w-4 h-4 text-emerald-600" />
@@ -4069,17 +4218,17 @@ export const AccountingDashboard: React.FC = () => {
 
               <div className="space-y-1.5 text-xs divide-y divide-slate-100">
                 <div className="flex justify-between py-1">
-                  <span className="font-semibold text-slate-700">Gross Sales (Before Discounts & Returns)</span>
+                  <span className="font-semibold text-slate-700">Gross Sales (Before Discounts &amp; Returns)</span>
                   <span className="font-bold font-mono text-slate-900">{currency} {Number(financialSummary.grossSales || 0).toFixed(2)}</span>
                 </div>
 
                 <div className="flex justify-between py-1 text-rose-600 font-mono">
-                  <span>Less: Discounts & Loyalty Redemptions</span>
+                  <span>Less: Discounts &amp; Loyalty Redemptions</span>
                   <span>-{currency} {Number(financialSummary.totalDiscounts || 0).toFixed(2)}</span>
                 </div>
 
                 <div className="flex justify-between py-1 text-amber-700 font-mono">
-                  <span>Less: Product Returns & Credit Adjustments</span>
+                  <span>Less: Product Returns &amp; Credit Adjustments</span>
                   <span>-{currency} {Number(financialSummary.totalReturns || 0).toFixed(2)}</span>
                 </div>
 
@@ -4111,7 +4260,7 @@ export const AccountingDashboard: React.FC = () => {
                 </div>
 
                 <div className="flex justify-between py-1 text-slate-600 font-mono">
-                  <span>Less: Operating & Petty Store Expenses</span>
+                  <span>Less: Operating &amp; Petty Store Expenses</span>
                   <span>-{currency} {Number(financialSummary.operatingExpenses || 0).toFixed(2)}</span>
                 </div>
 
@@ -4127,7 +4276,7 @@ export const AccountingDashboard: React.FC = () => {
               <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                 <div>
                   <h3 className="font-bold text-slate-900 text-xs uppercase tracking-wider">CONSOLIDATED BALANCE SHEET</h3>
-                  <p className="text-[11px] text-slate-500">Assets, Liabilities & Capital position</p>
+                  <p className="text-[11px] text-slate-500">Assets, Liabilities &amp; Capital position</p>
                 </div>
                 <Building2 className="w-4 h-4 text-blue-600" />
               </div>
@@ -4139,7 +4288,7 @@ export const AccountingDashboard: React.FC = () => {
                     Current Assets
                   </span>
                   <div className="flex justify-between text-slate-600 pl-2 font-mono text-[11px]">
-                    <span>Cash in Register & Petty Drawer</span>
+                    <span>Cash in Register &amp; Petty Drawer</span>
                     <span className="font-semibold text-slate-900">{currency} {Number(financialSummary.cashInRegister || 0).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between text-slate-600 pl-2 font-mono text-[11px]">
@@ -4169,6 +4318,10 @@ export const AccountingDashboard: React.FC = () => {
                   <span className="font-bold text-slate-800 uppercase tracking-wider block text-[10px] text-rose-800">
                     Liabilities
                   </span>
+                  <div className="flex justify-between text-slate-600 pl-2 font-mono text-[11px]">
+                    <span>Accounts Payable (Suppliers)</span>
+                    <span className="font-semibold text-slate-900">{currency} {Number(financialSummary.totalSupplierPayables || 0).toFixed(2)}</span>
+                  </div>
                   <div className="flex justify-between text-slate-600 pl-2 font-mono text-[11px]">
                     <span>Cheques Issued (Pending)</span>
                     <span className="font-semibold text-slate-900">{currency} {Number(financialSummary.totalChequesIssued || 0).toFixed(2)}</span>
@@ -4249,7 +4402,8 @@ export const AccountingDashboard: React.FC = () => {
             );
           })()}
         </div>
-      )}
+        );
+      })()}
 
       {/* 6. GENERAL LEDGER, COA, TRIAL BALANCE, FISCAL PERIODS & SUBLEDGER RECONCILIATION */}
       {activeTab === 'gl' && (() => {

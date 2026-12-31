@@ -9,6 +9,13 @@ import {
   PeakTimeAnalyticsReport,
   OperationalPulseSummary,
   getSalePaymentMethodsList,
+  CustomerStatementReport,
+  SupplierStatementReport,
+  ExpenseReportResult,
+  SaleReturnReportResult,
+  PurchaseReportResult,
+  ProductMovementReportResult,
+  ProfitAndLossReportResult,
 } from './reportingAnalyticsUtils';
 import { getAlertCategoryLabel } from './dashboardAlertsUtils';
 import { WebsiteAnalyticsReport, formatDuration } from './websiteAnalyticsUtils';
@@ -2076,6 +2083,808 @@ export function generateSystemAlertsStatementHtml(params: {
     tableHtml,
   });
 }
+
+/**
+ * Printable Statement: Customer Statement (Single Customer Ledger or All Customers Summary)
+ */
+export function generateCustomerStatementHtml(params: {
+  report: CustomerStatementReport;
+  settings: StoreSettings;
+  filterSummary: string;
+}): string {
+  const { report, settings, filterSummary } = params;
+  const currency = escapeHtml(getCurrencySymbol(settings));
+  const isSingle = Boolean(report.selectedCustomerId !== 'all' && (report.selectedCustomer || report.selectedCreditAccount));
+  const custName = report.selectedCustomer?.name || report.selectedCreditAccount?.customerName || 'Customer';
+  const custPhone = report.selectedCustomer?.phone || report.selectedCreditAccount?.customerPhone || '';
+
+  const kpiHtml = isSingle
+    ? `
+      <div class="kpi-card">
+        <div class="kpi-label">Opening Receivable</div>
+        <div class="kpi-val">${currency}${report.openingBalance.toFixed(2)}</div>
+        <div class="kpi-sub">${escapeHtml(custName)}${custPhone ? ` · ${escapeHtml(custPhone)}` : ''}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Billed in Period</div>
+        <div class="kpi-val">${currency}${report.periodBilled.toFixed(2)}</div>
+        <div class="kpi-sub">Credit Billed: ${currency}${report.periodCreditBilled.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Payments &amp; Returns</div>
+        <div class="kpi-val collect">${currency}${(report.periodCollected + report.periodReturns).toFixed(2)}</div>
+        <div class="kpi-sub">Paid: ${currency}${report.periodCollected.toFixed(2)} · Ret: ${currency}${report.periodReturns.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Closing Balance Due</div>
+        <div class="kpi-val ${report.closingBalance > 0 ? 'pay' : 'collect'}">${currency}${report.closingBalance.toFixed(2)}</div>
+        <div class="kpi-sub">${report.entries.length} transaction(s) in scope</div>
+      </div>
+    `
+    : `
+      <div class="kpi-card">
+        <div class="kpi-label">Customer Accounts</div>
+        <div class="kpi-val">${report.totals.customersCount}</div>
+        <div class="kpi-sub">Period: ${escapeHtml(report.dateRangeLabel)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Total Billed in Period</div>
+        <div class="kpi-val">${currency}${report.totals.totalBilled.toFixed(2)}</div>
+        <div class="kpi-sub">Opening: ${currency}${report.totals.totalOpening.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Total Collected</div>
+        <div class="kpi-val collect">${currency}${report.totals.totalCollected.toFixed(2)}</div>
+        <div class="kpi-sub">Returns: ${currency}${report.totals.totalReturns.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Closing Receivable Due</div>
+        <div class="kpi-val ${report.totals.totalClosingReceivable > 0 ? 'pay' : 'collect'}">${currency}${report.totals.totalClosingReceivable.toFixed(2)}</div>
+        <div class="kpi-sub">Collectible AR Balance</div>
+      </div>
+    `;
+
+  const tableHtml = isSingle
+    ? `
+      <table>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Reference #</th>
+            <th>Type</th>
+            <th>Mode / Branch</th>
+            <th>Particulars</th>
+            <th class="num">Billed (+)</th>
+            <th class="num">Paid / Ret (-)</th>
+            <th class="num">Running Bal</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            report.entries
+              .map(
+                (e) => `
+              <tr>
+                <td style="font-family:monospace;">${escapeHtml(String(e.date).slice(0, 10))}</td>
+                <td style="font-family:monospace;font-weight:700;">${escapeHtml(e.referenceNumber)}</td>
+                <td>${escapeHtml(e.typeLabel)}</td>
+                <td>${escapeHtml(e.paymentMethod)}<div class="muted">${escapeHtml(e.branchName)}</div></td>
+                <td>${escapeHtml(e.particulars)}</td>
+                <td class="num">${e.debitAmount > 0 ? `${currency}${e.debitAmount.toFixed(2)}` : '-'}</td>
+                <td class="num collect">${e.creditAmount > 0 ? `${currency}${e.creditAmount.toFixed(2)}` : '-'}</td>
+                <td class="num ${e.runningBalance > 0 ? 'pay' : ''}">${currency}${e.runningBalance.toFixed(2)}</td>
+              </tr>`
+              )
+              .join('') ||
+            '<tr><td colspan="8" class="center">No ledger entries found for this customer in selected dates.</td></tr>'
+          }
+        </tbody>
+        <tfoot>
+          <tr>
+            <td colspan="5">CLOSING CUSTOMER STATEMENT BALANCE (${escapeHtml(custName)})</td>
+            <td class="num">${currency}${report.periodBilled.toFixed(2)}</td>
+            <td class="num collect">${currency}${(report.periodCollected + report.periodReturns).toFixed(2)}</td>
+            <td class="num ${report.closingBalance > 0 ? 'pay' : 'collect'}">${currency}${report.closingBalance.toFixed(2)}</td>
+          </tr>
+        </tfoot>
+      </table>
+    `
+    : `
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Customer Name &amp; Tier</th>
+            <th>Phone &amp; City</th>
+            <th class="num">Opening Bal</th>
+            <th class="num">Billed</th>
+            <th class="num">Collected</th>
+            <th class="num">Returns</th>
+            <th class="num">Closing Bal</th>
+            <th class="center">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            report.summaryRows
+              .map(
+                (r, idx) => `
+              <tr>
+                <td class="center">${idx + 1}</td>
+                <td><strong>${escapeHtml(r.name)}</strong><div class="muted">${escapeHtml(r.loyaltyTier)}</div></td>
+                <td>${escapeHtml(r.phone)}<div class="muted">${escapeHtml(r.city)}</div></td>
+                <td class="num">${currency}${r.openingBalance.toFixed(2)}</td>
+                <td class="num">${currency}${r.billedInPeriod.toFixed(2)}</td>
+                <td class="num collect">${currency}${r.collectedInPeriod.toFixed(2)}</td>
+                <td class="num">${currency}${r.returnsInPeriod.toFixed(2)}</td>
+                <td class="num ${r.closingBalance > 0 ? 'pay' : 'collect'}">${currency}${r.closingBalance.toFixed(2)}</td>
+                <td class="center">${escapeHtml(r.status.toUpperCase())}</td>
+              </tr>`
+              )
+              .join('') ||
+            '<tr><td colspan="9" class="center">No matching customer accounts found.</td></tr>'
+          }
+        </tbody>
+        <tfoot>
+          <tr>
+            <td colspan="3">CONSOLIDATED CUSTOMER STATEMENT TOTALS (${report.summaryRows.length} CUSTOMERS)</td>
+            <td class="num">${currency}${report.totals.totalOpening.toFixed(2)}</td>
+            <td class="num">${currency}${report.totals.totalBilled.toFixed(2)}</td>
+            <td class="num collect">${currency}${report.totals.totalCollected.toFixed(2)}</td>
+            <td class="num">${currency}${report.totals.totalReturns.toFixed(2)}</td>
+            <td class="num pay">${currency}${report.totals.totalClosingReceivable.toFixed(2)}</td>
+            <td></td>
+          </tr>
+        </tfoot>
+      </table>
+    `;
+
+  return buildStatementShellHtml({
+    title: isSingle ? `Customer Statement — ${custName}` : 'Consolidated Customer Statements',
+    subtitle: 'Accounts Receivable Ledger, Billing, Payments & Aging Summary',
+    settings,
+    filterSummary,
+    landscape: true,
+    paperSection: 'ledgers',
+    kpiHtml,
+    tableHtml,
+  });
+}
+
+/**
+ * Printable Statement: Supplier Statement (Single Vendor Ledger or All Suppliers Summary)
+ */
+export function generateSupplierStatementHtml(params: {
+  report: SupplierStatementReport;
+  settings: StoreSettings;
+  filterSummary: string;
+}): string {
+  const { report, settings, filterSummary } = params;
+  const currency = escapeHtml(getCurrencySymbol(settings));
+  const stmt = report.statement;
+  const isSingle = Boolean(report.selectedSupplierId !== 'all' && report.selectedSupplier && stmt);
+  const supName = report.selectedSupplier?.name || 'Supplier';
+
+  const kpiHtml =
+    isSingle && stmt
+      ? `
+      <div class="kpi-card">
+        <div class="kpi-label">Opening Payable</div>
+        <div class="kpi-val">${currency}${stmt.openingBalance.toFixed(2)}</div>
+        <div class="kpi-sub">${escapeHtml(supName)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Purchases in Period</div>
+        <div class="kpi-val">${currency}${stmt.periodPurchases.toFixed(2)}</div>
+        <div class="kpi-sub">Bills &amp; Reversals</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Payments &amp; RTV Debit Notes</div>
+        <div class="kpi-val collect">${currency}${(stmt.periodPayments + stmt.periodReturns).toFixed(2)}</div>
+        <div class="kpi-sub">Paid: ${currency}${stmt.periodPayments.toFixed(2)} · RTV: ${currency}${stmt.periodReturns.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Closing Payable Due</div>
+        <div class="kpi-val ${stmt.closingBalance > 0 ? 'pay' : 'collect'}">${currency}${stmt.closingBalance.toFixed(2)}</div>
+        <div class="kpi-sub">${stmt.rows.length} ledger entry(s)</div>
+      </div>
+    `
+      : `
+      <div class="kpi-card">
+        <div class="kpi-label">Suppliers / Mills</div>
+        <div class="kpi-val">${report.totals.suppliersCount}</div>
+        <div class="kpi-sub">Period: ${escapeHtml(report.dateRangeLabel)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Purchases in Period</div>
+        <div class="kpi-val">${currency}${report.totals.totalPurchases.toFixed(2)}</div>
+        <div class="kpi-sub">Opening: ${currency}${report.totals.totalOpeningPayable.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Payments &amp; Debit Notes</div>
+        <div class="kpi-val collect">${currency}${(report.totals.totalPayments + report.totals.totalReturns).toFixed(2)}</div>
+        <div class="kpi-sub">Paid: ${currency}${report.totals.totalPayments.toFixed(2)} · RTV: ${currency}${report.totals.totalReturns.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Total Closing Payable</div>
+        <div class="kpi-val ${report.totals.totalClosingPayable > 0 ? 'pay' : 'collect'}">${currency}${report.totals.totalClosingPayable.toFixed(2)}</div>
+        <div class="kpi-sub">Vendor AP Liability</div>
+      </div>
+    `;
+
+  const tableHtml =
+    isSingle && stmt
+      ? `
+      <table>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Reference #</th>
+            <th>Type</th>
+            <th>Method</th>
+            <th>Particulars</th>
+            <th class="num">Purchase (+)</th>
+            <th class="num">Paid / RTV (-)</th>
+            <th class="num">Running Payable</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            stmt.rows
+              .map(
+                (r) => `
+              <tr>
+                <td style="font-family:monospace;">${escapeHtml(r.date)}</td>
+                <td style="font-family:monospace;font-weight:700;">${escapeHtml(r.referenceNumber)}</td>
+                <td>${escapeHtml(r.typeLabel)}</td>
+                <td>${escapeHtml(r.paymentMethodLabel)}</td>
+                <td>${escapeHtml(r.particulars)}</td>
+                <td class="num">${r.purchaseAmount > 0 ? `${currency}${r.purchaseAmount.toFixed(2)}` : '-'}</td>
+                <td class="num collect">${r.creditOrPaidAmount > 0 ? `${currency}${r.creditOrPaidAmount.toFixed(2)}` : '-'}</td>
+                <td class="num ${r.runningBalance > 0 ? 'pay' : ''}">${currency}${r.runningBalance.toFixed(2)}</td>
+              </tr>`
+              )
+              .join('') ||
+            '<tr><td colspan="8" class="center">No vendor transactions found for this period.</td></tr>'
+          }
+        </tbody>
+        <tfoot>
+          <tr>
+            <td colspan="5">CLOSING SUPPLIER STATEMENT (${escapeHtml(supName)})</td>
+            <td class="num">${currency}${stmt.periodPurchases.toFixed(2)}</td>
+            <td class="num collect">${currency}${(stmt.periodPayments + stmt.periodReturns).toFixed(2)}</td>
+            <td class="num ${stmt.closingBalance > 0 ? 'pay' : 'collect'}">${currency}${stmt.closingBalance.toFixed(2)}</td>
+          </tr>
+        </tfoot>
+      </table>
+    `
+      : `
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Supplier / Mill</th>
+            <th>Contact &amp; City</th>
+            <th class="num">Opening AP</th>
+            <th class="num">Purchases</th>
+            <th class="num">Payments</th>
+            <th class="num">RTV Returns</th>
+            <th class="num">Closing Payable</th>
+            <th class="center">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            report.summaryRows
+              .map(
+                (r, idx) => `
+              <tr>
+                <td class="center">${idx + 1}</td>
+                <td><strong>${escapeHtml(r.name)}</strong><div class="muted">${escapeHtml(r.companyName)} · ${escapeHtml(r.category)}</div></td>
+                <td>${escapeHtml(r.phone)}<div class="muted">${escapeHtml(r.city)}</div></td>
+                <td class="num">${currency}${r.openingPayable.toFixed(2)}</td>
+                <td class="num">${currency}${r.purchasesInPeriod.toFixed(2)}</td>
+                <td class="num collect">${currency}${r.paymentsInPeriod.toFixed(2)}</td>
+                <td class="num">${currency}${r.returnsInPeriod.toFixed(2)}</td>
+                <td class="num ${r.closingPayable > 0 ? 'pay' : 'collect'}">${currency}${r.closingPayable.toFixed(2)}</td>
+                <td class="center">${escapeHtml(r.status.toUpperCase())}</td>
+              </tr>`
+              )
+              .join('') ||
+            '<tr><td colspan="9" class="center">No matching suppliers found.</td></tr>'
+          }
+        </tbody>
+        <tfoot>
+          <tr>
+            <td colspan="3">CONSOLIDATED SUPPLIER STATEMENT (${report.summaryRows.length} SUPPLIERS)</td>
+            <td class="num">${currency}${report.totals.totalOpeningPayable.toFixed(2)}</td>
+            <td class="num">${currency}${report.totals.totalPurchases.toFixed(2)}</td>
+            <td class="num collect">${currency}${report.totals.totalPayments.toFixed(2)}</td>
+            <td class="num">${currency}${report.totals.totalReturns.toFixed(2)}</td>
+            <td class="num pay">${currency}${report.totals.totalClosingPayable.toFixed(2)}</td>
+            <td></td>
+          </tr>
+        </tfoot>
+      </table>
+    `;
+
+  return buildStatementShellHtml({
+    title: isSingle ? `Supplier Statement — ${supName}` : 'Consolidated Supplier Statements',
+    subtitle: 'Accounts Payable Ledger, Purchase Bills, Payments & RTV Debit Notes',
+    settings,
+    filterSummary,
+    landscape: true,
+    paperSection: 'ledgers',
+    kpiHtml,
+    tableHtml,
+  });
+}
+
+/**
+ * Printable Statement: Expense & Cash Outflow Audit Report
+ */
+export function generateExpenseReportHtml(params: {
+  report: ExpenseReportResult;
+  settings: StoreSettings;
+  filterSummary: string;
+}): string {
+  const { report, settings, filterSummary } = params;
+  const currency = escapeHtml(getCurrencySymbol(settings));
+
+  const kpiHtml = `
+    <div class="kpi-card">
+      <div class="kpi-label">Operating Expenses (P&amp;L OpEx)</div>
+      <div class="kpi-val pay">${currency}${report.totals.operatingExpenseTotal.toFixed(2)}</div>
+      <div class="kpi-sub">${report.totals.entryCount} voucher(s) listed</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Direct Store Expenses</div>
+      <div class="kpi-val">${currency}${report.totals.directExpenseTotal.toFixed(2)}</div>
+      <div class="kpi-sub">Rent, payroll, utilities &amp; overhead</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Petty Cash Expenses</div>
+      <div class="kpi-val">${currency}${report.totals.pettyCashTotal.toFixed(2)}</div>
+      <div class="kpi-sub">Counter till petty payouts</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Non-OpEx Outflows (Memo)</div>
+      <div class="kpi-val">${currency}${report.totals.nonOpexOutflowsTotal.toFixed(2)}</div>
+      <div class="kpi-sub">Supplier pays, bank deposits, refunds</div>
+    </div>
+  `;
+
+  const bodyRows = report.rows
+    .map(
+      (r, idx) => `
+      <tr>
+        <td class="center">${idx + 1}</td>
+        <td style="font-family:monospace;">${escapeHtml(String(r.date).slice(0, 16).replace('T', ' '))}</td>
+        <td><strong>${escapeHtml(r.categoryLabel)}</strong></td>
+        <td>${escapeHtml(r.description)}</td>
+        <td>${escapeHtml(r.paidTo)}</td>
+        <td>${escapeHtml(r.branchName)}<div class="muted">${escapeHtml(r.handledBy)}</div></td>
+        <td style="font-family:monospace;">${escapeHtml(r.referenceId)}</td>
+        <td class="num pay">${currency}${r.amount.toFixed(2)}</td>
+      </tr>`
+    )
+    .join('');
+
+  const tableHtml = `
+    <table>
+      <thead>
+        <tr>
+          <th class="center">#</th>
+          <th>Date</th>
+          <th>Category</th>
+          <th>Description / Memo</th>
+          <th>Paid To</th>
+          <th>Branch &amp; Staff</th>
+          <th>Ref #</th>
+          <th class="num">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${bodyRows || '<tr><td colspan="8" class="center">No expense vouchers found for the selected filters.</td></tr>'}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="7">TOTAL SCOPED EXPENSES (${report.rows.length} VOUCHERS)</td>
+          <td class="num pay">${currency}${report.totals.grandTotalOutflow.toFixed(2)}</td>
+        </tr>
+      </tfoot>
+    </table>
+  `;
+
+  return buildStatementShellHtml({
+    title: 'Expense Audit Statement',
+    subtitle: 'Operating Expenses, Petty Cash & Treasury Disbursement Log',
+    settings,
+    filterSummary,
+    landscape: true,
+    paperSection: 'reports',
+    kpiHtml,
+    tableHtml,
+  });
+}
+
+/**
+ * Printable Statement: Sale Return & Exchange Report
+ */
+export function generateSaleReturnReportHtml(params: {
+  report: SaleReturnReportResult;
+  settings: StoreSettings;
+  filterSummary: string;
+}): string {
+  const { report, settings, filterSummary } = params;
+  const currency = escapeHtml(getCurrencySymbol(settings));
+
+  const kpiHtml = `
+    <div class="kpi-card">
+      <div class="kpi-label">Total Return Documents</div>
+      <div class="kpi-val">${report.totals.returnCount}</div>
+      <div class="kpi-sub">${report.totals.returnedQty.toFixed(1)} total units returned</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Gross Return / Refund Value</div>
+      <div class="kpi-val pay">${currency}${report.totals.totalRefundValue.toFixed(2)}</div>
+      <div class="kpi-sub">Cash: ${report.totals.cashRefundCount} · Credit/Voucher: ${report.totals.creditOrVoucherCount}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Exchange Sales Recovered</div>
+      <div class="kpi-val collect">${currency}${report.totals.exchangeRecoveredValue.toFixed(2)}</div>
+      <div class="kpi-sub">${report.totals.exchangeCount} exchange(s)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Net Return Outflow</div>
+      <div class="kpi-val pay">${currency}${report.totals.netRefundOutflow.toFixed(2)}</div>
+      <div class="kpi-sub">Cross-branch: ${report.totals.crossBranchCount}</div>
+    </div>
+  `;
+
+  const bodyRows = report.rows
+    .map(
+      (r, idx) => `
+      <tr>
+        <td class="center">${idx + 1}</td>
+        <td style="font-family:monospace;">${escapeHtml(String(r.date).slice(0, 10))}</td>
+        <td style="font-family:monospace;font-weight:700;">${escapeHtml(r.returnNumber)}<div class="muted">Orig: ${escapeHtml(r.originalInvoiceNumber)}</div></td>
+        <td><strong>${escapeHtml(r.customerName)}</strong><div class="muted">${escapeHtml(r.customerPhone || '')}</div></td>
+        <td>${escapeHtml(r.returnType.replace(/_/g, ' ').toUpperCase())}<div class="muted">${escapeHtml(r.settlementMethod.replace(/_/g, ' '))}</div></td>
+        <td>${escapeHtml(r.branchName)}<div class="muted">${escapeHtml(r.processedBy)}</div></td>
+        <td>${escapeHtml(r.reason)}</td>
+        <td class="num">${r.returnedQty.toFixed(1)}</td>
+        <td class="num pay">${currency}${r.totalRefundValue.toFixed(2)}</td>
+        <td class="num collect">${r.exchangeRecoveredValue > 0 ? `${currency}${r.exchangeRecoveredValue.toFixed(2)}` : '-'}</td>
+      </tr>`
+    )
+    .join('');
+
+  const tableHtml = `
+    <table>
+      <thead>
+        <tr>
+          <th class="center">#</th>
+          <th>Date</th>
+          <th>Return # / Inv #</th>
+          <th>Customer</th>
+          <th>Return Type &amp; Mode</th>
+          <th>Branch &amp; Staff</th>
+          <th>Items / Reason</th>
+          <th class="num">Qty</th>
+          <th class="num">Refund Value</th>
+          <th class="num">Exch Recovered</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${bodyRows || '<tr><td colspan="10" class="center">No sale return records found for selected filters.</td></tr>'}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="7">CONSOLIDATED SALE RETURN TOTALS (${report.rows.length} RETURNS)</td>
+          <td class="num">${report.totals.returnedQty.toFixed(1)}</td>
+          <td class="num pay">${currency}${report.totals.totalRefundValue.toFixed(2)}</td>
+          <td class="num collect">${currency}${report.totals.exchangeRecoveredValue.toFixed(2)}</td>
+        </tr>
+      </tfoot>
+    </table>
+  `;
+
+  return buildStatementShellHtml({
+    title: 'Sale Return & Exchange Statement',
+    subtitle: 'Customer Refunds, Counter Return Invoices & Exchange Recovery Audit',
+    settings,
+    filterSummary,
+    landscape: true,
+    paperSection: 'reports',
+    kpiHtml,
+    tableHtml,
+  });
+}
+
+/**
+ * Printable Statement: Purchase Orders, GRNs & Supplier Invoices Report
+ */
+export function generatePurchaseReportHtml(params: {
+  report: PurchaseReportResult;
+  settings: StoreSettings;
+  filterSummary: string;
+}): string {
+  const { report, settings, filterSummary } = params;
+  const currency = escapeHtml(getCurrencySymbol(settings));
+
+  const kpiHtml = `
+    <div class="kpi-card">
+      <div class="kpi-label">Purchase Documents</div>
+      <div class="kpi-val">${report.totals.documentCount}</div>
+      <div class="kpi-sub">${report.totals.totalUnitsPurchased.toFixed(1)} units purchased</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Total Purchase Spend</div>
+      <div class="kpi-val">${currency}${report.totals.totalPurchaseSpend.toFixed(2)}</div>
+      <div class="kpi-sub">Tax: ${currency}${report.totals.totalTax.toFixed(2)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Paid / Settled</div>
+      <div class="kpi-val collect">${currency}${report.totals.totalPaid.toFixed(2)}</div>
+      <div class="kpi-sub">Subtotal: ${currency}${report.totals.totalSubtotal.toFixed(2)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Payable Balance Due</div>
+      <div class="kpi-val ${report.totals.totalBalanceDue > 0 ? 'pay' : 'collect'}">${currency}${report.totals.totalBalanceDue.toFixed(2)}</div>
+      <div class="kpi-sub">Open Supplier Dues</div>
+    </div>
+  `;
+
+  const bodyRows = report.rows
+    .map(
+      (r, idx) => `
+      <tr>
+        <td class="center">${idx + 1}</td>
+        <td style="font-family:monospace;">${escapeHtml(String(r.date).slice(0, 10))}</td>
+        <td style="font-family:monospace;font-weight:700;">${escapeHtml(r.docNumber)}<div class="muted">${escapeHtml(r.docTypeLabel)}</div></td>
+        <td><strong>${escapeHtml(r.supplierName)}</strong></td>
+        <td>${escapeHtml(r.branchName)}</td>
+        <td>${escapeHtml(r.itemSummary)}</td>
+        <td class="num">${r.qtyUnits.toFixed(1)}</td>
+        <td class="num">${currency}${r.grandTotal.toFixed(2)}</td>
+        <td class="num collect">${currency}${r.paidAmount.toFixed(2)}</td>
+        <td class="num ${r.balanceDue > 0 ? 'pay' : ''}">${currency}${r.balanceDue.toFixed(2)}</td>
+        <td class="center">${escapeHtml(r.status.toUpperCase())}</td>
+      </tr>`
+    )
+    .join('');
+
+  const tableHtml = `
+    <table>
+      <thead>
+        <tr>
+          <th class="center">#</th>
+          <th>Date</th>
+          <th>Doc # &amp; Type</th>
+          <th>Supplier</th>
+          <th>Branch</th>
+          <th>Items / Summary</th>
+          <th class="num">Qty</th>
+          <th class="num">Total</th>
+          <th class="num">Paid</th>
+          <th class="num">Balance Due</th>
+          <th class="center">Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${bodyRows || '<tr><td colspan="11" class="center">No purchase documents found for selected filters.</td></tr>'}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="6">CONSOLIDATED PURCHASE TOTALS (${report.rows.length} DOCUMENTS)</td>
+          <td class="num">${report.totals.totalUnitsPurchased.toFixed(1)}</td>
+          <td class="num">${currency}${report.totals.totalPurchaseSpend.toFixed(2)}</td>
+          <td class="num collect">${currency}${report.totals.totalPaid.toFixed(2)}</td>
+          <td class="num pay">${currency}${report.totals.totalBalanceDue.toFixed(2)}</td>
+          <td></td>
+        </tr>
+      </tfoot>
+    </table>
+  `;
+
+  return buildStatementShellHtml({
+    title: 'Inward Purchase & Procurement Statement',
+    subtitle: 'Supplier Bills, Purchase Orders & Posted Three-Way Invoices',
+    settings,
+    filterSummary,
+    landscape: true,
+    paperSection: 'reports',
+    kpiHtml,
+    tableHtml,
+  });
+}
+
+/**
+ * Printable Statement: Product Movement & Stock Flow Report
+ */
+export function generateProductMovementReportHtml(params: {
+  report: ProductMovementReportResult;
+  settings: StoreSettings;
+  filterSummary: string;
+}): string {
+  const { report, settings, filterSummary } = params;
+  const currency = escapeHtml(getCurrencySymbol(settings));
+
+  const kpiHtml = `
+    <div class="kpi-card">
+      <div class="kpi-label">Tracked SKUs</div>
+      <div class="kpi-val">${report.totals.skuCount}</div>
+      <div class="kpi-sub">Closing Stock: ${report.totals.totalClosingStock.toFixed(1)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Inward Flow (Purch + Xfer + Ret)</div>
+      <div class="kpi-val collect">+${(report.totals.totalPurchasedIn + report.totals.totalTransfersIn + report.totals.totalReturnedIn).toFixed(1)}</div>
+      <div class="kpi-sub">Purch: ${report.totals.totalPurchasedIn.toFixed(1)} · Ret: ${report.totals.totalReturnedIn.toFixed(1)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Outward Flow (Sold + Xfer Out)</div>
+      <div class="kpi-val pay">-${(report.totals.totalSoldOut + report.totals.totalTransfersOut).toFixed(1)}</div>
+      <div class="kpi-sub">Sold: ${report.totals.totalSoldOut.toFixed(1)} · Xfer Out: ${report.totals.totalTransfersOut.toFixed(1)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Period Sales &amp; Gross Profit</div>
+      <div class="kpi-val collect">${currency}${report.totals.totalSalesRevenue.toFixed(2)}</div>
+      <div class="kpi-sub">GP: ${currency}${report.totals.totalGrossProfit.toFixed(2)}</div>
+    </div>
+  `;
+
+  const bodyRows = report.rows
+    .map(
+      (r, idx) => `
+      <tr>
+        <td class="center">${idx + 1}</td>
+        <td><strong>${escapeHtml(r.name)}</strong><div class="muted">${escapeHtml(r.code)} · ${escapeHtml(r.category)}</div></td>
+        <td>${escapeHtml(r.vendorName)}</td>
+        <td class="num">${r.estimatedOpeningStock.toFixed(1)}</td>
+        <td class="num collect">${r.purchasedInQty > 0 ? `+${r.purchasedInQty.toFixed(1)}` : '0.0'}</td>
+        <td class="num">${r.transfersInQty > 0 ? `+${r.transfersInQty.toFixed(1)}` : '0.0'}</td>
+        <td class="num">${r.returnedInQty > 0 ? `+${r.returnedInQty.toFixed(1)}` : '0.0'}</td>
+        <td class="num pay">${r.soldOutQty > 0 ? `-${r.soldOutQty.toFixed(1)}` : '0.0'}</td>
+        <td class="num">${r.transfersOutQty > 0 ? `-${r.transfersOutQty.toFixed(1)}` : '0.0'}</td>
+        <td class="num"><strong>${r.closingStock.toFixed(1)}</strong> ${escapeHtml(r.unit)}</td>
+        <td class="num collect">${currency}${r.salesRevenue.toFixed(2)}</td>
+      </tr>`
+    )
+    .join('');
+
+  const tableHtml = `
+    <table>
+      <thead>
+        <tr>
+          <th class="center">#</th>
+          <th>Product &amp; SKU</th>
+          <th>Vendor</th>
+          <th class="num">Est Open</th>
+          <th class="num">Purch (+)</th>
+          <th class="num">Xfer In (+)</th>
+          <th class="num">Ret (+)</th>
+          <th class="num">Sold (-)</th>
+          <th class="num">Xfer Out (-)</th>
+          <th class="num">Closing</th>
+          <th class="num">Sales Rev</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${bodyRows || '<tr><td colspan="11" class="center">No product movement records match the selected filters.</td></tr>'}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="4">CONSOLIDATED PRODUCT MOVEMENT TOTALS (${report.rows.length} SKUs)</td>
+          <td class="num collect">+${report.totals.totalPurchasedIn.toFixed(1)}</td>
+          <td class="num">+${report.totals.totalTransfersIn.toFixed(1)}</td>
+          <td class="num">+${report.totals.totalReturnedIn.toFixed(1)}</td>
+          <td class="num pay">-${report.totals.totalSoldOut.toFixed(1)}</td>
+          <td class="num">-${report.totals.totalTransfersOut.toFixed(1)}</td>
+          <td class="num">${report.totals.totalClosingStock.toFixed(1)}</td>
+          <td class="num collect">${currency}${report.totals.totalSalesRevenue.toFixed(2)}</td>
+        </tr>
+      </tfoot>
+    </table>
+  `;
+
+  return buildStatementShellHtml({
+    title: 'Product Movement & Stock Flow Statement',
+    subtitle: 'SKU-Level Inward Receipts, Branch Transfers, Sales Velocity & Closing Balance',
+    settings,
+    filterSummary,
+    landscape: true,
+    paperSection: 'reports',
+    kpiHtml,
+    tableHtml,
+  });
+}
+
+/**
+ * Printable Statement: Profit & Loss (Income Statement)
+ */
+export function generateProfitAndLossStatementHtml(params: {
+  report: ProfitAndLossReportResult;
+  settings: StoreSettings;
+  filterSummary: string;
+}): string {
+  const { report, settings, filterSummary } = params;
+  const currency = escapeHtml(getCurrencySymbol(settings));
+  const m = report.metrics;
+
+  const kpiHtml = `
+    <div class="kpi-card">
+      <div class="kpi-label">Net Sales (Excl. Tax)</div>
+      <div class="kpi-val">${currency}${m.netSalesExclTax.toFixed(2)}</div>
+      <div class="kpi-sub">Gross: ${currency}${m.grossSales.toFixed(2)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Net COGS</div>
+      <div class="kpi-val">${currency}${m.netCogs.toFixed(2)}</div>
+      <div class="kpi-sub">Sold: ${currency}${m.soldCogs.toFixed(2)} · Ret: -${currency}${m.returnedCogs.toFixed(2)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Gross Profit (${m.grossMarginPercent.toFixed(1)}%)</div>
+      <div class="kpi-val ${m.grossProfit >= 0 ? 'collect' : 'pay'}">${currency}${m.grossProfit.toFixed(2)}</div>
+      <div class="kpi-sub">OpEx: -${currency}${m.operatingExpenses.toFixed(2)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Net Operating Profit (${m.netMarginPercent.toFixed(1)}%)</div>
+      <div class="kpi-val ${m.netProfit >= 0 ? 'collect' : 'pay'}">${currency}${m.netProfit.toFixed(2)}</div>
+      <div class="kpi-sub">Branch: ${escapeHtml(report.branchName)}</div>
+    </div>
+  `;
+
+  const bodyRows = report.lines
+    .map((ln) => {
+      const isSummary = ln.section === 'summary';
+      const isMemo = ln.section === 'memo';
+      const style = isSummary
+        ? 'font-weight:800;background:#eef2ff;'
+        : isMemo
+        ? 'color:#64748b;font-style:italic;'
+        : '';
+      return `
+        <tr style="${style}">
+          <td style="font-family:monospace;">${escapeHtml(ln.code)}</td>
+          <td>${escapeHtml(ln.label)}${ln.note ? `<div class="muted">${escapeHtml(ln.note)}</div>` : ''}</td>
+          <td class="center">${escapeHtml(ln.section.toUpperCase())}</td>
+          <td class="num ${ln.amount < 0 ? 'pay' : isSummary && ln.code === '9000' ? (ln.amount >= 0 ? 'collect' : 'pay') : ''}">
+            ${ln.amount < 0 ? '-' : ''}${currency}${Math.abs(ln.amount).toFixed(2)}
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  const tableHtml = `
+    <table>
+      <thead>
+        <tr>
+          <th style="width:14%;">Account Code</th>
+          <th style="width:52%;">Income Statement Line Item</th>
+          <th class="center" style="width:14%;">Section</th>
+          <th class="num" style="width:20%;">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${bodyRows}
+      </tbody>
+    </table>
+  `;
+
+  return buildStatementShellHtml({
+    title: 'Profit & Loss Statement (Income Statement)',
+    subtitle: `Accrual Revenue, Net COGS & Operating Expense Margin — ${report.branchName}`,
+    settings,
+    filterSummary,
+    landscape: false,
+    paperSection: 'reports',
+    kpiHtml,
+    tableHtml,
+  });
+}
+
 
 
 

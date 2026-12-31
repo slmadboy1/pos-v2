@@ -1,5 +1,6 @@
 import {
   BranchChatInquiry,
+  CashTransaction,
   ChequeRecord,
   Customer,
   CustomerCreditAccount,
@@ -7,7 +8,9 @@ import {
   FabricItem,
   FabricRemnant,
   FloatDiscrepancyAlert,
+  GoodsReceivedNote,
   HandExchange,
+  InwardPurchaseOrder,
   Location,
   PosShift,
   ReturnExchangeRecord,
@@ -22,10 +25,18 @@ import {
   VendorReturn,
   WholesaleOrder,
 } from '../types';
+import { SupplierInvoice } from '../types/erp';
 import {
+  computePnlMetrics,
+  isSaleVoided,
+  ProfitMetricsSummary,
   resolveCartItemCostPrice,
   resolveReturnedItemCostPrice,
 } from './profitCalculation';
+import {
+  computeVendorLedgerStatement,
+  VendorLedgerStatement,
+} from './vendorLedgerUtils';
 
 export type ReportDatePreset =
   | 'all'
@@ -298,7 +309,7 @@ export function buildPartyBalancesStatement(params: PartyStatementParams): {
       if (locationId !== 'all' && t.locationId && t.locationId !== locationId) return false;
       if (datePreset !== 'all') {
         const dt = parseReportDateSafe(t.date);
-        if (dt && (dt < start || dt > end)) return false;
+        if (!dt || dt < start || dt > end) return false;
       }
       return true;
     });
@@ -308,7 +319,7 @@ export function buildPartyBalancesStatement(params: PartyStatementParams): {
       if (locationId !== 'all' && r.locationId !== locationId) return false;
       if (datePreset !== 'all') {
         const dt = parseReportDateSafe(r.date);
-        if (dt && (dt < start || dt > end)) return false;
+        if (!dt || dt < start || dt > end) return false;
       }
       return true;
     });
@@ -390,6 +401,7 @@ export function buildPartyBalancesStatement(params: PartyStatementParams): {
     const acc = customerCreditAccounts.find((a) => a.customerId === custId);
 
     const custSales = sales.filter((s) => {
+      if (!s || isSaleVoided(s)) return false;
       const matchesCust =
         s.customerId === custId ||
         (cust?.phone && s.customerPhone && s.customerPhone === cust.phone);
@@ -397,7 +409,7 @@ export function buildPartyBalancesStatement(params: PartyStatementParams): {
       if (locationId !== 'all' && s.locationId !== locationId) return false;
       if (datePreset !== 'all') {
         const dt = parseReportDateSafe(s.date);
-        if (dt && (dt < start || dt > end)) return false;
+        if (!dt || dt < start || dt > end) return false;
       }
       return true;
     });
@@ -405,11 +417,12 @@ export function buildPartyBalancesStatement(params: PartyStatementParams): {
     if (locationId !== 'all') {
       const anySaleHere = sales.some(
         (s) =>
+          !isSaleVoided(s) &&
           (s.customerId === custId || (cust?.phone && s.customerPhone === cust.phone)) &&
           s.locationId === locationId
       );
       const anySaleAnywhere = sales.some(
-        (s) => s.customerId === custId || (cust?.phone && s.customerPhone === cust.phone)
+        (s) => !isSaleVoided(s) && (s.customerId === custId || (cust?.phone && s.customerPhone === cust.phone))
       );
       if (anySaleAnywhere && !anySaleHere) return;
     }
@@ -418,7 +431,7 @@ export function buildPartyBalancesStatement(params: PartyStatementParams): {
       if (t.customerId !== custId) return false;
       if (datePreset !== 'all') {
         const dt = parseReportDateSafe(t.date);
-        if (dt && (dt < start || dt > end)) return false;
+        if (!dt || dt < start || dt > end) return false;
       }
       return true;
     });
@@ -674,7 +687,7 @@ export function buildInventoryAuditReport(params: InventoryReportParams): {
   };
 
   sales.forEach((sale) => {
-    if (!sale) return;
+    if (!sale || isSaleVoided(sale)) return;
     if (locationId !== 'all' && sale.locationId !== locationId) return;
     const rawDateStr = String(sale.date || (sale as any).timestamp || '');
     const dt = parseReportDateSafe(rawDateStr);
@@ -968,7 +981,7 @@ export function buildVendorSalesBreakdown(params: {
   });
 
   filteredSales.forEach((sale) => {
-    if (!sale) return;
+    if (!sale || isSaleVoided(sale)) return;
     const items = Array.isArray(sale.items) ? sale.items : [];
     items.forEach((it) => {
       if (!it) return;
@@ -1173,7 +1186,7 @@ export function buildStaffSalesBreakdown(params: {
   };
 
   filteredSales.forEach((sale) => {
-    if (!sale) return;
+    if (!sale || isSaleVoided(sale)) return;
     const row = resolveStaffEntry(sale.cashierId, sale.cashierName, sale.locationId);
     row.billsCount += 1;
     row.grossSales += Number(sale.subtotal || 0);
@@ -1299,7 +1312,7 @@ export function filterStorefrontSessions(params: {
   for (const s of sessions || []) {
     if (!s || !s.id) continue;
     const dt = parseReportDateSafe(s.startedAt || s.lastActiveAt);
-    if (datePreset !== 'all' && dt && (dt < bounds.start || dt > bounds.end)) {
+    if (datePreset !== 'all' && (!dt || dt < bounds.start || dt > bounds.end)) {
       continue;
     }
     if (dt && timeOfDay !== 'all') {
@@ -1532,7 +1545,7 @@ export function buildPeakTimeAnalytics(params: {
   let totalNetSalesRev = 0;
 
   for (const sale of filteredSales || []) {
-    if (!sale) continue;
+    if (!sale || isSaleVoided(sale)) continue;
     const dt = parseReportDateSafe(sale.date || (sale as any).timestamp || (sale as any).createdAt);
     if (!dt) continue;
 
@@ -1847,7 +1860,7 @@ export function buildOperationalPulseSummary(params: {
   const inDateScope = (raw?: string): boolean => {
     if (datePreset === 'all') return true;
     const dt = parseReportDateSafe(raw);
-    if (!dt) return true;
+    if (!dt) return false;
     return dt >= bounds.start && dt <= bounds.end;
   };
 
@@ -2167,4 +2180,2025 @@ export function buildOperationalPulseSummary(params: {
     },
   };
 }
+
+// ============================================================================
+// 8. COMPLETE SUITE OF 9 ENTERPRISE STATEMENT & REPORT ENGINES
+// ============================================================================
+
+function resolveLocationName(locations: Location[], locId?: string): string {
+  if (!locId || locId === 'all') return 'All Branches';
+  return locations.find((l) => l.id === locId)?.name || locId;
+}
+
+function isInReportDateBounds(
+  rawDate: unknown,
+  datePreset: ReportDatePreset,
+  bounds: { start: Date; end: Date }
+): boolean {
+  if (datePreset === 'all') return true;
+  const dt = parseReportDateSafe(rawDate);
+  if (!dt) return false;
+  return dt >= bounds.start && dt <= bounds.end;
+}
+
+// ----------------------------------------------------------------------------
+// 8.1 Customer Statement (All-Customers Summary + Single-Customer Chronological Ledger)
+// ----------------------------------------------------------------------------
+export interface CustomerStatementEntryRow {
+  id: string;
+  date: string;
+  referenceNumber: string;
+  entryType: 'sale_bill' | 'sale_credit' | 'payment_received' | 'credit_note_return' | 'adjustment';
+  typeLabel: string;
+  paymentMethod: string;
+  branchName: string;
+  particulars: string;
+  debitAmount: number; // Increases balance / Billed
+  creditAmount: number; // Reduces balance / Payment or Return
+  runningBalance: number;
+  creditImpactDelta: number; // Signed change to AR balance
+}
+
+export interface CustomerStatementSummaryRow {
+  customerId: string;
+  name: string;
+  phone: string;
+  city: string;
+  loyaltyTier: string;
+  openingBalance: number;
+  billedInPeriod: number;
+  creditBilledInPeriod: number;
+  collectedInPeriod: number;
+  returnsInPeriod: number;
+  closingBalance: number;
+  creditLimit: number;
+  txCount: number;
+  lastActivityDate: string;
+  status: 'overdue' | 'due' | 'settled' | 'credit_balance';
+}
+
+export interface CustomerStatementReport {
+  dateRangeLabel: string;
+  selectedCustomerId: string;
+  selectedCustomer: Customer | null;
+  selectedCreditAccount: CustomerCreditAccount | null;
+  openingBalance: number;
+  periodBilled: number;
+  periodCreditBilled: number;
+  periodCollected: number;
+  periodReturns: number;
+  closingBalance: number;
+  entries: CustomerStatementEntryRow[];
+  summaryRows: CustomerStatementSummaryRow[];
+  totals: {
+    customersCount: number;
+    totalOpening: number;
+    totalBilled: number;
+    totalCollected: number;
+    totalReturns: number;
+    totalClosingReceivable: number;
+  };
+}
+
+export function buildCustomerStatementReport(params: {
+  customers: Customer[];
+  customerCreditAccounts: CustomerCreditAccount[];
+  customerCreditTxs: CustomerCreditTransaction[];
+  sales: SaleTransaction[];
+  returns: ReturnExchangeRecord[];
+  locations: Location[];
+  customerId?: string;
+  locationId?: string;
+  datePreset?: ReportDatePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  searchQuery?: string;
+  nowRef?: Date;
+}): CustomerStatementReport {
+  const {
+    customers = [],
+    customerCreditAccounts = [],
+    customerCreditTxs = [],
+    sales = [],
+    returns = [],
+    locations = [],
+    customerId = 'all',
+    locationId = 'all',
+    datePreset = 'all',
+    customStartDate,
+    customEndDate,
+    searchQuery = '',
+    nowRef = new Date(),
+  } = params;
+
+  const bounds = computeDateBounds(datePreset, customStartDate, customEndDate, nowRef);
+  const q = searchQuery.trim().toLowerCase();
+
+  const custById = new Map<string, Customer>();
+  customers.forEach((c) => {
+    if (c?.id) custById.set(c.id, c);
+  });
+
+  const mergedIds = Array.from(
+    new Set<string>([
+      ...customers.map((c) => c.id).filter(Boolean),
+      ...customerCreditAccounts.map((a) => a.customerId).filter(Boolean),
+    ])
+  );
+
+  const phoneClean = (p?: string) => String(p || '').replace(/\D/g, '');
+
+  const buildLedgerForCustomer = (cid: string) => {
+    const cust = custById.get(cid) || null;
+    const acc = customerCreditAccounts.find((a) => a.customerId === cid) || null;
+    const cPhone = phoneClean(cust?.phone || acc?.customerPhone);
+    const cName = (cust?.name || acc?.customerName || 'Customer').trim().toLowerCase();
+
+    const matchesCust = (idVal?: string, phoneVal?: string, nameVal?: string) => {
+      if (idVal && idVal === cid) return true;
+      if (cPhone && phoneVal && phoneClean(phoneVal) === cPhone) return true;
+      if (!cPhone && cName && nameVal && nameVal.trim().toLowerCase() === cName) return true;
+      return false;
+    };
+
+    const allCustSales = (sales || []).filter(
+      (s) =>
+        s &&
+        !isSaleVoided(s) &&
+        matchesCust(s.customerId, s.customerPhone, s.customerName) &&
+        (locationId === 'all' || s.locationId === locationId)
+    );
+
+    const allCustReturns = (returns || []).filter(
+      (r) =>
+        r &&
+        matchesCust(r.customerId, r.customerPhone, r.customerName) &&
+        (locationId === 'all' || r.locationId === locationId)
+    );
+
+    const allCreditTxs = (customerCreditTxs || []).filter((t) => t && t.customerId === cid);
+
+    const coveredInvoices = new Set<string>();
+    const coveredReturns = new Set<string>();
+    const rawTimeline: Array<{
+      id: string;
+      date: string;
+      ms: number;
+      entryType: CustomerStatementEntryRow['entryType'];
+      typeLabel: string;
+      referenceNumber: string;
+      paymentMethod: string;
+      branchName: string;
+      particulars: string;
+      billedAmt: number;
+      creditAmt: number;
+      creditDelta: number;
+    }> = [];
+
+    allCreditTxs.forEach((tx) => {
+      const amt = Math.max(0, Number(tx.amount || 0));
+      const matchedSale = allCustSales.find(
+        (s) =>
+          (tx.saleId && s.id === tx.saleId) ||
+          (tx.invoiceNumber && s.invoiceNumber === tx.invoiceNumber)
+      );
+      if (locationId !== 'all' && matchedSale && matchedSale.locationId !== locationId) {
+        return;
+      }
+      if (matchedSale?.invoiceNumber) coveredInvoices.add(matchedSale.invoiceNumber);
+      if (tx.invoiceNumber && tx.type === 'sale_credit') coveredInvoices.add(tx.invoiceNumber);
+      if (tx.returnNumber) coveredReturns.add(tx.returnNumber);
+
+      const isBounce =
+        tx.type === 'adjustment' &&
+        (String(tx.notes || '').toLowerCase().includes('bounc') ||
+          String(tx.receiptNumber || '').toUpperCase().startsWith('CHQ-BNC-'));
+      const isCreditReduction =
+        tx.type === 'payment_received' ||
+        tx.type === 'credit_note_return' ||
+        (tx.type === 'adjustment' && !isBounce && amt > 0);
+      const isPendingZero = tx.type === 'adjustment' && !isBounce && amt === 0;
+      const creditDelta = isPendingZero ? 0 : isCreditReduction ? -amt : amt;
+
+      const dt = parseReportDateSafe(tx.date);
+      rawTimeline.push({
+        id: `cctx_${tx.id}`,
+        date: String(tx.date || ''),
+        ms: dt?.getTime() || 0,
+        entryType: tx.type,
+        typeLabel:
+          tx.type === 'payment_received'
+            ? 'Payment Received'
+            : tx.type === 'credit_note_return'
+            ? 'Return Credit Note'
+            : isBounce
+            ? 'Cheque Bounced (+Due)'
+            : isPendingZero
+            ? 'Cheque Pending'
+            : tx.type === 'adjustment'
+            ? 'Ledger Adjustment'
+            : 'Credit Sale Invoice',
+        referenceNumber: tx.receiptNumber || tx.returnNumber || tx.invoiceNumber || tx.id,
+        paymentMethod: (tx.paymentMode || 'credit').replace(/_/g, ' ').toUpperCase(),
+        branchName: matchedSale
+          ? resolveLocationName(locations, matchedSale.locationId)
+          : resolveLocationName(locations, locationId),
+        particulars:
+          tx.notes ||
+          (matchedSale
+            ? `${(matchedSale.items || []).length} item(s) — Inv #${matchedSale.invoiceNumber}`
+            : tx.invoiceNumber || 'Customer Ledger Entry'),
+        billedAmt: creditDelta > 0 ? amt : 0,
+        creditAmt: creditDelta < 0 ? amt : 0,
+        creditDelta,
+      });
+    });
+
+    allCustSales.forEach((sale) => {
+      if (sale.invoiceNumber && coveredInvoices.has(sale.invoiceNumber)) return;
+      const grandTotal = Number(sale.grandTotal || 0);
+      const dt = parseReportDateSafe(sale.date);
+      const pm = getSalePaymentMethodsList(sale)[0] || 'cash';
+      rawTimeline.push({
+        id: `sale_${sale.id}`,
+        date: String(sale.date || ''),
+        ms: dt?.getTime() || 0,
+        entryType: 'sale_bill',
+        typeLabel: `POS Sale (${pm.replace(/_/g, ' ').toUpperCase()})`,
+        referenceNumber: sale.invoiceNumber || sale.id,
+        paymentMethod: pm.replace(/_/g, ' ').toUpperCase(),
+        branchName: resolveLocationName(locations, sale.locationId),
+        particulars: `${(sale.items || []).length} item(s)${sale.customNotes ? ` · ${sale.customNotes}` : ''}`,
+        billedAmt: Math.max(0, grandTotal),
+        creditAmt: pm !== 'credit' && grandTotal > 0 ? grandTotal : 0,
+        creditDelta: 0, // Settled at POS unless recorded in customerCreditTxs
+      });
+    });
+
+    allCustReturns.forEach((ret) => {
+      if (ret.returnNumber && coveredReturns.has(ret.returnNumber)) return;
+      const dt = parseReportDateSafe(ret.date);
+      const refundVal = Math.max(0, Number(ret.totalRefundValue || 0));
+      rawTimeline.push({
+        id: `ret_${ret.id}`,
+        date: String(ret.date || ''),
+        ms: dt?.getTime() || 0,
+        entryType: 'credit_note_return',
+        typeLabel: `Sale Return (${String(ret.type || 'refund').replace(/_/g, ' ')})`,
+        referenceNumber: ret.returnNumber || ret.originalInvoiceNumber || ret.id,
+        paymentMethod: (ret.settlementMethod || 'cash').replace(/_/g, ' ').toUpperCase(),
+        branchName: resolveLocationName(locations, ret.locationId),
+        particulars:
+          ret.notes ||
+          `Returned ${(ret.returnedItems || []).length} line(s) against #${ret.originalInvoiceNumber}`,
+        billedAmt: 0,
+        creditAmt: refundVal,
+        creditDelta: 0,
+      });
+    });
+
+    rawTimeline.sort((a, b) => (a.ms !== b.ms ? a.ms - b.ms : a.id.localeCompare(b.id)));
+
+    const currentReceivable = Number(
+      cust?.outstandingBalance !== undefined && cust?.outstandingBalance !== null
+        ? cust.outstandingBalance
+        : acc?.outstandingBalance || 0
+    );
+    const totalTimelineCreditDelta = rawTimeline.reduce((s, r) => s + r.creditDelta, 0);
+    const historicalOffset = Number((currentReceivable - totalTimelineCreditDelta).toFixed(2));
+
+    const priorCreditDelta =
+      datePreset === 'all'
+        ? 0
+        : rawTimeline
+            .filter((r) => {
+              const dt = parseReportDateSafe(r.date);
+              return dt !== null && dt < bounds.start;
+            })
+            .reduce((s, r) => s + r.creditDelta, 0);
+
+    const openingBalance =
+      datePreset === 'all'
+        ? historicalOffset
+        : Number((historicalOffset + priorCreditDelta).toFixed(2));
+
+    let running = openingBalance;
+    let periodBilled = 0;
+    let periodCreditBilled = 0;
+    let periodCollected = 0;
+    let periodReturns = 0;
+    const entries: CustomerStatementEntryRow[] = [];
+
+    rawTimeline
+      .filter((r) => isInReportDateBounds(r.date, datePreset, bounds))
+      .forEach((r) => {
+        running = Number((running + r.creditDelta).toFixed(2));
+        if (r.entryType === 'sale_bill' || r.entryType === 'sale_credit') {
+          periodBilled += r.billedAmt;
+          if (r.creditDelta > 0) periodCreditBilled += r.creditDelta;
+        }
+        if (r.entryType === 'payment_received' || (r.entryType === 'sale_bill' && r.creditAmt > 0)) {
+          periodCollected += r.creditAmt;
+        }
+        if (r.entryType === 'credit_note_return') {
+          periodReturns += r.creditAmt;
+        }
+
+        entries.push({
+          id: r.id,
+          date: r.date,
+          referenceNumber: r.referenceNumber,
+          entryType: r.entryType,
+          typeLabel: r.typeLabel,
+          paymentMethod: r.paymentMethod,
+          branchName: r.branchName,
+          particulars: r.particulars,
+          debitAmount: Number(r.billedAmt.toFixed(2)),
+          creditAmount: Number(r.creditAmt.toFixed(2)),
+          runningBalance: running,
+          creditImpactDelta: r.creditDelta,
+        });
+      });
+
+    const closingBalance =
+      datePreset === 'all' && locationId === 'all' ? currentReceivable : running;
+    const lastDate =
+      entries.length > 0
+        ? entries[entries.length - 1].date
+        : acc?.lastPaymentDate || '';
+
+    const isOverdue = Boolean(acc?.hasOverdueBills && closingBalance > 0.01);
+    const status: CustomerStatementSummaryRow['status'] = isOverdue
+      ? 'overdue'
+      : closingBalance > 0.01
+      ? 'due'
+      : closingBalance < -0.01
+      ? 'credit_balance'
+      : 'settled';
+
+    return {
+      cust,
+      acc,
+      openingBalance,
+      periodBilled: Number(periodBilled.toFixed(2)),
+      periodCreditBilled: Number(periodCreditBilled.toFixed(2)),
+      periodCollected: Number(periodCollected.toFixed(2)),
+      periodReturns: Number(periodReturns.toFixed(2)),
+      closingBalance: Number(closingBalance.toFixed(2)),
+      entries,
+      lastDate,
+      status,
+    };
+  };
+
+  const summaryRows: CustomerStatementSummaryRow[] = [];
+  let selectedResult: ReturnType<typeof buildLedgerForCustomer> | null = null;
+
+  mergedIds.forEach((cid) => {
+    const res = buildLedgerForCustomer(cid);
+    const name = res.cust?.name || res.acc?.customerName || 'Customer';
+    const phone = res.cust?.phone || res.acc?.customerPhone || 'N/A';
+    const city = res.cust?.city || 'N/A';
+    const loyaltyTier = res.cust?.loyaltyTier || 'Standard';
+
+    if (customerId !== 'all' && cid === customerId) {
+      selectedResult = res;
+    }
+
+    if (q) {
+      const hay = `${name} ${phone} ${city} ${loyaltyTier}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    summaryRows.push({
+      customerId: cid,
+      name,
+      phone,
+      city,
+      loyaltyTier,
+      openingBalance: res.openingBalance,
+      billedInPeriod: res.periodBilled,
+      creditBilledInPeriod: res.periodCreditBilled,
+      collectedInPeriod: res.periodCollected,
+      returnsInPeriod: res.periodReturns,
+      closingBalance: res.closingBalance,
+      creditLimit: Number(res.cust?.creditLimit || res.acc?.creditLimit || 0),
+      txCount: res.entries.length,
+      lastActivityDate: res.lastDate,
+      status: res.status,
+    });
+  });
+
+  summaryRows.sort(
+    (a, b) =>
+      Math.abs(b.closingBalance) - Math.abs(a.closingBalance) ||
+      b.billedInPeriod - a.billedInPeriod
+  );
+
+  const selectedEntries = selectedResult
+    ? q
+      ? selectedResult.entries.filter((e) =>
+          `${e.referenceNumber} ${e.typeLabel} ${e.particulars} ${e.paymentMethod}`
+            .toLowerCase()
+            .includes(q)
+        )
+      : selectedResult.entries
+    : [];
+
+  return {
+    dateRangeLabel: bounds.label,
+    selectedCustomerId: customerId,
+    selectedCustomer: selectedResult?.cust || null,
+    selectedCreditAccount: selectedResult?.acc || null,
+    openingBalance: selectedResult?.openingBalance ?? 0,
+    periodBilled: selectedResult?.periodBilled ?? 0,
+    periodCreditBilled: selectedResult?.periodCreditBilled ?? 0,
+    periodCollected: selectedResult?.periodCollected ?? 0,
+    periodReturns: selectedResult?.periodReturns ?? 0,
+    closingBalance: selectedResult?.closingBalance ?? 0,
+    entries: selectedEntries,
+    summaryRows,
+    totals: {
+      customersCount: summaryRows.length,
+      totalOpening: Number(summaryRows.reduce((s, r) => s + r.openingBalance, 0).toFixed(2)),
+      totalBilled: Number(summaryRows.reduce((s, r) => s + r.billedInPeriod, 0).toFixed(2)),
+      totalCollected: Number(summaryRows.reduce((s, r) => s + r.collectedInPeriod, 0).toFixed(2)),
+      totalReturns: Number(summaryRows.reduce((s, r) => s + r.returnsInPeriod, 0).toFixed(2)),
+      totalClosingReceivable: Number(
+        summaryRows.reduce((s, r) => s + Math.max(0, r.closingBalance), 0).toFixed(2)
+      ),
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 8.2 Supplier Statement (All-Suppliers Summary + Single-Supplier Chronological Statement)
+// ----------------------------------------------------------------------------
+export interface SupplierStatementSummaryRow {
+  supplierId: string;
+  name: string;
+  companyName: string;
+  category: string;
+  phone: string;
+  city: string;
+  paymentTermsDays: number;
+  openingPayable: number;
+  purchasesInPeriod: number;
+  paymentsInPeriod: number;
+  returnsInPeriod: number;
+  closingPayable: number;
+  txCount: number;
+  lastActivityDate: string;
+  status: 'to_pay' | 'advance_credit' | 'settled';
+}
+
+export interface SupplierStatementReport {
+  dateRangeLabel: string;
+  selectedSupplierId: string;
+  selectedSupplier: Supplier | null;
+  statement: VendorLedgerStatement | null;
+  summaryRows: SupplierStatementSummaryRow[];
+  totals: {
+    suppliersCount: number;
+    totalOpeningPayable: number;
+    totalPurchases: number;
+    totalPayments: number;
+    totalReturns: number;
+    totalClosingPayable: number;
+  };
+}
+
+export function buildSupplierStatementReport(params: {
+  suppliers: Supplier[];
+  supplierTransactions: SupplierTransaction[];
+  vendorReturns: VendorReturn[];
+  supplierInvoices?: SupplierInvoice[];
+  inwardPurchaseOrders?: InwardPurchaseOrder[];
+  fabrics?: FabricItem[];
+  locations: Location[];
+  supplierId?: string;
+  locationId?: string;
+  datePreset?: ReportDatePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  searchQuery?: string;
+  currencySymbol?: string;
+  nowRef?: Date;
+}): SupplierStatementReport {
+  const {
+    suppliers = [],
+    supplierTransactions = [],
+    vendorReturns = [],
+    supplierInvoices = [],
+    inwardPurchaseOrders = [],
+    fabrics = [],
+    supplierId = 'all',
+    locationId = 'all',
+    datePreset = 'all',
+    customStartDate,
+    customEndDate,
+    searchQuery = '',
+    currencySymbol = 'Rs',
+    nowRef = new Date(),
+  } = params;
+
+  const bounds = computeDateBounds(datePreset, customStartDate, customEndDate, nowRef);
+  const fromDateStr =
+    datePreset === 'all' ? '1970-01-01' : formatLocalDateKey(bounds.start);
+  const toDateStr =
+    datePreset === 'all' ? '2099-12-31' : formatLocalDateKey(bounds.end);
+
+  const q = searchQuery.trim().toLowerCase();
+
+  const scopedTxs =
+    locationId === 'all'
+      ? supplierTransactions
+      : supplierTransactions.filter((t) => !t.locationId || t.locationId === locationId);
+  const scopedRtvs =
+    locationId === 'all'
+      ? vendorReturns
+      : vendorReturns.filter((r) => !r.locationId || r.locationId === locationId);
+
+  const existingDebitRefs = new Set(
+    scopedTxs
+      .filter((t) => t.type === 'debit_note')
+      .map((t) => `${t.supplierId}::${String(t.referenceNumber || t.id).trim().toLowerCase()}`)
+  );
+
+  const syntheticRtvTxs: SupplierTransaction[] = scopedRtvs
+    .filter((rtv) => {
+      if (!rtv?.supplierId) return false;
+      const key = `${rtv.supplierId}::${String(rtv.debitNoteNumber || rtv.id).trim().toLowerCase()}`;
+      return !existingDebitRefs.has(key);
+    })
+    .map((rtv) => ({
+      id: `rtv_${rtv.id}`,
+      supplierId: rtv.supplierId,
+      supplierName: rtv.supplierName || 'Supplier',
+      date: rtv.date,
+      type: 'debit_note' as const,
+      referenceNumber: rtv.debitNoteNumber || rtv.id,
+      amount: Number(rtv.totalDebitAmount ?? (rtv as any).totalReturnAmount ?? 0),
+      paymentMethod: rtv.settlementType === 'bank_refund' ? ('bank_transfer' as const) : ('credit' as const),
+      locationId: rtv.locationId,
+      notes: rtv.notes || (rtv as any).reason || `Debit Note / RTV (${(rtv.items || []).length} item(s))`,
+    }));
+
+  const mergedLedgerTxs = [...scopedTxs, ...syntheticRtvTxs];
+
+  let selectedSupplier: Supplier | null = null;
+  let statement: VendorLedgerStatement | null = null;
+  const summaryRows: SupplierStatementSummaryRow[] = [];
+
+  suppliers.forEach((sup) => {
+    if (!sup?.id) return;
+    const stmt = computeVendorLedgerStatement(
+      sup,
+      mergedLedgerTxs,
+      fromDateStr,
+      toDateStr
+    );
+
+    if (supplierId !== 'all' && sup.id === supplierId) {
+      selectedSupplier = sup;
+      statement = stmt;
+    }
+
+    if (q) {
+      const hay = `${sup.name} ${sup.companyName || ''} ${sup.category || ''} ${sup.phone || ''} ${sup.city || ''}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    const closing =
+      datePreset === 'all' && locationId === 'all'
+        ? Number(sup.outstandingPayable ?? stmt.closingBalance)
+        : stmt.closingBalance;
+    const lastActivity =
+      stmt.rows.length > 0 ? stmt.rows[stmt.rows.length - 1].date : '';
+
+    summaryRows.push({
+      supplierId: sup.id,
+      name: sup.name,
+      companyName: sup.companyName || sup.contactPerson || 'Vendor Account',
+      category: sup.category || 'Supplier',
+      phone: sup.phone || 'N/A',
+      city: sup.city || 'N/A',
+      paymentTermsDays: Number(sup.paymentTermsDays || 30),
+      openingPayable: stmt.openingBalance,
+      purchasesInPeriod: stmt.periodPurchases,
+      paymentsInPeriod: stmt.periodPayments,
+      returnsInPeriod: stmt.periodReturns,
+      closingPayable: closing,
+      txCount: stmt.rows.length,
+      lastActivityDate: lastActivity,
+      status:
+        closing > 0.01 ? 'to_pay' : closing < -0.01 ? 'advance_credit' : 'settled',
+    });
+  });
+
+  if (statement && q) {
+    statement = {
+      ...statement,
+      rows: statement.rows.filter((r) =>
+        `${r.referenceNumber} ${r.typeLabel} ${r.particulars} ${r.paymentMethodLabel}`
+          .toLowerCase()
+          .includes(q)
+      ),
+    };
+  }
+
+  summaryRows.sort(
+    (a, b) =>
+      Math.abs(b.closingPayable) - Math.abs(a.closingPayable) ||
+      b.purchasesInPeriod - a.purchasesInPeriod
+  );
+
+  return {
+    dateRangeLabel: bounds.label,
+    selectedSupplierId: supplierId,
+    selectedSupplier,
+    statement,
+    summaryRows,
+    totals: {
+      suppliersCount: summaryRows.length,
+      totalOpeningPayable: Number(
+        summaryRows.reduce((s, r) => s + r.openingPayable, 0).toFixed(2)
+      ),
+      totalPurchases: Number(
+        summaryRows.reduce((s, r) => s + r.purchasesInPeriod, 0).toFixed(2)
+      ),
+      totalPayments: Number(
+        summaryRows.reduce((s, r) => s + r.paymentsInPeriod, 0).toFixed(2)
+      ),
+      totalReturns: Number(
+        summaryRows.reduce((s, r) => s + r.returnsInPeriod, 0).toFixed(2)
+      ),
+      totalClosingPayable: Number(
+        summaryRows.reduce((s, r) => s + Math.max(0, r.closingPayable), 0).toFixed(2)
+      ),
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 8.3 Sales Report Summary (Void-Safe, Date-Strict)
+// ----------------------------------------------------------------------------
+export interface SalesReportRow {
+  saleId: string;
+  invoiceNumber: string;
+  date: string;
+  customerName: string;
+  customerPhone: string;
+  branchName: string;
+  cashierName: string;
+  saleChannel: string;
+  itemsCount: number;
+  unitsSold: number;
+  subtotal: number;
+  discountTotal: number;
+  taxTotal: number;
+  grandTotal: number;
+  cogs: number;
+  grossProfit: number;
+  paymentMethodsLabel: string;
+  paymentStatus: string;
+}
+
+export interface SalesReportResult {
+  dateRangeLabel: string;
+  rows: SalesReportRow[];
+  totals: {
+    invoiceCount: number;
+    unitsSold: number;
+    subtotal: number;
+    discounts: number;
+    taxTotal: number;
+    grandTotal: number;
+    netExclTax: number;
+    cogs: number;
+    grossProfit: number;
+    grossMarginPercent: number;
+    avgTicket: number;
+  };
+}
+
+export function buildSalesReportSummary(params: {
+  sales: SaleTransaction[];
+  fabrics: FabricItem[];
+  locations: Location[];
+  locationId?: string;
+  datePreset?: ReportDatePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  paymentMethodFilter?: string;
+  saleChannelFilter?: string;
+  searchQuery?: string;
+  nowRef?: Date;
+}): SalesReportResult {
+  const {
+    sales = [],
+    fabrics = [],
+    locations = [],
+    locationId = 'all',
+    datePreset = 'all',
+    customStartDate,
+    customEndDate,
+    paymentMethodFilter = 'all',
+    saleChannelFilter = 'all',
+    searchQuery = '',
+    nowRef = new Date(),
+  } = params;
+
+  const bounds = computeDateBounds(datePreset, customStartDate, customEndDate, nowRef);
+  const q = searchQuery.trim().toLowerCase();
+
+  const rows: SalesReportRow[] = [];
+
+  (sales || []).forEach((sale) => {
+    if (!sale || isSaleVoided(sale)) return;
+    if (locationId !== 'all' && sale.locationId !== locationId) return;
+    const rawDate = sale.date || (sale as any).timestamp || (sale as any).createdAt;
+    if (!isInReportDateBounds(rawDate, datePreset, bounds)) return;
+
+    const methods = getSalePaymentMethodsList(sale);
+    if (paymentMethodFilter !== 'all' && !methods.includes(paymentMethodFilter)) return;
+
+    const ch = String(sale.saleChannel || 'RETAIL').toUpperCase();
+    if (saleChannelFilter !== 'all' && ch !== saleChannelFilter.toUpperCase()) return;
+
+    const items = Array.isArray(sale.items) ? sale.items : [];
+    let unitsSold = 0;
+    let cogs = 0;
+    items.forEach((it) => {
+      if (!it) return;
+      const sign = it.isReturn ? -1 : 1;
+      const qty = Number(it.quantity || 0);
+      unitsSold += qty * sign;
+      cogs += resolveCartItemCostPrice(it, fabrics) * qty * sign;
+    });
+
+    const grandTotal = Number(sale.grandTotal || 0);
+    const taxTotal = Number(sale.taxTotal || 0);
+    const discountTotal =
+      Number(sale.discountTotal || 0) + Number(sale.loyaltyDiscount || 0);
+    const subtotal =
+      sale.subtotal !== undefined && sale.subtotal !== null
+        ? Number(sale.subtotal) || 0
+        : Math.max(0, grandTotal + discountTotal - taxTotal);
+    const netExclTax = grandTotal - taxTotal;
+    const grossProfit = netExclTax - cogs;
+
+    const branchName = resolveLocationName(locations, sale.locationId);
+    const customerName = sale.customerName || 'Walk-in Customer';
+    const customerPhone = sale.customerPhone || '';
+    const cashierName = sale.cashierName || 'Cashier';
+    const pmLabel = methods.length > 0 ? methods.map((m) => m.toUpperCase()).join(' + ') : 'CASH';
+
+    if (q) {
+      const hay = `${sale.invoiceNumber || ''} ${customerName} ${customerPhone} ${cashierName} ${branchName} ${pmLabel}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    rows.push({
+      saleId: sale.id,
+      invoiceNumber: sale.invoiceNumber || sale.id,
+      date: String(rawDate || ''),
+      customerName,
+      customerPhone,
+      branchName,
+      cashierName,
+      saleChannel: ch,
+      itemsCount: items.length,
+      unitsSold: Number(unitsSold.toFixed(2)),
+      subtotal: Number(subtotal.toFixed(2)),
+      discountTotal: Number(discountTotal.toFixed(2)),
+      taxTotal: Number(taxTotal.toFixed(2)),
+      grandTotal: Number(grandTotal.toFixed(2)),
+      cogs: Number(cogs.toFixed(2)),
+      grossProfit: Number(grossProfit.toFixed(2)),
+      paymentMethodsLabel: pmLabel,
+      paymentStatus: sale.paymentStatus || 'paid',
+    });
+  });
+
+  rows.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  const subtotal = rows.reduce((s, r) => s + r.subtotal, 0);
+  const discounts = rows.reduce((s, r) => s + r.discountTotal, 0);
+  const taxTotal = rows.reduce((s, r) => s + r.taxTotal, 0);
+  const grandTotal = rows.reduce((s, r) => s + r.grandTotal, 0);
+  const netExclTax = grandTotal - taxTotal;
+  const cogs = rows.reduce((s, r) => s + r.cogs, 0);
+  const grossProfit = netExclTax - cogs;
+
+  return {
+    dateRangeLabel: bounds.label,
+    rows,
+    totals: {
+      invoiceCount: rows.length,
+      unitsSold: Number(rows.reduce((s, r) => s + r.unitsSold, 0).toFixed(2)),
+      subtotal: Number(subtotal.toFixed(2)),
+      discounts: Number(discounts.toFixed(2)),
+      taxTotal: Number(taxTotal.toFixed(2)),
+      grandTotal: Number(grandTotal.toFixed(2)),
+      netExclTax: Number(netExclTax.toFixed(2)),
+      cogs: Number(cogs.toFixed(2)),
+      grossProfit: Number(grossProfit.toFixed(2)),
+      grossMarginPercent:
+        netExclTax > 0 ? Number(((grossProfit / netExclTax) * 100).toFixed(2)) : 0,
+      avgTicket: rows.length > 0 ? Number((grandTotal / rows.length).toFixed(2)) : 0,
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 8.4 Expense Report (Strict OpEx Separation + Optional All Cash Outflows)
+// ----------------------------------------------------------------------------
+export interface ExpenseReportRow {
+  id: string;
+  date: string;
+  category: string;
+  categoryLabel: string;
+  description: string;
+  paidTo: string;
+  paidFrom: string;
+  branchName: string;
+  handledBy: string;
+  referenceId: string;
+  amount: number;
+  isOperatingExpense: boolean;
+}
+
+export interface ExpenseReportResult {
+  dateRangeLabel: string;
+  rows: ExpenseReportRow[];
+  byCategory: Array<{ category: string; label: string; count: number; totalAmount: number }>;
+  byBranch: Array<{ branchName: string; count: number; totalAmount: number }>;
+  totals: {
+    entryCount: number;
+    operatingExpenseTotal: number;
+    pettyCashTotal: number;
+    directExpenseTotal: number;
+    nonOpexOutflowsTotal: number;
+    grandTotalOutflow: number;
+  };
+}
+
+const EXPENSE_CATEGORY_LABELS: Record<string, string> = {
+  expense: 'Direct Operating Expense',
+  petty_cash: 'Petty Cash Expense',
+  supplier_payment: 'Supplier Payment',
+  bank_deposit: 'Bank Deposit / Transfer',
+  hand_exchange: 'Hand Exchange / Float',
+  sale: 'Cash Refund / POS Outflow',
+};
+
+export function buildExpenseReport(params: {
+  cashTransactions: CashTransaction[];
+  locations: Location[];
+  locationId?: string;
+  datePreset?: ReportDatePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  categoryFilter?: 'opex_only' | 'expense' | 'petty_cash' | 'all_outflows';
+  searchQuery?: string;
+  nowRef?: Date;
+}): ExpenseReportResult {
+  const {
+    cashTransactions = [],
+    locations = [],
+    locationId = 'all',
+    datePreset = 'all',
+    customStartDate,
+    customEndDate,
+    categoryFilter = 'opex_only',
+    searchQuery = '',
+    nowRef = new Date(),
+  } = params;
+
+  const bounds = computeDateBounds(datePreset, customStartDate, customEndDate, nowRef);
+  const q = searchQuery.trim().toLowerCase();
+
+  let operatingExpenseTotal = 0;
+  let pettyCashTotal = 0;
+  let directExpenseTotal = 0;
+  let nonOpexOutflowsTotal = 0;
+
+  const rows: ExpenseReportRow[] = [];
+  const catMap: Record<string, { category: string; label: string; count: number; totalAmount: number }> = {};
+  const branchMap: Record<string, { branchName: string; count: number; totalAmount: number }> = {};
+
+  (cashTransactions || []).forEach((tx) => {
+    if (!tx || tx.type !== 'cash_out') return;
+    if (locationId !== 'all' && tx.locationId && tx.locationId !== locationId) return;
+    if (!isInReportDateBounds(tx.date, datePreset, bounds)) return;
+
+    const amt = Math.max(0, Number(tx.amount || 0));
+    const cat = String(tx.category || 'expense');
+    const isOpex = cat === 'expense' || cat === 'petty_cash';
+
+    // Track scoped totals prior to category filter
+    if (isOpex) {
+      operatingExpenseTotal += amt;
+      if (cat === 'petty_cash') pettyCashTotal += amt;
+      else directExpenseTotal += amt;
+    } else {
+      nonOpexOutflowsTotal += amt;
+    }
+
+    if (categoryFilter === 'opex_only' && !isOpex) return;
+    if (categoryFilter === 'expense' && cat !== 'expense') return;
+    if (categoryFilter === 'petty_cash' && cat !== 'petty_cash') return;
+
+    const branchName = resolveLocationName(locations, tx.locationId);
+    const label = EXPENSE_CATEGORY_LABELS[cat] || cat.replace(/_/g, ' ').toUpperCase();
+    const paidTo = tx.toName || tx.description || label;
+    const paidFrom = tx.fromName || 'Cash Drawer';
+    const handledBy = tx.handledBy || tx.cashierName || 'Staff';
+
+    if (q) {
+      const hay = `${label} ${tx.description || ''} ${paidTo} ${paidFrom} ${branchName} ${handledBy} ${tx.referenceId || ''}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    rows.push({
+      id: tx.id,
+      date: String(tx.date || ''),
+      category: cat,
+      categoryLabel: label,
+      description: tx.description || label,
+      paidTo,
+      paidFrom,
+      branchName,
+      handledBy,
+      referenceId: tx.referenceId || tx.id,
+      amount: Number(amt.toFixed(2)),
+      isOperatingExpense: isOpex,
+    });
+
+    if (!catMap[cat]) catMap[cat] = { category: cat, label, count: 0, totalAmount: 0 };
+    catMap[cat].count += 1;
+    catMap[cat].totalAmount += amt;
+
+    if (!branchMap[branchName]) branchMap[branchName] = { branchName, count: 0, totalAmount: 0 };
+    branchMap[branchName].count += 1;
+    branchMap[branchName].totalAmount += amt;
+  });
+
+  rows.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  return {
+    dateRangeLabel: bounds.label,
+    rows,
+    byCategory: Object.values(catMap).sort((a, b) => b.totalAmount - a.totalAmount),
+    byBranch: Object.values(branchMap).sort((a, b) => b.totalAmount - a.totalAmount),
+    totals: {
+      entryCount: rows.length,
+      operatingExpenseTotal: Number(operatingExpenseTotal.toFixed(2)),
+      pettyCashTotal: Number(pettyCashTotal.toFixed(2)),
+      directExpenseTotal: Number(directExpenseTotal.toFixed(2)),
+      nonOpexOutflowsTotal: Number(nonOpexOutflowsTotal.toFixed(2)),
+      grandTotalOutflow: Number(rows.reduce((s, r) => s + r.amount, 0).toFixed(2)),
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 8.5 Sale Return Report (Deduplicated Standalone Returns + POS Return Lines)
+// ----------------------------------------------------------------------------
+export interface SaleReturnReportRow {
+  id: string;
+  returnNumber: string;
+  originalInvoiceNumber: string;
+  date: string;
+  customerName: string;
+  customerPhone: string;
+  returnType: string;
+  settlementMethod: string;
+  branchName: string;
+  processedBy: string;
+  itemsCount: number;
+  returnedQty: number;
+  totalRefundValue: number;
+  exchangeRecoveredValue: number;
+  netImpactValue: number;
+  isCrossBranch: boolean;
+  reason: string;
+}
+
+export interface SaleReturnReportResult {
+  dateRangeLabel: string;
+  rows: SaleReturnReportRow[];
+  totals: {
+    returnCount: number;
+    returnedQty: number;
+    totalRefundValue: number;
+    exchangeRecoveredValue: number;
+    netRefundOutflow: number;
+    cashRefundCount: number;
+    exchangeCount: number;
+    creditOrVoucherCount: number;
+    crossBranchCount: number;
+  };
+}
+
+export function buildSaleReturnReport(params: {
+  returns: ReturnExchangeRecord[];
+  sales: SaleTransaction[];
+  locations: Location[];
+  locationId?: string;
+  datePreset?: ReportDatePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  returnTypeFilter?: 'all' | 'cash_refund' | 'exchange' | 'credit_adjustment' | 'deferred_voucher' | 'pos_return';
+  searchQuery?: string;
+  nowRef?: Date;
+}): SaleReturnReportResult {
+  const {
+    returns = [],
+    sales = [],
+    locations = [],
+    locationId = 'all',
+    datePreset = 'all',
+    customStartDate,
+    customEndDate,
+    returnTypeFilter = 'all',
+    searchQuery = '',
+    nowRef = new Date(),
+  } = params;
+
+  const bounds = computeDateBounds(datePreset, customStartDate, customEndDate, nowRef);
+  const q = searchQuery.trim().toLowerCase();
+
+  const rows: SaleReturnReportRow[] = [];
+  const coveredSaleIds = new Set<string>();
+  const coveredInvoices = new Set<string>();
+
+  (returns || []).forEach((ret) => {
+    if (!ret) return;
+    if (ret.originalSaleId) coveredSaleIds.add(ret.originalSaleId);
+    if (ret.originalInvoiceNumber) coveredInvoices.add(ret.originalInvoiceNumber);
+
+    if (locationId !== 'all' && ret.locationId !== locationId) return;
+    if (!isInReportDateBounds(ret.date, datePreset, bounds)) return;
+    if (returnTypeFilter !== 'all' && ret.type !== returnTypeFilter) return;
+
+    const returnedQty = (ret.returnedItems || []).reduce(
+      (s, ri) => s + Math.max(0, Number(ri?.quantity || 0)),
+      0
+    );
+    const totalRefundValue = Math.max(
+      0,
+      Number(
+        ret.totalRefundValue ??
+          (ret.returnedItems || []).reduce((s, ri) => s + Number(ri?.refundAmount || 0), 0)
+      )
+    );
+    const exchangeRecoveredValue =
+      ret.type === 'exchange' ? Math.max(0, Number(ret.exchangeItemsTotal || 0)) : 0;
+    const netImpactValue = totalRefundValue - exchangeRecoveredValue;
+    const branchName = resolveLocationName(locations, ret.locationId);
+    const reason =
+      (ret.notes || '').trim() ||
+      (ret.returnedItems || [])
+        .map((ri) => `${ri.fabricName} (${ri.quantity})`)
+        .slice(0, 2)
+        .join(', ') ||
+      'Customer Return';
+
+    if (q) {
+      const hay = `${ret.returnNumber} ${ret.originalInvoiceNumber} ${ret.customerName} ${ret.customerPhone || ''} ${reason} ${ret.processedBy} ${branchName}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    rows.push({
+      id: ret.id,
+      returnNumber: ret.returnNumber || ret.id,
+      originalInvoiceNumber: ret.originalInvoiceNumber || 'Direct / Manual',
+      date: String(ret.date || ''),
+      customerName: ret.customerName || 'Walk-in Customer',
+      customerPhone: ret.customerPhone || '',
+      returnType: ret.type,
+      settlementMethod: ret.settlementMethod || 'cash',
+      branchName,
+      processedBy: ret.processedBy || 'Staff',
+      itemsCount: (ret.returnedItems || []).length,
+      returnedQty: Number(returnedQty.toFixed(2)),
+      totalRefundValue: Number(totalRefundValue.toFixed(2)),
+      exchangeRecoveredValue: Number(exchangeRecoveredValue.toFixed(2)),
+      netImpactValue: Number(netImpactValue.toFixed(2)),
+      isCrossBranch: Boolean(ret.isCrossBranchReturn),
+      reason,
+    });
+  });
+
+  // Include inline POS return lines or pure negative/credit return bills not duplicated in ReturnExchangeRecord
+  (sales || []).forEach((sale) => {
+    if (!sale || isSaleVoided(sale)) return;
+    if (coveredSaleIds.has(sale.id)) return;
+    if (sale.invoiceNumber && coveredInvoices.has(sale.invoiceNumber)) return;
+    if (locationId !== 'all' && sale.locationId !== locationId) return;
+    const rawDate = sale.date || (sale as any).timestamp || (sale as any).createdAt;
+    if (!isInReportDateBounds(rawDate, datePreset, bounds)) return;
+
+    const returnLines = (sale.items || []).filter((it) => it?.isReturn);
+    const grandTotal = Number(sale.grandTotal || 0);
+    const creditRet = Number(sale.creditReturnAmount || 0);
+    const hasInlineReturn =
+      returnLines.length > 0 || grandTotal < 0 || (creditRet > 0 && grandTotal === 0);
+    if (!hasInlineReturn) return;
+    if (returnTypeFilter !== 'all' && returnTypeFilter !== 'pos_return') return;
+
+    const returnedQty = returnLines.reduce(
+      (s, it) => s + Math.max(0, Number(it.quantity || 0)),
+      0
+    );
+    const totalRefundValue =
+      returnLines.length > 0
+        ? returnLines.reduce(
+            (s, it) =>
+              s +
+              Math.max(
+                0,
+                Number(it.quantity || 0) *
+                  Number(it.unitPrice ?? (it as any).price ?? it.fabric?.retailPrice ?? 0)
+              ),
+            0
+          )
+        : grandTotal < 0
+        ? Math.abs(grandTotal)
+        : creditRet;
+
+    const branchName = resolveLocationName(locations, sale.locationId);
+    const reason =
+      sale.customNotes ||
+      returnLines
+        .map((it) => `${it.fabric?.name || 'Item'} (${it.quantity})`)
+        .slice(0, 2)
+        .join(', ') ||
+      'POS Counter Return';
+
+    if (q) {
+      const hay = `${sale.invoiceNumber || ''} ${sale.customerName || ''} ${sale.customerPhone || ''} ${reason} ${sale.cashierName || ''} ${branchName}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    rows.push({
+      id: `posret_${sale.id}`,
+      returnNumber: `POS-${sale.invoiceNumber || sale.id}`,
+      originalInvoiceNumber: sale.invoiceNumber || sale.id,
+      date: String(rawDate || ''),
+      customerName: sale.customerName || 'Walk-in Customer',
+      customerPhone: sale.customerPhone || '',
+      returnType: 'pos_return',
+      settlementMethod: creditRet > 0 ? 'store_credit' : 'cash',
+      branchName,
+      processedBy: sale.cashierName || 'Cashier',
+      itemsCount: Math.max(1, returnLines.length),
+      returnedQty: Number(returnedQty.toFixed(2)),
+      totalRefundValue: Number(totalRefundValue.toFixed(2)),
+      exchangeRecoveredValue: 0,
+      netImpactValue: Number(totalRefundValue.toFixed(2)),
+      isCrossBranch: false,
+      reason,
+    });
+  });
+
+  rows.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  return {
+    dateRangeLabel: bounds.label,
+    rows,
+    totals: {
+      returnCount: rows.length,
+      returnedQty: Number(rows.reduce((s, r) => s + r.returnedQty, 0).toFixed(2)),
+      totalRefundValue: Number(rows.reduce((s, r) => s + r.totalRefundValue, 0).toFixed(2)),
+      exchangeRecoveredValue: Number(
+        rows.reduce((s, r) => s + r.exchangeRecoveredValue, 0).toFixed(2)
+      ),
+      netRefundOutflow: Number(rows.reduce((s, r) => s + r.netImpactValue, 0).toFixed(2)),
+      cashRefundCount: rows.filter((r) => r.returnType === 'cash_refund' || r.returnType === 'pos_return').length,
+      exchangeCount: rows.filter((r) => r.returnType === 'exchange').length,
+      creditOrVoucherCount: rows.filter(
+        (r) => r.returnType === 'credit_adjustment' || r.returnType === 'deferred_voucher'
+      ).length,
+      crossBranchCount: rows.filter((r) => r.isCrossBranch).length,
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 8.6 Purchase Report (Deduplicated Bills, Supplier Invoices & POs/GRNs)
+// ----------------------------------------------------------------------------
+export interface PurchaseReportRow {
+  id: string;
+  docNumber: string;
+  docType: 'purchase_bill' | 'supplier_invoice' | 'purchase_order';
+  docTypeLabel: string;
+  date: string;
+  supplierId: string;
+  supplierName: string;
+  branchName: string;
+  status: string;
+  paymentMethod: string;
+  itemsCount: number;
+  qtyUnits: number;
+  subtotal: number;
+  taxTotal: number;
+  grandTotal: number;
+  paidAmount: number;
+  balanceDue: number;
+  itemSummary: string;
+}
+
+export interface PurchaseReportResult {
+  dateRangeLabel: string;
+  rows: PurchaseReportRow[];
+  totals: {
+    documentCount: number;
+    totalUnitsPurchased: number;
+    totalSubtotal: number;
+    totalTax: number;
+    totalPurchaseSpend: number;
+    totalPaid: number;
+    totalBalanceDue: number;
+  };
+}
+
+export function buildPurchaseReport(params: {
+  suppliers: Supplier[];
+  supplierTransactions: SupplierTransaction[];
+  supplierInvoices?: SupplierInvoice[];
+  inwardPurchaseOrders?: InwardPurchaseOrder[];
+  goodsReceivedNotes?: GoodsReceivedNote[];
+  locations: Location[];
+  locationId?: string;
+  datePreset?: ReportDatePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  supplierIdFilter?: string;
+  statusFilter?: string;
+  searchQuery?: string;
+  nowRef?: Date;
+}): PurchaseReportResult {
+  const {
+    suppliers = [],
+    supplierTransactions = [],
+    supplierInvoices = [],
+    inwardPurchaseOrders = [],
+    locations = [],
+    locationId = 'all',
+    datePreset = 'all',
+    customStartDate,
+    customEndDate,
+    supplierIdFilter = 'all',
+    statusFilter = 'all',
+    searchQuery = '',
+    nowRef = new Date(),
+  } = params;
+
+  const bounds = computeDateBounds(datePreset, customStartDate, customEndDate, nowRef);
+  const q = searchQuery.trim().toLowerCase();
+
+  const supNameById = new Map<string, string>();
+  suppliers.forEach((s) => {
+    if (s?.id) supNameById.set(s.id, s.name);
+  });
+
+  const rows: PurchaseReportRow[] = [];
+  const seenRefs = new Set<string>();
+
+  const normRef = (supId: string, ref?: string) => {
+    const clean = String(ref || '').trim().toLowerCase();
+    return clean ? `${supId}::${clean}` : '';
+  };
+
+  // 1. Canonical posted SupplierInvoices first (full tax + line fidelity)
+  (supplierInvoices || []).forEach((inv) => {
+    if (!inv || inv.status === 'voided') return;
+    if (locationId !== 'all' && inv.locationId && inv.locationId !== locationId) return;
+    if (supplierIdFilter !== 'all' && inv.supplierId !== supplierIdFilter) return;
+    if (!isInReportDateBounds(inv.invoiceDate || inv.createdAt, datePreset, bounds)) return;
+    if (statusFilter !== 'all' && inv.status !== statusFilter) return;
+
+    [inv.supplierBillNumber, inv.invoiceNumber, inv.poNumber].forEach((ref) => {
+      const k = normRef(inv.supplierId, ref);
+      if (k) seenRefs.add(k);
+    });
+
+    const qtyUnits = (inv.lines || []).reduce(
+      (s, l) => s + Number(l.billedQty ?? l.grnAcceptedQty ?? 0),
+      0
+    );
+    const branchName = resolveLocationName(locations, inv.locationId);
+    const sName = inv.supplierName || supNameById.get(inv.supplierId) || 'Supplier';
+    const summary =
+      (inv.lines || [])
+        .slice(0, 3)
+        .map((l) => `${l.fabricName} (${l.billedQty})`)
+        .join(', ') || inv.poNumber || 'Supplier Invoice';
+
+    if (q) {
+      const hay = `${inv.invoiceNumber} ${inv.supplierBillNumber} ${inv.poNumber || ''} ${sName} ${summary} ${branchName}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    rows.push({
+      id: `sinv_${inv.id}`,
+      docNumber: inv.supplierBillNumber || inv.invoiceNumber,
+      docType: 'supplier_invoice',
+      docTypeLabel: 'Supplier Invoice',
+      date: inv.invoiceDate || inv.createdAt,
+      supplierId: inv.supplierId,
+      supplierName: sName,
+      branchName,
+      status: inv.status,
+      paymentMethod: inv.balanceDue <= 0 ? 'SETTLED' : 'CREDIT',
+      itemsCount: (inv.lines || []).length,
+      qtyUnits: Number(qtyUnits.toFixed(2)),
+      subtotal: Number(inv.subtotal || 0),
+      taxTotal: Number(inv.taxTotal || 0),
+      grandTotal: Number(inv.grandTotal || 0),
+      paidAmount: Number(inv.paidAmount || 0),
+      balanceDue: Number(inv.balanceDue || 0),
+      itemSummary: summary,
+    });
+  });
+
+  // 2. Supplier Purchase Bills from ledger not already represented by SupplierInvoice
+  (supplierTransactions || []).forEach((tx) => {
+    if (!tx || tx.type !== 'purchase_bill') return;
+    if (locationId !== 'all' && tx.locationId && tx.locationId !== locationId) return;
+    if (supplierIdFilter !== 'all' && tx.supplierId !== supplierIdFilter) return;
+    if (!isInReportDateBounds(tx.date, datePreset, bounds)) return;
+
+    const key = normRef(tx.supplierId, tx.referenceNumber);
+    if (key && seenRefs.has(key)) return;
+    if (key) seenRefs.add(key);
+
+    const amt = Math.max(0, Number(tx.amount || 0));
+    const paidInstant =
+      tx.paymentMethod && tx.paymentMethod !== 'credit' ? amt : 0;
+    const status = paidInstant >= amt && amt > 0 ? 'paid' : 'posted';
+    if (statusFilter !== 'all' && status !== statusFilter) return;
+
+    const lines = Array.isArray(tx.lineItems) ? tx.lineItems : [];
+    const qtyUnits = lines.reduce((s, li) => s + Number(li?.quantity || 0), 0);
+    const sName = tx.supplierName || supNameById.get(tx.supplierId) || 'Supplier';
+    const branchName = resolveLocationName(locations, tx.locationId);
+    const summary =
+      tx.itemsSummary ||
+      lines
+        .slice(0, 3)
+        .map((l) => `${l.fabricName} (${l.quantity})`)
+        .join(', ') ||
+      tx.notes ||
+      'Purchase Bill';
+
+    if (q) {
+      const hay = `${tx.referenceNumber || ''} ${sName} ${summary} ${branchName}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    rows.push({
+      id: `stx_${tx.id}`,
+      docNumber: tx.referenceNumber || tx.id,
+      docType: 'purchase_bill',
+      docTypeLabel: 'Purchase Bill',
+      date: tx.date,
+      supplierId: tx.supplierId,
+      supplierName: sName,
+      branchName,
+      status,
+      paymentMethod: (tx.paymentMethod || 'credit').replace(/_/g, ' ').toUpperCase(),
+      itemsCount: lines.length,
+      qtyUnits: Number(qtyUnits.toFixed(2)),
+      subtotal: Number(amt.toFixed(2)),
+      taxTotal: 0,
+      grandTotal: Number(amt.toFixed(2)),
+      paidAmount: Number(paidInstant.toFixed(2)),
+      balanceDue: Number(Math.max(0, amt - paidInstant).toFixed(2)),
+      itemSummary: summary,
+    });
+  });
+
+  // 3. Inward Purchase Orders not already billed (to track ordered/partial POs cleanly)
+  (inwardPurchaseOrders || []).forEach((po) => {
+    if (!po || po.status === 'cancelled' || po.status === 'draft') return;
+    if (locationId !== 'all' && po.locationId && po.locationId !== locationId) return;
+    if (supplierIdFilter !== 'all' && po.supplierId !== supplierIdFilter) return;
+    if (!isInReportDateBounds(po.date, datePreset, bounds)) return;
+    if (statusFilter !== 'all' && po.status !== statusFilter) return;
+
+    const key = normRef(po.supplierId, po.poNumber);
+    if (key && seenRefs.has(key)) return;
+    if (key) seenRefs.add(key);
+
+    const qtyUnits = (po.items || []).reduce(
+      (s, it) => s + Number(it.receivedMeters ?? it.orderedMeters ?? 0),
+      0
+    );
+    const sName = po.supplierName || supNameById.get(po.supplierId) || 'Supplier';
+    const branchName = resolveLocationName(locations, po.locationId);
+    const summary =
+      (po.items || [])
+        .slice(0, 3)
+        .map((i) => `${i.fabricName} (${i.orderedMeters})`)
+        .join(', ') ||
+      po.notes ||
+      'Purchase Order';
+
+    if (q) {
+      const hay = `${po.poNumber} ${sName} ${summary} ${branchName}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    rows.push({
+      id: `po_${po.id}`,
+      docNumber: po.poNumber,
+      docType: 'purchase_order',
+      docTypeLabel: 'Purchase Order',
+      date: po.date,
+      supplierId: po.supplierId,
+      supplierName: sName,
+      branchName,
+      status: po.status,
+      paymentMethod: 'PO',
+      itemsCount: (po.items || []).length,
+      qtyUnits: Number(qtyUnits.toFixed(2)),
+      subtotal: Number(po.subtotal || 0),
+      taxTotal: Number(po.taxTotal || 0),
+      grandTotal: Number(po.grandTotal || po.totalEstimatedCost || 0),
+      paidAmount: 0,
+      balanceDue: Number(po.grandTotal || po.totalEstimatedCost || 0),
+      itemSummary: summary,
+    });
+  });
+
+  rows.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  return {
+    dateRangeLabel: bounds.label,
+    rows,
+    totals: {
+      documentCount: rows.length,
+      totalUnitsPurchased: Number(rows.reduce((s, r) => s + r.qtyUnits, 0).toFixed(2)),
+      totalSubtotal: Number(rows.reduce((s, r) => s + r.subtotal, 0).toFixed(2)),
+      totalTax: Number(rows.reduce((s, r) => s + r.taxTotal, 0).toFixed(2)),
+      totalPurchaseSpend: Number(rows.reduce((s, r) => s + r.grandTotal, 0).toFixed(2)),
+      totalPaid: Number(rows.reduce((s, r) => s + r.paidAmount, 0).toFixed(2)),
+      totalBalanceDue: Number(rows.reduce((s, r) => s + r.balanceDue, 0).toFixed(2)),
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 8.7 Product Movement Report (Inward Purchases, Transfers, Sales, Returns, Stock Balance)
+// ----------------------------------------------------------------------------
+export interface ProductMovementRow {
+  fabricId: string;
+  name: string;
+  code: string;
+  barcode: string;
+  category: string;
+  unit: string;
+  vendorName: string;
+  estimatedOpeningStock: number;
+  purchasedInQty: number;
+  transfersInQty: number;
+  returnedInQty: number;
+  soldOutQty: number;
+  transfersOutQty: number;
+  netMovementQty: number;
+  closingStock: number;
+  salesRevenue: number;
+  cogs: number;
+  grossProfit: number;
+  sellThroughPercent: number;
+}
+
+export interface ProductMovementReportResult {
+  dateRangeLabel: string;
+  rows: ProductMovementRow[];
+  totals: {
+    skuCount: number;
+    totalPurchasedIn: number;
+    totalTransfersIn: number;
+    totalReturnedIn: number;
+    totalSoldOut: number;
+    totalTransfersOut: number;
+    totalClosingStock: number;
+    totalSalesRevenue: number;
+    totalGrossProfit: number;
+  };
+}
+
+export function buildProductMovementReport(params: {
+  fabrics: FabricItem[];
+  sales: SaleTransaction[];
+  returns: ReturnExchangeRecord[];
+  supplierTransactions: SupplierTransaction[];
+  goodsReceivedNotes?: GoodsReceivedNote[];
+  stockTransfers?: StockTransfer[];
+  stockTransferNotes?: StockTransferNote[];
+  suppliers: Supplier[];
+  locationId?: string;
+  datePreset?: ReportDatePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  categoryFilter?: string;
+  searchQuery?: string;
+  onlyMovedInPeriod?: boolean;
+  nowRef?: Date;
+}): ProductMovementReportResult {
+  const {
+    fabrics = [],
+    sales = [],
+    returns = [],
+    supplierTransactions = [],
+    goodsReceivedNotes = [],
+    stockTransfers = [],
+    stockTransferNotes = [],
+    suppliers = [],
+    locationId = 'all',
+    datePreset = 'all',
+    customStartDate,
+    customEndDate,
+    categoryFilter = 'all',
+    searchQuery = '',
+    onlyMovedInPeriod = false,
+    nowRef = new Date(),
+  } = params;
+
+  const bounds = computeDateBounds(datePreset, customStartDate, customEndDate, nowRef);
+  const q = searchQuery.trim().toLowerCase();
+
+  type Accum = {
+    purchasedInQty: number;
+    transfersInQty: number;
+    returnedInQty: number;
+    soldOutQty: number;
+    transfersOutQty: number;
+    salesRevenue: number;
+    cogs: number;
+  };
+  const accMap: Record<string, Accum> = {};
+  const ensure = (fid: string): Accum => {
+    if (!accMap[fid]) {
+      accMap[fid] = {
+        purchasedInQty: 0,
+        transfersInQty: 0,
+        returnedInQty: 0,
+        soldOutQty: 0,
+        transfersOutQty: 0,
+        salesRevenue: 0,
+        cogs: 0,
+      };
+    }
+    return accMap[fid];
+  };
+
+  const fabricByCode = new Map<string, FabricItem>();
+  fabrics.forEach((f) => {
+    if (f?.code) fabricByCode.set(f.code.trim().toLowerCase(), f);
+  });
+
+  const resolveFabricId = (id?: string, code?: string): string => {
+    if (id && fabrics.some((f) => f.id === id)) return id;
+    if (code) {
+      const m = fabricByCode.get(code.trim().toLowerCase());
+      if (m) return m.id;
+    }
+    return id || '';
+  };
+
+  // Sales & inline return lines
+  (sales || []).forEach((sale) => {
+    if (!sale || isSaleVoided(sale)) return;
+    if (locationId !== 'all' && sale.locationId !== locationId) return;
+    if (!isInReportDateBounds(sale.date || (sale as any).timestamp, datePreset, bounds)) return;
+
+    (sale.items || []).forEach((it) => {
+      if (!it) return;
+      const fid = resolveFabricId(it.fabric?.id || (it as any).fabricId, it.fabric?.code);
+      if (!fid) return;
+      const a = ensure(fid);
+      const qty = Math.max(0, Number(it.quantity || 0));
+      const unitPrice = Number(it.unitPrice ?? (it as any).price ?? it.fabric?.retailPrice ?? 0);
+      const cost = resolveCartItemCostPrice(it, fabrics) * qty;
+      const lineRev = Number(
+        (it as any).total ?? Math.max(0, qty * unitPrice - Number(it.discountAmount || 0) - Number(it.allocatedAdditionalDiscount || 0))
+      );
+
+      if (it.isReturn) {
+        a.returnedInQty += qty;
+        a.salesRevenue -= lineRev;
+        a.cogs -= cost;
+      } else {
+        a.soldOutQty += qty;
+        a.salesRevenue += lineRev;
+        a.cogs += cost;
+      }
+    });
+  });
+
+  // Standalone Returns & Exchange Outbounds
+  (returns || []).forEach((ret) => {
+    if (!ret) return;
+    if (locationId !== 'all' && ret.locationId !== locationId) return;
+    if (!isInReportDateBounds(ret.date, datePreset, bounds)) return;
+
+    (ret.returnedItems || []).forEach((ri) => {
+      const fid = resolveFabricId(ri.fabricId, ri.fabricCode);
+      if (!fid) return;
+      const a = ensure(fid);
+      const qty = Math.max(0, Number(ri.quantity || 0));
+      a.returnedInQty += qty;
+      a.salesRevenue -= Number(ri.refundAmount || 0);
+      a.cogs -= resolveReturnedItemCostPrice(ri, fabrics) * qty;
+    });
+
+    if (ret.type === 'exchange' && Array.isArray(ret.exchangeItems)) {
+      ret.exchangeItems.forEach((ei) => {
+        const fid = resolveFabricId(ei.fabric?.id, ei.fabric?.code);
+        if (!fid) return;
+        const a = ensure(fid);
+        const qty = Math.max(0, Number(ei.quantity || 0));
+        const unitPrice = Number(ei.unitPrice ?? ei.fabric?.retailPrice ?? 0);
+        a.soldOutQty += qty;
+        a.salesRevenue += Number((ei as any).total ?? qty * unitPrice);
+        a.cogs += resolveCartItemCostPrice(ei, fabrics) * qty;
+      });
+    }
+  });
+
+  // Inward Stock from GRNs & unlinked Purchase Bills
+  const grnRefs = new Set<string>();
+  (goodsReceivedNotes || []).forEach((grn) => {
+    if (!grn) return;
+    if (locationId !== 'all' && grn.locationId && grn.locationId !== locationId) return;
+    if (!isInReportDateBounds(grn.receivedDate || grn.date, datePreset, bounds)) return;
+    if (grn.vendorInvoiceNumber) grnRefs.add(grn.vendorInvoiceNumber.trim().toLowerCase());
+    if (grn.supplierInvoiceNumber) grnRefs.add(grn.supplierInvoiceNumber.trim().toLowerCase());
+
+    (grn.items || []).forEach((gi) => {
+      const fid = resolveFabricId(gi.fabricIdTarget || gi.fabricId, gi.fabricCode);
+      if (!fid) return;
+      ensure(fid).purchasedInQty += Math.max(
+        0,
+        Number(gi.acceptedMeters ?? gi.acceptedQuantity ?? gi.actualMetersReceived ?? 0)
+      );
+    });
+  });
+
+  (supplierTransactions || []).forEach((tx) => {
+    if (!tx || tx.type !== 'purchase_bill') return;
+    if (locationId !== 'all' && tx.locationId && tx.locationId !== locationId) return;
+    if (!isInReportDateBounds(tx.date, datePreset, bounds)) return;
+    if (tx.referenceNumber && grnRefs.has(tx.referenceNumber.trim().toLowerCase())) return;
+
+    (tx.lineItems || []).forEach((li) => {
+      const fid = resolveFabricId(li.fabricId, li.fabricCode);
+      if (!fid) return;
+      ensure(fid).purchasedInQty += Math.max(0, Number(li.quantity || 0));
+    });
+  });
+
+  // Inter-Branch Transfers (STN + Legacy Transfer)
+  const seenStn = new Set<string>();
+  (stockTransferNotes || []).forEach((stn) => {
+    if (!stn || stn.status === 'cancelled') return;
+    seenStn.add(stn.id);
+    if (!isInReportDateBounds(stn.dispatchDate || stn.date, datePreset, bounds)) return;
+    const fromId = stn.fromLocationId || stn.sourceLocationId;
+    const toId = stn.toLocationId || stn.destinationLocationId;
+
+    (stn.items || []).forEach((it) => {
+      const fid = resolveFabricId(it.fabricId, it.fabricCode);
+      if (!fid) return;
+      const qty = Math.max(0, Number(it.metersTransferred ?? it.metersToTransfer ?? 0));
+      if (locationId === 'all') {
+        ensure(fid).transfersOutQty += qty;
+        ensure(fid).transfersInQty += qty;
+      } else {
+        if (fromId === locationId) ensure(fid).transfersOutQty += qty;
+        if (toId === locationId) ensure(fid).transfersInQty += qty;
+      }
+    });
+  });
+
+  (stockTransfers || []).forEach((st) => {
+    if (!st || seenStn.has(st.id)) return;
+    if (!isInReportDateBounds(st.date, datePreset, bounds)) return;
+
+    (st.items || []).forEach((it) => {
+      const fid = resolveFabricId(it.fabricId, (it as any).fabricCode);
+      if (!fid) return;
+      const qty = Math.max(0, Number(it.quantity || 0));
+      if (locationId === 'all') {
+        ensure(fid).transfersOutQty += qty;
+        ensure(fid).transfersInQty += qty;
+      } else {
+        if (st.fromLocationId === locationId) ensure(fid).transfersOutQty += qty;
+        if (st.toLocationId === locationId) ensure(fid).transfersInQty += qty;
+      }
+    });
+  });
+
+  const rows: ProductMovementRow[] = [];
+
+  fabrics.forEach((f) => {
+    if (!f) return;
+    if (categoryFilter !== 'all' && f.category !== categoryFilter) return;
+    const vendor = resolveFabricSupplier(f, suppliers);
+    if (q) {
+      const hay = `${f.name} ${f.code} ${f.barcode || ''} ${f.category} ${vendor.name}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+
+    const a = accMap[f.id] || {
+      purchasedInQty: 0,
+      transfersInQty: 0,
+      returnedInQty: 0,
+      soldOutQty: 0,
+      transfersOutQty: 0,
+      salesRevenue: 0,
+      cogs: 0,
+    };
+
+    const hasActivity =
+      a.purchasedInQty > 0 ||
+      a.transfersInQty > 0 ||
+      a.returnedInQty > 0 ||
+      a.soldOutQty > 0 ||
+      a.transfersOutQty > 0;
+    if (onlyMovedInPeriod && !hasActivity) return;
+
+    const closingStock = getStockForScope(f.stockByLocation, locationId);
+    const netMovementQty =
+      a.purchasedInQty +
+      a.transfersInQty +
+      a.returnedInQty -
+      a.soldOutQty -
+      a.transfersOutQty;
+    const estimatedOpeningStock = Math.max(0, closingStock - netMovementQty);
+    const grossProfit = a.salesRevenue - a.cogs;
+    const netSold = Math.max(0, a.soldOutQty - a.returnedInQty);
+    const availDenom = netSold + Math.max(0, closingStock);
+    const sellThroughPercent = availDenom > 0 ? (netSold / availDenom) * 100 : 0;
+
+    rows.push({
+      fabricId: f.id,
+      name: f.name,
+      code: f.code,
+      barcode: f.barcode || '',
+      category: f.category || 'Uncategorized',
+      unit: f.unit || 'meters',
+      vendorName: vendor.name,
+      estimatedOpeningStock: Number(estimatedOpeningStock.toFixed(2)),
+      purchasedInQty: Number(a.purchasedInQty.toFixed(2)),
+      transfersInQty: Number(a.transfersInQty.toFixed(2)),
+      returnedInQty: Number(a.returnedInQty.toFixed(2)),
+      soldOutQty: Number(a.soldOutQty.toFixed(2)),
+      transfersOutQty: Number(a.transfersOutQty.toFixed(2)),
+      netMovementQty: Number(netMovementQty.toFixed(2)),
+      closingStock: Number(closingStock.toFixed(2)),
+      salesRevenue: Number(a.salesRevenue.toFixed(2)),
+      cogs: Number(a.cogs.toFixed(2)),
+      grossProfit: Number(grossProfit.toFixed(2)),
+      sellThroughPercent: Number(sellThroughPercent.toFixed(1)),
+    });
+  });
+
+  rows.sort(
+    (a, b) =>
+      b.soldOutQty - a.soldOutQty ||
+      b.purchasedInQty - a.purchasedInQty ||
+      b.closingStock - a.closingStock
+  );
+
+  return {
+    dateRangeLabel: bounds.label,
+    rows,
+    totals: {
+      skuCount: rows.length,
+      totalPurchasedIn: Number(rows.reduce((s, r) => s + r.purchasedInQty, 0).toFixed(2)),
+      totalTransfersIn: Number(rows.reduce((s, r) => s + r.transfersInQty, 0).toFixed(2)),
+      totalReturnedIn: Number(rows.reduce((s, r) => s + r.returnedInQty, 0).toFixed(2)),
+      totalSoldOut: Number(rows.reduce((s, r) => s + r.soldOutQty, 0).toFixed(2)),
+      totalTransfersOut: Number(rows.reduce((s, r) => s + r.transfersOutQty, 0).toFixed(2)),
+      totalClosingStock: Number(rows.reduce((s, r) => s + r.closingStock, 0).toFixed(2)),
+      totalSalesRevenue: Number(rows.reduce((s, r) => s + r.salesRevenue, 0).toFixed(2)),
+      totalGrossProfit: Number(rows.reduce((s, r) => s + r.grossProfit, 0).toFixed(2)),
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 8.8 Profit & Loss Report (Structured Accounting Income Statement + Memo)
+// ----------------------------------------------------------------------------
+export interface ProfitAndLossLineItem {
+  code: string;
+  label: string;
+  section: 'revenue' | 'cogs' | 'expense' | 'summary' | 'memo';
+  amount: number;
+  note?: string;
+}
+
+export interface ProfitAndLossReportResult {
+  dateRangeLabel: string;
+  branchName: string;
+  metrics: ProfitMetricsSummary;
+  purchaseSpendInPeriod: number;
+  taxCollectedInPeriod: number;
+  operatingExpenseCount: number;
+  expenseCategories: Array<{ category: string; label: string; count: number; amount: number }>;
+  lines: ProfitAndLossLineItem[];
+}
+
+export function buildProfitAndLossReport(params: {
+  sales: SaleTransaction[];
+  returns: ReturnExchangeRecord[];
+  fabrics: FabricItem[];
+  cashTransactions: CashTransaction[];
+  supplierTransactions?: SupplierTransaction[];
+  locations: Location[];
+  locationId?: string;
+  datePreset?: ReportDatePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  nowRef?: Date;
+}): ProfitAndLossReportResult {
+  const {
+    sales = [],
+    returns = [],
+    fabrics = [],
+    cashTransactions = [],
+    supplierTransactions = [],
+    locations = [],
+    locationId = 'all',
+    datePreset = 'all',
+    customStartDate,
+    customEndDate,
+    nowRef = new Date(),
+  } = params;
+
+  const bounds = computeDateBounds(datePreset, customStartDate, customEndDate, nowRef);
+
+  const scopedSales = (sales || []).filter(
+    (s) =>
+      s &&
+      !isSaleVoided(s) &&
+      (locationId === 'all' || s.locationId === locationId) &&
+      isInReportDateBounds(s.date || (s as any).timestamp || (s as any).createdAt, datePreset, bounds)
+  );
+
+  const scopedReturns = (returns || []).filter(
+    (r) =>
+      r &&
+      (locationId === 'all' || r.locationId === locationId) &&
+      isInReportDateBounds(r.date, datePreset, bounds)
+  );
+
+  const scopedCash = (cashTransactions || []).filter(
+    (c) =>
+      c &&
+      (locationId === 'all' || !c.locationId || c.locationId === locationId) &&
+      isInReportDateBounds(c.date, datePreset, bounds)
+  );
+
+  const purchaseSpendInPeriod = (supplierTransactions || [])
+    .filter(
+      (t) =>
+        t &&
+        t.type === 'purchase_bill' &&
+        (locationId === 'all' || !t.locationId || t.locationId === locationId) &&
+        isInReportDateBounds(t.date, datePreset, bounds)
+    )
+    .reduce((s, t) => s + Math.max(0, Number(t.amount || 0)), 0);
+
+  const metrics = computePnlMetrics({
+    sales: scopedSales,
+    returns: scopedReturns,
+    fabrics,
+    cashTransactions: scopedCash,
+  });
+
+  const opexRows = scopedCash.filter(
+    (tx) =>
+      tx &&
+      tx.type === 'cash_out' &&
+      (tx.category === 'petty_cash' || tx.category === 'expense')
+  );
+
+  const expCatMap: Record<string, { category: string; label: string; count: number; amount: number }> = {};
+  opexRows.forEach((tx) => {
+    const key = tx.category;
+    const label = key === 'petty_cash' ? 'Petty Cash Operating Expenses' : 'Direct Store Operating Expenses';
+    if (!expCatMap[key]) expCatMap[key] = { category: key, label, count: 0, amount: 0 };
+    expCatMap[key].count += 1;
+    expCatMap[key].amount += Math.max(0, Number(tx.amount || 0));
+  });
+
+  const expenseCategories = Object.values(expCatMap).map((c) => ({
+    ...c,
+    amount: Number(c.amount.toFixed(2)),
+  }));
+
+  const lines: ProfitAndLossLineItem[] = [
+    {
+      code: '4000',
+      label: 'Gross Sales Revenue (incl. Exchanges)',
+      section: 'revenue',
+      amount: metrics.grossSales,
+      note: `${scopedSales.length} active bill(s)`,
+    },
+    {
+      code: '4100',
+      label: 'Less: Trade & Loyalty Discounts Granted',
+      section: 'revenue',
+      amount: -metrics.totalDiscounts,
+    },
+    {
+      code: '4200',
+      label: 'Less: Sales Returns & Refunds',
+      section: 'revenue',
+      amount: -metrics.totalReturns,
+      note: `POS: ${metrics.posReturns.toFixed(2)} · Terminal: ${metrics.standaloneReturns.toFixed(2)}`,
+    },
+    {
+      code: '4900',
+      label: 'Net Operating Revenue (Excl. Tax)',
+      section: 'summary',
+      amount: metrics.netSalesExclTax,
+    },
+    {
+      code: '5000',
+      label: 'Cost of Goods Sold (Sold COGS)',
+      section: 'cogs',
+      amount: metrics.soldCogs,
+    },
+    {
+      code: '5100',
+      label: 'Less: Returned Inventory Cost Restocked',
+      section: 'cogs',
+      amount: -metrics.returnedCogs,
+    },
+    {
+      code: '5900',
+      label: 'Net Cost of Goods Sold (COGS)',
+      section: 'summary',
+      amount: metrics.netCogs,
+    },
+    {
+      code: '6000',
+      label: `Gross Profit (${metrics.grossMarginPercent.toFixed(1)}% Margin)`,
+      section: 'summary',
+      amount: metrics.grossProfit,
+    },
+    ...expenseCategories.map((c, idx) => ({
+      code: `70${idx + 1}0`,
+      label: c.label,
+      section: 'expense' as const,
+      amount: c.amount,
+      note: `${c.count} voucher(s)`,
+    })),
+    {
+      code: '7900',
+      label: 'Total Operating Expenses (OpEx)',
+      section: 'summary',
+      amount: metrics.operatingExpenses,
+    },
+    {
+      code: '9000',
+      label: `Net Operating Profit / (Loss) (${metrics.netMarginPercent.toFixed(1)}% Margin)`,
+      section: 'summary',
+      amount: metrics.netProfit,
+    },
+    {
+      code: 'MEMO-1',
+      label: 'Memo: Output Tax / GST Collected (Liability)',
+      section: 'memo',
+      amount: metrics.totalTaxCollected,
+    },
+    {
+      code: 'MEMO-2',
+      label: 'Memo: Total Stock Purchase Bills in Period',
+      section: 'memo',
+      amount: Number(purchaseSpendInPeriod.toFixed(2)),
+    },
+  ];
+
+  return {
+    dateRangeLabel: bounds.label,
+    branchName: resolveLocationName(locations, locationId),
+    metrics,
+    purchaseSpendInPeriod: Number(purchaseSpendInPeriod.toFixed(2)),
+    taxCollectedInPeriod: metrics.totalTaxCollected,
+    operatingExpenseCount: opexRows.length,
+    expenseCategories,
+    lines,
+  };
+}
+
 

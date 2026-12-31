@@ -636,21 +636,6 @@ export function normalizeHeader(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-/**
- * Downloads a generated CSV string as a file in the browser
- */
-export function downloadCsvFile(filename: string, content: string) {
-  const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.setAttribute('href', url);
-  link.setAttribute('download', filename);
-  link.style.visibility = 'hidden';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
-}
 
 /**
  * Filters a column spec list to the user's selected column keys while always preserving
@@ -787,4 +772,53 @@ export function generateProductsCsvExport(
 export function generateTransfersCsvTemplate(locations: Location[], _fabrics: FabricItem[]): string {
   const specs = getTransferCsvColumnSpecs(locations);
   return specs.map((s) => s.key).join(',');
+}
+
+/**
+ * Joins cells into a formula-neutralized CSV row via sanitizeCsvField.
+ */
+export function buildCsvRow(cells: Array<string | number | boolean | null | undefined>): string {
+  return cells.map((cell) => sanitizeCsvField(cell)).join(',');
+}
+
+/**
+ * Downloads CSV content reliably in both browser iframes and Electron shells:
+ * prepends UTF-8 BOM (\uFEFF) so Excel preserves currency/Unicode characters,
+ * and defers URL.revokeObjectURL so async download streams never truncate to 0 bytes.
+ */
+export function downloadCsvFile(
+  filename: string,
+  csvLinesOrContent: string | string[]
+): boolean {
+  try {
+    const raw = Array.isArray(csvLinesOrContent)
+      ? csvLinesOrContent.join('\n')
+      : String(csvLinesOrContent || '');
+    const withBom = raw.startsWith('\uFEFF') ? raw : `\uFEFF${raw}`;
+    const safeName = filename.toLowerCase().endsWith('.csv') ? filename : `${filename}.csv`;
+    const blob = new Blob([withBom], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', safeName);
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => {
+      try {
+        if (link.parentNode) link.parentNode.removeChild(link);
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }, 2000);
+    return true;
+  } catch (err) {
+    console.error('Failed to download CSV file:', err);
+    return false;
+  }
 }

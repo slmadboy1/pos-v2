@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { X, ChevronRight, ArrowUpRight, ChevronLeft, AlertCircle } from 'lucide-react';
+import { X, ChevronRight, ArrowUpRight, ChevronLeft, AlertCircle, Download } from 'lucide-react';
 import {
   AnalyticsChannelFilter,
   DrilldownType,
   fetchIntelligenceDrilldown,
   IntelligenceDrilldownResponse,
 } from '../../../services/intelligenceService';
+import { buildCsvRow, downloadCsvFile } from '../../../utils/csvHelpers';
 import type { ActiveTab } from '../../../types';
 
 export interface DrilldownContext {
@@ -95,6 +96,98 @@ export const IntelligenceDrilldownDrawer: React.FC<IntelligenceDrilldownDrawerPr
   const total = data?.total || 0;
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + rows.length, total);
+
+  const handleExportDrilldownCsv = () => {
+    if (rows.length === 0) return;
+    let header: string[] = [];
+    let body: string[] = [];
+
+    if (context.type === 'sales') {
+      const hasProfit = rows.some((r) => typeof r.grossProfit === 'number');
+      header = ['Invoice', 'Date', 'Channel', 'Customer', 'Total', ...(hasProfit ? ['Gross Profit'] : [])];
+      body = rows.map((r) =>
+        buildCsvRow([
+          r.invoiceNumber || r.id,
+          String(r.date || '').slice(0, 10),
+          r.saleChannel === 'UNKNOWN' ? 'Unclassified' : r.saleChannel,
+          r.customerName || 'Walk-in',
+          Number(r.grandTotal || 0).toFixed(2),
+          ...(hasProfit ? [Number(r.grossProfit || 0).toFixed(2)] : []),
+        ])
+      );
+    } else if (context.type === 'returns') {
+      header = ['Return #', 'Original Invoice', 'Date', 'Channel', 'Refund Value'];
+      body = rows.map((r) =>
+        buildCsvRow([
+          r.returnNumber || r.id,
+          r.originalInvoiceNumber || '',
+          String(r.date || '').slice(0, 10),
+          r.saleChannel === 'UNKNOWN' ? 'Unclassified' : r.saleChannel,
+          Number(r.totalRefundValue || 0).toFixed(2),
+        ])
+      );
+    } else if (context.type === 'inventory') {
+      const hasVal = rows.some((r) => typeof r.stockValue === 'number');
+      header = ['Product', 'Code', 'Category', 'Stock Qty', ...(hasVal ? ['Stock Value'] : [])];
+      body = rows.map((r) =>
+        buildCsvRow([
+          r.name,
+          r.code,
+          r.category,
+          Number(r.stockQty || 0),
+          ...(hasVal ? [Number(r.stockValue || 0).toFixed(2)] : []),
+        ])
+      );
+    } else if (context.type === 'customers') {
+      const hasCredit = rows.some((r) => typeof r.outstandingBalance === 'number');
+      header = ['Customer', 'Phone', 'Type', 'Total Spent', ...(hasCredit ? ['Outstanding'] : [])];
+      body = rows.map((r) =>
+        buildCsvRow([
+          r.name,
+          r.phone || '',
+          r.type || '',
+          Number(r.totalSpent || 0).toFixed(2),
+          ...(hasCredit ? [Number(r.outstandingBalance || 0).toFixed(2)] : []),
+        ])
+      );
+    } else if (context.type === 'suppliers') {
+      header = ['Supplier', 'Purchases', 'Paid', 'Outstanding Payable'];
+      body = rows.map((r) =>
+        buildCsvRow([
+          r.companyName || r.name,
+          Number(r.totalPurchases || 0).toFixed(2),
+          Number(r.paidAmount || 0).toFixed(2),
+          Number(r.outstandingPayable || 0).toFixed(2),
+        ])
+      );
+    } else if (context.type === 'journal') {
+      header = ['Entry #', 'Date', 'Source Module', 'Channel', 'Total Debit'];
+      body = rows.map((r) =>
+        buildCsvRow([
+          r.entryNumber || r.id,
+          String(r.postingDate || '').slice(0, 10),
+          r.sourceModule || '',
+          r.saleChannel === 'UNKNOWN' ? 'Unclassified' : r.saleChannel,
+          Number(r.totalDebit || 0).toFixed(2),
+        ])
+      );
+    } else {
+      header = ['Date', 'Type', 'Description', 'Amount'];
+      body = rows.map((r) =>
+        buildCsvRow([
+          String(r.date || '').slice(0, 10),
+          r.type || '',
+          r.description || r.category || '',
+          Number(r.amount || 0).toFixed(2),
+        ])
+      );
+    }
+
+    downloadCsvFile(
+      `Intelligence_${context.type}_${context.fromDate}_to_${context.toDate}.csv`,
+      [buildCsvRow(header), ...body]
+    );
+  };
 
   const renderRows = () => {
     if (context.type === 'sales') {
@@ -376,6 +469,16 @@ export const IntelligenceDrilldownDrawer: React.FC<IntelligenceDrilldownDrawerPr
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {rows.length > 0 && (
+              <button
+                type="button"
+                onClick={handleExportDrilldownCsv}
+                className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export CSV
+              </button>
+            )}
             {context.targetTab && (
               <button
                 type="button"

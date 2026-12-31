@@ -53,6 +53,23 @@ export function resolveReturnedItemCostPrice(
   return Number(matched?.costPrice ?? 0) || 0;
 }
 
+export function isSaleVoided(sale: Partial<SaleTransaction> | null | undefined): boolean {
+  if (!sale) return false;
+  if ((sale as any).isVoided === true) return true;
+  const st = String((sale as any).status || '').trim().toLowerCase();
+  const pst = String((sale as any).paymentStatus || '').trim().toLowerCase();
+  return (
+    st === 'voided' ||
+    st === 'cancelled' ||
+    st === 'canceled' ||
+    st === 'void' ||
+    pst === 'voided' ||
+    pst === 'cancelled' ||
+    pst === 'canceled' ||
+    pst === 'void'
+  );
+}
+
 export function computePnlMetrics(params: {
   sales: SaleTransaction[];
   returns?: ReturnExchangeRecord[];
@@ -70,11 +87,7 @@ export function computePnlMetrics(params: {
   let returnedCogs = 0;
 
   sales.forEach((sale) => {
-    if (!sale) return;
-    if (
-      (sale as any).status === 'VOIDED' ||
-      (sale.paymentStatus as any) === 'VOIDED'
-    ) {
+    if (!sale || isSaleVoided(sale)) {
       return;
     }
 

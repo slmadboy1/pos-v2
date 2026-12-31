@@ -10218,8 +10218,28 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           limit: scope.limit,
           offset: scope.offset,
         });
-        const creditRows = await queryMysqlByIds(conn, 'customer_credit_accounts', 'customerId', paged.rows.map((c) => String(c.id)));
+        const custIds = paged.rows.map((c) => String(c.id));
+        const creditRows = await queryMysqlByIds(conn, 'customer_credit_accounts', 'customerId', custIds);
         for (const cr of creditRows) creditMap.set(String(cr.customerId || cr.id), cr);
+        // Fetch chronological customer credit ledger transactions for Customer Statement parity
+        var rawCreditTxs: Record<string, any>[] = [];
+        try {
+          if (custIds.length > 0) {
+            rawCreditTxs = await queryMysqlByIds(conn, 'customer_credit_txs', 'customerId', custIds);
+          } else {
+            const txPage = await queryMysqlPaged(conn, 'customer_credit_txs', {
+              whereSql: scope.effectiveBranch ? '`locationId` = ?' : '',
+              params: scope.effectiveBranch ? [scope.effectiveBranch] : [],
+              orderBySql: '`date` DESC, `id` DESC',
+              limit: 200,
+              offset: 0,
+            });
+            rawCreditTxs = txPage.rows;
+          }
+        } catch (err: any) {
+          if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'SCHEMA_TABLE_MISSING') throw err;
+          rawCreditTxs = [];
+        }
       } else if (fsDb) {
         const rawCust = await queryFirestoreFiltered(fsDb, 'customers', []);
         const filtered = rawCust.filter((c) => {
@@ -10231,15 +10251,25 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         });
         paged = applyDateAndPagination(filtered, ['createdAt'], '', '', scope.limit, scope.offset);
         const custIds = paged.rows.map((c) => String(c.id));
+        var rawCreditTxs: Record<string, any>[] = [];
         if (custIds.length > 0) {
           const chunks: string[][] = [];
           for (let i = 0; i < custIds.length; i += 30) chunks.push(custIds.slice(i, i + 30));
-          const creditBatches = await Promise.all(
-            chunks.map((chunk) => queryFirestoreFiltered(fsDb, 'customerCreditAccounts', [{ field: 'customerId', op: 'in', value: chunk }]))
-          );
+          const [creditBatches, txBatches] = await Promise.all([
+            Promise.all(
+              chunks.map((chunk) => queryFirestoreFiltered(fsDb, 'customerCreditAccounts', [{ field: 'customerId', op: 'in', value: chunk }]))
+            ),
+            Promise.all(
+              chunks.map((chunk) =>
+                queryFirestoreFiltered(fsDb, 'customerCreditTxs', [{ field: 'customerId', op: 'in', value: chunk }]).catch(() => [])
+              )
+            ),
+          ]);
           for (const cr of creditBatches.flat()) creditMap.set(String(cr.customerId || cr.id), cr);
+          rawCreditTxs = txBatches.flat();
         }
       } else {
+        var rawCreditTxs: Record<string, any>[] = [];
         paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
       }
 
@@ -10311,10 +10341,24 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           };
         })
         .filter(Boolean);
+      const allowedCustomerIdSet = new Set(scopedRows.map((c) => String(c.id)));
+      const customerCreditTxs = (rawCreditTxs || [])
+        .filter((tx) => {
+          if (!tx || !allowedCustomerIdSet.has(String(tx.customerId || ''))) return false;
+          if (scope.effectiveBranch && tx.locationId && String(tx.locationId).trim() !== scope.effectiveBranch) {
+            return false;
+          }
+          const rawDate = String(tx.date || tx.createdAt || '').slice(0, 10);
+          if (scope.fromDate && rawDate && rawDate < scope.fromDate) return false;
+          if (scope.toDate && rawDate && rawDate > scope.toDate) return false;
+          return true;
+        })
+        .map((tx) => coerceNumericFields(tx, ['amount', 'balanceAfter']));
       return {
         ...paged,
         rows: projected,
         creditAccounts,
+        customerCreditTxs,
         total: scope.effectiveBranch ? Math.min(paged.total, scopedRows.length < paged.rows.length ? projected.length : paged.total) : paged.total,
       };
     });
@@ -10327,6 +10371,21 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       let pagedSuppliers: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
       let pagedInv: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
       let scopedTxs: Record<string, any>[] = [];
+      let inwardPosOut: Record<string, any>[] = [];
+      let grnsOut: Record<string, any>[] = [];
+
+      const safeSupplierOptionalMysql = async (table: string, whereSql: string, params: any[], orderBySql: string) => {
+        if (!conn) return [];
+        try {
+          const res = await queryMysqlPaged(conn, table, { whereSql, params, orderBySql, limit: scope.limit, offset: 0 });
+          return res.rows;
+        } catch (err: any) {
+          if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR' || err?.code === 'SCHEMA_TABLE_MISSING') {
+            return [];
+          }
+          throw err;
+        }
+      };
 
       if (conn) {
         const supWhere: string[] = [];
@@ -10347,20 +10406,29 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         if (scope.effectiveBranch) { txWhere.push('`locationId` = ?'); txParams.push(scope.effectiveBranch); }
         if (scope.fromDate) { txWhere.push('LEFT(`date`, 10) >= ?'); txParams.push(scope.fromDate); }
         if (scope.toDate) { txWhere.push('LEFT(`date`, 10) <= ?'); txParams.push(scope.toDate); }
-        const [supRes, invRes, txRes] = await Promise.all([
+        const locOnlyWhere = scope.effectiveBranch ? '`locationId` = ?' : '';
+        const locOnlyParams = scope.effectiveBranch ? [scope.effectiveBranch] : [];
+
+        const [supRes, invRes, txRes, ipoRows, grnRows] = await Promise.all([
           queryMysqlPaged(conn, 'suppliers', { whereSql: supWhere.join(' AND '), params: supParams, orderBySql: '`id` ASC', limit: scope.limit, offset: scope.offset }),
           queryMysqlPaged(conn, 'supplier_invoices', { whereSql: invWhere.join(' AND '), params: invParams, orderBySql: '`invoiceDate` DESC, `id` DESC', limit: scope.limit, offset: scope.offset }),
           queryMysqlPaged(conn, 'supplier_transactions', { whereSql: txWhere.join(' AND '), params: txParams, orderBySql: '`date` DESC, `id` DESC', limit: scope.limit, offset: 0 }),
+          safeSupplierOptionalMysql('inward_purchase_orders', locOnlyWhere, locOnlyParams, '`orderDate` DESC, `id` DESC'),
+          safeSupplierOptionalMysql('goods_received_notes', locOnlyWhere, locOnlyParams, '`receivedDate` DESC, `id` DESC'),
         ]);
         pagedSuppliers = supRes;
         pagedInv = invRes;
         scopedTxs = txRes.rows;
+        inwardPosOut = ipoRows;
+        grnsOut = grnRows;
       } else if (fsDb) {
         const branchFilters = scope.effectiveBranch ? [{ field: 'locationId', op: '==', value: scope.effectiveBranch }] : [];
-        const [rawSuppliers, rawInvoices, rawTxs] = await Promise.all([
+        const [rawSuppliers, rawInvoices, rawTxs, rawIpos, rawGrns] = await Promise.all([
           queryFirestoreFiltered(fsDb, 'suppliers', branchFilters),
           queryFirestoreFiltered(fsDb, 'supplierInvoices', branchFilters),
           queryFirestoreFiltered(fsDb, 'supplierTransactions', branchFilters),
+          queryFirestoreFiltered(fsDb, 'inwardPurchaseOrders', branchFilters).catch(() => []),
+          queryFirestoreFiltered(fsDb, 'goodsReceivedNotes', branchFilters).catch(() => []),
         ]);
         const scopedSuppliers = rawSuppliers.filter((s) => {
           if (scope.effectiveBranch && s.locationId !== scope.effectiveBranch) return false;
@@ -10381,6 +10449,22 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           scope.limit,
           0
         ).rows;
+        inwardPosOut = applyDateAndPagination(
+          rawIpos.filter((p) => !scope.effectiveBranch || p.locationId === scope.effectiveBranch),
+          ['orderDate', 'createdAt'],
+          scope.fromDate,
+          scope.toDate,
+          scope.limit,
+          0
+        ).rows;
+        grnsOut = applyDateAndPagination(
+          rawGrns.filter((g) => !scope.effectiveBranch || g.locationId === scope.effectiveBranch),
+          ['receivedDate', 'createdAt'],
+          scope.fromDate,
+          scope.toDate,
+          scope.limit,
+          0
+        ).rows;
       } else {
         pagedSuppliers = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
         pagedInv = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
@@ -10393,6 +10477,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         coerceNumericFields(inv, ['subtotal', 'taxTotal', 'grandTotal', 'paidAmount', 'balanceDue', 'matchVarianceAmount'])
       );
       const txsOut = scopedTxs.map((tx) => coerceNumericFields(tx, ['amount']));
+      const normalizedIpos = inwardPosOut.map((po) =>
+        coerceNumericFields(po, ['subtotal', 'discountAmount', 'taxAmount', 'shippingCost', 'grandTotal', 'amountPaid', 'balanceDue'])
+      );
+      const normalizedGrns = grnsOut.map((g) =>
+        coerceNumericFields(g, ['totalOrderedQty', 'totalReceivedQty', 'totalAcceptedQty', 'totalRejectedQty', 'totalCostValue'])
+      );
       return {
         ...pagedInv,
         rows: invoicesOut,
@@ -10401,6 +10491,8 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         suppliersHasMore: pagedSuppliers.hasMore,
         supplierInvoices: invoicesOut,
         supplierTransactions: txsOut,
+        inwardPurchaseOrders: normalizedIpos,
+        goodsReceivedNotes: normalizedGrns,
         branchFilter: scope.effectiveBranch || 'all',
       };
     });
@@ -10830,6 +10922,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const canTransfers = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant', 'auditor'].includes(r);
       const canFloatAlerts = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'].includes(r);
       const canActivityLogs = ['super_admin', 'branch_admin', 'store_manager', 'auditor'].includes(r);
+      const canHandExchanges = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'].includes(r);
+      const canShifts = ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor'].includes(r);
+      const canStorefrontSessions = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'].includes(r);
+      const canSystemAlerts = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant', 'auditor'].includes(r);
       const hideCosts = ['cashier', 'staff', 'cutting_master', 'tailor_master'].includes(r);
       const limit = Math.min(Math.max(1, scope.limit || 200), 200);
       const branch = scope.effectiveBranch || '';
@@ -10872,8 +10968,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       let wholesaleOut: Record<string, any>[] = [];
       let tailoringOut: Record<string, any>[] = [];
       let transfersOut: Record<string, any>[] = [];
+      let stockTransferNotesOut: Record<string, any>[] = [];
       let floatAlertsOut: Record<string, any>[] = [];
       let activityLogsOut: Record<string, any>[] = [];
+      let handExchangesOut: Record<string, any>[] = [];
+      let shiftsOut: Record<string, any>[] = [];
+      let storefrontSessionsOut: Record<string, any>[] = [];
+      let systemAlertsOut: Record<string, any>[] = [];
 
       if (conn) {
         const locWhere = branch ? '`locationId` = ?' : '';
@@ -10881,7 +10982,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         const transferWhere = branch ? '(`fromLocationId` = ? OR `toLocationId` = ?)' : '';
         const transferParams = branch ? [branch, branch] : [];
 
-        const [rets, chqs, ws, tail, xfers, floats, logs] = await Promise.all([
+        const [rets, chqs, ws, tail, xfers, stns, floats, logs, handEx, shfts, sfSess, sysAl] = await Promise.all([
           canReturns
             ? safeMysqlList('returns', { whereSql: locWhere, params: locParams, orderBySql: '`date` DESC, `id` DESC' })
             : Promise.resolve([]),
@@ -10897,11 +10998,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           canTransfers
             ? safeMysqlList('stock_transfers', { whereSql: transferWhere, params: transferParams, orderBySql: '`id` DESC' })
             : Promise.resolve([]),
+          canTransfers
+            ? safeMysqlList('stock_transfer_notes', { whereSql: transferWhere, params: transferParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
           canFloatAlerts
             ? safeMysqlList('float_discrepancy_alerts', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
             : Promise.resolve([]),
           canActivityLogs
             ? safeMysqlList('activity_logs', { whereSql: locWhere, params: locParams, orderBySql: '`timestamp` DESC, `id` DESC', maxRows: Math.min(limit, 200) })
+            : Promise.resolve([]),
+          canHandExchanges
+            ? safeMysqlList('hand_exchanges', { whereSql: locWhere, params: locParams, orderBySql: '`date` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canShifts
+            ? safeMysqlList('pos_shifts', { whereSql: locWhere, params: locParams, orderBySql: '`openedAt` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canStorefrontSessions
+            ? safeMysqlList('storefront_sessions', { orderBySql: '`timestamp` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canSystemAlerts
+            ? safeMysqlList('system_alerts', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
             : Promise.resolve([]),
         ]);
 
@@ -10910,18 +11026,28 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         wholesaleOut = ws;
         tailoringOut = tail;
         transfersOut = xfers;
+        stockTransferNotesOut = stns;
         floatAlertsOut = floats;
         activityLogsOut = logs;
+        handExchangesOut = handEx;
+        shiftsOut = shfts;
+        storefrontSessionsOut = sfSess;
+        systemAlertsOut = sysAl;
       } else if (fsDb) {
         const locFilter = branch ? [{ field: 'locationId', op: '==', value: branch }] : [];
-        const [rets, chqs, ws, tail, xfers, floats, logs] = await Promise.all([
+        const [rets, chqs, ws, tail, xfers, stns, floats, logs, handEx, shfts, sfSess, sysAl] = await Promise.all([
           canReturns ? safeFsList('returns', locFilter) : Promise.resolve([]),
           canCheques ? safeFsList('cheques', locFilter) : Promise.resolve([]),
           canWholesale ? safeFsList('wholesaleOrders', locFilter) : Promise.resolve([]),
           canTailoring ? safeFsList('tailoringOrders', locFilter) : Promise.resolve([]),
           canTransfers ? safeFsList('stockTransfers', []) : Promise.resolve([]),
+          canTransfers ? safeFsList('stockTransferNotes', []) : Promise.resolve([]),
           canFloatAlerts ? safeFsList('floatDiscrepancyAlerts', locFilter) : Promise.resolve([]),
           canActivityLogs ? safeFsList('activityLogs', locFilter) : Promise.resolve([]),
+          canHandExchanges ? safeFsList('handExchanges', locFilter) : Promise.resolve([]),
+          canShifts ? safeFsList('posShifts', locFilter) : Promise.resolve([]),
+          canStorefrontSessions ? safeFsList('storefrontSessions', []) : Promise.resolve([]),
+          canSystemAlerts ? safeFsList('systemAlerts', locFilter) : Promise.resolve([]),
         ]);
 
         returnsOut = rets;
@@ -10931,13 +11057,20 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         transfersOut = xfers.filter(
           (t) => !branch || t.fromLocationId === branch || t.toLocationId === branch
         );
+        stockTransferNotesOut = stns.filter(
+          (t) => !branch || t.fromLocationId === branch || t.toLocationId === branch
+        );
         floatAlertsOut = floats;
         activityLogsOut = logs;
+        handExchangesOut = handEx;
+        shiftsOut = shfts;
+        storefrontSessionsOut = sfSess;
+        systemAlertsOut = sysAl;
       }
 
       // Apply strict numeric normalization & role-based cost redaction
       returnsOut = returnsOut.map((row) => {
-        const n = coerceNumericFields(row, ['totalRefundValue', 'taxReversedTotal', 'differenceAmount']);
+        const n = coerceNumericFields(row, ['totalRefundValue', 'taxReversedTotal', 'differenceAmount', 'exchangeItemsTotal']);
         if (!hideCosts) return n;
         const { costReversedTotal: _c, cogsReversed: _g, unitCost: _u, ...safeRow } = n;
         return safeRow;
@@ -10957,8 +11090,20 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         const { actualMaterialCost: _a, materialUnitCostAtConsumption: _m, ...safeRow } = n;
         return safeRow;
       });
+      stockTransferNotesOut = stockTransferNotesOut.map((row) => {
+        const n = coerceNumericFields(row, ['totalQty', 'totalValue', 'inTransitTotalCost']);
+        if (!hideCosts) return n;
+        const { inTransitTotalCost: _t, totalValue: _v, ...safeRow } = n;
+        return safeRow;
+      });
       floatAlertsOut = floatAlertsOut.map((row) => coerceNumericFields(row, ['amount', 'expectedCash', 'declaredFloat', 'discrepancyAmount']));
       activityLogsOut = activityLogsOut.map((row) => coerceNumericFields(row, ['amount']));
+      handExchangesOut = handExchangesOut.map((row) => coerceNumericFields(row, ['amount', 'settledAmount']));
+      shiftsOut = shiftsOut.map((row) => coerceNumericFields(row, [
+        'openingFloat', 'cashSales', 'cardSales', 'creditSales', 'chequeSales',
+        'totalSalesAmount', 'expectedCashAtClose', 'totalBillsProcessed', 'cashRefunds', 'cashExpenses', 'nonSaleCashIn',
+      ]));
+      storefrontSessionsOut = storefrontSessionsOut.map((row) => coerceNumericFields(row, ['durationSeconds']));
 
       return {
         returns: returnsOut,
@@ -10966,8 +11111,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         wholesaleOrders: wholesaleOut,
         tailoringOrders: tailoringOut,
         stockTransfers: transfersOut,
+        stockTransferNotes: stockTransferNotesOut,
         floatDiscrepancyAlerts: floatAlertsOut,
         activityLogs: activityLogsOut,
+        handExchanges: handExchangesOut,
+        shifts: shiftsOut,
+        storefrontSessions: storefrontSessionsOut,
+        systemAlerts: systemAlertsOut,
         branchFilter: branch || 'all',
       };
     });

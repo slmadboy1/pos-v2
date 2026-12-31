@@ -12,6 +12,7 @@ import {
   VendorReturn,
 } from '../types';
 import { SupplierInvoice } from '../types/erp';
+import { isSaleVoided } from './profitCalculation';
 
 export interface GroupedLedgerEntry extends SupplierTransaction {
   sourceTransactionIds: string[];
@@ -815,7 +816,7 @@ export function resolveCustomerVendorData(
     .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 
   const nonVoidedSalesTotal = linkedSales
-    .filter((s) => s.status !== 'VOIDED' && s.paymentStatus !== 'VOIDED')
+    .filter((s) => !isSaleVoided(s))
     .reduce((sum, s) => sum + Number(s.grandTotal || 0), 0);
 
   const rawCustTotalPurchases = Number(match?.customer?.totalPurchases || 0);
@@ -927,7 +928,7 @@ export function resolveCustomerVendorData(
   // Include non-credit / cash / card / wholesale POS sales bills not already in creditTxs
   linkedSales.forEach((sale) => {
     if (coveredInvoiceNos.has(sale.invoiceNumber)) return;
-    const isVoided = sale.status === 'VOIDED' || sale.paymentStatus === 'VOIDED';
+    const isVoided = isSaleVoided(sale);
     const items = resolveSaleLineItems(sale);
     const payments = safeParseObject<any>(sale.payments, {});
     let pm = 'cash';
