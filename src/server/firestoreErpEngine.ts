@@ -4170,6 +4170,11 @@ const ALLOWED_OPERATIONAL_COLLECTIONS = new Set([
   'customerCreditTxs',
   'cashTransactions',
   'supplierTransactions',
+  'supplierPaymentReminders',
+  'vendorReturns',
+  'rfqs',
+  'supplierQuotations',
+  'storefrontOrders',
   'inwardPurchaseOrders',
   'goodsReceivedNotes',
   'stockTransferNotes',
@@ -4184,10 +4189,19 @@ const ALLOWED_OPERATIONAL_COLLECTIONS = new Set([
   'suppliers',
   'staffUsers',
   'posShifts',
+  'dayClosingReports',
+  'fabricRemnants',
+  'handExchanges',
+  'tailoringOrders',
+  'bankAccounts',
+  'systemAlerts',
+  'floatDiscrepancyAlerts',
+  'branchChats',
   'fabrics',
   'pricingRules',
-  'wholesaleOrders',
-  'purchaseOrders',
+  'whatsAppNotifications',
+  'whatsAppCampaigns',
+  'whatsAppCrmRules',
 ]);
 
 const MANAGER_OR_ADMIN_ROLES = new Set(['super_admin', 'branch_admin', 'store_manager']);
@@ -4218,6 +4232,11 @@ const AUTHORITATIVE_FINANCIAL_COLLECTIONS = new Set([
   'supplierTransactions',
   'goodsReceivedNotes',
   'inwardPurchaseOrders',
+  'purchaseOrders',
+  'dayClosingReports',
+  'handExchanges',
+  'fabricRemnants',
+  'bankAccounts',
   'stockTransferNotes',
   'stockTransfers',
   'cheques',
@@ -4306,6 +4325,22 @@ const PROTECTED_CREDIT_ACCOUNT_FIELDS = new Set([
   'lastPaymentAmount',
   'lastSaleDate',
   'creditBalance',
+]);
+
+const PROTECTED_TAILORING_FIN_FIELDS = new Set([
+  'totalAmount',
+  'advancePaid',
+  'balanceDue',
+  'stitchingCharge',
+  'materialCharge',
+  'actualMaterialCost',
+  'materialUnitCostAtConsumption',
+  'paymentStatus',
+  'linkedFabricId',
+  'fabricMetersConsumed',
+  'metersConsumed',
+  'materialConsumedMovementId',
+  'materialConsumedAt',
 ]);
 
 const IMMUTABLE_LEDGER_COLLECTIONS = new Set([
@@ -4647,6 +4682,29 @@ export async function executeFirestoreOperationalBatch(params: {
 
         // SEC V16: Block stale overwrites / resurrection on already-committed authoritative ERP records
         if (item.op === 'set' && item.data) {
+          if (item.collection === 'bankAccounts') {
+            const changedBankFin = ['currentBalance', 'balance', 'openingBalance', 'availableBalance'].find(
+              (k) =>
+                item.data![k] !== undefined &&
+                Number(item.data![k] ?? 0) !== Number(existingData[k] ?? 0)
+            );
+            if (changedBankFin) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot overwrite bank account balance field "${changedBankFin}" via /api/erp/operational/commit.`
+              );
+            }
+          }
+          if (item.collection === 'tailoringOrders') {
+            const changedTailoringFin = Object.keys(item.data).find((k) => {
+              if (!PROTECTED_TAILORING_FIN_FIELDS.has(k)) return false;
+              return JSON.stringify(item.data![k] ?? null) !== JSON.stringify(existingData[k] ?? null);
+            });
+            if (changedTailoringFin) {
+              throw new Error(
+                `MUTATION_VIA_ATOMIC_ERP_ONLY: Cannot overwrite existing tailoring order field "${changedTailoringFin}" via /api/erp/operational/commit.`
+              );
+            }
+          }
           if (item.collection === 'customerCreditAccounts') {
             const changedFin = Object.keys(item.data).find((k) => {
               if (!PROTECTED_CREDIT_ACCOUNT_FIELDS.has(k)) return false;
@@ -4862,6 +4920,11 @@ const ALLOWED_MIGRATION_COLLECTIONS = new Set([
   'customerCreditTxs',
   'suppliers',
   'supplierTransactions',
+  'supplierPaymentReminders',
+  'vendorReturns',
+  'rfqs',
+  'supplierQuotations',
+  'purchaseOrders',
   'supplierInvoices',
   'paymentAllocations',
   'sales',
@@ -4871,12 +4934,15 @@ const ALLOWED_MIGRATION_COLLECTIONS = new Set([
   'cheques',
   'bankAccounts',
   'posShifts',
+  'dayClosingReports',
   'inwardPurchaseOrders',
   'goodsReceivedNotes',
   'stockTransferNotes',
   'stockTransfers',
   'tailoringOrders',
   'wholesaleOrders',
+  'storefrontOrders',
+  'storefrontSessions',
   'fabricRemnants',
   'handExchanges',
   'interBranchSettlements',
@@ -4891,7 +4957,79 @@ const ALLOWED_MIGRATION_COLLECTIONS = new Set([
   'activityLogs',
   'warehouseLocations',
   'pricingRules',
+  'systemAlerts',
+  'floatDiscrepancyAlerts',
+  'branchChats',
+  'whatsAppNotifications',
+  'whatsAppCampaigns',
+  'whatsAppCrmRules',
 ]);
+
+export async function exportAllFirestoreAdmin(params: {
+  db: FirestoreAdminLike;
+}): Promise<{
+  collections: Record<string, Array<{ id: string; data: Record<string, any> }>>;
+  totalRecords: number;
+  errors: string[];
+}> {
+  const { db } = params;
+  const collections: Record<string, Array<{ id: string; data: Record<string, any> }>> = {};
+  let totalRecords = 0;
+  const errors: string[] = [];
+
+  for (const colName of ALLOWED_MIGRATION_COLLECTIONS) {
+    try {
+      const snap = await db.collection(colName).get();
+      const docs: Array<{ id: string; data: Record<string, any> }> = [];
+      for (const docSnap of snap.docs || []) {
+        const rawData = typeof docSnap.data === 'function' ? docSnap.data() : docSnap.data;
+        if (!rawData || typeof rawData !== 'object') continue;
+        const cleanData = { ...rawData };
+        if (colName === 'staffUsers') {
+          delete cleanData.password;
+          delete cleanData.pin;
+          delete cleanData.passwordHash;
+          delete cleanData.pinHash;
+          delete cleanData.credentialSalt;
+          delete cleanData.sessionToken;
+        } else if (colName === 'storeSettings') {
+          if (cleanData.databaseConfig && typeof cleanData.databaseConfig === 'object') {
+            cleanData.databaseConfig = {
+              ...cleanData.databaseConfig,
+              password: '',
+              connectionUri:
+                typeof cleanData.databaseConfig.connectionUri === 'string' && cleanData.databaseConfig.connectionUri
+                  ? cleanData.databaseConfig.connectionUri.replace(/:([^:@]+)@/, ':***@')
+                  : '',
+            };
+          }
+          if (cleanData.dummyAdminSettings && typeof cleanData.dummyAdminSettings === 'object') {
+            cleanData.dummyAdminSettings = {
+              ...cleanData.dummyAdminSettings,
+              password: '',
+              pin: '',
+            };
+          }
+          if (cleanData.whatsAppSettings && typeof cleanData.whatsAppSettings === 'object') {
+            const cleanWa = { ...cleanData.whatsAppSettings };
+            delete cleanWa.metaAccessToken;
+            delete cleanWa.twilioAuthToken;
+            delete cleanWa.customWebhookSecret;
+            cleanData.whatsAppSettings = cleanWa;
+          }
+        }
+        docs.push({ id: String(docSnap.id), data: cleanData });
+      }
+      collections[colName] = docs;
+      totalRecords += docs.length;
+    } catch (err: any) {
+      collections[colName] = [];
+      errors.push(`${colName}: ${err?.message || 'read failed'}`);
+    }
+  }
+
+  return { collections, totalRecords, errors };
+}
 
 export async function pushMigrationToFirestoreAdmin(params: {
   db: FirestoreAdminLike;
@@ -4994,7 +5132,15 @@ const WIPE_OPERATIONAL_FIRESTORE_COLLECTIONS = [
   'storefrontOrders',
   'branchChats',
   'storefrontVisitors',
+  'storefrontSessions',
   'floatDiscrepancyAlerts',
+  'systemAlerts',
+  'dayClosingReports',
+  'supplierPaymentReminders',
+  'vendorReturns',
+  'whatsAppNotifications',
+  'whatsAppCampaigns',
+  'whatsAppCrmRules',
 ];
 
 export async function wipeOperationalFirestoreAdmin(params: {

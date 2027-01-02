@@ -356,8 +356,8 @@ unsealed empty database.
            "active": true,
            "isDummyAdmin": false
          },
-         "password": "<UNIQUE_16_PLUS_CHAR_PASSWORD>",
-         "pin": "<UNIQUE_6_PLUS_DIGIT_NON_SEQUENTIAL_PIN>"
+         "password": "<REPLACE_WITH_UNIQUE_16_PLUS_CHAR_PASSWORD>",
+         "pin": "<REPLACE_WITH_6_PLUS_DIGIT_SECURITY_PIN>"
        }'
 
    Windows Command Prompt (cmd.exe):
@@ -365,7 +365,7 @@ unsealed empty database.
        -H "Content-Type: application/json" ^
        -H "X-Requested-With: XMLHttpRequest" ^
        -H "X-Erp-Bootstrap-Secret: YOUR_BOOTSTRAP_SECRET" ^
-       -d "{\"config\":{\"activeProvider\":\"firestore\"},\"staffUser\":{\"id\":\"usr_superadmin\",\"name\":\"Primary Super Admin\",\"username\":\"superadmin\",\"role\":\"super_admin\",\"assignedLocationId\":\"all\",\"email\":\"owner@yourstore.com\",\"phone\":\"+10000000000\",\"active\":true,\"isDummyAdmin\":false},\"password\":\"<UNIQUE_16_PLUS_CHAR_PASSWORD>\",\"pin\":\"<UNIQUE_6_PLUS_DIGIT_NON_SEQUENTIAL_PIN>\"}"
+       -d "{\"config\":{\"activeProvider\":\"firestore\"},\"staffUser\":{\"id\":\"usr_superadmin\",\"name\":\"Primary Super Admin\",\"username\":\"superadmin\",\"role\":\"super_admin\",\"assignedLocationId\":\"all\",\"email\":\"owner@yourstore.com\",\"phone\":\"+10000000000\",\"active\":true,\"isDummyAdmin\":false},\"password\":\"<REPLACE_WITH_UNIQUE_16_PLUS_CHAR_PASSWORD>\",\"pin\":\"<REPLACE_WITH_6_PLUS_DIGIT_SECURITY_PIN>\"}"
 
 4. Verify HTTP `200`/`201` JSON confirms creation, and verify
    `GET https://YOUR_HOST/api/system/setup-status` now returns:

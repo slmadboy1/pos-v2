@@ -329,7 +329,8 @@ describe('Auto-Sync Custom Interval & Rebuilt RBAC Catalog', () => {
     const settingsGroup = MODULE_FEATURE_GROUPS.find((g) => g.moduleId === 'settings');
     expect(dashboardGroup).toBeDefined();
     expect(dashboardGroup?.features.some((f) => f.key === 'dashboard:alerts_security')).toBe(true);
-    expect(SETTINGS_TAB_CATALOG).toHaveLength(24);
+    expect(SETTINGS_TAB_CATALOG).toHaveLength(25);
+    expect(SETTINGS_TAB_CATALOG.some((t) => t.key === 'dashboard_settings')).toBe(true);
     expect(SETTINGS_TAB_CATALOG.some((t) => t.key === 'inventory_fields')).toBe(true);
     for (const tab of SETTINGS_TAB_CATALOG) {
       expect(settingsGroup?.features.some((f) => f.key === `settings:tab_${tab.key}`)).toBe(true);

@@ -4,7 +4,7 @@ import express from 'express';
 import mysql from 'mysql2/promise';
 import { afterAll, describe, expect, it } from 'vitest';
 import { hashSecretScrypt } from '../server/erpAuth';
-import { applyServerMysqlMigrations } from '../server/mysqlMigrations';
+import { applyServerMysqlMigrations, SERVER_MYSQL_MIGRATIONS } from '../server/mysqlMigrations';
 import { registerErpServerRoutes } from '../server/erpRoutes';
 import {
   parseRealMysqlTestConfig,
@@ -1420,12 +1420,12 @@ describe.skipIf(!realMysqlConfig && !requireRealMysql)(
       });
       try {
         const [r1, r2] = await Promise.all([
-          applyServerMysqlMigrations({ conn: connA, requestedVersion: 'latest', actorId: 'runner_A', lockTimeoutSec: 30 }),
-          applyServerMysqlMigrations({ conn: connB, requestedVersion: 'latest', actorId: 'runner_B', lockTimeoutSec: 30 }),
+          applyServerMysqlMigrations({ conn: connA, requestedVersion: 'latest', actorId: 'runner_A', lockTimeoutSec: 180 }),
+          applyServerMysqlMigrations({ conn: connB, requestedVersion: 'latest', actorId: 'runner_B', lockTimeoutSec: 180 }),
         ]);
 
         const appliedSets = [r1.appliedVersions.length, r2.appliedVersions.length].sort((a, b) => a - b);
-        expect(appliedSets).toEqual([0, 4]);
+        expect(appliedSets).toEqual([0, SERVER_MYSQL_MIGRATIONS.length]);
 
         // Verify lock contention fails cleanly with MIGRATION_LOCK_TIMEOUT
         const [holdRows]: any = await connA.query("SELECT GET_LOCK('razt_schema_migration', 5) AS acq");

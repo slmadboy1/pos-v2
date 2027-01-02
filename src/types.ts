@@ -567,6 +567,79 @@ export type ChequeAccountingState =
   | 'recalculated_on_bounce'
   | 'none';
 
+export type ChequeStatus =
+  | 'pending'
+  | 'deposited'
+  | 'presented'
+  | 'cleared'
+  | 'bounced'
+  | 'on_hold'
+  | 'returned'
+  | 'replaced'
+  | 'cancelled'
+  | 'endorsed';
+
+export type ChequeReminderPreset =
+  | '7d_before'
+  | '3d_before'
+  | '1d_before'
+  | 'on_date'
+  | 'custom';
+
+export type ChequeReminderRepeatMode = 'none' | 'hourly' | 'daily';
+
+export interface ChequeReminderHistoryEntry {
+  id: string;
+  timestamp: string;
+  event: 'created' | 'triggered' | 'snoozed' | 'dismissed' | 'completed' | 'missed' | 'expiry_scheduled';
+  note?: string;
+  snoozedUntil?: string;
+  actor?: string;
+}
+
+export interface ChequeReminderConfig {
+  enabled: boolean;
+  preset: ChequeReminderPreset;
+  scheduledAt: string; // ISO datetime string
+  repeatMode: ChequeReminderRepeatMode;
+  repeatUntilDate?: string; // Optional YYYY-MM-DD end date
+  snoozedUntil?: string; // ISO datetime string
+  lastTriggeredAt?: string;
+  dismissedAt?: string; // Dismissing hides the toast without stopping repeating alarms
+  completedAt?: string; // Only pressing Done sets completedAt and stops repeating alarms
+  isExpiryAuto?: boolean;
+  notes?: string;
+  history: ChequeReminderHistoryEntry[];
+}
+
+export interface ChequeAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  dataUrl: string;
+  uploadedAt: string;
+  uploadedBy?: string;
+}
+
+export interface ChequeManagerSettings {
+  validityDays: number; // e.g., 90 or 180 days from cheque date
+  expiryWarningDays: number; // e.g., 15 days before expiry
+  autoExpiryReminders: boolean;
+  backupRetentionDays: number; // e.g., 30 days
+  autoDailyBackup: boolean;
+  defaultBanksByPartyKey: Record<string, string>;
+}
+
+export interface ChequeBackupSnapshot {
+  id: string;
+  createdAt: string;
+  source: 'manual' | 'auto_daily' | 'pre_restore';
+  chequeCount: number;
+  archivedCount: number;
+  cheques: ChequeRecord[];
+}
+
 export interface ChequeStatusHistoryEntry {
   timestamp: string;
   status: string;
@@ -578,18 +651,26 @@ export interface ChequeRecord {
   id: string;
   chequeNumber: string;
   bankName: string;
+  branchName?: string;
+  accountReference?: string;
   type: 'received' | 'issued';
   partyId?: string; // Linked Customer ID or Supplier ID
   partyName: string; // Customer or Supplier name
   partyType?: 'customer' | 'supplier' | 'weaver' | 'other';
   amount: number;
-  issueDate: string;
-  dueDate: string;
-  status: 'pending' | 'cleared' | 'bounced' | 'deposited' | 'cancelled';
+  issueDate: string; // Cheque date
+  dueDate: string; // Maturity / expected date
+  receivedOrIssuedDate?: string;
+  expectedDepositDate?: string;
+  status: ChequeStatus;
   locationId: string;
   notes?: string;
   relatedInvoiceOrPo?: string;
   bankAccountId?: string; // Business bank account for deposit/clearing or issued disbursement
+  // Own vs. Third-Party Cheque Ownership
+  isOwnCheque?: boolean;
+  originalOwnerName?: string;
+  originalOwnerAccount?: string;
   // Accounting Reconciliation & Audit Fields
   accountingState?: ChequeAccountingState;
   partyAccountDeltaApplied?: number;
@@ -599,7 +680,8 @@ export interface ChequeRecord {
   clearedDate?: string;
   bouncedDate?: string;
   bounceReason?: string;
-  // Third-Party Cheque Endorsement (Customer cheque distributed/endorsed to a Supplier)
+  replacedByChequeId?: string;
+  // Third-Party Cheque Endorsement (Customer cheque distributed/endorsed to a Supplier or Party)
   isThirdPartyEndorsed?: boolean;
   endorsedToSupplierId?: string;
   endorsedToSupplierName?: string;
@@ -610,11 +692,18 @@ export interface ChequeRecord {
   endorsedSupplierDeltaApplied?: number;
   endorsedSupplierTxId?: string;
   statusHistory?: ChequeStatusHistoryEntry[];
-  // Reminder Settings
+  // Archive / Data Safety
+  isArchived?: boolean;
+  archivedAt?: string;
+  archivedBy?: string;
+  // Reminder Settings (legacy + alarm-style recurring config)
   reminderDate?: string;
   reminderEnabled?: boolean;
   reminderDaysBefore?: number;
   reminderNotes?: string;
+  reminderConfig?: ChequeReminderConfig | null;
+  // Cheque Scans & Attachments (JPG, PNG, WebP, GIF, PDF)
+  attachments?: ChequeAttachment[];
 }
 
 export interface SupplierPaymentReminder {
@@ -754,15 +843,161 @@ export interface StockTransfer {
   notes?: string;
 }
 
+export type WhatsAppApiProvider = 'wa_link' | 'meta_cloud' | 'twilio' | 'custom_webhook';
+
+export type WhatsAppTemplateKey =
+  | 'pos_invoice'
+  | 'credit_overdue'
+  | 'cheque_due'
+  | 'cheque_bounced'
+  | 'tailoring_ready'
+  | 'supplier_remittance'
+  | 'transfer_dispatch'
+  | 'loyalty_milestone'
+  | 'promo_campaign';
+
+export interface WhatsAppAutomationSettings {
+  enabled: boolean;
+  provider: WhatsAppApiProvider;
+  defaultCountryCode: string; // e.g. '+94' or '+91' or '+1'
+  // Meta Cloud API v21.0 (non-secret metadata only; token stored isolated on server)
+  metaPhoneNumberId?: string;
+  metaBusinessAccountId?: string;
+  metaApiVersion?: string;
+  hasMetaAccessToken?: boolean;
+  // Twilio WhatsApp Business API (token stored isolated on server)
+  twilioAccountSid?: string;
+  twilioFromNumber?: string;
+  hasTwilioAuthToken?: boolean;
+  // Custom HTTPS Gateway / Webhook (signing secret stored isolated on server)
+  customWebhookUrl?: string;
+  customWebhookHeaderName?: string;
+  hasCustomWebhookSecret?: boolean;
+  // Delivery, Rate Limits & Offline Resilience
+  queueWhenOffline: boolean;
+  autoRetryOfflineOnReconnect: boolean;
+  fallbackToWaLinkWhenGatewayDown: boolean;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string; // e.g. '21:30'
+  quietHoursEnd: string;   // e.g. '08:30'
+  maxMessagesPerMinute: number;
+  crmCooldownHours: number;
+  autoRunCrmOnLoad: boolean;
+  // Automated CRM Triggers
+  autoSendCreditReminder: boolean;
+  autoSendChequeDueAlert: boolean;
+  autoSendChequeBounceAlert: boolean;
+  autoSendTailoringReady: boolean;
+  autoSendSupplierDueAlert: boolean;
+  autoSendLoyaltyMilestone: boolean;
+  autoSendWinbackAlert: boolean;
+  // Editable Message Templates
+  templates: Record<WhatsAppTemplateKey, string>;
+}
+
 export interface WhatsAppNotification {
   id: string;
   timestamp: string;
   recipientName: string;
   recipientPhone: string;
-  type: 'invoice' | 'wholesale_update' | 'cheque_alert' | 'loyalty_milestone' | 'quote_inquiry' | 'receipt' | 'tailoring_update';
+  type:
+    | 'invoice'
+    | 'wholesale_update'
+    | 'cheque_alert'
+    | 'loyalty_milestone'
+    | 'quote_inquiry'
+    | 'receipt'
+    | 'tailoring_update'
+    | 'credit_reminder'
+    | 'supplier_reminder'
+    | 'marketing_campaign'
+    | 'crm_alert'
+    | 'test_message';
   message: string;
-  status: 'sent' | 'delivered' | 'read';
+  status: 'sent' | 'delivered' | 'read' | 'queued_offline' | 'failed';
   referenceId?: string;
+  provider?: WhatsAppApiProvider;
+  locationId?: string;
+  campaignId?: string;
+  crmRuleId?: string;
+  templateKey?: WhatsAppTemplateKey | string;
+  externalMessageId?: string;
+  errorMessage?: string;
+  queuedOffline?: boolean;
+  recipientType?: 'customer' | 'supplier' | 'staff' | 'other';
+  recipientId?: string;
+}
+
+export type WhatsAppCampaignAudience =
+  | 'all_customers'
+  | 'vip_loyalty'
+  | 'overdue_credit'
+  | 'dormant_30d'
+  | 'tailoring_customers'
+  | 'wholesale_buyers'
+  | 'custom_selection';
+
+export interface WhatsAppCampaign {
+  id: string;
+  name: string;
+  audienceSegment: WhatsAppCampaignAudience;
+  targetCity?: string;
+  minPurchases?: number;
+  messageTemplate: string;
+  recipientCount: number;
+  sentCount: number;
+  queuedCount: number;
+  failedCount: number;
+  status: 'draft' | 'scheduled' | 'completed' | 'partially_queued' | 'failed';
+  locationId: string;
+  createdBy: string;
+  createdAt: string;
+  sentAt?: string;
+  notes?: string;
+}
+
+export type WhatsAppCrmTriggerType =
+  | 'credit_overdue'
+  | 'cheque_due_soon'
+  | 'cheque_bounced'
+  | 'tailoring_ready'
+  | 'supplier_payment_due'
+  | 'loyalty_tier_vip'
+  | 'winback_inactive';
+
+export interface WhatsAppCrmRule {
+  id: string;
+  name: string;
+  triggerType: WhatsAppCrmTriggerType;
+  enabled: boolean;
+  daysOffset: number; // e.g., 3 days before cheque due, or 7 days overdue
+  minAmountThreshold?: number;
+  cooldownHours: number;
+  templateText: string;
+  locationId: string;
+  lastRunAt?: string;
+  lastDispatchedCount?: number;
+  createdBy?: string;
+  updatedAt?: string;
+}
+
+export interface WhatsAppOfflineOutboxItem {
+  id: string;
+  createdAt: string;
+  recipientName: string;
+  recipientPhone: string;
+  recipientType?: 'customer' | 'supplier' | 'staff' | 'other';
+  recipientId?: string;
+  type: WhatsAppNotification['type'];
+  message: string;
+  referenceId?: string;
+  campaignId?: string;
+  crmRuleId?: string;
+  templateKey?: string;
+  locationId?: string;
+  retries: number;
+  status: 'pending' | 'retrying' | 'failed';
+  lastError?: string;
 }
 
 export interface Supplier {
@@ -843,6 +1078,47 @@ export interface PaymentMethodMaster {
   isActive: boolean;
   requiresReference?: boolean;
   iconName?: string;
+}
+
+export interface DashboardVisibilitySettings {
+  // Default landing view & switcher
+  defaultViewMode?: 'executive' | 'operations';
+  showViewModeSwitcher?: boolean;
+
+  // Executive Intelligence View
+  showExecutiveIntelligence?: boolean;
+  showIntelOverviewTab?: boolean;
+  showIntelProfitTab?: boolean;
+  showIntelTextileTab?: boolean;
+  showIntelBranchesTab?: boolean;
+  showIntelCashTab?: boolean;
+  showChequeWidgetOnExecutive?: boolean;
+
+  // Operations & Alerts View Sections
+  showWelcomeBanner?: boolean;
+  showQuickActions?: boolean;
+  showKpiCardsRow?: boolean;
+  showSalesKpi?: boolean;
+  showInventoryKpi?: boolean;
+  showOpsKpi?: boolean;
+  showTransfersKpi?: boolean;
+  showChequeWidgetOnOperations?: boolean;
+  showSecurityAlerts?: boolean;
+  showFloatAlerts?: boolean;
+  showOperationalAlertCenter?: boolean;
+  showRoleWorkspace?: boolean;
+  showWebsiteAnalytics?: boolean;
+  showModuleDirectory?: boolean;
+
+  // Cheque Manager Overview Widget Sub-Controls
+  chequeShowDueToday?: boolean;
+  chequeShowNeedAttention?: boolean;
+  chequeShowActiveReminders?: boolean;
+  chequeShowInHand?: boolean;
+  chequeShowWithParties?: boolean;
+  chequeShowExpiringSoon?: boolean;
+  chequeShowQuickSummaryStrip?: boolean;
+  chequeShowQuickNavLinks?: boolean;
 }
 
 export interface StoreSettings {
@@ -950,12 +1226,13 @@ export interface StoreSettings {
   requireReceiptForReturns?: boolean;
   maxCashDiscrepancyVariance?: number;
 
-  // WhatsApp Automation Settings
+  // WhatsApp Automation & CRM Settings
   whatsAppSenderName: string;
   whatsAppBusinessPhone: string;
   autoSendInvoiceOnCheckout: boolean;
   autoSendTransferDispatchAlert: boolean;
   autoSendSupplierPaymentVoucher: boolean;
+  whatsAppSettings?: WhatsAppAutomationSettings;
 
   // Common Hardware Printers
   selectedReceiptPrinterId: string;
@@ -977,6 +1254,12 @@ export interface StoreSettings {
 
   // Operational Feature Modules (Customizable & Enable/Disable)
   featureModules?: StoreFeatureModules;
+
+  // Main Dashboard & Widget Visibility Settings (Persisted in MySQL store_settings.settingsJson / Firestore)
+  dashboardSettings?: DashboardVisibilitySettings;
+
+  // Cheque Manager Settings (validity window, auto expiry alerts, backup retention — synced with MySQL/Firestore)
+  chequeManagerSettings?: ChequeManagerSettings;
 
   // Dummy Admin / Audit Masking Configuration
   dummyAdminSettings?: DummyAdminSettings;

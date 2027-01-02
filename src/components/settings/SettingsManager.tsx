@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
+import { getActiveDatabaseProvider } from '../../lib/databaseRouter';
 import { getCurrencySymbol } from '../../utils/currencyUtils';
 import {
   Building2,
@@ -49,6 +50,7 @@ import {
   CloudOff,
   RefreshCw,
   Zap,
+  LayoutDashboard,
 } from 'lucide-react';
 import { Location, StoreSettings, ReceiptPartKey, ReceiptFontWeightLevel, ReceiptPartPreference, InvoiceHeaderSettings, DocumentPaperSectionKey, DocumentSectionPaperConfig } from '../../types';
 import { DEFAULT_WEB_CUSTOMIZER, INITIAL_STORE_SETTINGS } from '../../data/initialData';
@@ -60,6 +62,12 @@ import {
   verifySuperuserWipeCredentials,
   WIPE_CONFIRMATION_PHRASE,
 } from '../../utils/wipeSecurityUtils';
+import { validateBackupJsonStructure } from '../../utils/securityUtils';
+import {
+  BackupSnapshotSummary,
+  buildSystemBackupFilename,
+  summarizeBackupSnapshot,
+} from '../../utils/systemBackupUtils';
 import { LogosBrandingTab } from './LogosBrandingTab';
 import { CategoriesMastersTab } from './CategoriesMastersTab';
 import { AccessControlTab } from './AccessControlTab';
@@ -69,6 +77,8 @@ import { BarcodeSettingsTab } from './BarcodeSettingsTab';
 import { DatabaseMigrationTab } from './DatabaseMigrationTab';
 import { InvoiceHeaderCustomizer } from './InvoiceHeaderCustomizer';
 import { FeatureModulesTab } from './FeatureModulesTab';
+import { DashboardSettingsTab } from './DashboardSettingsTab';
+import { WhatsAppSettingsTab } from './WhatsAppSettingsTab';
 import { LoyaltySettingsTab } from './LoyaltySettingsTab';
 import { WebCustomizerTab } from './WebCustomizerTab';
 import { BulkImageSettingsTab } from './BulkImageSettingsTab';
@@ -91,6 +101,7 @@ type SettingsTab =
   | 'branch_chat'
   | 'offline_storage'
   | 'feature_modules'
+  | 'dashboard_settings'
   | 'bulk_images'
   | 'loyalty'
   | 'logos'
@@ -203,7 +214,8 @@ export const SettingsManager: React.FC = () => {
     deleteBankAccount,
     updateBankAccountBalance,
     exportAllData,
-    importAllData,
+    exportFullSystemBackup,
+    restoreFullSystemBackup,
     wipeAllDataExceptSettings,
     currentUser,
     staffUsers,
@@ -305,7 +317,7 @@ export const SettingsManager: React.FC = () => {
   useEffect(() => {
     if (!canAccessSettingsTab(activeTab)) {
       const allTabs: SettingsTab[] = [
-        'company', 'pos_terminals', 'feature_modules', 'bulk_images', 'loyalty', 'logos', 'categories',
+        'company', 'pos_terminals', 'feature_modules', 'dashboard_settings', 'bulk_images', 'loyalty', 'logos', 'categories',
         'printers', 'barcodes', 'locations', 'inter_branch_clearing', 'invoice', 'receipt_fonts', 'pos_rules',
         'branch_chat', 'whatsapp', 'banks', 'offline_storage', 'access_control', 'web_customizer',
         'dummy_admin', 'backup', 'database_migration'
@@ -499,16 +511,24 @@ export const SettingsManager: React.FC = () => {
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   );
 
-  const handleSaveSettings = async (e?: React.FormEvent, customSettings?: StoreSettings) => {
+  const handleSaveSettings = async (e?: React.FormEvent, customSettings?: StoreSettings): Promise<boolean> => {
     if (e && typeof e.preventDefault === 'function') e.preventDefault();
     const settingsToSave = customSettings || formSettings;
     const ok = await updateStoreSettings(settingsToSave);
     setLastSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
     if (ok) {
-      triggerSuccess('Store & System Settings successfully persisted to Cloud Database (Firestore)!');
+      const provider = getActiveDatabaseProvider();
+      const dbLabel =
+        provider === 'mysql'
+          ? 'MySQL Database'
+          : provider === 'firestore'
+          ? 'Cloud Database (Firestore)'
+          : 'Local Storage';
+      triggerSuccess(`Store & System Settings successfully persisted to ${dbLabel}!`);
     } else {
       triggerSuccess('Settings updated and stored in queue for cloud synchronization.');
     }
+    return ok;
   };
 
   const updateSetting = <K extends keyof StoreSettings>(key: K, value: StoreSettings[K]) => {
@@ -649,41 +669,88 @@ export const SettingsManager: React.FC = () => {
   // -------------------------------------------------------------
   // Backup / Restore Handlers
   // -------------------------------------------------------------
-  const handleDownloadBackup = () => {
-    const jsonStr = exportAllData();
+  const [isExportingBackup, setIsExportingBackup] = useState(false);
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
+  const [pendingRestore, setPendingRestore] = useState<{
+    fileName: string;
+    jsonText: string;
+    summary: BackupSnapshotSummary;
+  } | null>(null);
+  const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
+  const [downloadSafetyBeforeRestore, setDownloadSafetyBeforeRestore] = useState(true);
+
+  const activeDbProviderLabel =
+    formSettings.databaseConfig?.activeProvider === 'mysql'
+      ? 'MySQL Server'
+      : formSettings.databaseConfig?.activeProvider === 'firestore'
+      ? 'Cloud Firestore'
+      : 'Local Storage';
+
+  const triggerJsonDownload = (jsonStr: string, fileName: string) => {
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `textile_suite_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = fileName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    triggerSuccess('Complete system backup JSON generated and downloaded.');
+  };
+
+  const handleDownloadBackup = async () => {
+    setIsExportingBackup(true);
+    setBackupStatus(null);
+    try {
+      const result = await exportFullSystemBackup();
+      const fileName = buildSystemBackupFilename(result.source);
+      triggerJsonDownload(result.json, fileName);
+      if (result.warning) {
+        setBackupStatus({
+          type: 'success',
+          message: `Downloaded ${fileName} (${result.recordCount.toLocaleString()} records). Note: ${result.warning}`,
+        });
+      } else {
+        setBackupStatus({
+          type: 'success',
+          message: `Downloaded complete ${result.source.toUpperCase()} backup: ${fileName} (${result.recordCount.toLocaleString()} records).`,
+        });
+      }
+      triggerSuccess('Complete system backup JSON generated and downloaded.');
+    } catch (err: any) {
+      setBackupStatus({
+        type: 'error',
+        message: `Backup export failed: ${err?.message || 'Unexpected error'}`,
+      });
+    } finally {
+      setIsExportingBackup(false);
+    }
   };
 
   const handleRestoreFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input value so the same file can be re-selected immediately
+    e.target.value = '';
     if (!file) return;
 
     const reader = new FileReader();
     reader.onload = (event) => {
       try {
-        const text = event.target?.result as string;
-        const ok = importAllData(text);
-        if (ok) {
-          setBackupStatus({
-            type: 'success',
-            message: 'System data and settings successfully restored from backup file!',
-          });
-          triggerSuccess('Backup restored successfully.');
-        } else {
+        const text = String(event.target?.result || '');
+        const parsed = JSON.parse(text);
+        const validation = validateBackupJsonStructure(parsed);
+        if (!validation.valid) {
           setBackupStatus({
             type: 'error',
-            message: 'Failed to restore: Invalid backup file format or corrupt schema.',
+            message: `Invalid backup file: ${validation.reason || 'Corrupt schema.'}`,
           });
+          return;
         }
+        const summary = summarizeBackupSnapshot(parsed);
+        setRestoreMode('merge');
+        setDownloadSafetyBeforeRestore(true);
+        setBackupStatus(null);
+        setPendingRestore({ fileName: file.name, jsonText: text, summary });
       } catch (err: any) {
         setBackupStatus({
           type: 'error',
@@ -692,6 +759,49 @@ export const SettingsManager: React.FC = () => {
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestore) return;
+    setIsRestoringBackup(true);
+    try {
+      if (downloadSafetyBeforeRestore) {
+        try {
+          const safety = await exportFullSystemBackup();
+          triggerJsonDownload(
+            safety.json,
+            `textile_suite_PRE_RESTORE_SAFETY_${new Date().toISOString().slice(0, 19).replace(/[:.]/g, '-')}.json`
+          );
+        } catch {
+          triggerJsonDownload(
+            exportAllData(),
+            `textile_suite_PRE_RESTORE_SAFETY_${new Date().toISOString().slice(0, 19).replace(/[:.]/g, '-')}.json`
+          );
+        }
+      }
+
+      const result = await restoreFullSystemBackup(pendingRestore.jsonText, { mode: restoreMode });
+      if (result.success) {
+        setPendingRestore(null);
+        setBackupStatus({
+          type: 'success',
+          message: result.message,
+        });
+        triggerSuccess('Backup restored successfully.');
+      } else {
+        setBackupStatus({
+          type: 'error',
+          message: result.message,
+        });
+      }
+    } catch (err: any) {
+      setBackupStatus({
+        type: 'error',
+        message: `Restore failed: ${err?.message || 'Unexpected error'}`,
+      });
+    } finally {
+      setIsRestoringBackup(false);
+    }
   };
 
   // -------------------------------------------------------------
@@ -962,6 +1072,24 @@ export const SettingsManager: React.FC = () => {
       icon: Sliders,
       isVisible: canAccessSettingsTab('feature_modules'),
       keywords: 'feature modules toggles enable disable tailoring remnants cheques hand exchange petty cash bill tracking',
+    },
+    {
+      id: 'dashboard_settings',
+      htmlId: 'settings-tab-dashboard-settings',
+      group: 'pos_sales',
+      title: 'Dashboard & Widgets',
+      subtitle: 'Show / Hide Cards, Alerts & BI Tabs',
+      badge: (
+        <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider ${
+          activeTab === 'dashboard_settings' ? 'bg-indigo-700 text-white' : 'bg-indigo-100 text-indigo-800'
+        }`}>
+          Layout
+        </span>
+      ),
+      icon: LayoutDashboard,
+      iconColor: 'text-indigo-500',
+      isVisible: canAccessSettingsTab('dashboard_settings'),
+      keywords: 'dashboard settings widgets toggle show hide kpi cards alerts cheque overview executive intelligence operations website analytics mysql',
     },
     {
       id: 'loyalty',
@@ -1968,6 +2096,11 @@ export const SettingsManager: React.FC = () => {
 
           {/* TAB: FEATURE MODULES CONFIGURATION */}
           {activeTab === 'feature_modules' && <FeatureModulesTab />}
+
+          {/* TAB: DASHBOARD LAYOUT & WIDGET VISIBILITY */}
+          {activeTab === 'dashboard_settings' && (
+            <DashboardSettingsTab onNotify={triggerSuccess} />
+          )}
 
           {/* TAB: CUSTOMER LOYALTY DISCOUNT & REWARDS SETUP */}
           {activeTab === 'loyalty' && <LoyaltySettingsTab />}
@@ -4531,106 +4664,14 @@ export const SettingsManager: React.FC = () => {
             </div>
           )}
 
-          {/* TAB 5: WHATSAPP AUTOMATION */}
+          {/* TAB 5: WHATSAPP AUTOMATION & MARKETING API */}
           {activeTab === 'whatsapp' && (
-            <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-5">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide flex items-center gap-2">
-                  <span>WhatsApp Business Notification Engine</span>
-                  <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">
-                    Connected
-                  </span>
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Trigger automated digital receipts, stock transfer notifications, and supplier remittance slips directly to mobile devices.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                <div>
-                  <label className="font-semibold text-slate-700 block mb-1">WhatsApp Business Sender Name</label>
-                  <input
-                    type="text"
-                    value={formSettings.whatsAppSenderName}
-                    onChange={(e) => updateSetting('whatsAppSenderName', e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-slate-900 font-semibold focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                    placeholder="Royal Silk Mills Desk"
-                  />
-                </div>
-
-                <div>
-                  <label className="font-semibold text-slate-700 block mb-1">Registered Business Phone Number</label>
-                  <input
-                    type="text"
-                    value={formSettings.whatsAppBusinessPhone}
-                    onChange={(e) => updateSetting('whatsAppBusinessPhone', e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-slate-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                    placeholder="+1 (555) 902-8821"
-                  />
-                </div>
-
-                <div className="sm:col-span-2 space-y-2.5 pt-2">
-                  <div className="text-[11px] font-bold text-slate-700 uppercase tracking-wide">
-                    Automated Event Triggers
-                  </div>
-
-                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 flex items-center justify-between">
-                    <div>
-                      <div className="font-bold text-slate-900 text-xs">Auto-Send Electronic Invoice on POS Checkout</div>
-                      <div className="text-[11px] text-slate-500">
-                        Sends instant PDF / Web link invoice to customer's WhatsApp upon payment completion
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={formSettings.autoSendInvoiceOnCheckout}
-                      onChange={(e) => updateSetting('autoSendInvoiceOnCheckout', e.target.checked)}
-                      className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500"
-                    />
-                  </div>
-
-                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 flex items-center justify-between">
-                    <div>
-                      <div className="font-bold text-slate-900 text-xs">Auto-Send Dispatch Alert on Branch Stock Transfers</div>
-                      <div className="text-[11px] text-slate-500">
-                        Notifies receiving showroom manager with roll codes, yardage, and vehicle manifest
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={formSettings.autoSendTransferDispatchAlert}
-                      onChange={(e) => updateSetting('autoSendTransferDispatchAlert', e.target.checked)}
-                      className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500"
-                    />
-                  </div>
-
-                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 flex items-center justify-between">
-                    <div>
-                      <div className="font-bold text-slate-900 text-xs">Auto-Send Supplier Payment Remittance Slip</div>
-                      <div className="text-[11px] text-slate-500">
-                        Sends payment voucher confirmation to textile mills whenever a cheque or NEFT payment is recorded
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={formSettings.autoSendSupplierPaymentVoucher}
-                      onChange={(e) => updateSetting('autoSendSupplierPaymentVoucher', e.target.checked)}
-                      className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-slate-200 flex justify-end">
-                <button
-                  onClick={() => handleSaveSettings()}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-xs transition-colors"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>Save WhatsApp Settings</span>
-                </button>
-              </div>
-            </div>
+            <WhatsAppSettingsTab
+              formSettings={formSettings}
+              onUpdateLegacyField={(field, value) => updateSetting(field, value)}
+              onSaveLegacySettings={(customSettings) => handleSaveSettings(undefined, customSettings)}
+              onNotify={triggerSuccess}
+            />
           )}
 
           {/* TAB 6: LINKED BANK ACCOUNTS & LEDGER */}
@@ -4749,30 +4790,45 @@ export const SettingsManager: React.FC = () => {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {/* Export Card */}
                 <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-3">
-                  <div className="flex items-center gap-2 text-slate-900 font-bold text-xs">
-                    <Download className="w-4 h-4 text-indigo-600" />
-                    <span>Download Full System Backup</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-slate-900 font-bold text-xs">
+                      <Download className="w-4 h-4 text-indigo-600" />
+                      <span>Download Full System Backup</span>
+                    </div>
+                    <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                      {activeDbProviderLabel}
+                    </span>
                   </div>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    Creates a complete JSON snapshot containing your entire catalog, branch stocks, customer loyalty records, supplier transactions, persisted system alerts &amp; risk audit history, and store preferences.
+                    Exports a complete JSON snapshot directly from {activeDbProviderLabel} including catalog, stock ledgers, sales, customers, suppliers, cheques (with reminders &amp; scans), accounting GL, alerts, and preferences. Passwords &amp; DB secrets are automatically redacted.
                   </p>
                   <button
                     onClick={handleDownloadBackup}
-                    className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-xs flex items-center justify-center gap-2 shadow-xs transition-colors"
+                    disabled={isExportingBackup}
+                    className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold rounded-lg text-xs flex items-center justify-center gap-2 shadow-xs transition-colors"
                   >
-                    <Download className="w-4 h-4" />
-                    <span>Download JSON Snapshot</span>
+                    {isExportingBackup ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Download className="w-4 h-4" />
+                    )}
+                    <span>{isExportingBackup ? 'Exporting Full Snapshot...' : 'Download JSON Snapshot'}</span>
                   </button>
                 </div>
 
                 {/* Import Card */}
                 <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-3">
-                  <div className="flex items-center gap-2 text-slate-900 font-bold text-xs">
-                    <Upload className="w-4 h-4 text-emerald-600" />
-                    <span>Restore from Backup File</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-slate-900 font-bold text-xs">
+                      <Upload className="w-4 h-4 text-emerald-600" />
+                      <span>Restore from Backup File</span>
+                    </div>
+                    <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      Preview First
+                    </span>
                   </div>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    Upload a previously exported JSON backup file to restore all store parameters, fabric listings, and financial accounts.
+                    Select a previously exported JSON backup to inspect its record counts, choose Merge or Replace mode, and persist restored data back into {activeDbProviderLabel}. Existing staff passwords &amp; DB credentials remain preserved.
                   </p>
                   <input
                     type="file"
@@ -4783,13 +4839,140 @@ export const SettingsManager: React.FC = () => {
                   />
                   <button
                     onClick={() => fileInputRef.current?.click()}
-                    className="w-full py-2 bg-white hover:bg-slate-100 text-slate-800 font-bold rounded-lg text-xs border border-slate-300 flex items-center justify-center gap-2 transition-colors shadow-2xs"
+                    disabled={isRestoringBackup}
+                    className="w-full py-2 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 font-bold rounded-lg text-xs border border-slate-300 flex items-center justify-center gap-2 transition-colors shadow-2xs"
                   >
                     <Upload className="w-4 h-4 text-slate-600" />
-                    <span>Select Backup (.json) File</span>
+                    <span>{isRestoringBackup ? 'Restoring Data...' : 'Select Backup (.json) File'}</span>
                   </button>
                 </div>
               </div>
+
+              {!isTrueSuperAdmin && (
+                <div className="p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-xs flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>Full server-side backup export and restore on {activeDbProviderLabel} require a verified Super Admin account.</span>
+                </div>
+              )}
+
+              {/* Restore Preview & Confirmation Modal */}
+              {pendingRestore && (
+                <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+                  <div className="bg-white rounded-xl max-w-lg w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+                    <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-3">
+                      <div>
+                        <h4 className="text-sm font-bold text-slate-900">Confirm System Backup Restore</h4>
+                        <p className="text-xs text-slate-500 mt-0.5 break-all">{pendingRestore.fileName}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => !isRestoringBackup && setPendingRestore(null)}
+                        className="p-1 rounded text-slate-400 hover:text-slate-600"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase">Total Records</div>
+                        <div className="text-base font-extrabold text-slate-900 font-mono">
+                          {pendingRestore.summary.totalRecords.toLocaleString()}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase">Version / Source</div>
+                        <div className="text-xs font-bold text-slate-800 mt-1">
+                          v{pendingRestore.summary.version} • {pendingRestore.summary.sourceBackend}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase">Target DB</div>
+                        <div className="text-xs font-bold text-indigo-700 mt-1">{activeDbProviderLabel}</div>
+                      </div>
+                    </div>
+
+                    {pendingRestore.summary.sectionCounts.length > 0 && (
+                      <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
+                        {pendingRestore.summary.sectionCounts.map((sec) => (
+                          <div key={sec.key} className="px-3 py-1.5 flex items-center justify-between text-xs">
+                            <span className="text-slate-700">{sec.label}</span>
+                            <span className="font-mono font-bold text-slate-900">{sec.count.toLocaleString()}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="space-y-2 text-xs">
+                      <div className="font-bold text-slate-800">Restore Mode</div>
+                      <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 cursor-pointer hover:bg-slate-50">
+                        <input
+                          type="radio"
+                          name="restoreMode"
+                          checked={restoreMode === 'merge'}
+                          onChange={() => setRestoreMode('merge')}
+                          className="mt-0.5"
+                        />
+                        <span>
+                          <span className="font-bold text-slate-900 block">Merge / Upsert (Recommended)</span>
+                          <span className="text-slate-500">Adds missing records and updates matching IDs without deleting newer entries.</span>
+                        </span>
+                      </label>
+                      {formSettings.databaseConfig?.activeProvider === 'mysql' && (
+                        <label className="flex items-start gap-2 p-2.5 rounded-lg border border-amber-200 bg-amber-50/40 cursor-pointer hover:bg-amber-50">
+                          <input
+                            type="radio"
+                            name="restoreMode"
+                            checked={restoreMode === 'replace'}
+                            onChange={() => setRestoreMode('replace')}
+                            className="mt-0.5"
+                          />
+                          <span>
+                            <span className="font-bold text-amber-900 block">Replace Matching Tables (Full Rollback)</span>
+                            <span className="text-amber-800/80">Clears each included operational table inside a single MySQL transaction before restoring. Your active Super Admin login is always preserved.</span>
+                          </span>
+                        </label>
+                      )}
+                      <label className="flex items-center gap-2 pt-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={downloadSafetyBeforeRestore}
+                          onChange={(e) => setDownloadSafetyBeforeRestore(e.target.checked)}
+                        />
+                        <span className="font-semibold text-slate-700">Download a safety backup of current data before restoring</span>
+                      </label>
+                    </div>
+
+                    {pendingRestore.summary.warnings.length > 0 && (
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 space-y-1">
+                        {pendingRestore.summary.warnings.map((w, i) => (
+                          <div key={i}>• {w}</div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={isRestoringBackup}
+                        onClick={() => setPendingRestore(null)}
+                        className="flex-1 py-2 rounded-lg border border-slate-300 text-slate-700 font-semibold text-xs hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRestoringBackup}
+                        onClick={handleConfirmRestore}
+                        className="flex-1 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-60"
+                      >
+                        {isRestoringBackup && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                        <span>{isRestoringBackup ? 'Restoring...' : 'Confirm & Restore'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Danger Zone */}
               <div className="p-4 rounded-xl border-2 border-rose-300 bg-rose-50/50 space-y-3 shadow-xs">

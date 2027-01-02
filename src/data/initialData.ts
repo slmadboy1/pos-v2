@@ -8,6 +8,8 @@ import {
   WholesaleOrder,
   PurchaseOrder,
   WhatsAppNotification,
+  WhatsAppAutomationSettings,
+  WhatsAppCrmRule,
   CustomerLoyaltyTier,
   Supplier,
   SupplierTransaction,
@@ -34,6 +36,7 @@ import {
   HappyCustomerStory,
 } from '../types';
 import { DEFAULT_ROLE_MODULE_FEATURES } from './moduleFeatures';
+import { DEFAULT_DASHBOARD_VISIBILITY_SETTINGS } from '../utils/dashboardVisibility';
 export { DEFAULT_ROLE_MODULE_FEATURES };
 
 export const INITIAL_LOCATIONS: Location[] = [
@@ -163,6 +166,117 @@ export const INITIAL_SUPPLIER_REMINDERS: SupplierPaymentReminder[] = [];
 export const INITIAL_WHOLESALE_ORDERS: WholesaleOrder[] = [];
 export const INITIAL_PURCHASE_ORDERS: PurchaseOrder[] = [];
 export const INITIAL_WHATSAPP_LOGS: WhatsAppNotification[] = [];
+
+export const DEFAULT_WHATSAPP_AUTOMATION_SETTINGS: WhatsAppAutomationSettings = {
+  enabled: true,
+  provider: 'wa_link',
+  defaultCountryCode: '+94',
+  metaPhoneNumberId: '',
+  metaBusinessAccountId: '',
+  metaApiVersion: 'v21.0',
+  hasMetaAccessToken: false,
+  twilioAccountSid: '',
+  twilioFromNumber: '',
+  hasTwilioAuthToken: false,
+  customWebhookUrl: '',
+  customWebhookHeaderName: 'X-Webhook-Signature',
+  hasCustomWebhookSecret: false,
+  queueWhenOffline: true,
+  autoRetryOfflineOnReconnect: true,
+  fallbackToWaLinkWhenGatewayDown: true,
+  quietHoursEnabled: false,
+  quietHoursStart: '21:30',
+  quietHoursEnd: '08:30',
+  maxMessagesPerMinute: 25,
+  crmCooldownHours: 48,
+  autoRunCrmOnLoad: false,
+  autoSendCreditReminder: true,
+  autoSendChequeDueAlert: true,
+  autoSendChequeBounceAlert: true,
+  autoSendTailoringReady: true,
+  autoSendSupplierDueAlert: true,
+  autoSendLoyaltyMilestone: true,
+  autoSendWinbackAlert: false,
+  templates: {
+    pos_invoice:
+      'Hello {{customerName}}, thank you for shopping at {{storeName}}! Your bill {{invoiceNumber}} totaling {{currency}}{{amount}} is confirmed. Visit us again!',
+    credit_overdue:
+      'Dear {{customerName}}, gentle reminder from {{storeName}}: your Khata balance of {{currency}}{{amount}} is overdue. Please settle at your earliest convenience.',
+    cheque_due:
+      'Reminder from {{storeName}}: Cheque #{{chequeNumber}} for {{currency}}{{amount}} ({{bankName}}) is due on {{dueDate}}.',
+    cheque_bounced:
+      'Urgent notice from {{storeName}}: Cheque #{{chequeNumber}} for {{currency}}{{amount}} was returned/bounced. Please contact us to arrange replacement.',
+    tailoring_ready:
+      'Good news {{customerName}}! Your bespoke tailoring order #{{orderNumber}} ({{garmentType}}) is ready for pickup at {{storeName}}. Balance due: {{currency}}{{balanceDue}}.',
+    supplier_remittance:
+      'Remittance Advice from {{storeName}}: Payment of {{currency}}{{amount}} (Ref: {{reference}}) has been recorded for {{supplierName}}.',
+    transfer_dispatch:
+      'Branch Dispatch Alert ({{storeName}}): Stock Transfer {{stnNumber}} ({{totalMeters}}m) has been dispatched from {{fromLocation}} to {{toLocation}}.',
+    loyalty_milestone:
+      'Congratulations {{customerName}}! You now have {{points}} loyalty points ({{tier}}) at {{storeName}}. Redeem on your next visit!',
+    promo_campaign:
+      'Hello {{customerName}} from {{storeName}}! Enjoy exclusive fresh textile arrivals and showroom offers this week. Reply to reserve your fabric.',
+  },
+};
+
+export const INITIAL_WHATSAPP_CRM_RULES: WhatsAppCrmRule[] = [
+  {
+    id: 'crm_rule_credit_overdue',
+    name: 'Overdue Customer Khata Reminder',
+    triggerType: 'credit_overdue',
+    enabled: true,
+    daysOffset: 1,
+    minAmountThreshold: 100,
+    cooldownHours: 72,
+    templateText: DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates.credit_overdue,
+    locationId: 'all',
+  },
+  {
+    id: 'crm_rule_cheque_due',
+    name: 'Cheque Maturity Pre-Alert (3 Days Before)',
+    triggerType: 'cheque_due_soon',
+    enabled: true,
+    daysOffset: 3,
+    minAmountThreshold: 0,
+    cooldownHours: 48,
+    templateText: DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates.cheque_due,
+    locationId: 'all',
+  },
+  {
+    id: 'crm_rule_cheque_bounced',
+    name: 'Bounced Cheque Immediate Alert',
+    triggerType: 'cheque_bounced',
+    enabled: true,
+    daysOffset: 0,
+    minAmountThreshold: 0,
+    cooldownHours: 24,
+    templateText: DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates.cheque_bounced,
+    locationId: 'all',
+  },
+  {
+    id: 'crm_rule_tailoring_ready',
+    name: 'Tailoring Garment Ready for Pickup',
+    triggerType: 'tailoring_ready',
+    enabled: true,
+    daysOffset: 0,
+    minAmountThreshold: 0,
+    cooldownHours: 48,
+    templateText: DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates.tailoring_ready,
+    locationId: 'all',
+  },
+  {
+    id: 'crm_rule_supplier_due',
+    name: 'Mill / Supplier Scheduled Payment Reminder',
+    triggerType: 'supplier_payment_due',
+    enabled: true,
+    daysOffset: 2,
+    minAmountThreshold: 0,
+    cooldownHours: 48,
+    templateText:
+      'Hello {{supplierName}}, upcoming scheduled payment reminder from {{storeName}} for {{currency}}{{amount}} due on {{dueDate}} (Ref: {{reference}}).',
+    locationId: 'all',
+  },
+];
 export const INITIAL_SUPPLIERS: Supplier[] = [];
 export const INITIAL_BANK_ACCOUNTS: BankAccount[] = [];
 export const INITIAL_SUPPLIER_TRANSACTIONS: SupplierTransaction[] = [];
@@ -1090,12 +1204,13 @@ export const INITIAL_STORE_SETTINGS: StoreSettings = {
     autoResolveClearedStockAlerts: false,
   },
 
-  // WhatsApp Automation Settings
+  // WhatsApp Automation & CRM Settings
   whatsAppSenderName: 'Royal Silk Mills Desk',
   whatsAppBusinessPhone: '+1 (555) 902-8821',
   autoSendInvoiceOnCheckout: true,
   autoSendTransferDispatchAlert: true,
   autoSendSupplierPaymentVoucher: true,
+  whatsAppSettings: DEFAULT_WHATSAPP_AUTOMATION_SETTINGS,
 
   // Common Hardware Printers
   selectedReceiptPrinterId: 'epson_tmt88',
@@ -1224,6 +1339,11 @@ export const INITIAL_STORE_SETTINGS: StoreSettings = {
     enableTransferDiscrepancyResolution: true,
     dummyAdminMaskOnlyCash: false,
     dummyAdminHoneypotExport: true,
+  },
+
+  // Main Dashboard & Widget Visibility Settings (Persisted in MySQL / Firestore)
+  dashboardSettings: {
+    ...DEFAULT_DASHBOARD_VISIBILITY_SETTINGS,
   },
 
   // Web Page & Online Storefront Customizer (Every Element)

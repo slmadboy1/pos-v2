@@ -687,7 +687,18 @@ describe('SEC V11 — Production Readiness & Infrastructure Red-Team Suite', () 
     });
 
     expect(res.skippedVersions).toEqual(['migration_001']);
-    expect(res.appliedVersions).toEqual(['migration_002', 'migration_003', 'migration_004']);
+    expect(res.appliedVersions).toEqual([
+      'migration_002',
+      'migration_003',
+      'migration_004',
+      'migration_005',
+      'migration_006',
+      'migration_007',
+      'migration_008',
+      'migration_009',
+      'migration_010',
+      'migration_011',
+    ]);
     expect(recordedStatements.some((s) => s.includes('CREATE TABLE IF NOT EXISTS pricing_rules'))).toBe(true);
     expect(recordedStatements.some((s) => s.includes('CREATE TABLE IF NOT EXISTS pos_shifts'))).toBe(true);
   });

@@ -44,9 +44,10 @@ interface ManagementIntelligenceDashboardProps {
   currency: string;
   defaultBranchId?: string;
   onNavigate: (tab: ActiveTab) => void;
+  visibleTabs?: IntelTab[];
 }
 
-type IntelTab = 'overview' | 'profit' | 'textile' | 'branches' | 'cash';
+export type IntelTab = 'overview' | 'profit' | 'textile' | 'branches' | 'cash';
 
 const DATE_PRESETS: Array<{ id: IntelligenceDatePreset; label: string }> = [
   { id: 'today', label: 'Today' },
@@ -88,6 +89,7 @@ export const ManagementIntelligenceDashboard: React.FC<ManagementIntelligenceDas
   currency,
   defaultBranchId = 'all',
   onNavigate,
+  visibleTabs,
 }) => {
   const initialRange = useMemo(() => resolveDatePresetRange('this_month'), []);
   const [preset, setPreset] = useState<IntelligenceDatePreset>('this_month');
@@ -249,13 +251,22 @@ export const ManagementIntelligenceDashboard: React.FC<ManagementIntelligenceDas
     return list.find((p) => p.productId === selectedTextileProductId) || list[0] || null;
   }, [data?.textileAnalytics, selectedTextileProductId]);
 
-  const availableTabs: Array<{ id: IntelTab; label: string }> = [
+  const allIntelTabs: Array<{ id: IntelTab; label: string }> = [
     { id: 'overview', label: 'Overview' },
     { id: 'profit', label: 'Profit & Products' },
     { id: 'textile', label: 'Textile & Inventory' },
     { id: 'branches', label: 'Branches & People' },
     { id: 'cash', label: 'Cash & Accounting' },
   ];
+  const availableTabs = visibleTabs
+    ? allIntelTabs.filter((t) => visibleTabs.includes(t.id))
+    : allIntelTabs;
+
+  useEffect(() => {
+    if (availableTabs.length > 0 && !availableTabs.some((t) => t.id === activeTab)) {
+      setActiveTab(availableTabs[0].id);
+    }
+  }, [availableTabs, activeTab]);
 
   const trendMetricKey: keyof NonNullable<ManagementIntelligencePayload['salesTrend'][number]> =
     metric === 'sales'

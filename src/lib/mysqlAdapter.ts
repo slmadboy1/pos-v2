@@ -1213,3 +1213,104 @@ export async function wipeMySqlOperationalTables(
   }
 }
 
+/**
+ * Super Admin full system backup export from authoritative MySQL database.
+ */
+export async function exportMySqlSystemBackup(
+  userConfig?: Partial<DatabaseConfig>
+): Promise<{
+  success: boolean;
+  snapshot?: Record<string, any>;
+  totalRecords: number;
+  errors: string[];
+}> {
+  if (!isMySqlActive()) {
+    return { success: false, totalRecords: 0, errors: ['Active database is not MySQL.'] };
+  }
+  if (sessionSyncPromise) {
+    try { await sessionSyncPromise; } catch {}
+  }
+  const config = getSafeClientDbConfig(userConfig);
+  try {
+    const res = await fetch('/api/db/mysql/export-backup', {
+      method: 'POST',
+      headers: buildAuthorizedHeaders(),
+      credentials: 'include',
+      body: JSON.stringify({ config }),
+      signal: AbortSignal.timeout(45000),
+    });
+    const data = await safeParseResponse(res);
+    if (res.ok && data.success && data.snapshot) {
+      return {
+        success: true,
+        snapshot: data.snapshot,
+        totalRecords: Number(data.totalRecords || 0),
+        errors: Array.isArray(data.errors) ? data.errors : [],
+      };
+    }
+    return {
+      success: false,
+      totalRecords: 0,
+      errors: [data.error || 'MySQL backup export denied or failed.'],
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      totalRecords: 0,
+      errors: [err?.message || 'Could not reach MySQL backend for backup export.'],
+    };
+  }
+}
+
+/**
+ * Super Admin full system backup restore into authoritative MySQL database.
+ */
+export async function restoreMySqlSystemBackup(
+  snapshot: Record<string, any>,
+  mode: 'merge' | 'replace' = 'merge',
+  userConfig?: Partial<DatabaseConfig>
+): Promise<{
+  success: boolean;
+  restoredCount: number;
+  tableCounts: Record<string, number>;
+  errors: string[];
+}> {
+  if (!isMySqlActive()) {
+    return { success: false, restoredCount: 0, tableCounts: {}, errors: ['Active database is not MySQL.'] };
+  }
+  if (sessionSyncPromise) {
+    try { await sessionSyncPromise; } catch {}
+  }
+  const config = getSafeClientDbConfig(userConfig);
+  try {
+    const res = await fetch('/api/db/mysql/restore-backup', {
+      method: 'POST',
+      headers: buildAuthorizedHeaders(),
+      credentials: 'include',
+      body: JSON.stringify({ snapshot, mode, config }),
+      signal: AbortSignal.timeout(60000),
+    });
+    const data = await safeParseResponse(res);
+    if (res.ok && data.success) {
+      return {
+        success: true,
+        restoredCount: Number(data.restoredCount || 0),
+        tableCounts: data.tableCounts && typeof data.tableCounts === 'object' ? data.tableCounts : {},
+        errors: Array.isArray(data.errors) ? data.errors : [],
+      };
+    }
+    return {
+      success: false,
+      restoredCount: 0,
+      tableCounts: {},
+      errors: [data.error || 'MySQL backup restore denied or failed.'],
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      restoredCount: 0,
+      tableCounts: {},
+      errors: [err?.message || 'Could not reach MySQL backend for backup restore.'],
+    };
+  }
+}

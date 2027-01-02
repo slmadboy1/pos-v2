@@ -459,6 +459,76 @@
         "orderNumber": { "type": "string", "description": "Order reference number" },
         "grandTotal": { "type": "number", "description": "Order grand total" }
       }
+    },
+    "whatsAppNotifications": {
+      "title": "WhatsAppNotification",
+      "description": "Dispatched and queued WhatsApp marketing, CRM alert, and reminder logs",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Notification log ID" },
+        "customerName": { "type": "string", "description": "Recipient name" },
+        "phoneNumber": { "type": "string", "description": "Normalized WhatsApp phone number" },
+        "type": { "type": "string", "description": "Message category" },
+        "status": { "type": "string", "description": "Dispatch status" },
+        "sentAt": { "type": "string", "description": "Dispatch timestamp" }
+      }
+    },
+    "whatsAppCampaigns": {
+      "title": "WhatsAppCampaign",
+      "description": "Bulk WhatsApp broadcast marketing campaigns",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Campaign ID" },
+        "name": { "type": "string", "description": "Campaign title" },
+        "audienceSegment": { "type": "string", "description": "Target audience segment" },
+        "recipientCount": { "type": "number", "description": "Targeted recipient count" },
+        "status": { "type": "string", "description": "Campaign lifecycle status" }
+      }
+    },
+    "whatsAppCrmRules": {
+      "title": "WhatsAppCrmRule",
+      "description": "Automated WhatsApp CRM trigger rules and message templates",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Rule ID" },
+        "name": { "type": "string", "description": "Rule label" },
+        "triggerType": { "type": "string", "description": "CRM trigger event type" },
+        "enabled": { "type": "boolean", "description": "Rule active state" }
+      }
+    },
+    "whatsappProviderSecrets": {
+      "title": "WhatsAppProviderSecret",
+      "description": "Server-only Meta/Twilio/Webhook bearer credentials (zero client access)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Secret document ID (global_config)" },
+        "updatedAt": { "type": "string", "description": "Last rotated timestamp" }
+      }
+    },
+    "supplierPaymentReminders": {
+      "title": "SupplierPaymentReminder",
+      "description": "Scheduled supplier payable reminder alerts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Reminder ID" },
+        "supplierId": { "type": "string", "description": "Supplier ID" },
+        "supplierName": { "type": "string", "description": "Supplier name" },
+        "amount": { "type": "number", "description": "Reminder amount" },
+        "status": { "type": "string", "description": "Reminder status" }
+      }
+    },
+    "vendorReturns": {
+      "title": "VendorReturn",
+      "description": "Return-to-vendor debit notes and stock outward claims",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Vendor return ID" },
+        "returnNumber": { "type": "string", "description": "RTV number" },
+        "debitNoteNumber": { "type": "string", "description": "Debit note reference" },
+        "supplierId": { "type": "string", "description": "Supplier ID" },
+        "totalDebitAmount": { "type": "number", "description": "Total debit claim amount" },
+        "status": { "type": "string", "description": "Return status" }
+      }
     }
   },
   "firestore": {
@@ -613,6 +683,30 @@
     "/storefrontOrders/{orderId}": {
       "schema": "storefrontOrders",
       "description": "Storefront online checkout orders"
+    },
+    "/whatsAppNotifications/{notifId}": {
+      "schema": "whatsAppNotifications",
+      "description": "Dispatched and queued WhatsApp message logs (server Admin SDK write, branch-scoped staff read)"
+    },
+    "/whatsAppCampaigns/{campaignId}": {
+      "schema": "whatsAppCampaigns",
+      "description": "WhatsApp marketing broadcast campaigns (manager/admin control)"
+    },
+    "/whatsAppCrmRules/{ruleId}": {
+      "schema": "whatsAppCrmRules",
+      "description": "Automated WhatsApp CRM alert rules and templates"
+    },
+    "/whatsappProviderSecrets/{secretId}": {
+      "schema": "whatsappProviderSecrets",
+      "description": "Isolated server-only WhatsApp API credentials vault (zero client read or write)"
+    },
+    "/supplierPaymentReminders/{reminderId}": {
+      "schema": "supplierPaymentReminders",
+      "description": "Supplier payment reminder schedules (branch-scoped supplier readers)"
+    },
+    "/vendorReturns/{returnId}": {
+      "schema": "vendorReturns",
+      "description": "Vendor return debit notes (branch-scoped supplier readers)"
     }
   }
 }

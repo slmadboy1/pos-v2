@@ -54,9 +54,10 @@ describe('ERP Trust Boundary, Credential Hardening & Override Governance', () =>
       'stock_transfers',
       'inter_branch_settlements',
       'staff_credentials_private',
+      'whatsapp_provider_secrets',
     ];
 
-    it('locks all 32 authoritative ERP ledger, financial, balance, and credential tables', () => {
+    it('locks all 33 authoritative ERP ledger, financial, balance, and credential tables', () => {
       expect(ATOMIC_ERP_ONLY_TABLES.size).toBe(expectedLockedTables.length);
       for (const table of expectedLockedTables) {
         expect(isAtomicErpOnlyTable(table)).toBe(true);

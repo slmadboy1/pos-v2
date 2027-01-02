@@ -290,8 +290,8 @@ function MainAppContent({ onNavigateToWebsite }: MainAppContentProps) {
 
       <main className="flex-1 w-full pb-16 md:pb-0">
         <ModuleErrorBoundary
-          resetKey={activeTab}
-          moduleName={activeTab.replace(/_/g, ' ').toUpperCase()}
+          resetKey={typeof activeTab === 'string' ? activeTab : 'dashboard'}
+          moduleName={String(activeTab || 'dashboard').replace(/_/g, ' ').toUpperCase()}
           onReturnHome={() => setActiveTab('dashboard')}
         >
           <Suspense fallback={<ModuleLoadingFallback />}>

@@ -18,7 +18,7 @@ export function isChequeAvailableForThirdPartyEndorsement(chq: ChequeRecord): bo
   return (
     chq.type === 'received' &&
     !chq.isThirdPartyEndorsed &&
-    (chq.status === 'pending' || chq.status === 'deposited') &&
+    (chq.status === 'pending' || chq.status === 'deposited' || chq.status === 'on_hold') &&
     Number(chq.amount || 0) > 0
   );
 }
@@ -66,7 +66,12 @@ export function computePartyPendingChequeTotals(cheques: ChequeRecord[]): PartyP
   for (const chq of cheques || []) {
     if (!chq) continue;
     const amt = roundMoney(chq.amount || 0);
-    const isPending = chq.status === 'pending' || chq.status === 'deposited';
+    const isPending =
+      chq.status === 'pending' ||
+      chq.status === 'deposited' ||
+      chq.status === 'presented' ||
+      chq.status === 'on_hold' ||
+      chq.status === 'endorsed';
     const isBounced = chq.status === 'bounced';
 
     if (chq.partyType === 'customer' && chq.partyId && chq.type === 'received') {
@@ -698,7 +703,12 @@ export function computeChequeStatusTransitionPlan(params: {
 
   const isClearing = targetStatus === 'cleared';
   const isBouncing = targetStatus === 'bounced';
-  const isReverting = targetStatus === 'bounced' || targetStatus === 'cancelled' || targetStatus === 'pending';
+  const isReverting =
+    targetStatus === 'bounced' ||
+    targetStatus === 'cancelled' ||
+    targetStatus === 'pending' ||
+    targetStatus === 'returned' ||
+    targetStatus === 'replaced';
 
   const updatedCustomers: Customer[] = [];
   const updatedCreditAccounts: CustomerCreditAccount[] = [];

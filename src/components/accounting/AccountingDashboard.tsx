@@ -1,6 +1,17 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { ChequeRecord, HandExchange, Customer, CashTransaction, SaleTransaction, CashTransactionPartyType, CustomerCreditAccount } from '../../types';
+import {
+  ChequeRecord,
+  ChequeManagerSettings,
+  ChequeReminderConfig,
+  ChequeStatus,
+  HandExchange,
+  Customer,
+  CashTransaction,
+  SaleTransaction,
+  CashTransactionPartyType,
+  CustomerCreditAccount,
+} from '../../types';
 import { LOYALTY_TIERS } from '../../data/initialData';
 import { executePrintReceipt, printHtmlDocument } from '../../utils/printReceipt';
 import { buildCsvRow, downloadCsvFile } from '../../utils/csvHelpers';
@@ -14,6 +25,25 @@ import {
   computePartyPendingChequeTotals,
   isChequeAvailableForThirdPartyEndorsement,
 } from '../../utils/chequeAccountingUtils';
+import {
+  applyReminderAction,
+  buildReminderConfigFromPreset,
+  computeSnoozeTarget,
+  findDuplicateCheques,
+  getChequesNeedingExpiryAutoReminder,
+  getEffectiveReminderConfig,
+  isReminderDue,
+  loadChequeBackups,
+  loadChequeSettings,
+  normalizePartyKey,
+  runAutoDailyBackupIfNeeded,
+  saveChequeSettings,
+  SnoozeOption,
+} from '../../utils/chequeManagerUtils';
+import { ChequeExternalNav, ChequeManagerPanel } from './ChequeManagerPanel';
+import { ChequeDetailModal } from './ChequeDetailModal';
+import { ChequeReminderModal } from './ChequeReminderModal';
+import { ChequeAlarmToast } from './ChequeAlarmToast';
 import { aggregateAuthoritativeTaxSchedule } from '../../erp/taxEngine';
 import { ErpIntegrityReport } from '../../erp/integrityChecker';
 import { groupSupplierLedgerTransactions, safeParseArray } from '../../utils/vendorLedgerUtils';
@@ -213,12 +243,15 @@ export const AccountingDashboard: React.FC = () => {
     isGlobalLocation,
     locations,
     storeSettings,
+    updateStoreSettings,
     customers,
     updateCustomer,
     cheques,
     addCheque,
     updateChequeStatus,
     endorseChequeToSupplier,
+    returnEndorsedChequeToHand,
+    bulkUpdateChequeStatus,
     updateCheque,
     deleteCheque,
     updateChequeReminder,
@@ -300,6 +333,7 @@ export const AccountingDashboard: React.FC = () => {
   const [customerSearch, setCustomerSearch] = useState('');
   const [chequeFilterType, setChequeFilterType] = useState<'all' | 'received' | 'issued' | 'third_party' | 'pending' | 'cleared' | 'bounced'>('all');
   const [chequeSearch, setChequeSearch] = useState('');
+  const [chequeExternalNav, setChequeExternalNav] = useState<ChequeExternalNav | null>(null);
   const [handExchangeFilter, setHandExchangeFilter] = useState<'all' | 'given' | 'taken'>('all');
 
   // Handle incoming deep link navigation target
@@ -322,13 +356,49 @@ export const AccountingDashboard: React.FC = () => {
         }
       } else if (navigationTarget.subTab === 'cheques') {
         setActiveTab('cheques');
-        const filterVal = navigationTarget.filter || '';
-        if (filterVal === 'received' || filterVal === 'issued') {
+        const filterVal = String(navigationTarget.filter || '').trim();
+        const nonce = Date.now();
+        if (filterVal === '' || filterVal === 'dashboard') {
+          setChequeExternalNav({ subTab: 'dashboard', nonce });
+        } else if (
+          filterVal === 'reminders' ||
+          filterVal === 'parties' ||
+          filterVal === 'reports' ||
+          filterVal === 'safety'
+        ) {
+          setChequeExternalNav({ subTab: filterVal, nonce });
+        } else if (filterVal === 'received' || filterVal === 'issued') {
           setChequeFilterType(filterVal);
           setChequeSearch('');
+          setChequeExternalNav({ subTab: 'register', type: filterVal, scope: 'all', status: 'all', search: '', nonce });
+        } else if (
+          [
+            'in_hand',
+            'with_parties',
+            'pending',
+            'expiring_soon',
+            'expired',
+            'needing_attention',
+            'due_today',
+            'needing_deposit',
+            'follow_ups',
+            'active_reminders',
+            'upcoming_7',
+            'upcoming_30',
+            'cleared',
+            'bounced',
+            'archived',
+          ].includes(filterVal)
+        ) {
+          setChequeSearch('');
+          setChequeExternalNav({ subTab: 'register', scope: filterVal as any, type: 'all', status: 'all', search: '', nonce });
+        } else if (['deposited', 'presented', 'on_hold', 'returned', 'replaced', 'cancelled'].includes(filterVal)) {
+          setChequeSearch('');
+          setChequeExternalNav({ subTab: 'register', scope: 'all', type: 'all', status: filterVal as ChequeStatus, search: '', nonce });
         } else {
           setChequeFilterType('all');
           setChequeSearch(filterVal);
+          setChequeExternalNav({ subTab: 'register', scope: 'all', type: 'all', status: 'all', search: filterVal, nonce });
         }
       }
       clearNavigationTarget();
@@ -821,9 +891,107 @@ export const AccountingDashboard: React.FC = () => {
   );
 
   // New Cheque State
+  const [chequeDetailId, setChequeDetailId] = useState<string | null>(null);
+  const [chequeSettings, setChequeSettings] = useState<ChequeManagerSettings>(() =>
+    storeSettings.chequeManagerSettings
+      ? { ...loadChequeSettings(), ...storeSettings.chequeManagerSettings }
+      : loadChequeSettings()
+  );
+  const [chequeBackups, setChequeBackups] = useState(() => loadChequeBackups());
+  const [alarmTick, setAlarmTick] = useState(0);
+
+  useEffect(() => {
+    if (storeSettings.chequeManagerSettings && typeof storeSettings.chequeManagerSettings === 'object') {
+      const merged = { ...loadChequeSettings(), ...storeSettings.chequeManagerSettings };
+      setChequeSettings(merged);
+      saveChequeSettings(merged);
+    }
+  }, [storeSettings.chequeManagerSettings]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setAlarmTick((t) => t + 1), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (cheques.length === 0) return;
+    const snap = runAutoDailyBackupIfNeeded(cheques, chequeSettings);
+    if (snap) setChequeBackups(loadChequeBackups());
+    const expiryMatches = getChequesNeedingExpiryAutoReminder(cheques, chequeSettings);
+    if (expiryMatches.length > 0) {
+      expiryMatches.forEach(({ cheque, nextConfig }) => {
+        updateCheque(cheque.id, {
+          reminderEnabled: true,
+          reminderConfig: nextConfig,
+          reminderNotes: nextConfig.notes,
+        });
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cheques.length, chequeSettings.autoDailyBackup, chequeSettings.autoExpiryReminders, chequeSettings.validityDays, chequeSettings.expiryWarningDays]);
+
+  const handleUpdateChequeSettings = (next: ChequeManagerSettings) => {
+    setChequeSettings(next);
+    saveChequeSettings(next);
+    if (currentUser?.role === 'super_admin') {
+      void updateStoreSettings({ chequeManagerSettings: next });
+    }
+  };
+
+  const handleSaveChequeReminderConfig = (chequeId: string, config: ChequeReminderConfig) => {
+    updateCheque(chequeId, {
+      reminderEnabled: config.enabled,
+      reminderDate: config.scheduledAt ? config.scheduledAt.slice(0, 10) : undefined,
+      reminderNotes: config.notes,
+      reminderConfig: config,
+    });
+  };
+
+  const dueChequeAlarms = useMemo(() => {
+    const now = new Date();
+    return cheques.filter((c) => isReminderDue(c, now));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cheques, alarmTick]);
+
+  const activeChequeDetail = useMemo(
+    () => (chequeDetailId ? cheques.find((c) => c.id === chequeDetailId) || null : null),
+    [chequeDetailId, cheques]
+  );
+
+  const handleAlarmSnooze = (chq: ChequeRecord, option: SnoozeOption, customDateTime?: string) => {
+    const baseCfg =
+      getEffectiveReminderConfig(chq) ||
+      buildReminderConfigFromPreset({ dueDate: chq.dueDate, preset: 'on_date', actor: currentUser?.name });
+    const snoozedUntil = computeSnoozeTarget(option, customDateTime);
+    const updated = applyReminderAction({ config: baseCfg, action: 'snooze', snoozedUntil, actor: currentUser?.name });
+    handleSaveChequeReminderConfig(chq.id, updated);
+    setAccountingPrintToast(`Reminder for #${chq.chequeNumber} snoozed.`);
+    setTimeout(() => setAccountingPrintToast(null), 2500);
+  };
+
+  const handleAlarmDismiss = (chq: ChequeRecord) => {
+    const baseCfg =
+      getEffectiveReminderConfig(chq) ||
+      buildReminderConfigFromPreset({ dueDate: chq.dueDate, preset: 'on_date', actor: currentUser?.name });
+    const updated = applyReminderAction({ config: baseCfg, action: 'dismiss', actor: currentUser?.name });
+    handleSaveChequeReminderConfig(chq.id, updated);
+  };
+
+  const handleAlarmDone = (chq: ChequeRecord) => {
+    const baseCfg =
+      getEffectiveReminderConfig(chq) ||
+      buildReminderConfigFromPreset({ dueDate: chq.dueDate, preset: 'on_date', actor: currentUser?.name });
+    const updated = applyReminderAction({ config: baseCfg, action: 'done', actor: currentUser?.name });
+    handleSaveChequeReminderConfig(chq.id, updated);
+    setAccountingPrintToast(`Reminder for #${chq.chequeNumber} marked Done.`);
+    setTimeout(() => setAccountingPrintToast(null), 2500);
+  };
+
   const [newCheque, setNewCheque] = useState<{
     chequeNumber: string;
     bankName: string;
+    branchName: string;
+    accountReference: string;
     type: 'received' | 'issued';
     partyType: 'customer' | 'supplier' | 'other';
     partyId: string;
@@ -832,6 +1000,11 @@ export const AccountingDashboard: React.FC = () => {
     amount: number;
     issueDate: string;
     dueDate: string;
+    receivedOrIssuedDate: string;
+    expectedDepositDate: string;
+    isOwnCheque: boolean;
+    originalOwnerName: string;
+    originalOwnerAccount: string;
     notes: string;
     deductImmediately: boolean;
     useThirdPartyCheque: boolean;
@@ -843,6 +1016,8 @@ export const AccountingDashboard: React.FC = () => {
   }>({
     chequeNumber: '',
     bankName: '',
+    branchName: '',
+    accountReference: '',
     type: 'received',
     partyType: 'customer',
     partyId: '',
@@ -851,6 +1026,11 @@ export const AccountingDashboard: React.FC = () => {
     amount: 0,
     issueDate: new Date().toISOString().slice(0, 10),
     dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+    receivedOrIssuedDate: new Date().toISOString().slice(0, 10),
+    expectedDepositDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+    isOwnCheque: true,
+    originalOwnerName: '',
+    originalOwnerAccount: '',
     notes: '',
     deductImmediately: false,
     useThirdPartyCheque: false,
@@ -1293,17 +1473,27 @@ export const AccountingDashboard: React.FC = () => {
     setChequeModalError(null);
     const due = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const rem = new Date(Date.now() + 12 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const defaultPartyName = customers[0]?.name || '';
+    const defaultBank = chequeSettings.defaultBanksByPartyKey[normalizePartyKey(defaultPartyName)] || '';
     setNewCheque({
       chequeNumber: '',
-      bankName: '',
+      bankName: defaultBank,
+      branchName: '',
+      accountReference: '',
       type: 'received',
       partyType: 'customer',
       partyId: customers[0]?.id || '',
-      partyName: customers[0]?.name || '',
+      partyName: defaultPartyName,
       bankAccountId: bankAccounts[0]?.id || '',
       amount: 0,
-      issueDate: new Date().toISOString().slice(0, 10),
+      issueDate: todayIso,
       dueDate: due,
+      receivedOrIssuedDate: todayIso,
+      expectedDepositDate: due,
+      isOwnCheque: true,
+      originalOwnerName: '',
+      originalOwnerAccount: '',
       notes: '',
       deductImmediately: false,
       useThirdPartyCheque: false,
@@ -1360,6 +1550,8 @@ export const AccountingDashboard: React.FC = () => {
       {
         chequeNumber: newCheque.chequeNumber.trim(),
         bankName: newCheque.bankName.trim() || 'Merchant Bank',
+        branchName: newCheque.branchName.trim() || undefined,
+        accountReference: newCheque.accountReference.trim() || undefined,
         type: newCheque.type,
         partyType: newCheque.partyType,
         partyId: newCheque.partyType === 'other' ? undefined : newCheque.partyId || undefined,
@@ -1368,6 +1560,11 @@ export const AccountingDashboard: React.FC = () => {
         amount: newCheque.amount,
         issueDate: newCheque.issueDate,
         dueDate: newCheque.dueDate,
+        receivedOrIssuedDate: newCheque.receivedOrIssuedDate || newCheque.issueDate,
+        expectedDepositDate: newCheque.expectedDepositDate || newCheque.dueDate,
+        isOwnCheque: newCheque.isOwnCheque,
+        originalOwnerName: !newCheque.isOwnCheque ? newCheque.originalOwnerName.trim() || undefined : undefined,
+        originalOwnerAccount: !newCheque.isOwnCheque ? newCheque.originalOwnerAccount.trim() || undefined : undefined,
         status: 'pending',
         locationId: operationalLocation.id,
         notes: newCheque.notes,
@@ -1375,6 +1572,24 @@ export const AccountingDashboard: React.FC = () => {
         reminderDate: newCheque.enableReminder ? newCheque.reminderDate : undefined,
         reminderDaysBefore: newCheque.enableReminder ? newCheque.reminderDaysBefore : undefined,
         reminderNotes: newCheque.enableReminder ? newCheque.reminderNotes : undefined,
+        reminderConfig: newCheque.enableReminder
+          ? buildReminderConfigFromPreset({
+              dueDate: newCheque.dueDate,
+              preset:
+                newCheque.reminderDaysBefore === 7
+                  ? '7d_before'
+                  : newCheque.reminderDaysBefore === 3
+                  ? '3d_before'
+                  : newCheque.reminderDaysBefore === 1
+                  ? '1d_before'
+                  : newCheque.reminderDaysBefore === 0
+                  ? 'on_date'
+                  : 'custom',
+              customDateTime: newCheque.reminderDate ? `${newCheque.reminderDate}T09:00` : undefined,
+              notes: newCheque.reminderNotes || undefined,
+              actor: currentUser?.name,
+            })
+          : null,
       },
       { deductImmediately: newCheque.deductImmediately }
     );
@@ -3073,417 +3288,111 @@ export const AccountingDashboard: React.FC = () => {
 
       {/* 2. CHEQUE MANAGEMENT */}
       {activeTab === 'cheques' && (
-        <div className="space-y-2.5">
-          {/* Cheque Portfolio KPI Summary Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
-            <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-2.5">
-              <span className="text-[10px] font-bold text-emerald-700 uppercase block">Received Pending</span>
-              <span className="font-black font-mono text-sm text-emerald-900">
-                {currency} {cheques.filter((c) => c.type === 'received' && !c.isThirdPartyEndorsed && (c.status === 'pending' || c.status === 'deposited')).reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)}
-              </span>
-              <span className="text-[10px] text-emerald-600 block">
-                {cheques.filter((c) => c.type === 'received' && !c.isThirdPartyEndorsed && (c.status === 'pending' || c.status === 'deposited')).length} in vault
-              </span>
-            </div>
-            <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-2.5">
-              <span className="text-[10px] font-bold text-amber-700 uppercase block">Issued Pending</span>
-              <span className="font-black font-mono text-sm text-amber-900">
-                {currency} {cheques.filter((c) => c.type === 'issued' && (c.status === 'pending' || c.status === 'deposited')).reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)}
-              </span>
-              <span className="text-[10px] text-amber-600 block">
-                {cheques.filter((c) => c.type === 'issued' && (c.status === 'pending' || c.status === 'deposited')).length} own cheques
-              </span>
-            </div>
-            <div className="bg-indigo-50/70 border border-indigo-200 rounded-lg p-2.5">
-              <span className="text-[10px] font-bold text-indigo-700 uppercase block">3rd-Party Endorsed</span>
-              <span className="font-black font-mono text-sm text-indigo-900">
-                {currency} {cheques.filter((c) => c.isThirdPartyEndorsed && (c.status === 'pending' || c.status === 'deposited')).reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)}
-              </span>
-              <span className="text-[10px] text-indigo-600 block">
-                {cheques.filter((c) => c.isThirdPartyEndorsed).length} given to suppliers
-              </span>
-            </div>
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5">
-              <span className="text-[10px] font-bold text-slate-600 uppercase block">Passed / Cleared</span>
-              <span className="font-black font-mono text-sm text-slate-900">
-                {currency} {cheques.filter((c) => c.status === 'cleared').reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)}
-              </span>
-              <span className="text-[10px] text-slate-500 block">
-                {cheques.filter((c) => c.status === 'cleared').length} cleared
-              </span>
-            </div>
-            <div className="bg-rose-50/70 border border-rose-200 rounded-lg p-2.5">
-              <span className="text-[10px] font-bold text-rose-700 uppercase block">Bounced / Dishonored</span>
-              <span className="font-black font-mono text-sm text-rose-900">
-                {currency} {cheques.filter((c) => c.status === 'bounced').reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)}
-              </span>
-              <span className="text-[10px] text-rose-600 block">
-                {cheques.filter((c) => c.status === 'bounced').length} recalculated
-              </span>
-            </div>
-          </div>
-
-          {/* Reminder Alert Banner */}
-          {chequeReminderAlerts.length > 0 && (
-            <div className="bg-amber-50 border border-amber-300 rounded-lg p-3 text-xs shadow-xs">
-              <div className="flex items-center gap-2 font-bold text-amber-900 mb-1.5">
-                <Bell className="w-4 h-4 text-amber-700 animate-bounce" />
-                <span>Cheque Maturity & Collection Reminders ({chequeReminderAlerts.length} Action Required)</span>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-                {chequeReminderAlerts.map((chq) => (
-                  <div key={chq.id} className="bg-white p-2 rounded border border-amber-200 shadow-2xs flex items-center justify-between gap-2">
-                    <div>
-                      <div className="font-bold text-slate-900 font-mono">#{chq.chequeNumber} • {currency} {Number(chq.amount || 0).toFixed(2)}</div>
-                      <div className="text-[11px] text-slate-600 truncate max-w-[200px]">
-                        {chq.partyName}
-                        {chq.isThirdPartyEndorsed && chq.endorsedToSupplierName ? ` ➔ ${chq.endorsedToSupplierName}` : ` (${chq.type})`}
-                      </div>
-                      <div className="text-[10px] text-amber-700 font-semibold">Reminder: {chq.reminderDate} (Due: {chq.dueDate})</div>
-                    </div>
-                    <button
-                      onClick={() => {
-                        setReminderModalCheque(chq);
-                        setReminderDateInput(chq.reminderDate || chq.dueDate);
-                        setReminderDaysBeforeInput(chq.reminderDaysBefore || 2);
-                        setReminderNotesInput(chq.reminderNotes || '');
-                      }}
-                      className="px-2 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold rounded text-[10px] whitespace-nowrap"
-                    >
-                      Update
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Filter Bar */}
-          <div className="bg-white p-2.5 rounded-lg border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex flex-wrap items-center gap-1 text-xs">
-              {[
-                { id: 'all', label: `All (${cheques.length})` },
-                { id: 'received', label: `Received (${cheques.filter((c) => c.type === 'received').length})` },
-                { id: 'issued', label: `Issued (${cheques.filter((c) => c.type === 'issued').length})` },
-                { id: 'third_party', label: `3rd-Party Endorsed (${cheques.filter((c) => c.isThirdPartyEndorsed).length})` },
-                { id: 'pending', label: `Pending (${cheques.filter((c) => c.status === 'pending' || c.status === 'deposited').length})` },
-                { id: 'cleared', label: `Cleared (${cheques.filter((c) => c.status === 'cleared').length})` },
-                { id: 'bounced', label: `Bounced (${cheques.filter((c) => c.status === 'bounced').length})` },
-              ].map((flt) => (
-                <button
-                  key={flt.id}
-                  onClick={() => setChequeFilterType(flt.id as any)}
-                  className={`px-2.5 py-1 rounded font-bold transition-colors ${
-                    chequeFilterType === flt.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  {flt.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={chequeSearch}
-                  onChange={(e) => setChequeSearch(e.target.value)}
-                  placeholder="Cheque #, customer, supplier, bank..."
-                  className="pl-7 pr-6 py-1 text-xs border border-slate-300 rounded-md bg-white w-56 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                />
-                {chequeSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setChequeSearch('')}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
-
-              <button
-                onClick={openFreshAddChequeModal}
-                className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-md text-xs flex items-center gap-1 shadow-xs"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Register / Distribute Cheque</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Cheques Table */}
-          <div className="bg-white rounded-lg border border-slate-200 shadow-xs overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase text-[10px]">
-                  <tr>
-                    <th className="py-2.5 px-3">Cheque & Bank</th>
-                    <th className="py-2.5 px-3">Direction / Linked Accounts</th>
-                    <th className="py-2.5 px-3">Issue / Due Date</th>
-                    <th className="py-2.5 px-3">Accounting Reconciliation</th>
-                    <th className="py-2.5 px-3">Reminder</th>
-                    <th className="py-2.5 px-3">Amount</th>
-                    <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {cheques
-                    .filter((c) => {
-                      if (chequeFilterType === 'all') return true;
-                      if (chequeFilterType === 'received') return c.type === 'received';
-                      if (chequeFilterType === 'issued') return c.type === 'issued';
-                      if (chequeFilterType === 'third_party') return Boolean(c.isThirdPartyEndorsed);
-                      if (chequeFilterType === 'pending') return c.status === 'pending' || c.status === 'deposited';
-                      if (chequeFilterType === 'cleared') return c.status === 'cleared';
-                      if (chequeFilterType === 'bounced') return c.status === 'bounced';
-                      return true;
-                    })
-                    .filter((c) => {
-                      const q = chequeSearch.trim().toLowerCase();
-                      if (!q) return true;
-                      const hay = `${c.chequeNumber || ''} ${c.partyName || ''} ${c.endorsedToSupplierName || ''} ${c.bankName || ''} ${c.notes || ''} ${c.relatedInvoiceOrPo || ''}`.toLowerCase();
-                      return hay.includes(q);
-                    })
-                    .map((chq) => {
-                      const linkedBank = chq.bankAccountId ? bankAccounts.find((b) => b.id === chq.bankAccountId) : undefined;
-                      const canEndorse = isChequeAvailableForThirdPartyEndorsement(chq);
-                      return (
-                        <tr key={chq.id} className="hover:bg-slate-50/70 transition-colors">
-                          <td className="py-2 px-3">
-                            <div className="font-bold font-mono text-slate-900 text-xs">{chq.chequeNumber}</div>
-                            <div className="text-[11px] text-slate-500">{chq.bankName}</div>
-                            {linkedBank && !chq.isThirdPartyEndorsed && (
-                              <div className="text-[10px] text-indigo-700 font-semibold">
-                                Vault/Bank: {linkedBank.bankName}
-                              </div>
-                            )}
-                            {chq.relatedInvoiceOrPo && (
-                              <div className="text-[10px] text-slate-500 font-mono">Ref: {chq.relatedInvoiceOrPo}</div>
-                            )}
-                            {chq.notes && <div className="text-[10px] text-slate-400 italic max-w-[200px] truncate" title={chq.notes}>{chq.notes}</div>}
-                          </td>
-                          <td className="py-2 px-3">
-                            <div className="flex flex-wrap items-center gap-1 font-semibold text-slate-800">
-                              {chq.type === 'received' ? (
-                                <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 font-bold">Received</span>
-                              ) : (
-                                <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 font-bold">Issued</span>
-                              )}
-                              {chq.partyType && chq.partyType !== 'other' && (
-                                <span className={`text-[9px] uppercase px-1.5 py-0.2 rounded font-bold ${
-                                  chq.partyType === 'customer' ? 'bg-sky-100 text-sky-800' : 'bg-purple-100 text-purple-800'
-                                }`}>
-                                  {chq.partyType}
-                                </span>
-                              )}
-                              <span>{chq.partyName}</span>
-                            </div>
-                            {chq.isThirdPartyEndorsed && chq.endorsedToSupplierName && (
-                              <div className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-800">
-                                <ArrowRightLeft className="w-3 h-3 text-indigo-600" />
-                                <span>3rd-Party ➔ Supplier: {chq.endorsedToSupplierName}</span>
-                              </div>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-slate-600 font-mono text-[11px]">
-                            <div>Due: <strong className="text-slate-900">{chq.dueDate}</strong></div>
-                            <div className="text-[10px] text-slate-400">Issued: {chq.issueDate}</div>
-                            {chq.endorsedDate && (
-                              <div className="text-[10px] text-indigo-600">Endorsed: {chq.endorsedDate}</div>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-[10px]">
-                            <div className="space-y-0.5">
-                              {Number(chq.partyAccountDeltaApplied || 0) > 0 ? (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">
-                                  {chq.partyType === 'supplier' ? 'Payable Deducted' : chq.accountingState === 'pos_paid_direct' ? 'POS Settled' : 'Receivable Deducted'}: {currency} {Number(chq.partyAccountDeltaApplied || 0).toFixed(0)}
-                                </span>
-                              ) : chq.status === 'bounced' ? (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-800 font-bold">
-                                  Bounced • Balance Recalculated
-                                </span>
-                              ) : chq.partyId ? (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">
-                                  In Account • Deducts on Pass
-                                </span>
-                              ) : (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
-                                  Unlinked Walk-in
-                                </span>
-                              )}
-
-                              {chq.isThirdPartyEndorsed && (
-                                <div>
-                                  {(chq.endorsedSupplierDeltaApplied || 0) > 0 ? (
-                                    <span className="inline-block px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 font-bold">
-                                      Supplier Deducted: {currency} {(chq.endorsedSupplierDeltaApplied || 0).toFixed(0)}
-                                    </span>
-                                  ) : chq.status === 'bounced' ? (
-                                    <span className="inline-block px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-bold">
-                                      Supplier Payable Restored
-                                    </span>
-                                  ) : (
-                                    <span className="inline-block px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold">
-                                      Supplier Pending Clearing
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-2 px-3">
-                            {chq.reminderDate ? (
-                              <div className="flex items-center gap-1">
-                                <span className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 font-bold text-[10px] flex items-center gap-1">
-                                  <Bell className="w-2.5 h-2.5" />
-                                  {chq.reminderDate}
-                                </span>
-                                <button
-                                  title="Edit reminder setting"
-                                  onClick={() => {
-                                    setReminderModalCheque(chq);
-                                    setReminderDateInput(chq.reminderDate || chq.dueDate);
-                                    setReminderDaysBeforeInput(chq.reminderDaysBefore || 2);
-                                    setReminderNotesInput(chq.reminderNotes || '');
-                                  }}
-                                  className="p-1 hover:bg-slate-200 text-slate-500 rounded"
-                                >
-                                  <Edit className="w-3 h-3" />
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                onClick={() => {
-                                  setReminderModalCheque(chq);
-                                  setReminderDateInput(chq.dueDate);
-                                  setReminderDaysBeforeInput(2);
-                                  setReminderNotesInput('');
-                                }}
-                                className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-[10px] flex items-center gap-1"
-                              >
-                                <Bell className="w-2.5 h-2.5 text-slate-400" />
-                                <span>Set</span>
-                              </button>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 font-bold font-mono text-xs text-slate-900">
-                            {currency} {Number(chq.amount || 0).toFixed(2)}
-                          </td>
-                          <td className="py-2 px-3">
-                            {chq.status === 'cleared' && (
-                              <span className="px-2 py-0.2 rounded-full text-emerald-800 bg-emerald-100 font-bold text-[10px] flex items-center gap-1 w-fit">
-                                <CheckCircle2 className="w-3 h-3" /> Passed / Cleared
-                              </span>
-                            )}
-                            {chq.status === 'pending' && (
-                              <span className="px-2 py-0.2 rounded-full text-amber-800 bg-amber-100 font-bold text-[10px] flex items-center gap-1 w-fit">
-                                <Clock className="w-3 h-3" /> Pending
-                              </span>
-                            )}
-                            {chq.status === 'bounced' && (
-                              <div>
-                                <span className="px-2 py-0.2 rounded-full text-rose-800 bg-rose-100 font-bold text-[10px] flex items-center gap-1 w-fit">
-                                  <AlertCircle className="w-3 h-3" /> Bounced
-                                </span>
-                                {chq.bounceReason && (
-                                  <span className="text-[9.5px] text-rose-600 block mt-0.5 max-w-[140px] truncate" title={chq.bounceReason}>
-                                    {chq.bounceReason}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                            {chq.status === 'deposited' && (
-                              <span className="px-2 py-0.2 rounded-full text-blue-800 bg-blue-100 font-bold text-[10px] flex items-center gap-1 w-fit">
-                                <Building2 className="w-3 h-3" /> Deposited
-                              </span>
-                            )}
-                            {chq.status === 'cancelled' && (
-                              <span className="px-2 py-0.2 rounded-full text-slate-700 bg-slate-200 font-bold text-[10px] w-fit">
-                                Cancelled
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-right">
-                            <div className="flex flex-wrap items-center justify-end gap-1">
-                              {canEndorse && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEndorseModalCheque(chq);
-                                    setEndorseSupplierId(suppliers[0]?.id || '');
-                                    setEndorseDate(new Date().toISOString().slice(0, 10));
-                                    setEndorseNotes('');
-                                    setEndorseDeductNow(false);
-                                    setEndorseError(null);
-                                  }}
-                                  className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 rounded font-bold text-[10px] transition-colors flex items-center gap-1"
-                                  title="Distribute / endorse this customer cheque to a supplier (3rd-party cheque)"
-                                >
-                                  <ArrowRightLeft className="w-2.5 h-2.5" />
-                                  <span>Endorse ➔ Supplier</span>
-                                </button>
-                              )}
-                              {chq.status !== 'cleared' && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setClearModalCheque(chq);
-                                    setClearBankAccountId(chq.bankAccountId || bankAccounts[0]?.id || '');
-                                    setClearNotes('');
-                                  }}
-                                  className="px-2 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded font-bold text-[10px] transition-colors"
-                                >
-                                  Pass / Clear
-                                </button>
-                              )}
-                              {chq.status === 'pending' && !chq.isThirdPartyEndorsed && (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    const res = await updateChequeStatus(chq.id, 'deposited', 'Deposited into clearing house');
-                                    if (!res.success) {
-                                      setAccountingPrintToast(res.error || 'Unable to deposit cheque.');
-                                      setTimeout(() => setAccountingPrintToast(null), 4000);
-                                    }
-                                  }}
-                                  className="px-2 py-0.5 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-300 rounded font-bold text-[10px] transition-colors"
-                                >
-                                  Deposit
-                                </button>
-                              )}
-                              {chq.status !== 'bounced' && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setBounceModalCheque(chq);
-                                    setBounceReason('Insufficient Balance / Dishonored');
-                                  }}
-                                  className="px-2 py-0.5 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-300 rounded font-bold text-[10px] transition-colors"
-                                >
-                                  Bounce
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => setChequeToDelete(chq)}
-                                className="p-1 text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
-                                title="Delete Cheque Record"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+        <ChequeManagerPanel
+          externalNav={chequeExternalNav}
+          cheques={cheques}
+          customers={customers}
+          suppliers={suppliers}
+          bankAccounts={bankAccounts}
+          currencySymbol={currency}
+          businessName={storeSettings?.storeName || 'Cheque Manager'}
+          actorName={currentUser?.name || 'Staff'}
+          settings={chequeSettings}
+          backups={chequeBackups}
+          onUpdateSettings={handleUpdateChequeSettings}
+          onRefreshBackups={() => setChequeBackups(loadChequeBackups())}
+          onOpenAddCheque={openFreshAddChequeModal}
+          onOpenChequeDetail={(chq) => setChequeDetailId(chq.id)}
+          onOpenEndorse={(chq) => {
+            setEndorseModalCheque(chq);
+            setEndorseSupplierId(suppliers[0]?.id || '');
+            setEndorseDate(new Date().toISOString().slice(0, 10));
+            setEndorseNotes('');
+            setEndorseDeductNow(false);
+            setEndorseError(null);
+          }}
+          onReturnToHand={async (chq) => {
+            const res = await returnEndorsedChequeToHand(chq.id);
+            setAccountingPrintToast(
+              res.success
+                ? `Cheque #${chq.chequeNumber} returned to hand!`
+                : res.error || 'Could not return cheque to hand.'
+            );
+            setTimeout(() => setAccountingPrintToast(null), 3500);
+          }}
+          onStatusAction={async (chq, status: ChequeStatus) => {
+            if (status === 'cleared') {
+              setClearModalCheque(chq);
+              setClearBankAccountId(chq.bankAccountId || bankAccounts[0]?.id || '');
+              setClearNotes('');
+              return;
+            }
+            if (status === 'bounced') {
+              setBounceModalCheque(chq);
+              setBounceReason('Insufficient funds / dishonored');
+              return;
+            }
+            const res = await updateChequeStatus(chq.id, status, `Marked ${status}`);
+            setAccountingPrintToast(
+              res.success ? `Cheque #${chq.chequeNumber} marked ${status}.` : res.error || 'Status update failed.'
+            );
+            setTimeout(() => setAccountingPrintToast(null), 3500);
+          }}
+          onOpenReminder={(chq) => setReminderModalCheque(chq)}
+          onBulkStatus={async (ids, status) => {
+            const res = await bulkUpdateChequeStatus(ids, status);
+            setAccountingPrintToast(
+              res.success
+                ? `Updated ${res.updatedCount} cheque(s) to ${status}${res.skipped.length ? ` (${res.skipped.length} skipped)` : ''}.`
+                : res.error || 'Bulk update failed.'
+            );
+            setTimeout(() => setAccountingPrintToast(null), 3500);
+          }}
+          onBulkClear={async (ids, bankId) => {
+            let ok = 0;
+            let fail = 0;
+            for (const cid of ids) {
+              const r = await updateChequeStatus(cid, 'cleared', 'Bulk cleared', bankId);
+              if (r.success) ok += 1;
+              else fail += 1;
+            }
+            setAccountingPrintToast(`Bulk clear complete: ${ok} cleared${fail ? `, ${fail} skipped` : ''}.`);
+            setTimeout(() => setAccountingPrintToast(null), 3500);
+          }}
+          onUpdateCheque={updateCheque}
+          onArchiveToggle={(chq, archive) => {
+            updateCheque(chq.id, {
+              isArchived: archive,
+              archivedAt: archive ? new Date().toISOString() : undefined,
+              archivedBy: archive ? currentUser?.name || 'Staff' : undefined,
+            });
+            setAccountingPrintToast(archive ? `Archived cheque #${chq.chequeNumber}.` : `Restored cheque #${chq.chequeNumber} from archive.`);
+            setTimeout(() => setAccountingPrintToast(null), 3000);
+          }}
+          onDeleteRequest={(chq) => setChequeToDelete(chq)}
+          onRestoreBackup={(restoredList) => {
+            restoredList.forEach((c) => {
+              const exists = cheques.find((ex) => ex.id === c.id);
+              if (exists) {
+                updateCheque(c.id, {
+                  branchName: c.branchName,
+                  accountReference: c.accountReference,
+                  receivedOrIssuedDate: c.receivedOrIssuedDate,
+                  expectedDepositDate: c.expectedDepositDate,
+                  isOwnCheque: c.isOwnCheque,
+                  originalOwnerName: c.originalOwnerName,
+                  originalOwnerAccount: c.originalOwnerAccount,
+                  notes: c.notes,
+                  isArchived: c.isArchived,
+                  reminderConfig: c.reminderConfig,
+                  attachments: c.attachments,
+                });
+              }
+            });
+          }}
+          onQuickDoneReminder={handleAlarmDone}
+          onQuickSnoozeReminder={(chq) => handleAlarmSnooze(chq, '1h')}
+        />
       )}
 
       {/* 3. CASH FLOW REGISTER (FROM - TO ROUTING) */}
@@ -4813,10 +4722,12 @@ export const AccountingDashboard: React.FC = () => {
                       value={newCheque.partyId}
                       onChange={(e) => {
                         const c = customers.find((x) => x.id === e.target.value);
+                        const savedBank = c ? chequeSettings.defaultBanksByPartyKey[normalizePartyKey(c.name)] : '';
                         setNewCheque({
                           ...newCheque,
                           partyId: c?.id || '',
                           partyName: c?.name || '',
+                          ...(savedBank ? { bankName: savedBank } : {}),
                         });
                       }}
                       className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-semibold"
@@ -4842,10 +4753,14 @@ export const AccountingDashboard: React.FC = () => {
                       value={newCheque.partyId}
                       onChange={(e) => {
                         const s = suppliers.find((x) => x.id === e.target.value);
+                        const savedBank = s
+                          ? chequeSettings.defaultBanksByPartyKey[normalizePartyKey(s.name)] || s.bankDetails || ''
+                          : '';
                         setNewCheque({
                           ...newCheque,
                           partyId: s?.id || '',
                           partyName: s?.name || '',
+                          ...(savedBank ? { bankName: savedBank } : {}),
                         });
                       }}
                       className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-semibold"
@@ -4964,6 +4879,115 @@ export const AccountingDashboard: React.FC = () => {
                         value={newCheque.amount ?? 0}
                         onChange={(e) => setNewCheque({ ...newCheque, amount: parseFloat(e.target.value) || 0 })}
                         className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-bold font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Live Duplicate Cheque Number Warning */}
+                  {(() => {
+                    const dups = findDuplicateCheques(cheques, newCheque.chequeNumber || '');
+                    if (dups.length === 0) return null;
+                    return (
+                      <div className="p-2 rounded bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-semibold flex items-start gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <span>
+                          Duplicate warning: Cheque #{newCheque.chequeNumber} already exists ({dups.map((d) => `${d.partyName} • ${d.status}`).join(', ')}).
+                        </span>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Own vs Third-Party Cheque Ownership */}
+                  <div className="p-2 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-700">Cheque Ownership</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setNewCheque({ ...newCheque, isOwnCheque: true })}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                            newCheque.isOwnCheque ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-300'
+                          }`}
+                        >
+                          Own Cheque
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewCheque({ ...newCheque, isOwnCheque: false })}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                            !newCheque.isOwnCheque ? 'bg-amber-600 text-white border-amber-700' : 'bg-white text-slate-700 border-slate-300'
+                          }`}
+                        >
+                          Party / 3rd-Party Cheque
+                        </button>
+                      </div>
+                    </div>
+                    {!newCheque.isOwnCheque && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          placeholder="Original owner name"
+                          value={newCheque.originalOwnerName}
+                          onChange={(e) => setNewCheque({ ...newCheque, originalOwnerName: e.target.value })}
+                          className="px-2 py-1 bg-white border border-amber-300 rounded text-[11px]"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Original owner A/C #"
+                          value={newCheque.originalOwnerAccount}
+                          onChange={(e) => setNewCheque({ ...newCheque, originalOwnerAccount: e.target.value })}
+                          className="px-2 py-1 bg-white border border-amber-300 rounded text-[11px]"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Branch & Account Reference */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="text-slate-700 font-bold block mb-1">Branch Name</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Main Gulberg Branch"
+                        value={newCheque.branchName}
+                        onChange={(e) => setNewCheque({ ...newCheque, branchName: e.target.value })}
+                        className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-slate-700 font-bold block mb-1">Account / Reference #</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. PK12... / Ref #"
+                        value={newCheque.accountReference}
+                        onChange={(e) => setNewCheque({ ...newCheque, accountReference: e.target.value })}
+                        className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Received/Issued Date & Expected Deposit/Presentation Date */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="text-slate-700 font-bold block mb-1">
+                        {newCheque.type === 'received' ? 'Received Date' : 'Issued Date'}
+                      </label>
+                      <input
+                        type="date"
+                        value={newCheque.receivedOrIssuedDate}
+                        onChange={(e) => setNewCheque({ ...newCheque, receivedOrIssuedDate: e.target.value })}
+                        className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-slate-700 font-bold block mb-1">
+                        {newCheque.type === 'received' ? 'Expected Deposit Date' : 'Expected Presentation'}
+                      </label>
+                      <input
+                        type="date"
+                        value={newCheque.expectedDepositDate}
+                        onChange={(e) => setNewCheque({ ...newCheque, expectedDepositDate: e.target.value })}
+                        className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono"
                       />
                     </div>
                   </div>
@@ -5414,103 +5438,90 @@ export const AccountingDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL: EDIT CHEQUE REMINDER QUICK MODAL */}
+      {/* MODAL: ALARM-STYLE RECURRING CHEQUE REMINDER */}
       {reminderModalCheque && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-lg max-w-sm w-full p-4 shadow-lg border border-slate-200 space-y-3 animate-in zoom-in duration-150">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-              <div className="flex items-center gap-1.5">
-                <Bell className="w-4 h-4 text-indigo-600" />
-                <h3 className="font-bold text-slate-900 text-sm">Cheque Reminder Setting</h3>
-              </div>
-              <button onClick={() => setReminderModalCheque(null)} className="p-1 text-slate-400 hover:text-slate-600">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="text-xs bg-slate-50 p-2 rounded border border-slate-200 font-mono">
-              <div className="font-bold text-slate-900">Cheque #{reminderModalCheque.chequeNumber}</div>
-              <div className="text-slate-600 text-[11px]">{reminderModalCheque.partyName} • {currency} {Number(reminderModalCheque.amount || 0).toFixed(2)}</div>
-              <div className="text-slate-500 text-[10px]">Due Date: {reminderModalCheque.dueDate}</div>
-            </div>
-
-            <div className="space-y-2.5 text-xs">
-              <div>
-                <label className="text-slate-700 font-bold block mb-1">Reminder Date</label>
-                <input
-                  type="date"
-                  value={reminderDateInput}
-                  onChange={(e) => setReminderDateInput(e.target.value)}
-                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 font-mono text-xs font-bold"
-                />
-              </div>
-
-              <div>
-                <label className="text-slate-700 font-bold block mb-1">Days in Advance</label>
-                <input
-                  type="number"
-                  min="0"
-                  max="30"
-                  value={reminderDaysBeforeInput}
-                  onChange={(e) => {
-                    const days = parseInt(e.target.value) || 0;
-                    setReminderDaysBeforeInput(days);
-                    if (reminderModalCheque.dueDate) {
-                      const d = new Date(reminderModalCheque.dueDate);
-                      d.setDate(d.getDate() - days);
-                      setReminderDateInput(d.toISOString().slice(0, 10));
-                    }
-                  }}
-                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs"
-                />
-              </div>
-
-              <div>
-                <label className="text-slate-700 font-bold block mb-1">Reminder Notes</label>
-                <input
-                  type="text"
-                  placeholder="Instructions for collection/clearing..."
-                  value={reminderNotesInput}
-                  onChange={(e) => setReminderNotesInput(e.target.value)}
-                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs"
-                />
-              </div>
-
-              <div className="pt-2 flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    // Clear reminder
-                    updateCheque(reminderModalCheque.id, {
-                      reminderDate: undefined,
-                      reminderDaysBefore: undefined,
-                      reminderNotes: undefined,
-                    });
-                    setReminderModalCheque(null);
-                  }}
-                  className="py-1.5 px-3 border border-rose-200 text-rose-700 hover:bg-rose-50 font-bold rounded text-xs"
-                >
-                  Clear
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateCheque(reminderModalCheque.id, {
-                      reminderDate: reminderDateInput,
-                      reminderDaysBefore: reminderDaysBeforeInput,
-                      reminderNotes: reminderNotesInput,
-                    });
-                    setReminderModalCheque(null);
-                  }}
-                  className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs shadow-xs"
-                >
-                  Save Reminder
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <ChequeReminderModal
+          cheque={cheques.find((c) => c.id === reminderModalCheque.id) || reminderModalCheque}
+          currencySymbol={currency}
+          actorName={currentUser?.name || 'Staff'}
+          onClose={() => setReminderModalCheque(null)}
+          onSaveConfig={handleSaveChequeReminderConfig}
+        />
       )}
+
+      {/* MODAL: CHEQUE DETAIL, ATTACHMENTS, PRINTS & STATUS HISTORY */}
+      {activeChequeDetail && (
+        <ChequeDetailModal
+          cheque={activeChequeDetail}
+          bankAccounts={bankAccounts}
+          businessName={storeSettings?.storeName || 'Cheque Manager'}
+          currencySymbol={currency}
+          actorName={currentUser?.name || 'Staff'}
+          settings={chequeSettings}
+          onClose={() => setChequeDetailId(null)}
+          onStatusAction={async (chq, status) => {
+            if (status === 'cleared') {
+              setClearModalCheque(chq);
+              setClearBankAccountId(chq.bankAccountId || bankAccounts[0]?.id || '');
+              setClearNotes('');
+              return;
+            }
+            if (status === 'bounced') {
+              setBounceModalCheque(chq);
+              setBounceReason('Insufficient funds / dishonored');
+              return;
+            }
+            const res = await updateChequeStatus(chq.id, status, `Marked ${status}`);
+            setAccountingPrintToast(
+              res.success ? `Cheque #${chq.chequeNumber} marked ${status}.` : res.error || 'Status update failed.'
+            );
+            setTimeout(() => setAccountingPrintToast(null), 3500);
+          }}
+          onOpenEndorse={(chq) => {
+            setChequeDetailId(null);
+            setEndorseModalCheque(chq);
+            setEndorseSupplierId(suppliers[0]?.id || '');
+            setEndorseDate(new Date().toISOString().slice(0, 10));
+            setEndorseNotes('');
+            setEndorseDeductNow(false);
+            setEndorseError(null);
+          }}
+          onReturnToHand={async (chq) => {
+            const res = await returnEndorsedChequeToHand(chq.id);
+            setAccountingPrintToast(
+              res.success
+                ? `Cheque #${chq.chequeNumber} returned to hand!`
+                : res.error || 'Could not return cheque to hand.'
+            );
+            setTimeout(() => setAccountingPrintToast(null), 3500);
+          }}
+          onOpenReminder={(chq) => setReminderModalCheque(chq)}
+          onUpdateCheque={updateCheque}
+          onArchiveToggle={(chq, archive) => {
+            updateCheque(chq.id, {
+              isArchived: archive,
+              archivedAt: archive ? new Date().toISOString() : undefined,
+              archivedBy: archive ? currentUser?.name || 'Staff' : undefined,
+            });
+            setAccountingPrintToast(archive ? `Archived cheque #${chq.chequeNumber}.` : `Restored cheque #${chq.chequeNumber}.`);
+            setTimeout(() => setAccountingPrintToast(null), 3000);
+          }}
+          onDeleteRequest={(chq) => {
+            setChequeDetailId(null);
+            setChequeToDelete(chq);
+          }}
+        />
+      )}
+
+      {/* FLOATING CHEQUE ALARM TOAST */}
+      <ChequeAlarmToast
+        dueCheques={dueChequeAlarms}
+        currencySymbol={currency}
+        onSnooze={handleAlarmSnooze}
+        onDismiss={handleAlarmDismiss}
+        onDone={handleAlarmDone}
+        onOpenCheque={(chq) => setChequeDetailId(chq.id)}
+      />
 
       {/* MODAL: ADD CASH TX / PETTY CASH (FROM - TO ROUTING & LEDGER SETTLEMENT) */}
       {showAddCashTxModal && (
@@ -7151,14 +7162,33 @@ export const AccountingDashboard: React.FC = () => {
               Permanently remove Cheque <strong className="font-mono text-slate-900">#{chequeToDelete.chequeNumber}</strong> ({chequeToDelete.partyName},{' '}
               {currency} {Number(chequeToDelete.amount || 0).toFixed(2)}) from the Cheque Registry?
             </p>
-            <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+            <div className="pt-2 flex flex-wrap items-center justify-end gap-2 border-t border-slate-200">
               <button
                 type="button"
                 onClick={() => setChequeToDelete(null)}
                 className="px-3 py-1.5 border border-slate-300 text-slate-700 font-bold rounded text-xs hover:bg-slate-50 cursor-pointer"
               >
-                Keep Record
+                Keep
               </button>
+              {!chequeToDelete.isArchived && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const num = chequeToDelete.chequeNumber;
+                    updateCheque(chequeToDelete.id, {
+                      isArchived: true,
+                      archivedAt: new Date().toISOString(),
+                      archivedBy: currentUser?.name || 'Staff',
+                    });
+                    setChequeToDelete(null);
+                    setAccountingPrintToast(`Archived cheque #${num} safely.`);
+                    setTimeout(() => setAccountingPrintToast(null), 2500);
+                  }}
+                  className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
+                >
+                  Archive First
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -7170,7 +7200,7 @@ export const AccountingDashboard: React.FC = () => {
                 }}
                 className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded text-xs shadow-xs cursor-pointer"
               >
-                Confirm Delete
+                Delete Permanently
               </button>
             </div>
           </div>

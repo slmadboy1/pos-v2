@@ -174,6 +174,8 @@ import {
   applyAtomicFabricStockDeltasToFirestore,
   initializeFirebaseFromServer,
   resetFirebaseClientState,
+  exportAllDataFromFirestore,
+  pushAllLocalDataToFirestore,
 } from '../lib/firebase';
 import {
   setActiveDatabaseProvider,
@@ -193,6 +195,8 @@ import {
   refreshErpSession,
   executeDirectMySqlMigration,
   wipeMySqlOperationalTables,
+  exportMySqlSystemBackup,
+  restoreMySqlSystemBackup,
   loginWithMySqlServer,
   requestMySqlOverrideToken,
   sanitizeDatabaseConfigForStorage,
@@ -201,13 +205,31 @@ import {
   setInMemorySessionToken,
   SystemCapabilities,
 } from '../lib/mysqlAdapter';
+import {
+  mergePreservedStoreSettings,
+  sanitizeBackupForExport,
+  stripPrototypePollutionDeep,
+  summarizeBackupSnapshot,
+} from '../utils/systemBackupUtils';
+import {
+  loadChequeSettings,
+  saveChequeSettings,
+} from '../utils/chequeManagerUtils';
 
 function sanitizeStoreSettingsForClientStorage(settings: StoreSettings): StoreSettings {
-  if (!settings?.databaseConfig) return settings;
-  return {
-    ...settings,
-    databaseConfig: sanitizeDatabaseConfigForStorage(settings.databaseConfig),
-  };
+  if (!settings) return settings;
+  const copy: StoreSettings = { ...settings };
+  if (copy.databaseConfig) {
+    copy.databaseConfig = sanitizeDatabaseConfigForStorage(copy.databaseConfig);
+  }
+  if (copy.whatsAppSettings && typeof copy.whatsAppSettings === 'object') {
+    const waCopy = { ...copy.whatsAppSettings } as Record<string, any>;
+    delete waCopy.metaAccessToken;
+    delete waCopy.twilioAuthToken;
+    delete waCopy.customWebhookSecret;
+    copy.whatsAppSettings = waCopy as StoreSettings['whatsAppSettings'];
+  }
+  return copy;
 }
 import {
   Location,
@@ -215,6 +237,7 @@ import {
   Customer,
   SaleTransaction,
   ChequeRecord,
+  ChequeStatus,
   CashTransaction,
   HandExchange,
   WholesaleOrder,
@@ -292,6 +315,11 @@ import {
   TrialBalanceRow,
   SubledgerReconciliationReport,
   StockMovementType,
+  WhatsAppAutomationSettings,
+  WhatsAppCampaign,
+  WhatsAppCampaignAudience,
+  WhatsAppCrmRule,
+  WhatsAppOfflineOutboxItem,
 } from '../types';
 import {
   idbGet,
@@ -382,9 +410,40 @@ import {
   fetchErpCollection,
   bulkSaveErpRecords,
   saveErpRecord,
+  deleteErpRecord,
+  commitOperationalOps,
   callAuthoritativeErpEndpoint,
   postServerAuditEvent,
 } from '../lib/erpPersistence';
+import {
+  WHATSAPP_CAMPAIGNS_STORAGE_KEY,
+  WHATSAPP_CRM_RULES_STORAGE_KEY,
+  WHATSAPP_OUTBOX_STORAGE_KEY,
+  buildCampaignAudience,
+  enqueueOfflineWhatsAppItem,
+  evaluateCrmRuleCandidates,
+  flushWhatsAppOutboxQueue,
+  formatReadableTimestamp,
+  formatWhatsAppTemplateFromSettings,
+  generateWaLink,
+  hasAuthoritativeWhatsAppBackend,
+  isQuietHoursNow,
+  isTransientWhatsAppNetworkError,
+  launchWhatsAppCampaignOnServer,
+  loadWhatsAppOutbox,
+  normalizePhoneNumber,
+  normalizeWhatsAppCampaign,
+  normalizeWhatsAppCrmRule,
+  normalizeWhatsAppNotification,
+  runWhatsAppCrmOnServer,
+  saveWhatsAppConfigOnServer,
+  saveWhatsAppOutbox,
+  sendWhatsAppTestOnServer,
+  sendWhatsAppViaServer,
+  toDbWhatsAppCampaign,
+  toDbWhatsAppCrmRule,
+  toDbWhatsAppNotification,
+} from '../services/whatsappService';
 import {
   authenticateStaffMember,
   migrateAndStripLegacyStaffCredentials,
@@ -400,6 +459,11 @@ import {
   executeCustomerCreditPayment,
 } from '../services/posSalesService';
 import {
+  runAuthoritativeChequeBulkStatusTx,
+  runAuthoritativeChequeDeleteTx,
+  runAuthoritativeChequeEndorseTx,
+  runAuthoritativeChequeRegisterTx,
+  runAuthoritativeChequeReturnToHandTx,
   runAuthoritativeManualJournalTx,
 } from '../services/erpTransactionExecutor';
 import {
@@ -486,6 +550,8 @@ import {
   DEFAULT_BRANCH_CHAT_SETTINGS,
   INITIAL_BRANCH_CHATS,
   DEFAULT_WEB_CUSTOMIZER,
+  DEFAULT_WHATSAPP_AUTOMATION_SETTINGS,
+  INITIAL_WHATSAPP_CRM_RULES,
 } from '../data/initialData';
 import {
   sanitizeAllCollections,
@@ -510,6 +576,24 @@ interface AppContextType {
   updateStoreSettings: (updates: Partial<StoreSettings>) => Promise<boolean>;
   exportAllData: () => string;
   importAllData: (jsonData: string) => boolean;
+  exportFullSystemBackup: () => Promise<{
+    json: string;
+    source: 'mysql' | 'firestore' | 'local';
+    recordCount: number;
+    warning?: string;
+  }>;
+  restoreFullSystemBackup: (
+    jsonData: string,
+    options?: { mode?: 'merge' | 'replace' }
+  ) => Promise<{
+    success: boolean;
+    localApplied: boolean;
+    remoteSynced: boolean;
+    backend: 'mysql' | 'firestore' | 'local';
+    restoredCount: number;
+    errors: string[];
+    message: string;
+  }>;
 
   // Cloud Database Sync for Settings & Configuration
   cloudDbSyncState: 'idle' | 'syncing' | 'synced' | 'error' | 'offline';
@@ -876,7 +960,7 @@ interface AppContextType {
   ) => ChequeRecord;
   updateChequeStatus: (
     id: string,
-    status: 'pending' | 'cleared' | 'bounced' | 'deposited' | 'cancelled',
+    status: ChequeStatus,
     notes?: string,
     bankAccountIdOverride?: string
   ) => Promise<{ success: boolean; error?: string }>;
@@ -889,6 +973,15 @@ interface AppContextType {
       deductSupplierImmediately?: boolean;
     }
   ) => { success: boolean; error?: string; cheque?: ChequeRecord };
+  returnEndorsedChequeToHand: (
+    chequeId: string,
+    notes?: string
+  ) => Promise<{ success: boolean; error?: string; cheque?: ChequeRecord }>;
+  bulkUpdateChequeStatus: (
+    chequeIds: string[],
+    newStatus: 'deposited' | 'presented' | 'on_hold' | 'pending',
+    notes?: string
+  ) => Promise<{ success: boolean; error?: string; updatedCount: number; skipped: Array<{ id: string; reason: string }> }>;
   updateCheque: (id: string, updates: Partial<ChequeRecord>) => void;
   deleteCheque: (id: string) => void;
   updateChequeReminder: (id: string, reminderEnabled: boolean, reminderDate?: string, reminderDaysBefore?: number, reminderNotes?: string) => void;
@@ -943,7 +1036,72 @@ interface AppContextType {
   ) => { transferCount: number; totalMeters: number };
 
   whatsAppNotifications: WhatsAppNotification[];
-  sendWhatsAppNotification: (recipientName: string, recipientPhone: string, type: WhatsAppNotification['type'], message: string, referenceId?: string, openDirectLink?: boolean) => void;
+  whatsAppCampaigns: WhatsAppCampaign[];
+  whatsAppCrmRules: WhatsAppCrmRule[];
+  whatsAppOutbox: WhatsAppOfflineOutboxItem[];
+  isFlushingWhatsAppOutbox: boolean;
+  sendWhatsAppNotification: (
+    recipientName: string,
+    recipientPhone: string,
+    type: WhatsAppNotification['type'],
+    message: string,
+    referenceId?: string,
+    openDirectLink?: boolean
+  ) => void;
+  sendWhatsAppMessageWithApi: (params: {
+    recipientName: string;
+    recipientPhone: string;
+    type: WhatsAppNotification['type'];
+    message: string;
+    customerId?: string;
+    supplierId?: string;
+    referenceId?: string;
+    templateKey?: string;
+    bypassQuietHours?: boolean;
+    openWaLink?: boolean;
+  }) => Promise<{ success: boolean; queuedOffline?: boolean; waLinkUrl?: string; error?: string }>;
+  launchWhatsAppCampaign: (params: {
+    name: string;
+    audienceSegment: WhatsAppCampaignAudience;
+    targetCity?: string;
+    minPurchases?: number;
+    customCustomerIds?: string[];
+    messageTemplate: string;
+    ignoreQuietHours?: boolean;
+  }) => Promise<{ success: boolean; campaign?: WhatsAppCampaign; error?: string }>;
+  saveWhatsAppCrmRule: (rule: WhatsAppCrmRule) => Promise<boolean>;
+  deleteWhatsAppCrmRule: (ruleId: string) => Promise<boolean>;
+  runWhatsAppCrmAutomation: (ignoreQuietHours?: boolean) => Promise<{
+    success: boolean;
+    dispatchedCount: number;
+    queuedCount: number;
+    skippedCooldownCount: number;
+    error?: string;
+  }>;
+  flushWhatsAppOutbox: () => Promise<{ flushedCount: number; failedCount: number }>;
+  saveWhatsAppApiConfig: (params: {
+    whatsAppSettings: WhatsAppAutomationSettings;
+    secrets?: {
+      metaAccessToken?: string;
+      twilioAuthToken?: string;
+      customWebhookSecret?: string;
+    };
+    clearSecrets?: {
+      metaAccessToken?: boolean;
+      twilioAuthToken?: boolean;
+      customWebhookSecret?: boolean;
+    };
+  }) => Promise<{ success: boolean; error?: string }>;
+  sendWhatsAppTestMessage: (params: {
+    phoneNumber: string;
+    messageText: string;
+    whatsAppSettings?: Partial<WhatsAppAutomationSettings>;
+    secrets?: {
+      metaAccessToken?: string;
+      twilioAuthToken?: string;
+      customWebhookSecret?: string;
+    };
+  }) => Promise<{ success: boolean; waLinkUrl?: string; error?: string }>;
   deleteWhatsAppNotification: (id: string) => void;
   clearWhatsAppNotifications: () => void;
 
@@ -1145,25 +1303,40 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [activeTab, setActiveTabState] = useState<ActiveTab>(() => {
     try {
-      const savedTab = localStorage.getItem('textile_active_tab') as ActiveTab;
-      if (savedTab) return savedTab;
+      const savedTab = localStorage.getItem('textile_active_tab');
+      if (savedTab && savedTab !== '[object Object]' && /^[a-z0-9_]+$/i.test(savedTab)) {
+        return savedTab as ActiveTab;
+      }
     } catch {}
     return 'pos';
   });
 
   const setActiveTab = (tab: ActiveTab) => {
-    setActiveTabState(tab);
+    const resolvedTab: ActiveTab =
+      typeof tab === 'string' && tab.trim() && String(tab) !== '[object Object]'
+        ? (tab as ActiveTab)
+        : tab && typeof tab === 'object' && typeof (tab as any).tab === 'string'
+        ? ((tab as any).tab as ActiveTab)
+        : 'dashboard';
+    setActiveTabState(resolvedTab);
     try {
-      localStorage.setItem('textile_active_tab', tab);
+      localStorage.setItem('textile_active_tab', resolvedTab);
     } catch {}
   };
 
   const [navigationTarget, setNavigationTarget] = useState<NavigationTarget | null>(null);
 
-  const navigateTo = (tab: ActiveTab, options?: Omit<NavigationTarget, 'tab'>) => {
-    setActiveTab(tab);
+  const navigateTo = (tab: ActiveTab | NavigationTarget, options?: Omit<NavigationTarget, 'tab'>) => {
+    if (tab && typeof tab === 'object' && 'tab' in tab) {
+      const targetTab = (tab.tab || 'dashboard') as ActiveTab;
+      setActiveTab(targetTab);
+      setNavigationTarget({ timestamp: Date.now(), ...tab, tab: targetTab });
+      return;
+    }
+    const targetTab = (typeof tab === 'string' ? tab : 'dashboard') as ActiveTab;
+    setActiveTab(targetTab);
     if (options) {
-      setNavigationTarget({ tab, timestamp: Date.now(), ...options });
+      setNavigationTarget({ tab: targetTab, timestamp: Date.now(), ...options });
     } else {
       setNavigationTarget(null);
     }
@@ -1209,6 +1382,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loyaltySettings: {
           ...(INITIAL_STORE_SETTINGS.loyaltySettings || {}),
           ...(parsed.loyaltySettings || {}),
+        },
+        whatsAppSettings: {
+          ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS,
+          ...(parsed.whatsAppSettings || {}),
+          templates: {
+            ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates,
+            ...(parsed.whatsAppSettings?.templates || {}),
+          },
         },
       });
     } catch {
@@ -1572,9 +1753,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
           // Explicitly purge legacy mock logs ('wa_01', 'wa_02', 'wa_03')
-          return parsed.filter(
-            (w: WhatsAppNotification) => w && w.id !== 'wa_01' && w.id !== 'wa_02' && w.id !== 'wa_03'
-          );
+          return parsed
+            .filter((w: any) => w && w.id !== 'wa_01' && w.id !== 'wa_02' && w.id !== 'wa_03')
+            .map(normalizeWhatsAppNotification);
         }
       }
     } catch {}
@@ -1582,6 +1763,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (w) => w && w.id !== 'wa_01' && w.id !== 'wa_02' && w.id !== 'wa_03'
     );
   });
+
+  const [whatsAppCampaigns, setWhatsAppCampaigns] = useState<WhatsAppCampaign[]>(() => {
+    try {
+      const saved = localStorage.getItem(WHATSAPP_CAMPAIGNS_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.map(normalizeWhatsAppCampaign);
+      }
+    } catch {}
+    return [];
+  });
+
+  const [whatsAppCrmRules, setWhatsAppCrmRules] = useState<WhatsAppCrmRule[]>(() => {
+    try {
+      const saved = localStorage.getItem(WHATSAPP_CRM_RULES_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed.map(normalizeWhatsAppCrmRule);
+      }
+    } catch {}
+    return INITIAL_WHATSAPP_CRM_RULES;
+  });
+
+  const [whatsAppOutbox, setWhatsAppOutbox] = useState<WhatsAppOfflineOutboxItem[]>(() => loadWhatsAppOutbox());
+  const whatsAppOutboxRef = useRef<WhatsAppOfflineOutboxItem[]>(whatsAppOutbox);
+  whatsAppOutboxRef.current = whatsAppOutbox;
+  const [isFlushingWhatsAppOutbox, setIsFlushingWhatsAppOutbox] = useState<boolean>(false);
 
   // Suppliers & Bank Accounts
   const [suppliers, setSuppliers] = useState<Supplier[]>(() => {
@@ -2106,14 +2314,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [offlineQueue]);
 
   // Online / Offline Network Listeners
+  const isOnlineRef = useRef<boolean>(isOnline);
+  isOnlineRef.current = isOnline;
+  const flushWhatsAppOutboxRef = useRef<() => Promise<any>>(async () => ({ flushedCount: 0, failedCount: 0 }));
+
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
+      isOnlineRef.current = true;
       syncOfflineQueue();
+      if (storeSettingsRef.current?.whatsAppSettings?.autoRetryOfflineOnReconnect !== false) {
+        void flushWhatsAppOutboxRef.current();
+      }
     };
 
     const handleOffline = () => {
       setIsOnline(false);
+      isOnlineRef.current = false;
     };
 
     window.addEventListener('online', handleOnline);
@@ -2163,6 +2380,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setStorefrontSessions([]);
     setActivityLogs([]);
     setWhatsAppNotifications([]);
+    setWhatsAppCampaigns([]);
+    setWhatsAppCrmRules(INITIAL_WHATSAPP_CRM_RULES);
+    setWhatsAppOutbox([]);
+    saveWhatsAppOutbox([]);
     setFabricRemnants([]);
     setCustomerCreditAccounts([]);
     setCustomerCreditTxs([]);
@@ -2379,6 +2600,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   ...(prev.loyaltySettings || {}),
                   ...(idbSettings.loyaltySettings || {}),
                 },
+                whatsAppSettings: {
+                  ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS,
+                  ...(prev.whatsAppSettings || {}),
+                  ...(idbSettings.whatsAppSettings || {}),
+                  templates: {
+                    ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates,
+                    ...(prev.whatsAppSettings?.templates || {}),
+                    ...(idbSettings.whatsAppSettings?.templates || {}),
+                  },
+                },
               })
             );
           }
@@ -2551,6 +2782,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     safeLocalStorageSet('textile_whatsapp_logs', JSON.stringify(whatsAppNotifications));
     idbSet(STORES.KEYVAL, 'textile_whatsapp_logs', whatsAppNotifications);
   }, [whatsAppNotifications]);
+
+  useEffect(() => {
+    safeLocalStorageSet(WHATSAPP_CAMPAIGNS_STORAGE_KEY, JSON.stringify(whatsAppCampaigns));
+    idbSet(STORES.KEYVAL, WHATSAPP_CAMPAIGNS_STORAGE_KEY, whatsAppCampaigns);
+  }, [whatsAppCampaigns]);
+
+  useEffect(() => {
+    safeLocalStorageSet(WHATSAPP_CRM_RULES_STORAGE_KEY, JSON.stringify(whatsAppCrmRules));
+    idbSet(STORES.KEYVAL, WHATSAPP_CRM_RULES_STORAGE_KEY, whatsAppCrmRules);
+  }, [whatsAppCrmRules]);
+
+  useEffect(() => {
+    saveWhatsAppOutbox(whatsAppOutbox);
+  }, [whatsAppOutbox]);
 
   useEffect(() => {
     safeLocalStorageSet('textile_locations', JSON.stringify(locations));
@@ -3122,8 +3367,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const dbCfg = storeSettings.databaseConfig;
           fetchTableFromMySql<Location>('locations', dbCfg).then((locs) => {
             if (isMounted && locs && locs.length > 0) {
-              setLocations(locs);
-              safeLocalStorageSet('textile_locations', JSON.stringify(locs));
+              const normalizedLocs = locs.map((loc) => {
+                let parsedBranchSettings = loc.branchSettings;
+                if (typeof parsedBranchSettings === 'string') {
+                  try {
+                    parsedBranchSettings = JSON.parse(parsedBranchSettings);
+                  } catch {
+                    parsedBranchSettings = undefined;
+                  }
+                }
+                return parsedBranchSettings !== undefined
+                  ? { ...loc, branchSettings: parsedBranchSettings }
+                  : loc;
+              });
+              setLocations(normalizedLocs);
+              safeLocalStorageSet('textile_locations', JSON.stringify(normalizedLocs));
+              idbSet(STORES.KEYVAL, 'textile_locations', normalizedLocs).catch(() => {});
             }
           });
           (async () => {
@@ -3378,8 +3637,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (Array.isArray(bankAccounts) && bankAccounts.length > 0) {
               const normalizedBanks: BankAccount[] = bankAccounts.map((b: any) => ({
                 ...b,
+                accountName:
+                  b.accountName ||
+                  `${b.bankName || 'Bank'} (${String(b.accountNumberMasked || b.accountNumber || '****').slice(-4)})`,
                 accountNumber: b.accountNumber || b.accountNumberMasked || '****',
                 currentBalance: Number(b.currentBalance ?? b.balance ?? 0),
+                balance: Number(b.balance ?? b.currentBalance ?? 0),
               }));
               setBankAccounts(normalizedBanks);
             }
@@ -3387,11 +3650,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           queryErpScopeFromServer<{ settings?: Partial<StoreSettings> | null }>('/api/erp/query/settings', {}).then((res) => {
             if (!isMounted || !res.success || !res.data?.settings) return;
             const remote = res.data.settings;
-            setStoreSettings((prev) => ({
-              ...prev,
-              ...remote,
-              databaseConfig: prev.databaseConfig,
-            }));
+            setStoreSettings((prev) => {
+              const merged = sanitizeStoreSettingsForClientStorage({
+                ...prev,
+                ...remote,
+                databaseConfig: prev.databaseConfig,
+                featureModules: remote.featureModules
+                  ? { ...(prev.featureModules || {}), ...remote.featureModules }
+                  : prev.featureModules,
+                dashboardSettings: remote.dashboardSettings
+                  ? { ...(prev.dashboardSettings || {}), ...remote.dashboardSettings }
+                  : prev.dashboardSettings,
+                chequeManagerSettings: remote.chequeManagerSettings
+                  ? { ...(prev.chequeManagerSettings || {}), ...remote.chequeManagerSettings }
+                  : prev.chequeManagerSettings,
+                loyaltySettings: remote.loyaltySettings
+                  ? { ...(prev.loyaltySettings || INITIAL_STORE_SETTINGS.loyaltySettings), ...remote.loyaltySettings }
+                  : prev.loyaltySettings,
+                receiptColumns: remote.receiptColumns
+                  ? { ...(prev.receiptColumns || INITIAL_STORE_SETTINGS.receiptColumns), ...remote.receiptColumns }
+                  : prev.receiptColumns,
+                invoiceHeader: remote.invoiceHeader
+                  ? { ...(prev.invoiceHeader || INITIAL_STORE_SETTINGS.invoiceHeader || {}), ...remote.invoiceHeader }
+                  : prev.invoiceHeader,
+                webCustomizer: remote.webCustomizer
+                  ? { ...(prev.webCustomizer || DEFAULT_WEB_CUSTOMIZER), ...remote.webCustomizer }
+                  : prev.webCustomizer,
+                whatsAppSettings: {
+                  ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS,
+                  ...(prev.whatsAppSettings || {}),
+                  ...(remote.whatsAppSettings || {}),
+                  templates: {
+                    ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates,
+                    ...(prev.whatsAppSettings?.templates || {}),
+                    ...(remote.whatsAppSettings?.templates || {}),
+                  },
+                },
+              });
+              storeSettingsRef.current = merged;
+              safeLocalStorageSet('textile_settings', JSON.stringify(merged));
+              idbSet(STORES.KEYVAL, 'textile_settings', merged).catch(() => {});
+              return merged;
+            });
           });
           queryErpScopeFromServer<{
             returns?: ReturnExchangeRecord[];
@@ -3406,13 +3706,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             shifts?: PosShift[];
             storefrontSessions?: StorefrontVisitorSession[];
             systemAlerts?: SystemAlertRecord[];
+            branchChats?: BranchChatInquiry[];
+            dayClosingReports?: DayClosingZReport[];
+            interBranchSettlements?: InterBranchSettlementEntry[];
+            fabricRemnants?: FabricRemnant[];
+            purchaseOrders?: PurchaseOrder[];
+            vendorReturns?: VendorReturn[];
+            supplierPaymentReminders?: SupplierPaymentReminder[];
+            rfqs?: RfqRecord[];
+            supplierQuotations?: SupplierQuotation[];
+            pricingRules?: PricingRule[];
+            storefrontOrders?: StorefrontOrder[];
+            whatsAppNotifications?: any[];
+            whatsAppCampaigns?: any[];
+            whatsAppCrmRules?: any[];
           }>('/api/erp/query/operations', { limit: 200 }).then((res) => {
             if (!isMounted || !res.success || !res.data) return;
             if (Array.isArray(res.data.returns) && res.data.returns.length > 0) {
               setReturns(res.data.returns);
             }
             if (Array.isArray(res.data.cheques) && res.data.cheques.length > 0) {
-              setCheques(res.data.cheques);
+              const normalizedCheques: ChequeRecord[] = res.data.cheques.map((c: any) => ({
+                ...c,
+                amount: Number(c.amount || 0),
+                partyAccountDeltaApplied: Number(c.partyAccountDeltaApplied || 0),
+                endorsedSupplierDeltaApplied: Number(c.endorsedSupplierDeltaApplied || 0),
+                bankBalanceApplied: Number(c.bankBalanceApplied || 0),
+                isThirdPartyEndorsed: Boolean(c.isThirdPartyEndorsed),
+                isOwnCheque: c.isOwnCheque === undefined || c.isOwnCheque === null ? true : Boolean(c.isOwnCheque),
+                isArchived: Boolean(c.isArchived),
+                reminderEnabled: Boolean(c.reminderEnabled),
+                reminderConfig:
+                  c.reminderConfig && typeof c.reminderConfig === 'object'
+                    ? c.reminderConfig
+                    : typeof c.reminderConfigJson === 'string' && c.reminderConfigJson.trim().startsWith('{')
+                    ? (() => { try { return JSON.parse(c.reminderConfigJson); } catch { return null; } })()
+                    : c.reminderConfigJson && typeof c.reminderConfigJson === 'object'
+                    ? c.reminderConfigJson
+                    : null,
+                attachments: Array.isArray(c.attachments)
+                  ? c.attachments
+                  : typeof c.attachmentsJson === 'string' && c.attachmentsJson.trim().startsWith('[')
+                  ? (() => { try { return JSON.parse(c.attachmentsJson); } catch { return []; } })()
+                  : Array.isArray(c.attachmentsJson)
+                  ? c.attachmentsJson
+                  : [],
+                ...(c.reminderDaysBefore !== undefined && c.reminderDaysBefore !== null
+                  ? { reminderDaysBefore: Number(c.reminderDaysBefore) }
+                  : {}),
+                statusHistory: Array.isArray(c.statusHistory) ? c.statusHistory : [],
+              }));
+              setCheques(normalizedCheques);
+              chequesRef.current = normalizedCheques;
             }
             if (Array.isArray(res.data.wholesaleOrders) && res.data.wholesaleOrders.length > 0) {
               setWholesaleOrders(res.data.wholesaleOrders);
@@ -3433,7 +3778,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               setActivityLogs(res.data.activityLogs);
             }
             if (Array.isArray(res.data.handExchanges) && res.data.handExchanges.length > 0) {
-              setHandExchanges(res.data.handExchanges);
+              const normalizedHandEx: HandExchange[] = res.data.handExchanges.map((h: any) => ({
+                ...h,
+                amount: Number(h.amount || 0),
+                settledAmount: Number(h.settledAmount || 0),
+              }));
+              setHandExchanges(normalizedHandEx);
             }
             if (Array.isArray(res.data.shifts) && res.data.shifts.length > 0) {
               setShifts(res.data.shifts);
@@ -3444,6 +3794,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (Array.isArray(res.data.systemAlerts) && res.data.systemAlerts.length > 0) {
               setSystemAlerts(res.data.systemAlerts);
             }
+            if (Array.isArray(res.data.branchChats) && res.data.branchChats.length > 0) {
+              setBranchChats(res.data.branchChats);
+            }
+            if (Array.isArray(res.data.dayClosingReports) && res.data.dayClosingReports.length > 0) {
+              setDayClosingReports(res.data.dayClosingReports);
+            }
+            if (Array.isArray(res.data.interBranchSettlements) && res.data.interBranchSettlements.length > 0) {
+              setInterBranchSettlements(res.data.interBranchSettlements);
+            }
+            if (Array.isArray(res.data.fabricRemnants) && res.data.fabricRemnants.length > 0) {
+              setFabricRemnants(res.data.fabricRemnants);
+            }
+            if (Array.isArray(res.data.purchaseOrders) && res.data.purchaseOrders.length > 0) {
+              setPurchaseOrders(res.data.purchaseOrders);
+            }
+            if (Array.isArray(res.data.vendorReturns) && res.data.vendorReturns.length > 0) {
+              setVendorReturns(res.data.vendorReturns);
+            }
+            if (Array.isArray(res.data.supplierPaymentReminders) && res.data.supplierPaymentReminders.length > 0) {
+              setSupplierPaymentReminders(res.data.supplierPaymentReminders);
+            }
+            if (Array.isArray(res.data.rfqs) && res.data.rfqs.length > 0) {
+              setRfqs(res.data.rfqs);
+            }
+            if (Array.isArray(res.data.supplierQuotations) && res.data.supplierQuotations.length > 0) {
+              setSupplierQuotations(res.data.supplierQuotations);
+            }
+            if (Array.isArray(res.data.pricingRules) && res.data.pricingRules.length > 0) {
+              setPricingRules(res.data.pricingRules);
+            }
+            if (Array.isArray(res.data.storefrontOrders) && res.data.storefrontOrders.length > 0) {
+              setStorefrontOrders(res.data.storefrontOrders);
+            }
+            if (Array.isArray(res.data.whatsAppNotifications)) {
+              setWhatsAppNotifications(res.data.whatsAppNotifications.map(normalizeWhatsAppNotification));
+            }
+            if (Array.isArray(res.data.whatsAppCampaigns)) {
+              setWhatsAppCampaigns(res.data.whatsAppCampaigns.map(normalizeWhatsAppCampaign));
+            }
+            if (Array.isArray(res.data.whatsAppCrmRules) && res.data.whatsAppCrmRules.length > 0) {
+              setWhatsAppCrmRules(res.data.whatsAppCrmRules.map(normalizeWhatsAppCrmRule));
+            }
           });
           fetchErpCollection<ChartOfAccount>('chartOfAccounts').then((rows) => { if (isMounted && rows && rows.length > 0) setChartOfAccounts(rows); });
           fetchErpCollection<FiscalPeriod>('fiscalPeriods').then((rows) => { if (isMounted && rows && rows.length > 0) setFiscalPeriods(rows); });
@@ -3451,10 +3843,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           fetchErpCollection<JournalLine>('journalLines').then((rows) => { if (isMounted && rows && rows.length > 0) setJournalLines(rows); });
           fetchErpCollection<StockBalance>('stockBalances').then((rows) => { if (isMounted && rows && rows.length > 0) setStockBalances(rows); });
           fetchErpCollection<StockMovement>('stockMovements').then((rows) => { if (isMounted && rows && rows.length > 0) setStockMovements(rows); });
-          fetchErpCollection<RfqRecord>('rfqs').then((rows) => { if (isMounted && rows && rows.length > 0) setRfqs(rows); });
-          fetchErpCollection<SupplierQuotation>('supplierQuotations').then((rows) => { if (isMounted && rows && rows.length > 0) setSupplierQuotations(rows); });
-          fetchErpCollection<PricingRule>('pricingRules').then((rows) => { if (isMounted && rows && rows.length > 0) setPricingRules(rows); });
-          fetchErpCollection<StorefrontOrder>('storefrontOrders').then((rows) => { if (isMounted && rows && rows.length > 0) setStorefrontOrders(rows); });
           })();
         }
       }
@@ -3510,6 +3898,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...(INITIAL_STORE_SETTINGS.receiptColumns as any),
             ...(prev.receiptColumns || {}),
             ...(remoteSettings.receiptColumns || {}),
+          },
+          whatsAppSettings: {
+            ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS,
+            ...(prev.whatsAppSettings || {}),
+            ...(remoteSettings.whatsAppSettings || {}),
+            templates: {
+              ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates,
+              ...(prev.whatsAppSettings?.templates || {}),
+              ...(remoteSettings.whatsAppSettings?.templates || {}),
+            },
           },
         };
         const safeMerged = sanitizeStoreSettingsForClientStorage(merged);
@@ -5085,19 +5483,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    setStoreSettings((prev) => {
-      const currentRolePerms = prev.rolePermissions?.[role] || DEFAULT_ROLE_PERMISSIONS[role];
-      return {
-        ...prev,
-        rolePermissions: {
-          ...prev.rolePermissions,
-          [role]: {
-            ...currentRolePerms,
-            ...permissions,
-          },
+    const base = storeSettingsRef.current || storeSettings;
+    const currentRolePerms = base.rolePermissions?.[role] || DEFAULT_ROLE_PERMISSIONS[role];
+    const updated: StoreSettings = sanitizeStoreSettingsForClientStorage({
+      ...base,
+      rolePermissions: {
+        ...base.rolePermissions,
+        [role]: {
+          ...currentRolePerms,
+          ...permissions,
         },
-      };
+      },
     });
+    storeSettingsRef.current = updated;
+    setStoreSettings(updated);
+    safeLocalStorageSet('textile_settings', JSON.stringify(updated));
+    idbSet(STORES.KEYVAL, 'textile_settings', updated).catch(() => {});
+    if (isMySqlActive() || isFirestoreActive()) {
+      ensureRemoteWrite('updateRolePermissions.saveSettings', saveStoreSettingsToFirestore(updated));
+    }
   };
 
   const checkPermission = (permission: keyof RolePermissions): boolean => {
@@ -5244,20 +5648,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    setStoreSettings((prev) => {
-      const fullKey = `${module}:${feature}`;
-      const currentRoleFeatures = prev.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {};
-      return {
-        ...prev,
-        roleModuleFeatures: {
-          ...prev.roleModuleFeatures,
-          [role]: {
-            ...currentRoleFeatures,
-            [fullKey]: enabled,
-          },
+    const base = storeSettingsRef.current || storeSettings;
+    const fullKey = `${module}:${feature}`;
+    const currentRoleFeatures = base.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {};
+    const updated: StoreSettings = sanitizeStoreSettingsForClientStorage({
+      ...base,
+      roleModuleFeatures: {
+        ...base.roleModuleFeatures,
+        [role]: {
+          ...currentRoleFeatures,
+          [fullKey]: enabled,
         },
-      };
+      },
     });
+    storeSettingsRef.current = updated;
+    setStoreSettings(updated);
+    safeLocalStorageSet('textile_settings', JSON.stringify(updated));
+    idbSet(STORES.KEYVAL, 'textile_settings', updated).catch(() => {});
+    if (isMySqlActive() || isFirestoreActive()) {
+      ensureRemoteWrite('updateRoleModuleFeature.saveSettings', saveStoreSettingsToFirestore(updated));
+    }
   };
 
   const setRoleAllModuleFeatures = (role: UserRole, moduleId: ActiveTab, enabled: boolean) => {
@@ -5282,21 +5692,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    setStoreSettings((prev) => {
-      const currentRoleFeatures = { ...(prev.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {}) };
-      Object.keys(DEFAULT_ROLE_MODULE_FEATURES[role] || {}).forEach((key) => {
-        if (key.startsWith(`${moduleId}:`)) {
-          currentRoleFeatures[key] = enabled;
-        }
-      });
-      return {
-        ...prev,
-        roleModuleFeatures: {
-          ...prev.roleModuleFeatures,
-          [role]: currentRoleFeatures,
-        },
-      };
+    const base = storeSettingsRef.current || storeSettings;
+    const currentRoleFeatures = { ...(base.roleModuleFeatures?.[role] || DEFAULT_ROLE_MODULE_FEATURES[role] || {}) };
+    Object.keys(DEFAULT_ROLE_MODULE_FEATURES[role] || {}).forEach((key) => {
+      if (key.startsWith(`${moduleId}:`)) {
+        currentRoleFeatures[key] = enabled;
+      }
     });
+    const updated: StoreSettings = sanitizeStoreSettingsForClientStorage({
+      ...base,
+      roleModuleFeatures: {
+        ...base.roleModuleFeatures,
+        [role]: currentRoleFeatures,
+      },
+    });
+    storeSettingsRef.current = updated;
+    setStoreSettings(updated);
+    safeLocalStorageSet('textile_settings', JSON.stringify(updated));
+    idbSet(STORES.KEYVAL, 'textile_settings', updated).catch(() => {});
+    if (isMySqlActive() || isFirestoreActive()) {
+      ensureRemoteWrite('setRoleAllModuleFeatures.saveSettings', saveStoreSettingsToFirestore(updated));
+    }
   };
 
   // Common Hardware Printers
@@ -5333,6 +5749,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return newLoc;
     }
     setLocations((prev) => [...prev, newLoc]);
+    if (isMySqlActive() || isFirestoreActive()) {
+      ensureRemoteWrite(
+        'addLocation.save',
+        commitOperationalOps([
+          {
+            op: 'set',
+            collection: 'locations',
+            docId: newLoc.id,
+            data: newLoc as Record<string, any>,
+          },
+        ]).then((r) => r.success)
+      );
+    }
     return newLoc;
   };
 
@@ -5348,9 +5777,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       return;
     }
+    const existingLoc = locations.find((loc) => loc.id === id);
+    const mergedLoc: Location | null = existingLoc ? { ...existingLoc, ...updates } : null;
     setLocations((prev) =>
       prev.map((loc) => (loc.id === id ? { ...loc, ...updates } : loc))
     );
+    if (mergedLoc && (isMySqlActive() || isFirestoreActive())) {
+      ensureRemoteWrite(
+        'updateLocation.save',
+        commitOperationalOps([
+          {
+            op: 'set',
+            collection: 'locations',
+            docId: id,
+            data: mergedLoc as Record<string, any>,
+          },
+        ]).then((r) => r.success)
+      );
+    }
   };
 
   const deleteLocation = (id: string) => {
@@ -5372,6 +5816,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (currentLocationId === id) {
       const remaining = locations.filter((loc) => loc.id !== id);
       setCurrentLocationId(remaining[0]?.id || 'loc_main');
+    }
+    if (isMySqlActive() || isFirestoreActive()) {
+      ensureRemoteWrite(
+        'deleteLocation.delete',
+        commitOperationalOps([
+          {
+            op: 'delete',
+            collection: 'locations',
+            docId: id,
+          },
+        ]).then((r) => r.success)
+      );
     }
   };
 
@@ -5463,6 +5919,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...updates.receiptColumns,
           }
         : base.receiptColumns,
+      dashboardSettings: updates.dashboardSettings
+        ? {
+            ...(base.dashboardSettings || {}),
+            ...updates.dashboardSettings,
+          }
+        : base.dashboardSettings,
+      chequeManagerSettings: updates.chequeManagerSettings
+        ? {
+            ...(base.chequeManagerSettings || {}),
+            ...updates.chequeManagerSettings,
+          }
+        : base.chequeManagerSettings,
+      featureModules: updates.featureModules
+        ? {
+            ...(base.featureModules || {}),
+            ...updates.featureModules,
+          }
+        : base.featureModules,
+      navbarKpiSettings: updates.navbarKpiSettings
+        ? {
+            ...(base.navbarKpiSettings || {}),
+            ...updates.navbarKpiSettings,
+          }
+        : base.navbarKpiSettings,
+      bulkImageSettings: updates.bulkImageSettings
+        ? {
+            ...(base.bulkImageSettings || {}),
+            ...updates.bulkImageSettings,
+          }
+        : base.bulkImageSettings,
+      branchChatSettings: updates.branchChatSettings
+        ? {
+            ...(base.branchChatSettings || {}),
+            ...updates.branchChatSettings,
+          }
+        : base.branchChatSettings,
+      whatsAppSettings: updates.whatsAppSettings
+        ? {
+            ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS,
+            ...(base.whatsAppSettings || {}),
+            ...updates.whatsAppSettings,
+            templates: {
+              ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS.templates,
+              ...(base.whatsAppSettings?.templates || {}),
+              ...(updates.whatsAppSettings.templates || {}),
+            },
+          }
+        : base.whatsAppSettings,
     };
 
     const sanitizedUpdated = sanitizeStoreSettingsForClientStorage(updated);
@@ -5524,37 +6028,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const exportAllData = (): string => {
-    // Redact sensitive credentials so backups never expose cleartext passwords or PINs publicly
-    const sanitizedStaffUsers = staffUsers.map((u) => {
-      const { password: _p, pin: _pin, ...safeUser } = u;
-      return safeUser;
-    });
-
-    const sanitizedStoreSettings = { ...storeSettings };
-    if (sanitizedStoreSettings.databaseConfig) {
-      sanitizedStoreSettings.databaseConfig = {
-        ...sanitizedStoreSettings.databaseConfig,
-        password: '',
-        connectionUri: sanitizedStoreSettings.databaseConfig.connectionUri
-          ? sanitizedStoreSettings.databaseConfig.connectionUri.replace(/:([^:@]+)@/, ':***@')
-          : '',
-      };
-    }
-    if (sanitizedStoreSettings.dummyAdminSettings) {
-      sanitizedStoreSettings.dummyAdminSettings = {
-        ...sanitizedStoreSettings.dummyAdminSettings,
-        password: '',
-        pin: '',
-      };
-    }
-
-    const data = {
-      version: '2.6',
+  const buildLocalBackupSnapshotObject = (): Record<string, any> => {
+    const chequeManagerSettings = loadChequeSettings();
+    const raw = {
+      version: '2.7',
       exportedAt: new Date().toISOString(),
-      storeSettings: sanitizedStoreSettings,
+      sourceBackend: isMySqlActive() ? 'mysql' : isFirestoreActive() ? 'firestore' : 'local',
+      storeSettings,
+      chequeManagerSettings,
       locations,
-      staffUsers: sanitizedStaffUsers,
+      staffUsers,
       fabrics,
       suppliers,
       supplierTransactions,
@@ -5583,6 +6066,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       shifts,
       activityLogs,
       whatsAppNotifications,
+      whatsAppCampaigns,
+      whatsAppCrmRules,
       branchChats,
       storefrontSessions,
       floatDiscrepancyAlerts,
@@ -5603,89 +6088,324 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       pricingRules,
       storefrontOrders,
     };
-    return JSON.stringify(data, null, 2);
+    return sanitizeBackupForExport(raw);
+  };
+
+  const exportAllData = (): string => {
+    return JSON.stringify(buildLocalBackupSnapshotObject(), null, 2);
+  };
+
+  const exportFullSystemBackup = async (): Promise<{
+    json: string;
+    source: 'mysql' | 'firestore' | 'local';
+    recordCount: number;
+    warning?: string;
+  }> => {
+    const chequeManagerSettings = loadChequeSettings();
+
+    if (isMySqlActive()) {
+      const serverRes = await exportMySqlSystemBackup(storeSettingsRef.current?.databaseConfig);
+      if (serverRes.success && serverRes.snapshot) {
+        const sanitized = sanitizeBackupForExport({
+          ...serverRes.snapshot,
+          sourceBackend: 'mysql',
+          chequeManagerSettings,
+        });
+        const warn =
+          serverRes.errors.length > 0
+            ? `Backup exported with ${serverRes.errors.length} table notice(s): ${serverRes.errors.slice(0, 2).join('; ')}`
+            : undefined;
+        return {
+          json: JSON.stringify(sanitized, null, 2),
+          source: 'mysql',
+          recordCount: serverRes.totalRecords,
+          warning: warn,
+        };
+      }
+      const fallback = buildLocalBackupSnapshotObject();
+      const summary = summarizeBackupSnapshot(fallback);
+      return {
+        json: JSON.stringify(fallback, null, 2),
+        source: 'local',
+        recordCount: summary.totalRecords,
+        warning: `Exported cached workspace data (${serverRes.errors[0] || 'MySQL server export unavailable'}).`,
+      };
+    }
+
+    if (isFirestoreActive()) {
+      const serverRes = await exportAllDataFromFirestore();
+      if (serverRes.success && serverRes.snapshot) {
+        const sanitized = sanitizeBackupForExport({
+          ...serverRes.snapshot,
+          sourceBackend: 'firestore',
+          chequeManagerSettings,
+        });
+        const warn =
+          serverRes.errors.length > 0
+            ? `Backup exported with ${serverRes.errors.length} collection notice(s): ${serverRes.errors.slice(0, 2).join('; ')}`
+            : undefined;
+        return {
+          json: JSON.stringify(sanitized, null, 2),
+          source: 'firestore',
+          recordCount: serverRes.totalRecords,
+          warning: warn,
+        };
+      }
+      const fallback = buildLocalBackupSnapshotObject();
+      const summary = summarizeBackupSnapshot(fallback);
+      return {
+        json: JSON.stringify(fallback, null, 2),
+        source: 'local',
+        recordCount: summary.totalRecords,
+        warning: `Exported cached workspace data (${serverRes.errors[0] || 'Firestore server export unavailable'}).`,
+      };
+    }
+
+    const localSnap = buildLocalBackupSnapshotObject();
+    const summary = summarizeBackupSnapshot(localSnap);
+    return {
+      json: JSON.stringify(localSnap, null, 2),
+      source: 'local',
+      recordCount: summary.totalRecords,
+    };
+  };
+
+  const applyParsedBackupLocally = (parsed: Record<string, any>): void => {
+    if (parsed.locations && Array.isArray(parsed.locations)) {
+      setLocations(parsed.locations);
+      safeLocalStorageSet('textile_locations', JSON.stringify(parsed.locations));
+    }
+    if (parsed.storeSettings && typeof parsed.storeSettings === 'object') {
+      const preserved = mergePreservedStoreSettings(
+        parsed.storeSettings as StoreSettings,
+        storeSettingsRef.current || storeSettings
+      );
+      storeSettingsRef.current = preserved;
+      setStoreSettings(preserved);
+      const safeForStorage = sanitizeStoreSettingsForClientStorage(preserved);
+      safeLocalStorageSet('textile_settings', JSON.stringify(safeForStorage));
+      idbSet(STORES.KEYVAL, 'textile_settings', safeForStorage).catch(() => {});
+    }
+    if (parsed.chequeManagerSettings && typeof parsed.chequeManagerSettings === 'object') {
+      try {
+        saveChequeSettings({
+          ...loadChequeSettings(),
+          ...parsed.chequeManagerSettings,
+        });
+      } catch {}
+    }
+    if (parsed.staffUsers && Array.isArray(parsed.staffUsers)) {
+      // Preserve existing passwords/PINs if imported user record has redacted credentials
+      const mergedStaff = parsed.staffUsers.map((importedUser: StaffUser) => {
+        const existing = staffUsers.find((su) => su.id === importedUser.id);
+        return {
+          ...importedUser,
+          password: importedUser.password || existing?.password || '',
+          pin: importedUser.pin || existing?.pin || '',
+        };
+      });
+      setStaffUsers(mergedStaff);
+    }
+    if (parsed.fabrics && Array.isArray(parsed.fabrics)) {
+      setFabrics(parsed.fabrics.map((f: FabricItem) => ({
+        ...f,
+        stockByLocation: f?.stockByLocation && typeof f.stockByLocation === 'object' ? f.stockByLocation : {},
+      })));
+    }
+    if (parsed.suppliers && Array.isArray(parsed.suppliers)) setSuppliers(parsed.suppliers);
+    if (parsed.supplierTransactions && Array.isArray(parsed.supplierTransactions)) setSupplierTransactions(parsed.supplierTransactions);
+    if (parsed.supplierPaymentReminders && Array.isArray(parsed.supplierPaymentReminders)) setSupplierPaymentReminders(parsed.supplierPaymentReminders);
+    if (parsed.vendorReturns && Array.isArray(parsed.vendorReturns)) setVendorReturns(parsed.vendorReturns);
+    if (parsed.bankAccounts && Array.isArray(parsed.bankAccounts)) setBankAccounts(parsed.bankAccounts);
+    if (parsed.sales && Array.isArray(parsed.sales)) setSales(parsed.sales);
+    if (parsed.returns && Array.isArray(parsed.returns)) setReturns(parsed.returns);
+    if (parsed.returnVouchers && Array.isArray(parsed.returnVouchers)) setReturnVouchers(parsed.returnVouchers);
+    if (parsed.customers && Array.isArray(parsed.customers)) setCustomers(parsed.customers);
+    if (parsed.customerCreditAccounts && Array.isArray(parsed.customerCreditAccounts)) setCustomerCreditAccounts(parsed.customerCreditAccounts);
+    if (parsed.customerCreditTxs && Array.isArray(parsed.customerCreditTxs)) setCustomerCreditTxs(parsed.customerCreditTxs);
+    if (parsed.cheques && Array.isArray(parsed.cheques)) setCheques(parsed.cheques);
+    if (parsed.cashTransactions && Array.isArray(parsed.cashTransactions)) setCashTransactions(parsed.cashTransactions);
+    if (parsed.handExchanges && Array.isArray(parsed.handExchanges)) setHandExchanges(parsed.handExchanges);
+    if (parsed.wholesaleOrders && Array.isArray(parsed.wholesaleOrders)) setWholesaleOrders(parsed.wholesaleOrders);
+    if (parsed.purchaseOrders && Array.isArray(parsed.purchaseOrders)) setPurchaseOrders(parsed.purchaseOrders);
+    if (parsed.inwardPurchaseOrders && Array.isArray(parsed.inwardPurchaseOrders)) setInwardPurchaseOrders(parsed.inwardPurchaseOrders);
+    if (parsed.goodsReceivedNotes && Array.isArray(parsed.goodsReceivedNotes)) setGoodsReceivedNotes(parsed.goodsReceivedNotes);
+    if (parsed.tailoringOrders && Array.isArray(parsed.tailoringOrders)) setTailoringOrders(parsed.tailoringOrders);
+    if (parsed.dayClosingReports && Array.isArray(parsed.dayClosingReports)) setDayClosingReports(parsed.dayClosingReports);
+    if (parsed.stockTransferNotes && Array.isArray(parsed.stockTransferNotes)) setStockTransferNotes(parsed.stockTransferNotes);
+    if (parsed.stockTransfers && Array.isArray(parsed.stockTransfers)) setStockTransfers(parsed.stockTransfers);
+    if (parsed.interBranchSettlements && Array.isArray(parsed.interBranchSettlements)) setInterBranchSettlements(parsed.interBranchSettlements);
+    if (parsed.fabricRemnants && Array.isArray(parsed.fabricRemnants)) setFabricRemnants(parsed.fabricRemnants);
+    if (parsed.shifts && Array.isArray(parsed.shifts)) setShifts(parsed.shifts);
+    if (parsed.activityLogs && Array.isArray(parsed.activityLogs)) setActivityLogs(parsed.activityLogs);
+    if (parsed.whatsAppNotifications && Array.isArray(parsed.whatsAppNotifications)) {
+      setWhatsAppNotifications(parsed.whatsAppNotifications.map(normalizeWhatsAppNotification));
+    }
+    if (parsed.whatsAppCampaigns && Array.isArray(parsed.whatsAppCampaigns)) {
+      setWhatsAppCampaigns(parsed.whatsAppCampaigns.map(normalizeWhatsAppCampaign));
+    }
+    if (parsed.whatsAppCrmRules && Array.isArray(parsed.whatsAppCrmRules)) {
+      setWhatsAppCrmRules(parsed.whatsAppCrmRules.map(normalizeWhatsAppCrmRule));
+    }
+    if (parsed.branchChats && Array.isArray(parsed.branchChats)) setBranchChats(parsed.branchChats);
+    if (parsed.storefrontSessions && Array.isArray(parsed.storefrontSessions)) setStorefrontSessions(parsed.storefrontSessions);
+    if (parsed.floatDiscrepancyAlerts && Array.isArray(parsed.floatDiscrepancyAlerts)) setFloatDiscrepancyAlerts(parsed.floatDiscrepancyAlerts);
+    if (parsed.systemAlerts && Array.isArray(parsed.systemAlerts)) setSystemAlerts(parsed.systemAlerts);
+    if (parsed.chartOfAccounts && Array.isArray(parsed.chartOfAccounts)) setChartOfAccounts(parsed.chartOfAccounts);
+    if (parsed.fiscalPeriods && Array.isArray(parsed.fiscalPeriods)) setFiscalPeriods(parsed.fiscalPeriods);
+    if (parsed.journalEntries && Array.isArray(parsed.journalEntries)) setJournalEntries(parsed.journalEntries);
+    if (parsed.journalLines && Array.isArray(parsed.journalLines)) setJournalLines(parsed.journalLines);
+    if (parsed.warehouseLocations && Array.isArray(parsed.warehouseLocations)) setWarehouseLocations(parsed.warehouseLocations);
+    if (parsed.stockBalances && Array.isArray(parsed.stockBalances)) setStockBalances(parsed.stockBalances);
+    if (parsed.stockMovements && Array.isArray(parsed.stockMovements)) setStockMovements(parsed.stockMovements);
+    if (parsed.inventoryCostSnapshots && Array.isArray(parsed.inventoryCostSnapshots)) setInventoryCostSnapshots(parsed.inventoryCostSnapshots);
+    if (parsed.rfqs && Array.isArray(parsed.rfqs)) setRfqs(parsed.rfqs);
+    if (parsed.supplierQuotations && Array.isArray(parsed.supplierQuotations)) setSupplierQuotations(parsed.supplierQuotations);
+    if (parsed.supplierInvoices && Array.isArray(parsed.supplierInvoices)) setSupplierInvoices(parsed.supplierInvoices);
+    if (parsed.paymentAllocations && Array.isArray(parsed.paymentAllocations)) setPaymentAllocations(parsed.paymentAllocations);
+    if (parsed.auditEvents && Array.isArray(parsed.auditEvents)) setAuditEvents(parsed.auditEvents);
+    if (parsed.pricingRules && Array.isArray(parsed.pricingRules)) setPricingRules(parsed.pricingRules);
+    if (parsed.storefrontOrders && Array.isArray(parsed.storefrontOrders)) setStorefrontOrders(parsed.storefrontOrders);
   };
 
   const importAllData = (jsonData: string): boolean => {
     try {
-      const parsed = JSON.parse(jsonData);
-      const validation = validateBackupJsonStructure(parsed);
+      const parsedRaw = JSON.parse(jsonData);
+      const validation = validateBackupJsonStructure(parsedRaw);
       if (!validation.valid) {
         console.error('Backup validation failed:', validation.reason);
         return false;
       }
-
-      if (parsed.locations && Array.isArray(parsed.locations)) setLocations(parsed.locations);
-      if (parsed.storeSettings && typeof parsed.storeSettings === 'object') setStoreSettings(parsed.storeSettings);
-      if (parsed.staffUsers && Array.isArray(parsed.staffUsers)) {
-        // Preserve existing passwords if imported user record has redacted credentials
-        const mergedStaff = parsed.staffUsers.map((importedUser: StaffUser) => {
-          const existing = staffUsers.find((su) => su.id === importedUser.id);
-          return {
-            ...importedUser,
-            password: importedUser.password || existing?.password || '',
-            pin: importedUser.pin || existing?.pin || '',
-          };
-        });
-        setStaffUsers(mergedStaff);
-      }
-      if (parsed.fabrics && Array.isArray(parsed.fabrics)) {
-        setFabrics(parsed.fabrics.map((f: FabricItem) => ({
-          ...f,
-          stockByLocation: f?.stockByLocation && typeof f.stockByLocation === 'object' ? f.stockByLocation : {},
-        })));
-      }
-      if (parsed.suppliers && Array.isArray(parsed.suppliers)) setSuppliers(parsed.suppliers);
-      if (parsed.supplierTransactions && Array.isArray(parsed.supplierTransactions)) setSupplierTransactions(parsed.supplierTransactions);
-      if (parsed.supplierPaymentReminders && Array.isArray(parsed.supplierPaymentReminders)) setSupplierPaymentReminders(parsed.supplierPaymentReminders);
-      if (parsed.vendorReturns && Array.isArray(parsed.vendorReturns)) setVendorReturns(parsed.vendorReturns);
-      if (parsed.bankAccounts && Array.isArray(parsed.bankAccounts)) setBankAccounts(parsed.bankAccounts);
-      if (parsed.sales && Array.isArray(parsed.sales)) setSales(parsed.sales);
-      if (parsed.returns && Array.isArray(parsed.returns)) setReturns(parsed.returns);
-      if (parsed.returnVouchers && Array.isArray(parsed.returnVouchers)) setReturnVouchers(parsed.returnVouchers);
-      if (parsed.customers && Array.isArray(parsed.customers)) setCustomers(parsed.customers);
-      if (parsed.customerCreditAccounts && Array.isArray(parsed.customerCreditAccounts)) setCustomerCreditAccounts(parsed.customerCreditAccounts);
-      if (parsed.customerCreditTxs && Array.isArray(parsed.customerCreditTxs)) setCustomerCreditTxs(parsed.customerCreditTxs);
-      if (parsed.cheques && Array.isArray(parsed.cheques)) setCheques(parsed.cheques);
-      if (parsed.cashTransactions && Array.isArray(parsed.cashTransactions)) setCashTransactions(parsed.cashTransactions);
-      if (parsed.handExchanges && Array.isArray(parsed.handExchanges)) setHandExchanges(parsed.handExchanges);
-      if (parsed.wholesaleOrders && Array.isArray(parsed.wholesaleOrders)) setWholesaleOrders(parsed.wholesaleOrders);
-      if (parsed.purchaseOrders && Array.isArray(parsed.purchaseOrders)) setPurchaseOrders(parsed.purchaseOrders);
-      if (parsed.inwardPurchaseOrders && Array.isArray(parsed.inwardPurchaseOrders)) setInwardPurchaseOrders(parsed.inwardPurchaseOrders);
-      if (parsed.goodsReceivedNotes && Array.isArray(parsed.goodsReceivedNotes)) setGoodsReceivedNotes(parsed.goodsReceivedNotes);
-      if (parsed.tailoringOrders && Array.isArray(parsed.tailoringOrders)) setTailoringOrders(parsed.tailoringOrders);
-      if (parsed.dayClosingReports && Array.isArray(parsed.dayClosingReports)) setDayClosingReports(parsed.dayClosingReports);
-      if (parsed.stockTransferNotes && Array.isArray(parsed.stockTransferNotes)) setStockTransferNotes(parsed.stockTransferNotes);
-      if (parsed.stockTransfers && Array.isArray(parsed.stockTransfers)) setStockTransfers(parsed.stockTransfers);
-      if (parsed.interBranchSettlements && Array.isArray(parsed.interBranchSettlements)) setInterBranchSettlements(parsed.interBranchSettlements);
-      if (parsed.fabricRemnants && Array.isArray(parsed.fabricRemnants)) setFabricRemnants(parsed.fabricRemnants);
-      if (parsed.shifts && Array.isArray(parsed.shifts)) setShifts(parsed.shifts);
-      if (parsed.activityLogs && Array.isArray(parsed.activityLogs)) setActivityLogs(parsed.activityLogs);
-      if (parsed.whatsAppNotifications && Array.isArray(parsed.whatsAppNotifications)) setWhatsAppNotifications(parsed.whatsAppNotifications);
-      if (parsed.branchChats && Array.isArray(parsed.branchChats)) setBranchChats(parsed.branchChats);
-      if (parsed.storefrontSessions && Array.isArray(parsed.storefrontSessions)) setStorefrontSessions(parsed.storefrontSessions);
-      if (parsed.floatDiscrepancyAlerts && Array.isArray(parsed.floatDiscrepancyAlerts)) setFloatDiscrepancyAlerts(parsed.floatDiscrepancyAlerts);
-      if (parsed.systemAlerts && Array.isArray(parsed.systemAlerts)) setSystemAlerts(parsed.systemAlerts);
-      if (parsed.chartOfAccounts && Array.isArray(parsed.chartOfAccounts)) setChartOfAccounts(parsed.chartOfAccounts);
-      if (parsed.fiscalPeriods && Array.isArray(parsed.fiscalPeriods)) setFiscalPeriods(parsed.fiscalPeriods);
-      if (parsed.journalEntries && Array.isArray(parsed.journalEntries)) setJournalEntries(parsed.journalEntries);
-      if (parsed.journalLines && Array.isArray(parsed.journalLines)) setJournalLines(parsed.journalLines);
-      if (parsed.warehouseLocations && Array.isArray(parsed.warehouseLocations)) setWarehouseLocations(parsed.warehouseLocations);
-      if (parsed.stockBalances && Array.isArray(parsed.stockBalances)) setStockBalances(parsed.stockBalances);
-      if (parsed.stockMovements && Array.isArray(parsed.stockMovements)) setStockMovements(parsed.stockMovements);
-      if (parsed.inventoryCostSnapshots && Array.isArray(parsed.inventoryCostSnapshots)) setInventoryCostSnapshots(parsed.inventoryCostSnapshots);
-      if (parsed.rfqs && Array.isArray(parsed.rfqs)) setRfqs(parsed.rfqs);
-      if (parsed.supplierQuotations && Array.isArray(parsed.supplierQuotations)) setSupplierQuotations(parsed.supplierQuotations);
-      if (parsed.supplierInvoices && Array.isArray(parsed.supplierInvoices)) setSupplierInvoices(parsed.supplierInvoices);
-      if (parsed.paymentAllocations && Array.isArray(parsed.paymentAllocations)) setPaymentAllocations(parsed.paymentAllocations);
-      if (parsed.auditEvents && Array.isArray(parsed.auditEvents)) setAuditEvents(parsed.auditEvents);
-      if (parsed.pricingRules && Array.isArray(parsed.pricingRules)) setPricingRules(parsed.pricingRules);
-      if (parsed.storefrontOrders && Array.isArray(parsed.storefrontOrders)) setStorefrontOrders(parsed.storefrontOrders);
+      const parsed = stripPrototypePollutionDeep(parsedRaw);
+      applyParsedBackupLocally(parsed);
       return true;
     } catch (e) {
       console.error('Failed to parse and import backup data:', e);
       return false;
     }
+  };
+
+  const restoreFullSystemBackup = async (
+    jsonData: string,
+    options?: { mode?: 'merge' | 'replace' }
+  ): Promise<{
+    success: boolean;
+    localApplied: boolean;
+    remoteSynced: boolean;
+    backend: 'mysql' | 'firestore' | 'local';
+    restoredCount: number;
+    errors: string[];
+    message: string;
+  }> => {
+    const mode: 'merge' | 'replace' = options?.mode === 'replace' ? 'replace' : 'merge';
+    let parsedRaw: any;
+    try {
+      parsedRaw = JSON.parse(jsonData);
+    } catch (err: any) {
+      return {
+        success: false,
+        localApplied: false,
+        remoteSynced: false,
+        backend: isMySqlActive() ? 'mysql' : isFirestoreActive() ? 'firestore' : 'local',
+        restoredCount: 0,
+        errors: [err?.message || 'Invalid JSON file.'],
+        message: 'Restore failed: Backup file is not valid JSON.',
+      };
+    }
+
+    const validation = validateBackupJsonStructure(parsedRaw);
+    if (!validation.valid) {
+      return {
+        success: false,
+        localApplied: false,
+        remoteSynced: false,
+        backend: isMySqlActive() ? 'mysql' : isFirestoreActive() ? 'firestore' : 'local',
+        restoredCount: 0,
+        errors: [validation.reason || 'Invalid backup schema.'],
+        message: `Restore failed: ${validation.reason || 'Invalid backup schema.'}`,
+      };
+    }
+
+    const parsed = stripPrototypePollutionDeep(parsedRaw) as Record<string, any>;
+    const summary = summarizeBackupSnapshot(parsed);
+
+    if (isMySqlActive()) {
+      const serverRes = await restoreMySqlSystemBackup(
+        parsed,
+        mode,
+        storeSettingsRef.current?.databaseConfig
+      );
+      if (!serverRes.success) {
+        return {
+          success: false,
+          localApplied: false,
+          remoteSynced: false,
+          backend: 'mysql',
+          restoredCount: 0,
+          errors: serverRes.errors,
+          message: `MySQL restore failed: ${serverRes.errors[0] || 'Server rejected restore.'}`,
+        };
+      }
+      applyParsedBackupLocally(parsed);
+      await refreshStorageEstimate().catch(() => {});
+      return {
+        success: true,
+        localApplied: true,
+        remoteSynced: true,
+        backend: 'mysql',
+        restoredCount: serverRes.restoredCount,
+        errors: serverRes.errors,
+        message: `Restored ${serverRes.restoredCount.toLocaleString()} record(s) to MySQL (${mode} mode) and refreshed the workspace.`,
+      };
+    }
+
+    if (isFirestoreActive()) {
+      const preservedSettings = parsed.storeSettings
+        ? mergePreservedStoreSettings(parsed.storeSettings, storeSettingsRef.current || storeSettings)
+        : undefined;
+      const fsRes = await pushAllLocalDataToFirestore({
+        ...parsed,
+        ...(preservedSettings ? { storeSettings: preservedSettings } : {}),
+        posShifts: parsed.shifts || parsed.posShifts,
+      });
+      if (!fsRes.success && fsRes.pushedCount === 0) {
+        return {
+          success: false,
+          localApplied: false,
+          remoteSynced: false,
+          backend: 'firestore',
+          restoredCount: 0,
+          errors: fsRes.errors,
+          message: `Firestore restore failed: ${fsRes.errors[0] || 'Server rejected restore.'}`,
+        };
+      }
+      applyParsedBackupLocally(parsed);
+      await refreshStorageEstimate().catch(() => {});
+      return {
+        success: fsRes.errors.length === 0,
+        localApplied: true,
+        remoteSynced: true,
+        backend: 'firestore',
+        restoredCount: fsRes.pushedCount,
+        errors: fsRes.errors,
+        message:
+          fsRes.errors.length === 0
+            ? `Restored ${fsRes.pushedCount.toLocaleString()} record(s) to Cloud Firestore and refreshed the workspace.`
+            : `Restored ${fsRes.pushedCount.toLocaleString()} record(s) to Cloud Firestore with notice: ${fsRes.errors[0]}`,
+      };
+    }
+
+    applyParsedBackupLocally(parsed);
+    await refreshStorageEstimate().catch(() => {});
+    return {
+      success: true,
+      localApplied: true,
+      remoteSynced: false,
+      backend: 'local',
+      restoredCount: summary.totalRecords,
+      errors: [],
+      message: `Restored ${summary.totalRecords.toLocaleString()} record(s) to local storage.`,
+    };
   };
 
   // Helper: Cart management
@@ -7131,11 +7851,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const nextBal = shouldDeductNow
           ? Math.max(0, prevPayable - Number(amount || 0))
           : prevPayable;
+        const remText = formatWhatsAppTemplateFromSettings(
+          storeSettings,
+          'supplier_remittance',
+          {
+            supplierName: targetSupplier.name,
+            storeName: storeSettings.businessName || storeSettings.storeName || currentLocation.name,
+            currency: curr,
+            amount: Number(amount || 0).toFixed(2),
+            reference: refNum,
+          }
+        );
         sendWhatsAppNotification(
           targetSupplier.contactPerson || targetSupplier.name,
           targetSupplier.phone,
           'invoice',
-          `Dear ${targetSupplier.name}, a payment of ${curr}${Number(amount || 0).toFixed(2)} has been disbursed to your account via ${paymentMethod.toUpperCase()}. Voucher Ref: ${refNum}. Your updated balance payable is ${curr}${nextBal.toFixed(2)}. Thank you for your partnership.`,
+          `${remText} Method: ${paymentMethod.toUpperCase()}. Updated balance payable: ${curr}${nextBal.toFixed(2)}.`,
           refNum,
           false
         );
@@ -7153,9 +7884,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Bank Account Actions
   const addBankAccount = (account: Omit<BankAccount, 'id'>) => {
+    const initialBal = Number(account.currentBalance ?? (account as any).balance ?? 0);
+    const resolvedLocId =
+      (account as any).locationId && (account as any).locationId !== GLOBAL_LOCATION_ID
+        ? String((account as any).locationId)
+        : operationalLocationId;
+    const maskedSuffix = String(account.accountNumber || '0000').slice(-4);
     const newAcc: BankAccount = {
       ...account,
       id: `bnk_${Date.now()}`,
+      currentBalance: initialBal,
+      ...({
+        balance: initialBal,
+        locationId: resolvedLocId,
+        accountName: (account as any).accountName || `${account.bankName || 'Bank'} (${maskedSuffix})`,
+      } as any),
     };
     setBankAccounts((prev) => {
       const next = [...prev, newAcc];
@@ -7166,16 +7909,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateBankAccount = (bankId: string, updates: Partial<BankAccount>) => {
+    const existing = bankAccountsRef.current.find((acc) => acc.id === bankId);
+    if (!existing) return;
+    const nextBal =
+      updates.currentBalance !== undefined
+        ? Number(updates.currentBalance)
+        : (updates as any).balance !== undefined
+        ? Number((updates as any).balance)
+        : Number(existing.currentBalance ?? (existing as any).balance ?? 0);
+    const updated: BankAccount = {
+      ...existing,
+      ...updates,
+      currentBalance: nextBal,
+      ...({ balance: nextBal } as any),
+    };
     setBankAccounts((prev) => {
-      const next = prev.map((acc) => {
-        if (acc.id !== bankId) return acc;
-        const updated = { ...acc, ...updates };
-        ensureRemoteWrite('updateBankAccount', saveBankAccountToFirestore(updated));
-        return updated;
-      });
+      const next = prev.map((acc) => (acc.id === bankId ? updated : acc));
       bankAccountsRef.current = next;
       return next;
     });
+    ensureRemoteWrite('updateBankAccount', saveBankAccountToFirestore(updated));
   };
 
   const deleteBankAccount = (bankId: string) => {
@@ -7184,26 +7937,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       bankAccountsRef.current = next;
       return next;
     });
-    deleteBankAccountFromFirestore(bankId).catch((e) => console.warn('Firestore bankAccount delete:', e));
+    ensureRemoteWrite('deleteBankAccount', deleteBankAccountFromFirestore(bankId));
   };
 
   const updateBankAccountBalance = (bankId: string, amountChange: number) => {
     if (!bankId || !Number.isFinite(amountChange) || amountChange === 0) return;
+    const existing = bankAccountsRef.current.find((acc) => acc.id === bankId);
+    if (!existing) return;
+    const curBal = Number(existing.currentBalance ?? (existing as any).balance ?? 0);
+    const nextBal = Number((curBal + amountChange).toFixed(2));
+    const updated: BankAccount = {
+      ...existing,
+      currentBalance: nextBal,
+      ...({ balance: nextBal } as any),
+    };
     setBankAccounts((prev) => {
-      const next = prev.map((acc) => {
-        if (acc.id === bankId) {
-          const updated = {
-            ...acc,
-            currentBalance: Number((acc.currentBalance + amountChange).toFixed(2)),
-          };
-          ensureRemoteWrite('updateBankAccountBalance', saveBankAccountToFirestore(updated));
-          return updated;
-        }
-        return acc;
-      });
+      const next = prev.map((acc) => (acc.id === bankId ? updated : acc));
       bankAccountsRef.current = next;
       return next;
     });
+    ensureRemoteWrite('updateBankAccountBalance', saveBankAccountToFirestore(updated));
   };
 
   // Activity Logging Helper
@@ -8882,6 +9635,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const clearAllShifts = async (): Promise<void> => {
     const clearedShiftIds = new Set(shiftsRef.current.map((s) => s.id));
+    const clearedFloatAlertIds = floatDiscrepancyAlerts.map((a) => a.id);
     setShifts([]);
     shiftsRef.current = [];
     setCurrentShiftId(null);
@@ -8914,6 +9668,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await Promise.all(
         floatCashIds.map((cid) => deleteCashTransactionFromFirestore(cid).catch(() => false))
       );
+    }
+
+    if (isMySqlActive()) {
+      const ops: Array<{ op: 'delete'; collection: string; docId: string }> = [
+        ...Array.from(clearedShiftIds).map((id) => ({ op: 'delete' as const, collection: 'pos_shifts', docId: id })),
+        ...clearedFloatAlertIds.map((id) => ({ op: 'delete' as const, collection: 'float_discrepancy_alerts', docId: id })),
+      ];
+      for (let i = 0; i < ops.length; i += 100) {
+        await commitOperationalOps(ops.slice(i, i + 100)).catch((err) => {
+          console.warn('Failed to clear shifts/alerts from MySQL:', err);
+        });
+      }
+      return;
     }
 
     await clearAllShiftsFromFirestore();
@@ -9798,9 +10565,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateLocationBranchSettings = (locationId: string, settings: BranchCustomSettings) => {
+    const existingLoc = locations.find((loc) => loc.id === locationId);
+    const mergedLoc: Location | null = existingLoc ? { ...existingLoc, branchSettings: settings } : null;
     setLocations((prev) =>
       prev.map((loc) => (loc.id === locationId ? { ...loc, branchSettings: settings } : loc))
     );
+    if (mergedLoc && (isMySqlActive() || isFirestoreActive())) {
+      ensureRemoteWrite(
+        'updateLocationBranchSettings.save',
+        commitOperationalOps([
+          {
+            op: 'set',
+            collection: 'locations',
+            docId: locationId,
+            data: mergedLoc as Record<string, any>,
+          },
+        ]).then((r) => r.success)
+      );
+    }
   };
 
   const addBillTrackingLog = (invoiceNumber: string, note: string) => {
@@ -10783,18 +11565,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const clearAllBranchChats = async () => {
+    const prevChatIds = branchChats.map((c) => c.id);
     setBranchChats([]);
     localStorage.removeItem('textile_branch_chats');
     try {
       localStorage.removeItem('textile_web_active_inquiry_id');
     } catch {}
-    await clearAllBranchChatsFromFirestore().catch((err) => {
-      console.warn('Failed to clear all branch chats from Firestore:', err);
-    });
+    if (isMySqlActive()) {
+      for (let i = 0; i < prevChatIds.length; i += 100) {
+        const chunk = prevChatIds.slice(i, i + 100);
+        await commitOperationalOps(
+          chunk.map((id) => ({
+            op: 'delete' as const,
+            collection: 'branch_chats',
+            docId: id,
+          }))
+        ).catch((err) => {
+          console.warn('Failed to clear all branch chats from MySQL:', err);
+        });
+      }
+    } else if (isFirestoreActive()) {
+      await clearAllBranchChatsFromFirestore().catch((err) => {
+        console.warn('Failed to clear all branch chats from Firestore:', err);
+      });
+    }
     addActivityLog({
       actionType: 'website_chat_purged',
       summary: 'All website customer inquiries and chat sessions permanently cleared',
-      details: 'All chat histories purged across all branch counters and cloud Firestore.',
+      details: `All chat histories purged across all branch counters and ${isMySqlActive() ? 'MySQL' : 'cloud'} database.`,
       isDeletedAction: true,
     });
   };
@@ -10802,6 +11600,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // =========================================================================
   // WEBSITE STOREFRONT VISITOR & ACTIVITY TELEMETRY HANDLERS
   // =========================================================================
+  const persistStorefrontSessionRemote = (session: StorefrontVisitorSession) => {
+    if (isFirestoreActive()) {
+      saveStorefrontSessionToFirestore(session).catch(() => {});
+    } else if (isMySqlActive()) {
+      fetch('/api/public/storefront-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...session,
+          productViews: Object.values(session.productViews || {}),
+        }),
+      }).catch(() => {});
+    }
+  };
+
   const startOrResumeStorefrontSession = (params: {
     sessionId: string;
     visitorId: string;
@@ -10849,10 +11662,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     storefrontSessionsRef.current = nextList;
     setStorefrontSessions(nextList);
-
-    if (isFirestoreActive()) {
-      saveStorefrontSessionToFirestore(sessionToPersist).catch(() => {});
-    }
+    persistStorefrontSessionRemote(sessionToPersist);
   };
 
   const updateStorefrontSessionDuration = (
@@ -10881,10 +11691,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     nextList[idx] = updated;
     storefrontSessionsRef.current = nextList;
     setStorefrontSessions(nextList);
-
-    if (isFirestoreActive()) {
-      saveStorefrontSessionToFirestore(updated).catch(() => {});
-    }
+    persistStorefrontSessionRemote(updated);
   };
 
   const trackStorefrontProductView = (params: {
@@ -10939,10 +11746,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     nextList[idx] = updated;
     storefrontSessionsRef.current = nextList;
     setStorefrontSessions(nextList);
-
-    if (isFirestoreActive()) {
-      saveStorefrontSessionToFirestore(updated).catch(() => {});
-    }
+    persistStorefrontSessionRemote(updated);
   };
 
   const trackStorefrontFilterActivity = (params: {
@@ -10990,13 +11794,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     nextList[idx] = updated;
     storefrontSessionsRef.current = nextList;
     setStorefrontSessions(nextList);
-
-    if (isFirestoreActive()) {
-      saveStorefrontSessionToFirestore(updated).catch(() => {});
-    }
+    persistStorefrontSessionRemote(updated);
   };
 
   const clearStorefrontAnalytics = async () => {
+    const prevSessions = storefrontSessionsRef.current;
     setStorefrontSessions([]);
     try {
       localStorage.removeItem('textile_storefront_sessions');
@@ -11005,11 +11807,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {}
     if (isFirestoreActive()) {
       await clearAllStorefrontSessionsFromFirestore().catch(() => {});
+    } else if (isMySqlActive() && prevSessions.length > 0) {
+      await commitOperationalOps(
+        prevSessions.map((s) => ({
+          op: 'delete' as const,
+          collection: 'storefront_sessions',
+          docId: s.id,
+        }))
+      ).catch(() => {});
     }
     addActivityLog({
       actionType: 'storefront_analytics_cleared',
       summary: 'Website visitor and product analytics logs cleared',
-      details: 'Storefront visitor session records cleared across terminal storage and Firestore.',
+      details: 'Storefront visitor session records cleared across terminal storage and database.',
       isDeletedAction: true,
     });
   };
@@ -11459,16 +12269,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const currSym = getCurrencySymbol(storeSettings);
     const isTaxBill = (saleData.taxTotal || 0) > 0;
     const taxLine = isTaxBill ? `\nTax: ${currSym} ${saleData.taxTotal.toFixed(2)}` : '';
-    const waText = `✨ *${currentLocation.name}*\n🧾 *${isTaxBill ? 'TAX INVOICE' : 'RETAIL INVOICE'}: ${invoiceNumber}*\nCustomer: ${saleData.customerName}\nItems: ${saleData.items.length} items (${saleData.items.map((i) => `${i.quantity}${i.fabric.unit} ${i.fabric.name}`).join(', ')})\nSubtotal: ${currSym} ${saleData.subtotal.toFixed(2)}${taxLine}\n*Grand Total: ${currSym} ${saleData.grandTotal.toFixed(2)}*\nLoyalty Points: +${effectiveLoyaltyPointsEarned}\nThank you for choosing our textile boutique!`;
-
-    sendWhatsAppNotification(
-      saleData.customerName,
-      saleData.customerPhone || '+1 (555) 000-0000',
-      'invoice',
-      waText,
-      invoiceNumber,
-      false
-    );
+    if (saleData.customerPhone && saleData.customerPhone.trim()) {
+      const waText = formatWhatsAppTemplateFromSettings(
+        storeSettings,
+        'pos_invoice',
+        {
+          customerName: saleData.customerName,
+          storeName: storeSettings.businessName || storeSettings.storeName || currentLocation.name,
+          invoiceNumber,
+          currency: currSym,
+          amount: saleData.grandTotal.toFixed(2),
+        }
+      );
+      sendWhatsAppNotification(
+        saleData.customerName,
+        saleData.customerPhone,
+        'invoice',
+        `${waText}${taxLine ? `\n${taxLine.trim()}` : ''}\nLoyalty Points: +${effectiveLoyaltyPointsEarned}`,
+        invoiceNumber,
+        false
+      );
+    }
 
     const belowCostLines = detectBelowCostCartLines(
       saleData.items,
@@ -11707,7 +12528,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setBankAccounts((prev) => {
           const next = prev.map((acc) => {
             const d = deltaMap.get(acc.id);
-            return d ? { ...acc, currentBalance: Number((acc.currentBalance + d).toFixed(2)) } : acc;
+            if (!d) return acc;
+            const curBal = Number(acc.currentBalance ?? (acc as any).balance ?? 0);
+            const nextBal = Number((curBal + d).toFixed(2));
+            return { ...acc, currentBalance: nextBal, ...({ balance: nextBal } as any) };
           });
           bankAccountsRef.current = next;
           return next;
@@ -11739,6 +12563,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   ): ChequeRecord => {
     const newId = `chq_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const mysqlActive = isMySqlActive();
+    const serverActive = mysqlActive || isFirestoreActive();
 
     if (options?.skipAccountingRegistration) {
       const directChq: ChequeRecord = {
@@ -11759,16 +12585,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
         return updated;
       });
-      saveChequeToFirestore(directChq).catch((err) => console.warn('Firestore saveCheque error:', err));
+      if (!mysqlActive) {
+        ensureRemoteWrite('addCheque.direct', saveChequeToFirestore(directChq));
+      }
       return directChq;
     }
+
+    const prevChequesSnap = chequesRef.current;
+    const prevCustomersSnap = customersRef.current;
+    const prevCreditAccsSnap = customerCreditAccountsRef.current;
+    const prevSuppliersSnap = suppliersRef.current;
+    const prevSupTxsSnap = supplierTransactionsRef.current;
 
     const plan = computeChequeRegistrationPlan({
       chequeInput: cheque,
       chequeId: newId,
-      customers: customersRef.current,
-      customerCreditAccounts: customerCreditAccountsRef.current,
-      suppliers: suppliersRef.current,
+      customers: prevCustomersSnap,
+      customerCreditAccounts: prevCreditAccsSnap,
+      suppliers: prevSuppliersSnap,
       actorName: currentUser.name,
       currencySymbol: storeSettings.currencySymbol || 'Rs',
       deductImmediately: options?.deductImmediately,
@@ -11777,20 +12611,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       defaultCreditPeriodDays: storeSettings.featureModules?.defaultCreditPeriodDays || 30,
     });
 
-    applyChequeAccountingPlan(plan, 'create');
+    applyChequeAccountingPlan(plan, 'create', { skipRemoteSync: mysqlActive });
 
-    // Send WhatsApp notification if received
+    if (serverActive || !isOnline) {
+      void runAuthoritativeChequeRegisterTx({
+        isOnline,
+        cheque: plan.cheque,
+        deductImmediately: options?.deductImmediately,
+        isPosDirect: options?.isPosDirect,
+      }).then(async (txRes) => {
+        if (!txRes.success) {
+          console.warn('[ChequeRegister] Server rejected cheque registration — rolling back:', txRes.error);
+          setCheques(prevChequesSnap);
+          chequesRef.current = prevChequesSnap;
+          safeLocalStorageSet('textile_cheques', JSON.stringify(prevChequesSnap));
+          setCustomers(prevCustomersSnap);
+          customersRef.current = prevCustomersSnap;
+          setCustomerCreditAccounts(prevCreditAccsSnap);
+          customerCreditAccountsRef.current = prevCreditAccsSnap;
+          setSuppliers(prevSuppliersSnap);
+          suppliersRef.current = prevSuppliersSnap;
+          setSupplierTransactions(prevSupTxsSnap);
+          supplierTransactionsRef.current = prevSupTxsSnap;
+          if (plan.newCreditTxs.length > 0) {
+            const addedIds = new Set(plan.newCreditTxs.map((t) => t.id));
+            setCustomerCreditTxs((prev) => prev.filter((t) => !addedIds.has(t.id)));
+          }
+          return;
+        }
+        if (txRes.data?.cheque) {
+          setCheques((prev) => {
+            const next = prev.map((c) => (c.id === plan.cheque.id ? txRes.data!.cheque : c));
+            chequesRef.current = next;
+            safeLocalStorageSet('textile_cheques', JSON.stringify(next));
+            return next;
+          });
+        }
+        if (txRes.mode === 'offline_queued') {
+          await refreshOfflineQueue();
+        }
+      });
+    }
+
     if (plan.cheque.type === 'received') {
       const custPhone = customersRef.current.find((c) => c.id === plan.cheque.partyId)?.phone;
       const supPhone = suppliersRef.current.find((s) => s.id === plan.cheque.partyId)?.phone;
-      sendWhatsAppNotification(
-        plan.cheque.partyName,
-        custPhone || supPhone || '+1 (555) 778-9901',
-        'cheque_alert',
-        `🏦 Cheque Received: We have received Cheque #${plan.cheque.chequeNumber} for ${storeSettings.currencySymbol || 'Rs'}${Number(plan.cheque.amount || 0).toFixed(2)} (${plan.cheque.bankName}) with maturity date ${plan.cheque.dueDate}. Reference: ${plan.cheque.relatedInvoiceOrPo || 'General'}.`,
-        plan.cheque.id,
-        false
-      );
+      const realPhone = (custPhone || supPhone || '').trim();
+      if (realPhone) {
+        sendWhatsAppNotification(
+          plan.cheque.partyName,
+          realPhone,
+          'cheque_alert',
+          `Cheque Received: We have received Cheque #${plan.cheque.chequeNumber} for ${storeSettings.currencySymbol || 'Rs'}${Number(plan.cheque.amount || 0).toFixed(2)} (${plan.cheque.bankName}) with maturity date ${plan.cheque.dueDate}. Reference: ${plan.cheque.relatedInvoiceOrPo || 'General'}.`,
+          plan.cheque.id,
+          false
+        );
+      }
     }
 
     return plan.cheque;
@@ -11814,6 +12690,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: 'Selected supplier was not found.' };
     }
 
+    const prevChequesSnap = chequesRef.current;
+    const prevSuppliersSnap = suppliersRef.current;
+    const prevSupTxsSnap = supplierTransactionsRef.current;
+
     const res = computeThirdPartyEndorsementPlan({
       cheque: targetCheque,
       supplier: targetSupplier,
@@ -11828,13 +12708,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: res.error || 'Unable to endorse cheque.' };
     }
 
-    applyChequeAccountingPlan(res.plan, 'update');
+    const mysqlActive = isMySqlActive();
+    const serverActive = mysqlActive || isFirestoreActive();
+    applyChequeAccountingPlan(res.plan, 'update', { skipRemoteSync: mysqlActive });
+
+    if (serverActive || !isOnline) {
+      void runAuthoritativeChequeEndorseTx({
+        isOnline,
+        chequeId,
+        supplierId,
+        endorsedDate: options?.endorsedDate,
+        notes: options?.notes,
+        deductSupplierImmediately: options?.deductSupplierImmediately ?? false,
+        chequeSnapshot: res.plan.cheque,
+      }).then(async (txRes) => {
+        if (!txRes.success) {
+          console.warn('[ChequeEndorse] Server rejected endorsement — rolling back:', txRes.error);
+          setCheques(prevChequesSnap);
+          chequesRef.current = prevChequesSnap;
+          safeLocalStorageSet('textile_cheques', JSON.stringify(prevChequesSnap));
+          setSuppliers(prevSuppliersSnap);
+          suppliersRef.current = prevSuppliersSnap;
+          setSupplierTransactions(prevSupTxsSnap);
+          supplierTransactionsRef.current = prevSupTxsSnap;
+          return;
+        }
+        if (txRes.data?.cheque) {
+          setCheques((prev) => {
+            const next = prev.map((c) => (c.id === chequeId ? txRes.data!.cheque! : c));
+            chequesRef.current = next;
+            safeLocalStorageSet('textile_cheques', JSON.stringify(next));
+            return next;
+          });
+        }
+        if (txRes.mode === 'offline_queued') {
+          await refreshOfflineQueue();
+        }
+      });
+    }
+
     return { success: true, cheque: res.plan.cheque };
   };
 
   const updateChequeStatus = async (
     id: string,
-    status: 'pending' | 'cleared' | 'bounced' | 'deposited' | 'cancelled',
+    status: ChequeStatus,
     notes?: string,
     bankAccountIdOverride?: string
   ): Promise<{ success: boolean; error?: string }> => {
@@ -11892,16 +12810,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const partySupp = suppliersRef.current.find(
         (s) => s.id === targeted.partyId || (s.name || '').toLowerCase() === (targeted.partyName || '').toLowerCase()
       );
-      const recipientPhone = partyCust?.phone || partySupp?.phone || '+1 (555) 778-9901';
+      const recipientPhone = (partyCust?.phone || partySupp?.phone || '').trim();
       const currency = storeSettings.currencySymbol || 'Rs';
-      sendWhatsAppNotification(
-        targeted.partyName,
-        recipientPhone,
-        'cheque_alert',
-        `🔔 Cheque Status Alert: Cheque #${targeted.chequeNumber} for ${currency} ${Number(targeted.amount || 0).toFixed(2)} has been marked as [${status.toUpperCase()}]. ${notes || ''}`,
-        targeted.id,
-        false
-      );
+      const allowChequeMsg =
+        status === 'bounced'
+          ? storeSettings.whatsAppSettings?.autoSendChequeBounceAlert !== false
+          : true;
+      if (recipientPhone && allowChequeMsg) {
+        const chqMsg =
+          status === 'bounced'
+            ? formatWhatsAppTemplateFromSettings(storeSettings, 'cheque_bounced', {
+                customerName: targeted.partyName,
+                storeName: storeSettings.businessName || storeSettings.storeName || currentLocation.name,
+                chequeNumber: targeted.chequeNumber,
+                currency,
+                amount: Number(targeted.amount || 0).toFixed(2),
+                bankName: targeted.bankName,
+                dueDate: targeted.dueDate,
+              })
+            : `Cheque Status Alert: Cheque #${targeted.chequeNumber} for ${currency} ${Number(targeted.amount || 0).toFixed(2)} has been marked as [${status.toUpperCase()}]. ${notes || ''}`;
+        sendWhatsAppNotification(
+          targeted.partyName,
+          recipientPhone,
+          'cheque_alert',
+          chqMsg,
+          targeted.id,
+          false
+        );
+      }
 
       if (targeted.isThirdPartyEndorsed && targeted.endorsedToSupplierId && (status === 'cleared' || status === 'bounced')) {
         const endSup = suppliersRef.current.find((s) => s.id === targeted.endorsedToSupplierId);
@@ -11923,44 +12859,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateCheque = (id: string, updates: Partial<ChequeRecord>) => {
+    const existing = chequesRef.current.find((c) => c.id === id);
+    if (!existing) return;
+    const updatedChq: ChequeRecord = { ...existing, ...updates };
     setCheques((prev) => {
-      const updated = prev.map((c) => {
-        if (c.id === id) {
-          const updatedChq = { ...c, ...updates };
-          saveChequeToFirestore(updatedChq).catch((err) =>
-            console.warn('Firestore updateCheque error:', err)
-          );
-          return updatedChq;
-        }
-        return c;
-      });
+      const updated = prev.map((c) => (c.id === id ? updatedChq : c));
       chequesRef.current = updated;
       safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
       return updated;
     });
+    ensureRemoteWrite('updateCheque', saveChequeToFirestore(updatedChq));
   };
 
   const deleteCheque = (id: string) => {
     const targeted = chequesRef.current.find((c) => c.id === id);
+    if (!targeted) return;
+    const mysqlActive = isMySqlActive();
+    const serverActive = mysqlActive || isFirestoreActive();
+
+    const prevChequesSnap = chequesRef.current;
+    const prevCustomersSnap = customersRef.current;
+    const prevCreditAccsSnap = customerCreditAccountsRef.current;
+    const prevSuppliersSnap = suppliersRef.current;
+    const prevSupTxsSnap = supplierTransactionsRef.current;
+    const prevBanksSnap = bankAccountsRef.current;
+
+    let revertPlan: ChequeAccountingMutationPlan | null = null;
     if (
-      targeted &&
-      ((targeted.partyAccountDeltaApplied || 0) > 0 ||
-        (targeted.endorsedSupplierDeltaApplied || 0) > 0 ||
-        (targeted.bankBalanceApplied || 0) !== 0)
+      (targeted.partyAccountDeltaApplied || 0) > 0 ||
+      (targeted.endorsedSupplierDeltaApplied || 0) > 0 ||
+      (targeted.bankBalanceApplied || 0) !== 0
     ) {
       // Revert any applied accounting deltas cleanly before removing the cheque record
-      const revertPlan = computeChequeStatusTransitionPlan({
+      revertPlan = computeChequeStatusTransitionPlan({
         cheque: targeted,
         targetStatus: 'cancelled',
         notes: 'Cheque deleted — applied account & bank entries reversed',
-        customers: customersRef.current,
-        customerCreditAccounts: customerCreditAccountsRef.current,
-        suppliers: suppliersRef.current,
-        bankAccounts: bankAccountsRef.current,
+        customers: prevCustomersSnap,
+        customerCreditAccounts: prevCreditAccsSnap,
+        suppliers: prevSuppliersSnap,
+        bankAccounts: prevBanksSnap,
         actorName: currentUser.name,
         currencySymbol: storeSettings.currencySymbol || 'Rs',
       });
-      applyChequeAccountingPlan(revertPlan, 'update');
+      applyChequeAccountingPlan(revertPlan, 'update', { skipRemoteSync: mysqlActive });
     }
 
     setCheques((prev) => {
@@ -11969,9 +12911,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
       return updated;
     });
-    deleteChequeFromFirestore(id).catch((err) =>
-      console.warn('Firestore deleteCheque error:', err)
-    );
+
+    if (serverActive) {
+      void runAuthoritativeChequeDeleteTx({ isOnline, chequeId: id }).then((txRes) => {
+        if (!txRes.success) {
+          console.warn('[ChequeDelete] Server rejected cheque deletion — rolling back:', txRes.error);
+          setCheques(prevChequesSnap);
+          chequesRef.current = prevChequesSnap;
+          safeLocalStorageSet('textile_cheques', JSON.stringify(prevChequesSnap));
+          setCustomers(prevCustomersSnap);
+          customersRef.current = prevCustomersSnap;
+          setCustomerCreditAccounts(prevCreditAccsSnap);
+          customerCreditAccountsRef.current = prevCreditAccsSnap;
+          setSuppliers(prevSuppliersSnap);
+          suppliersRef.current = prevSuppliersSnap;
+          setSupplierTransactions(prevSupTxsSnap);
+          supplierTransactionsRef.current = prevSupTxsSnap;
+          setBankAccounts(prevBanksSnap);
+          bankAccountsRef.current = prevBanksSnap;
+          if (revertPlan && revertPlan.newCreditTxs.length > 0) {
+            const addedIds = new Set(revertPlan.newCreditTxs.map((t) => t.id));
+            setCustomerCreditTxs((prev) => prev.filter((t) => !addedIds.has(t.id)));
+          }
+        }
+      });
+    } else {
+      ensureRemoteWrite('deleteCheque', deleteChequeFromFirestore(id));
+    }
   };
 
   const updateChequeReminder = (
@@ -11981,27 +12947,159 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     reminderDaysBefore?: number,
     reminderNotes?: string
   ) => {
+    const existing = chequesRef.current.find((c) => c.id === id);
+    if (!existing) return;
+    const updatedChq: ChequeRecord = {
+      ...existing,
+      reminderEnabled,
+      reminderDate,
+      reminderDaysBefore,
+      ...(reminderNotes !== undefined ? { reminderNotes } : {}),
+    };
     setCheques((prev) => {
-      const updated = prev.map((c) => {
-        if (c.id === id) {
-          const updatedChq = {
-            ...c,
-            reminderEnabled,
-            reminderDate,
-            reminderDaysBefore,
-            ...(reminderNotes !== undefined ? { reminderNotes } : {}),
-          };
-          saveChequeToFirestore(updatedChq).catch((err) =>
-            console.warn('Firestore updateCheque error:', err)
-          );
-          return updatedChq;
-        }
-        return c;
-      });
+      const updated = prev.map((c) => (c.id === id ? updatedChq : c));
       chequesRef.current = updated;
       safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
       return updated;
     });
+    ensureRemoteWrite('updateChequeReminder', saveChequeToFirestore(updatedChq));
+  };
+
+  const returnEndorsedChequeToHand = async (
+    chequeId: string,
+    notes?: string
+  ): Promise<{ success: boolean; error?: string; cheque?: ChequeRecord }> => {
+    const targeted = chequesRef.current.find((c) => c.id === chequeId);
+    if (!targeted) return { success: false, error: 'Cheque record not found.' };
+    if (!targeted.isThirdPartyEndorsed && targeted.status !== 'endorsed') {
+      return { success: false, error: 'This cheque is not currently endorsed to a party.' };
+    }
+    const serverActive = isMySqlActive() || isFirestoreActive();
+    const prevSupName = targeted.endorsedToSupplierName || 'Party';
+    const endorsedDelta = Math.max(0, Number(targeted.endorsedSupplierDeltaApplied || 0));
+    const nowTimeStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+    if (serverActive) {
+      const txRes = await runAuthoritativeChequeReturnToHandTx({ isOnline, chequeId, notes });
+      if (!txRes.success) {
+        return { success: false, error: txRes.error || 'Failed to return cheque to hand.' };
+      }
+      const nextChq: ChequeRecord = (txRes.data?.cheque as ChequeRecord) || {
+        ...targeted,
+        status: 'pending',
+        isThirdPartyEndorsed: false,
+        endorsedToSupplierId: undefined,
+        endorsedToSupplierName: undefined,
+        endorsedDate: undefined,
+        endorsedBy: undefined,
+        endorsedNotes: undefined,
+        endorsedAccountingState: undefined,
+        endorsedSupplierDeltaApplied: 0,
+        endorsedSupplierTxId: undefined,
+      };
+      setCheques((prev) => {
+        const updated = prev.map((c) => (c.id === chequeId ? nextChq : c));
+        chequesRef.current = updated;
+        safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
+        return updated;
+      });
+      if (txRes.data?.updatedSupplier) {
+        const upSup = txRes.data.updatedSupplier;
+        setSuppliers((prev) => {
+          const updated = prev.map((s) => (s.id === upSup.id ? { ...s, ...upSup } : s));
+          suppliersRef.current = updated;
+          return updated;
+        });
+      }
+      if (txRes.data?.newSupplierTx) {
+        const newTx = txRes.data.newSupplierTx;
+        setSupplierTransactions((prev) => {
+          const updated = [newTx, ...prev];
+          supplierTransactionsRef.current = updated;
+          return updated;
+        });
+      }
+      return { success: true, cheque: nextChq };
+    }
+
+    const nextChq: ChequeRecord = {
+      ...targeted,
+      status: 'pending',
+      isThirdPartyEndorsed: false,
+      endorsedToSupplierId: undefined,
+      endorsedToSupplierName: undefined,
+      endorsedDate: undefined,
+      endorsedBy: undefined,
+      endorsedNotes: undefined,
+      endorsedAccountingState: undefined,
+      endorsedSupplierDeltaApplied: 0,
+      endorsedSupplierTxId: undefined,
+      notes: `${targeted.notes ? targeted.notes + ' | ' : ''}Returned to Hand from ${prevSupName}${notes ? ` (${notes})` : ''}`,
+      statusHistory: [
+        ...(targeted.statusHistory || []),
+        { timestamp: nowTimeStr, status: 'pending', actor: currentUser.name, notes: `Returned to Hand from ${prevSupName}${notes ? ` — ${notes}` : ''}` },
+      ],
+    };
+    setCheques((prev) => {
+      const updated = prev.map((c) => (c.id === chequeId ? nextChq : c));
+      chequesRef.current = updated;
+      safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
+      return updated;
+    });
+    if (endorsedDelta > 0 && targeted.endorsedToSupplierId) {
+      setSuppliers((prev) => {
+        const updated = prev.map((s) =>
+          s.id === targeted.endorsedToSupplierId
+            ? {
+                ...s,
+                paidAmount: Math.max(0, Math.round(((s.paidAmount || 0) - endorsedDelta) * 100) / 100),
+                outstandingPayable: Math.round(((s.outstandingPayable || 0) + endorsedDelta) * 100) / 100,
+              }
+            : s
+        );
+        suppliersRef.current = updated;
+        return updated;
+      });
+    }
+    ensureRemoteWrite('returnEndorsedChequeToHand', saveChequeToFirestore(nextChq));
+    return { success: true, cheque: nextChq };
+  };
+
+  const bulkUpdateChequeStatus = async (
+    chequeIds: string[],
+    newStatus: 'deposited' | 'presented' | 'on_hold' | 'pending',
+    notes?: string
+  ): Promise<{ success: boolean; error?: string; updatedCount: number; skipped: Array<{ id: string; reason: string }> }> => {
+    if (!chequeIds.length) return { success: true, updatedCount: 0, skipped: [] };
+    if (isMySqlActive()) {
+      const txRes = await runAuthoritativeChequeBulkStatusTx({ isOnline, chequeIds, newStatus, notes });
+      if (!txRes.success) {
+        return { success: false, error: txRes.error, updatedCount: 0, skipped: [] };
+      }
+      const updatedMap = new Map((txRes.data?.updatedCheques || []).map((c) => [c.id, c]));
+      if (updatedMap.size > 0) {
+        setCheques((prev) => {
+          const updated = prev.map((c) => (updatedMap.has(c.id) ? { ...c, ...updatedMap.get(c.id)! } : c));
+          chequesRef.current = updated;
+          safeLocalStorageSet('textile_cheques', JSON.stringify(updated));
+          return updated;
+        });
+      }
+      return {
+        success: true,
+        updatedCount: updatedMap.size,
+        skipped: txRes.data?.skipped || [],
+      };
+    }
+
+    const skipped: Array<{ id: string; reason: string }> = [];
+    let updatedCount = 0;
+    for (const id of chequeIds) {
+      const res = await updateChequeStatus(id, newStatus, notes || `Bulk marked ${newStatus}`);
+      if (res.success) updatedCount += 1;
+      else skipped.push({ id, reason: res.error || 'Failed' });
+    }
+    return { success: true, updatedCount, skipped };
   };
 
   // Supplier Payment Reminders
@@ -12012,16 +13110,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       createdAt: new Date().toISOString().slice(0, 10),
     };
     setSupplierPaymentReminders((prev) => [newReminder, ...prev]);
+    ensureRemoteWrite(
+      'addSupplierReminder.save',
+      saveErpRecord('supplierPaymentReminders', newReminder)
+    );
   };
 
   const updateSupplierReminder = (id: string, updates: Partial<SupplierPaymentReminder>) => {
+    let updatedRecord: SupplierPaymentReminder | null = null;
     setSupplierPaymentReminders((prev) =>
-      prev.map((r) => (r.id === id ? { ...r, ...updates } : r))
+      prev.map((r) => {
+        if (r.id === id) {
+          updatedRecord = { ...r, ...updates };
+          return updatedRecord;
+        }
+        return r;
+      })
     );
+    if (updatedRecord) {
+      ensureRemoteWrite(
+        'updateSupplierReminder.save',
+        saveErpRecord('supplierPaymentReminders', updatedRecord)
+      );
+    }
   };
 
   const deleteSupplierReminder = (id: string) => {
     setSupplierPaymentReminders((prev) => prev.filter((r) => r.id !== id));
+    ensureRemoteWrite(
+      'deleteSupplierReminder.delete',
+      deleteErpRecord('supplierPaymentReminders', id)
+    );
   };
 
   const checkCashAvailability = (
@@ -12744,16 +13863,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     }
 
-    // 3. WhatsApp dispatch alert
+    // 3. WhatsApp dispatch alert (only when supplier has a saved phone)
     const curr = getCurrencySymbol(storeSettings);
-    sendWhatsAppNotification(
-      newRtv.supplierName,
-      '+91 (984) 102-3990',
-      'invoice',
-      `🚨 *PURCHASE RETURN & DEBIT NOTE ISSUED*\nDear ${newRtv.supplierName},\nDebit Note #${debitNoteNumber} (RTV #${returnNumber}) has been issued for ${curr}${newRtv.totalDebitAmount.toFixed(2)} (${totalMeters}m rejected/off-spec fabric). Please adjust against our current statement of account.`,
-      debitNoteNumber,
-      false
+    const rtvSupplier = suppliersRef.current.find(
+      (s) => s.id === newRtv.supplierId || s.name === newRtv.supplierName
     );
+    if (rtvSupplier?.phone && rtvSupplier.phone.trim()) {
+      sendWhatsAppNotification(
+        newRtv.supplierName,
+        rtvSupplier.phone,
+        'invoice',
+        `PURCHASE RETURN & DEBIT NOTE ISSUED\nDear ${newRtv.supplierName},\nDebit Note #${debitNoteNumber} (RTV #${returnNumber}) has been issued for ${curr}${newRtv.totalDebitAmount.toFixed(2)} (${totalMeters}m rejected/off-spec fabric). Please adjust against our current statement of account.`,
+        debitNoteNumber,
+        false
+      );
+    }
 
     addActivityLog({
       actionType: 'product_returned',
@@ -12762,18 +13886,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     setVendorReturns((prev) => [newRtv, ...prev]);
+    ensureRemoteWrite('createVendorReturn.save', saveErpRecord('vendorReturns', newRtv));
     return newRtv;
   };
 
   const updateVendorReturnStatus = (id: string, status: VendorReturn['status']) => {
+    let updatedRtv: VendorReturn | null = null;
     setVendorReturns((prev) =>
-      prev.map((r) => (r.id === id ? { ...r, status } : r))
+      prev.map((r) => {
+        if (r.id === id) {
+          updatedRtv = { ...r, status };
+          return updatedRtv;
+        }
+        return r;
+      })
     );
+    if (updatedRtv) {
+      ensureRemoteWrite('updateVendorReturnStatus.save', saveErpRecord('vendorReturns', updatedRtv));
+    }
   };
 
   const deleteVendorReturn = (id: string) => {
     const existing = vendorReturns.find((r) => r.id === id);
     setVendorReturns((prev) => prev.filter((r) => r.id !== id));
+    ensureRemoteWrite('deleteVendorReturn.delete', deleteErpRecord('vendorReturns', id));
     addActivityLog({
       actionType: 'product_returned',
       summary: `Vendor return ${existing?.debitNoteNumber || id} deleted`,
@@ -13240,7 +14376,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // WhatsApp Sender
+  // WhatsApp Marketing, Automated CRM & Offline Reconnect Engine
+  const openWaLinkInDom = (url: string) => {
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } catch (err) {
+      console.warn('Unable to open WhatsApp link:', err);
+    }
+  };
+
   const sendWhatsAppNotification = (
     recipientName: string,
     recipientPhone: string,
@@ -13249,38 +14399,603 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     referenceId?: string,
     openDirectLink: boolean = false
   ) => {
-    const now = new Date();
-    const timeStr = `${now.toISOString().slice(0, 10)} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    const waSettings = storeSettingsRef.current?.whatsAppSettings || DEFAULT_WHATSAPP_AUTOMATION_SETTINGS;
+    if (waSettings.enabled === false) {
+      return;
+    }
+    const cleanPhone = String(recipientPhone || '').trim();
+    if (!cleanPhone) {
+      return;
+    }
+    const normPhone = normalizePhoneNumber(cleanPhone, waSettings.defaultCountryCode);
+    const waUrl = generateWaLink(normPhone || cleanPhone, message, waSettings.defaultCountryCode);
+    const nowIso = new Date().toISOString();
+
+    if (openDirectLink) {
+      openWaLinkInDom(waUrl);
+    }
+
+    const queueLocally = () => {
+      enqueueOfflineWhatsAppItem({
+        recipientName,
+        recipientPhone: normPhone || cleanPhone,
+        type,
+        message,
+        referenceId,
+        locationId: operationalLocationId,
+      });
+      setWhatsAppOutbox(loadWhatsAppOutbox());
+      const queuedLog: WhatsAppNotification = {
+        id: `wa_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        timestamp: nowIso,
+        recipientName,
+        recipientPhone: normPhone || cleanPhone,
+        type,
+        message,
+        status: 'queued_offline',
+        provider: waSettings.provider || 'wa_link',
+        referenceId,
+        locationId: operationalLocationId,
+        queuedOffline: true,
+      };
+      setWhatsAppNotifications((prev) => [queuedLog, ...prev]);
+    };
+
+    if (!isOnlineRef.current && waSettings.queueWhenOffline) {
+      queueLocally();
+      return;
+    }
+
+    if (hasAuthoritativeWhatsAppBackend() && waSettings.provider !== 'wa_link') {
+      void sendWhatsAppViaServer({
+        phoneNumber: normPhone || cleanPhone,
+        customerName: recipientName,
+        messageText: message,
+        type,
+        locationId: operationalLocationId,
+        referenceId,
+        bypassQuietHours: false,
+      }).then((res) => {
+        if (res.notification) {
+          setWhatsAppNotifications((prev) => [res.notification!, ...prev.filter((w) => w.id !== res.notification!.id)]);
+          return;
+        }
+        if (!res.success && waSettings.queueWhenOffline && isTransientWhatsAppNetworkError(res.error)) {
+          queueLocally();
+          return;
+        }
+        if (!res.success && openDirectLink && waSettings.fallbackToWaLinkWhenGatewayDown) {
+          openWaLinkInDom(waUrl);
+        }
+        const fallbackLog: WhatsAppNotification = {
+          id: `wa_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          timestamp: nowIso,
+          recipientName,
+          recipientPhone: normPhone || cleanPhone,
+          type,
+          message,
+          status: res.success ? 'sent' : 'failed',
+          provider: waSettings.provider,
+          referenceId,
+          errorMessage: res.error,
+        };
+        setWhatsAppNotifications((prev) => [fallbackLog, ...prev]);
+      });
+      return;
+    }
+
     const newLog: WhatsAppNotification = {
-      id: `wa_${Date.now()}_${Math.floor(Math.random() * 100)}`,
-      timestamp: timeStr,
+      id: `wa_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      timestamp: nowIso,
       recipientName,
-      recipientPhone,
+      recipientPhone: normPhone || cleanPhone,
       type,
       message,
       status: 'delivered',
+      provider: waSettings.provider || 'wa_link',
       referenceId,
+      locationId: operationalLocationId,
     };
 
     setWhatsAppNotifications((prev) => [newLog, ...prev]);
-
-    if (openDirectLink) {
-      // Clean phone number: remove spaces and parens
-      const cleanPhone = recipientPhone.replace(/[^0-9]/g, '');
-      const encodedMsg = encodeURIComponent(message);
-      const url = `https://wa.me/${cleanPhone}?text=${encodedMsg}`;
-      try {
-        const a = document.createElement('a');
-        a.href = url;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-      } catch (err) {
-        console.warn('Unable to open WhatsApp link:', err);
-      }
+    if (hasAuthoritativeWhatsAppBackend()) {
+      ensureRemoteWrite(
+        'sendWhatsAppNotification.save',
+        saveErpRecord('whatsAppNotifications', toDbWhatsAppNotification(newLog, currentUser?.name || 'System'))
+      );
     }
+  };
+
+  const sendWhatsAppMessageWithApi: AppContextType['sendWhatsAppMessageWithApi'] = async (params) => {
+    const waSettings = storeSettingsRef.current?.whatsAppSettings || DEFAULT_WHATSAPP_AUTOMATION_SETTINGS;
+    if (waSettings.enabled === false) {
+      return { success: false, error: 'WhatsApp automation engine is disabled in Settings -> WhatsApp.' };
+    }
+    const normPhone = normalizePhoneNumber(params.recipientPhone, waSettings.defaultCountryCode);
+    const waUrl = generateWaLink(normPhone || params.recipientPhone, params.message, waSettings.defaultCountryCode);
+    const nowIso = new Date().toISOString();
+
+    if (params.openWaLink) {
+      openWaLinkInDom(waUrl);
+    }
+
+    const enqueueLocalMsg = (): { success: true; queuedOffline: true; waLinkUrl: string } => {
+      enqueueOfflineWhatsAppItem({
+        recipientName: params.recipientName,
+        recipientPhone: normPhone || params.recipientPhone,
+        recipientType: params.supplierId ? 'supplier' : params.customerId ? 'customer' : 'other',
+        recipientId: params.customerId || params.supplierId,
+        type: params.type,
+        message: params.message,
+        referenceId: params.referenceId,
+        templateKey: params.templateKey,
+        locationId: operationalLocationId,
+      });
+      setWhatsAppOutbox(loadWhatsAppOutbox());
+      const queuedLog: WhatsAppNotification = {
+        id: `wa_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        timestamp: nowIso,
+        recipientName: params.recipientName,
+        recipientPhone: normPhone || params.recipientPhone,
+        type: params.type,
+        message: params.message,
+        status: 'queued_offline',
+        provider: waSettings.provider || 'wa_link',
+        referenceId: params.referenceId,
+        templateKey: params.templateKey,
+        locationId: operationalLocationId,
+        queuedOffline: true,
+      };
+      setWhatsAppNotifications((prev) => [queuedLog, ...prev]);
+      return { success: true, queuedOffline: true, waLinkUrl: waUrl };
+    };
+
+    if (!isOnlineRef.current) {
+      if (waSettings.queueWhenOffline) {
+        return enqueueLocalMsg();
+      }
+      return { success: false, error: 'Internet connection is offline and offline queueing is disabled.' };
+    }
+
+    if (hasAuthoritativeWhatsAppBackend()) {
+      const res = await sendWhatsAppViaServer({
+        phoneNumber: normPhone || params.recipientPhone,
+        customerName: params.recipientName,
+        messageText: params.message,
+        type: params.type,
+        customerId: params.customerId,
+        supplierId: params.supplierId,
+        locationId: operationalLocationId,
+        referenceId: params.referenceId,
+        templateKey: params.templateKey,
+        bypassQuietHours: params.bypassQuietHours,
+      });
+      if (res.notification) {
+        setWhatsAppNotifications((prev) => [res.notification!, ...prev.filter((w) => w.id !== res.notification!.id)]);
+      } else if (!res.success && waSettings.queueWhenOffline && isTransientWhatsAppNetworkError(res.error)) {
+        return enqueueLocalMsg();
+      }
+      if (!res.success && waSettings.fallbackToWaLinkWhenGatewayDown) {
+        openWaLinkInDom(waUrl);
+      }
+      return {
+        success: res.success,
+        waLinkUrl: res.waLinkUrl || waUrl,
+        error: res.error,
+      };
+    }
+
+    const localLog: WhatsAppNotification = {
+      id: `wa_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      timestamp: nowIso,
+      recipientName: params.recipientName,
+      recipientPhone: normPhone || params.recipientPhone,
+      type: params.type,
+      message: params.message,
+      status: 'delivered',
+      provider: waSettings.provider || 'wa_link',
+      referenceId: params.referenceId,
+      templateKey: params.templateKey,
+      locationId: operationalLocationId,
+    };
+    setWhatsAppNotifications((prev) => [localLog, ...prev]);
+    return { success: true, waLinkUrl: waUrl };
+  };
+
+  const launchWhatsAppCampaign: AppContextType['launchWhatsAppCampaign'] = async (params) => {
+    const waSettings = storeSettingsRef.current?.whatsAppSettings || DEFAULT_WHATSAPP_AUTOMATION_SETTINGS;
+    if (waSettings.enabled === false) {
+      return { success: false, error: 'WhatsApp automation engine is disabled in Settings -> WhatsApp.' };
+    }
+    const recipients = buildCampaignAudience({
+      segment: params.audienceSegment,
+      customers,
+      creditAccounts: customerCreditAccounts,
+      tailoringOrders,
+      wholesaleOrders,
+      sales,
+      targetCity: params.targetCity,
+      minPurchases: params.minPurchases,
+      customCustomerIds: params.customCustomerIds,
+      defaultCountryCode: waSettings.defaultCountryCode,
+    });
+
+    if (recipients.length === 0) {
+      return { success: false, error: 'No matching customers with valid phone numbers found for this segment.' };
+    }
+
+    const queueCampaignOffline = (): { success: true; campaign: WhatsAppCampaign } => {
+      const campaignId = `wacamp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const nowIso = new Date().toISOString();
+      const storeName = storeSettings.businessName || storeSettings.storeName || 'Our Store';
+      const currency = getCurrencySymbol(storeSettings);
+      const queuedNotifs: WhatsAppNotification[] = [];
+
+      recipients.slice(0, 50).forEach((rec) => {
+        const rendered = params.messageTemplate
+          .replace(/\{\{\s*customerName\s*\}\}/gi, rec.name)
+          .replace(/\{\{\s*storeName\s*\}\}/gi, storeName)
+          .replace(/\{\{\s*city\s*\}\}/gi, rec.city || '')
+          .replace(/\{\{\s*loyaltyPoints\s*\}\}/gi, String(rec.loyaltyPoints || 0))
+          .replace(/\{\{\s*outstandingAmount\s*\}\}/gi, `${currency}${Number(rec.outstandingAmount || 0).toFixed(2)}`);
+
+        enqueueOfflineWhatsAppItem({
+          recipientName: rec.name,
+          recipientPhone: rec.phone,
+          recipientType: 'customer',
+          recipientId: rec.customerId,
+          type: 'marketing_campaign',
+          message: rendered,
+          campaignId,
+          templateKey: 'promo_campaign',
+          locationId: operationalLocationId,
+        });
+        queuedNotifs.push({
+          id: `wa_q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: nowIso,
+          recipientName: rec.name,
+          recipientPhone: rec.phone,
+          type: 'marketing_campaign',
+          message: rendered,
+          status: 'queued_offline',
+          provider: waSettings.provider || 'wa_link',
+          campaignId,
+          locationId: operationalLocationId,
+          queuedOffline: true,
+        });
+      });
+      setWhatsAppOutbox(loadWhatsAppOutbox());
+      setWhatsAppNotifications((prev) => [...queuedNotifs, ...prev]);
+
+      const queuedCampaign: WhatsAppCampaign = {
+        id: campaignId,
+        name: params.name,
+        audienceSegment: params.audienceSegment,
+        targetCity: params.targetCity,
+        minPurchases: params.minPurchases,
+        messageTemplate: params.messageTemplate,
+        recipientCount: queuedNotifs.length,
+        sentCount: 0,
+        queuedCount: queuedNotifs.length,
+        failedCount: 0,
+        status: 'partially_queued',
+        locationId: operationalLocationId,
+        createdBy: currentUser?.name || 'Staff',
+        createdAt: nowIso,
+      };
+      setWhatsAppCampaigns((prev) => [queuedCampaign, ...prev]);
+      return { success: true, campaign: queuedCampaign };
+    };
+
+    if (!isOnlineRef.current) {
+      if (!waSettings.queueWhenOffline) {
+        return { success: false, error: 'Offline: enable "Queue Messages Offline" in Settings -> WhatsApp to queue campaigns.' };
+      }
+      return queueCampaignOffline();
+    }
+
+    if (hasAuthoritativeWhatsAppBackend()) {
+      const res = await launchWhatsAppCampaignOnServer({
+        name: params.name,
+        audienceSegment: params.audienceSegment,
+        audienceFilterCity: params.targetCity,
+        messageTemplate: params.messageTemplate,
+        recipients,
+        ignoreQuietHours: params.ignoreQuietHours,
+      });
+      if (!res.success || !res.campaign) {
+        if (waSettings.queueWhenOffline && isTransientWhatsAppNetworkError(res.error)) {
+          return queueCampaignOffline();
+        }
+        return { success: false, error: res.error || 'Server failed to launch campaign.' };
+      }
+      setWhatsAppCampaigns((prev) => [res.campaign!, ...prev]);
+      if (res.notifications && res.notifications.length > 0) {
+        setWhatsAppNotifications((prev) => [...res.notifications!, ...prev]);
+      }
+      return { success: true, campaign: res.campaign };
+    }
+
+    const storeName = storeSettings.businessName || storeSettings.storeName || 'Our Store';
+    const currency = getCurrencySymbol(storeSettings);
+    const campaignId = `wacamp_${Date.now().toString(36)}`;
+    const nowIso = new Date().toISOString();
+    const logs: WhatsAppNotification[] = recipients.slice(0, 50).map((rec, idx) => ({
+      id: `wa_camp_${Date.now()}_${idx}`,
+      timestamp: formatReadableTimestamp(),
+      recipientName: rec.name,
+      recipientPhone: rec.phone,
+      type: 'marketing_campaign',
+      message: params.messageTemplate
+        .replace(/\{\{\s*customerName\s*\}\}/gi, rec.name)
+        .replace(/\{\{\s*storeName\s*\}\}/gi, storeName)
+        .replace(/\{\{\s*loyaltyPoints\s*\}\}/gi, String(rec.loyaltyPoints || 0))
+        .replace(/\{\{\s*outstandingAmount\s*\}\}/gi, `${currency}${Number(rec.outstandingAmount || 0).toFixed(2)}`),
+      status: 'sent',
+      provider: waSettings.provider || 'wa_link',
+      campaignId,
+      locationId: operationalLocationId,
+    }));
+    const campaign: WhatsAppCampaign = {
+      id: campaignId,
+      name: params.name,
+      audienceSegment: params.audienceSegment,
+      targetCity: params.targetCity,
+      minPurchases: params.minPurchases,
+      messageTemplate: params.messageTemplate,
+      recipientCount: logs.length,
+      sentCount: logs.length,
+      queuedCount: 0,
+      failedCount: 0,
+      status: 'completed',
+      locationId: operationalLocationId,
+      createdBy: currentUser?.name || 'Staff',
+      createdAt: nowIso,
+      sentAt: nowIso,
+    };
+    setWhatsAppCampaigns((prev) => [campaign, ...prev]);
+    setWhatsAppNotifications((prev) => [...logs, ...prev]);
+    return { success: true, campaign };
+  };
+
+  const saveWhatsAppCrmRule: AppContextType['saveWhatsAppCrmRule'] = async (rule) => {
+    const cleanRule: WhatsAppCrmRule = {
+      ...rule,
+      updatedAt: new Date().toISOString(),
+      createdBy: rule.createdBy || currentUser?.name || 'Staff',
+    };
+    setWhatsAppCrmRules((prev) => {
+      const exists = prev.some((r) => r.id === cleanRule.id);
+      return exists ? prev.map((r) => (r.id === cleanRule.id ? cleanRule : r)) : [cleanRule, ...prev];
+    });
+    if (hasAuthoritativeWhatsAppBackend()) {
+      return saveErpRecord('whatsAppCrmRules', toDbWhatsAppCrmRule(cleanRule));
+    }
+    return true;
+  };
+
+  const deleteWhatsAppCrmRule: AppContextType['deleteWhatsAppCrmRule'] = async (ruleId) => {
+    setWhatsAppCrmRules((prev) => prev.filter((r) => r.id !== ruleId));
+    if (hasAuthoritativeWhatsAppBackend()) {
+      return deleteErpRecord('whatsAppCrmRules', ruleId);
+    }
+    return true;
+  };
+
+  const runWhatsAppCrmAutomation: AppContextType['runWhatsAppCrmAutomation'] = async (ignoreQuietHours = false) => {
+    const waSettings = storeSettings.whatsAppSettings || DEFAULT_WHATSAPP_AUTOMATION_SETTINGS;
+    if (waSettings.enabled === false) {
+      return {
+        success: false,
+        dispatchedCount: 0,
+        queuedCount: 0,
+        skippedCooldownCount: 0,
+        error: 'WhatsApp automation engine is disabled in Settings -> WhatsApp.',
+      };
+    }
+    if (!ignoreQuietHours && isQuietHoursNow(waSettings)) {
+      return {
+        success: false,
+        dispatchedCount: 0,
+        queuedCount: 0,
+        skippedCooldownCount: 0,
+        error: `CRM automation paused during quiet hours (${waSettings.quietHoursStart} - ${waSettings.quietHoursEnd}).`,
+      };
+    }
+
+    const candidates = evaluateCrmRuleCandidates({
+      rules: whatsAppCrmRules,
+      settings: storeSettings,
+      customers,
+      creditAccounts: customerCreditAccounts,
+      cheques,
+      tailoringOrders,
+      suppliers,
+      supplierPaymentReminders,
+      sales,
+      existingNotifications: whatsAppNotifications,
+    });
+
+    if (candidates.length === 0) {
+      return { success: true, dispatchedCount: 0, queuedCount: 0, skippedCooldownCount: 0 };
+    }
+
+    if (!isOnlineRef.current) {
+      if (!waSettings.queueWhenOffline) {
+        return {
+          success: false,
+          dispatchedCount: 0,
+          queuedCount: 0,
+          skippedCooldownCount: 0,
+          error: 'Offline: enable offline queuing in Settings -> WhatsApp to queue CRM reminders.',
+        };
+      }
+      const queuedLogs: WhatsAppNotification[] = [];
+      candidates.forEach((c) => {
+        enqueueOfflineWhatsAppItem({
+          recipientName: c.customerName,
+          recipientPhone: c.phoneNumber,
+          recipientType: c.recipientType,
+          recipientId: c.customerId || c.supplierId,
+          type: 'crm_alert',
+          message: c.messageText,
+          referenceId: c.referenceId,
+          crmRuleId: c.ruleId,
+          templateKey: c.templateKey,
+          locationId: c.locationId || operationalLocationId,
+        });
+        queuedLogs.push({
+          id: `wa_crm_q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: formatReadableTimestamp(),
+          recipientName: c.customerName,
+          recipientPhone: c.phoneNumber,
+          type: 'crm_alert',
+          message: c.messageText,
+          status: 'queued_offline',
+          provider: waSettings.provider || 'wa_link',
+          crmRuleId: c.ruleId,
+          referenceId: c.referenceId,
+          queuedOffline: true,
+        });
+      });
+      setWhatsAppOutbox(loadWhatsAppOutbox());
+      setWhatsAppNotifications((prev) => [...queuedLogs, ...prev]);
+      return { success: true, dispatchedCount: 0, queuedCount: queuedLogs.length, skippedCooldownCount: 0 };
+    }
+
+    if (hasAuthoritativeWhatsAppBackend()) {
+      const res = await runWhatsAppCrmOnServer({ candidates, ignoreQuietHours });
+      if (!res.success) {
+        return {
+          success: false,
+          dispatchedCount: 0,
+          queuedCount: 0,
+          skippedCooldownCount: 0,
+          error: res.error,
+        };
+      }
+      if (res.notifications && res.notifications.length > 0) {
+        setWhatsAppNotifications((prev) => [...res.notifications!, ...prev]);
+      }
+      const nowIso = new Date().toISOString();
+      const ruleHitCounts = new Map<string, number>();
+      (res.notifications || []).forEach((n) => {
+        if (n.crmRuleId && n.status !== 'failed') {
+          ruleHitCounts.set(n.crmRuleId, (ruleHitCounts.get(n.crmRuleId) || 0) + 1);
+        }
+      });
+      setWhatsAppCrmRules((prev) =>
+        prev.map((r) =>
+          ruleHitCounts.has(r.id)
+            ? { ...r, lastRunAt: nowIso, lastDispatchedCount: ruleHitCounts.get(r.id) }
+            : r
+        )
+      );
+      return {
+        success: true,
+        dispatchedCount: res.dispatchedCount || 0,
+        queuedCount: 0,
+        skippedCooldownCount: res.skippedCooldownCount || 0,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const localLogs: WhatsAppNotification[] = candidates.map((c, idx) => ({
+      id: `wa_crm_${Date.now()}_${idx}`,
+      timestamp: formatReadableTimestamp(),
+      recipientName: c.customerName,
+      recipientPhone: c.phoneNumber,
+      type: 'crm_alert',
+      message: c.messageText,
+      status: 'sent',
+      provider: waSettings.provider || 'wa_link',
+      crmRuleId: c.ruleId,
+      referenceId: c.referenceId,
+      recipientType: c.recipientType,
+      recipientId: c.customerId || c.supplierId,
+      locationId: c.locationId || operationalLocationId,
+    }));
+    setWhatsAppNotifications((prev) => [...localLogs, ...prev]);
+    setWhatsAppCrmRules((prev) =>
+      prev.map((r) => {
+        const count = candidates.filter((c) => c.ruleId === r.id).length;
+        return count > 0 ? { ...r, lastRunAt: nowIso, lastDispatchedCount: count } : r;
+      })
+    );
+    return {
+      success: true,
+      dispatchedCount: localLogs.length,
+      queuedCount: 0,
+      skippedCooldownCount: 0,
+    };
+  };
+
+  const flushWhatsAppOutbox = async (): Promise<{ flushedCount: number; failedCount: number }> => {
+    const pending = whatsAppOutboxRef.current;
+    if (!isOnlineRef.current || pending.length === 0) {
+      return { flushedCount: 0, failedCount: 0 };
+    }
+    setIsFlushingWhatsAppOutbox(true);
+    try {
+      const waSettings = storeSettingsRef.current?.whatsAppSettings || DEFAULT_WHATSAPP_AUTOMATION_SETTINGS;
+      const result = await flushWhatsAppOutboxQueue({
+        outbox: pending,
+        isOnline: isOnlineRef.current,
+        defaultCountryCode: waSettings.defaultCountryCode,
+      });
+      setWhatsAppOutbox(result.remaining);
+      if (result.sentNotifications.length > 0) {
+        setWhatsAppNotifications((prev) => [...result.sentNotifications, ...prev]);
+      }
+      return { flushedCount: result.flushedCount, failedCount: result.failedCount };
+    } finally {
+      setIsFlushingWhatsAppOutbox(false);
+    }
+  };
+  flushWhatsAppOutboxRef.current = flushWhatsAppOutbox;
+
+  useEffect(() => {
+    if (
+      isServerBackendReady &&
+      isOnline &&
+      whatsAppOutboxRef.current.length > 0 &&
+      storeSettingsRef.current?.whatsAppSettings?.autoRetryOfflineOnReconnect !== false
+    ) {
+      void flushWhatsAppOutboxRef.current();
+    }
+  }, [isServerBackendReady, isOnline]);
+
+  const saveWhatsAppApiConfig: AppContextType['saveWhatsAppApiConfig'] = async (params) => {
+    const res = await saveWhatsAppConfigOnServer(params);
+    if (!res.success) {
+      return { success: false, error: res.error };
+    }
+    const mergedWa = {
+      ...DEFAULT_WHATSAPP_AUTOMATION_SETTINGS,
+      ...(res.whatsAppSettings || params.whatsAppSettings),
+    };
+    setStoreSettings((prev) => {
+      const updated = sanitizeStoreSettingsForClientStorage({
+        ...prev,
+        whatsAppSettings: mergedWa,
+      });
+      storeSettingsRef.current = updated;
+      safeLocalStorageSet('textile_settings', JSON.stringify(updated));
+      idbSet(STORES.KEYVAL, 'textile_settings', updated).catch(() => {});
+      return updated;
+    });
+    return { success: true };
+  };
+
+  const sendWhatsAppTestMessage: AppContextType['sendWhatsAppTestMessage'] = async (params) => {
+    const res = await sendWhatsAppTestOnServer(params);
+    if (res.notification) {
+      setWhatsAppNotifications((prev) => [res.notification!, ...prev]);
+    }
+    if (res.waLinkUrl && (params.whatsAppSettings?.provider === 'wa_link' || !hasAuthoritativeWhatsAppBackend())) {
+      openWaLinkInDom(res.waLinkUrl);
+    }
+    return { success: res.success, waLinkUrl: res.waLinkUrl, error: res.error };
   };
 
   const deleteWhatsAppNotification = (id: string) => {
@@ -13289,11 +15004,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('textile_whatsapp_logs', JSON.stringify(remaining));
       return remaining;
     });
+    if (hasAuthoritativeWhatsAppBackend()) {
+      ensureRemoteWrite(
+        'deleteWhatsAppNotification.delete',
+        deleteErpRecord('whatsAppNotifications', id)
+      );
+    }
   };
 
+  const autoRanCrmRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (
+      isServerBackendReady &&
+      isOnline &&
+      !autoRanCrmRef.current &&
+      storeSettings.whatsAppSettings?.enabled !== false &&
+      storeSettings.whatsAppSettings?.autoRunCrmOnLoad === true &&
+      ['super_admin', 'branch_admin', 'store_manager', 'accountant'].includes(currentUser?.role || '')
+    ) {
+      autoRanCrmRef.current = true;
+      void runWhatsAppCrmAutomation(false);
+    }
+  }, [isServerBackendReady, isOnline, storeSettings.whatsAppSettings?.enabled, storeSettings.whatsAppSettings?.autoRunCrmOnLoad, currentUser?.role]);
+
   const clearWhatsAppNotifications = () => {
+    const existingIds = whatsAppNotifications.map((w) => w.id).filter(Boolean);
     setWhatsAppNotifications([]);
     localStorage.removeItem('textile_whatsapp_logs');
+    if (hasAuthoritativeWhatsAppBackend() && existingIds.length > 0) {
+      const targetCol = isMySqlActive() ? 'whatsapp_notifications' : 'whatsAppNotifications';
+      ensureRemoteWrite(
+        'clearWhatsAppNotifications.delete',
+        (async () => {
+          let allOk = true;
+          for (let i = 0; i < existingIds.length; i += 150) {
+            const batch = existingIds.slice(i, i + 150);
+            const r = await commitOperationalOps(
+              batch.map((id) => ({
+                op: 'delete' as const,
+                collection: targetCol,
+                docId: id,
+              }))
+            );
+            if (!r.success) allOk = false;
+          }
+          return allOk;
+        })()
+      );
+    }
   };
 
   // Register Balance calculation (physical cash-drawer movements + active unlogged shift opening float; supports 'all' Global total)
@@ -14034,11 +15792,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveTailoringOrderToFirestore(updatedOrder).catch((err) =>
           console.warn('Firestore updateTailoringOrderStatus error:', err)
         );
-        if (storeSettings.featureModules?.autoNotifyTailoringReady && (status === 'trial_ready' || status === 'ready_for_delivery')) {
+        if (
+          (storeSettings.featureModules?.autoNotifyTailoringReady || storeSettings.whatsAppSettings?.autoSendTailoringReady) &&
+          (status === 'trial_ready' || status === 'ready_for_delivery') &&
+          o.customerPhone &&
+          o.customerPhone.trim()
+        ) {
           const msg =
             status === 'trial_ready'
               ? `Dear ${o.customerName}, your tailored ${o.garmentType} (${o.orderNumber}) is ready for Trial Fitting at ${currentLocation.name}. Kindly visit us!`
-              : `Dear ${o.customerName}, your tailored ${o.garmentType} (${o.orderNumber}) is completely finished and ready for pickup. Balance due: ${storeSettings.currencySymbol}${o.balanceDue}. Thank you!`;
+              : formatWhatsAppTemplateFromSettings(storeSettings, 'tailoring_ready', {
+                  customerName: o.customerName,
+                  storeName: storeSettings.businessName || storeSettings.storeName || currentLocation.name,
+                  orderNumber: o.orderNumber,
+                  garmentType: o.garmentType,
+                  currency: storeSettings.currencySymbol || 'Rs',
+                  balanceDue: Number(o.balanceDue || 0).toFixed(2),
+                });
           sendWhatsAppNotification(o.customerName, o.customerPhone, 'receipt', msg, o.orderNumber, false);
         }
         return updatedOrder;
@@ -14451,6 +16221,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'textile_wholesale_orders',
       'textile_purchase_orders',
       'textile_whatsapp_logs',
+      WHATSAPP_CAMPAIGNS_STORAGE_KEY,
+      WHATSAPP_CRM_RULES_STORAGE_KEY,
+      WHATSAPP_OUTBOX_STORAGE_KEY,
       'textile_suppliers',
       'textile_supplier_transactions',
       'textile_supplier_reminders',
@@ -14572,6 +16345,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setWholesaleOrders([]);
     setPurchaseOrders([]);
     setWhatsAppNotifications([]);
+    setWhatsAppCampaigns([]);
+    setWhatsAppCrmRules(INITIAL_WHATSAPP_CRM_RULES);
+    setWhatsAppOutbox([]);
     setSuppliers([]);
     setSupplierTransactions([]);
     setSupplierPaymentReminders([]);
@@ -15053,13 +16829,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       createdBy: currentUser.name,
     });
     const createdPo = addInwardPurchaseOrder(poPayload);
+    const updatedQuote: SupplierQuotation = {
+      ...quote,
+      status: 'converted_to_po',
+      linkedPoId: createdPo.id,
+    };
     setSupplierQuotations((prev) =>
-      prev.map((q) =>
-        q.id === quotationId ? { ...q, status: 'converted_to_po', linkedPoId: createdPo.id } : q
-      )
+      prev.map((q) => (q.id === quotationId ? updatedQuote : q))
+    );
+    ensureRemoteWrite(
+      'convertQuotationToPo.saveQuote',
+      saveErpRecord('supplierQuotations', updatedQuote)
     );
     if (rfq) {
-      setRfqs((prev) => prev.map((r) => (r.id === rfq.id ? { ...r, status: 'converted_to_po' } : r)));
+      const updatedRfq: RfqRecord = { ...rfq, status: 'converted_to_po' };
+      setRfqs((prev) => prev.map((r) => (r.id === rfq.id ? updatedRfq : r)));
+      ensureRemoteWrite('convertQuotationToPo.saveRfq', saveErpRecord('rfqs', updatedRfq));
     }
     return createdPo;
   };
@@ -15251,6 +17036,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateStoreSettings,
         exportAllData,
         importAllData,
+        exportFullSystemBackup,
+        restoreFullSystemBackup,
 
         // Cloud Database Sync
         cloudDbSyncState,
@@ -15444,6 +17231,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addCheque,
         updateChequeStatus,
         endorseChequeToSupplier,
+        returnEndorsedChequeToHand,
+        bulkUpdateChequeStatus,
         updateCheque,
         deleteCheque,
         updateChequeReminder,
@@ -15480,7 +17269,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         receiveStockTransfer,
         bulkStockTransfers,
         whatsAppNotifications,
+        whatsAppCampaigns,
+        whatsAppCrmRules,
+        whatsAppOutbox,
+        isFlushingWhatsAppOutbox,
         sendWhatsAppNotification,
+        sendWhatsAppMessageWithApi,
+        launchWhatsAppCampaign,
+        saveWhatsAppCrmRule,
+        deleteWhatsAppCrmRule,
+        runWhatsAppCrmAutomation,
+        flushWhatsAppOutbox,
+        saveWhatsAppApiConfig,
+        sendWhatsAppTestMessage,
         deleteWhatsAppNotification,
         clearWhatsAppNotifications,
         cart,

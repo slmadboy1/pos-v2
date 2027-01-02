@@ -1139,6 +1139,328 @@ export async function runAuthoritativeChequeStatusTx(params: {
   return { success: true, mode: 'local', delta };
 }
 
+export async function runAuthoritativeChequeRegisterTx(params: {
+  isOnline: boolean;
+  cheque: ChequeRecord;
+  deductImmediately?: boolean;
+  isPosDirect?: boolean;
+  localFallback?: () => void;
+}): Promise<
+  ErpExecutionResult<{
+    cheque: ChequeRecord;
+    updatedCustomer?: Partial<Customer>;
+    updatedCreditAccount?: CustomerCreditAccount;
+    newCreditTx?: CustomerCreditTransaction;
+    updatedSupplier?: Partial<Supplier>;
+    newSupplierTx?: SupplierTransaction;
+  }>
+> {
+  const idemKey = `chq_reg_${params.cheque.id}`;
+  const serverMode = getActiveServerMode();
+  const prodGuard = failClosedIfProductionWithoutBackend(serverMode);
+  if (prodGuard) return prodGuard;
+
+  if (isTerminalOffline(params.isOnline)) {
+    params.localFallback?.();
+    const offlineItem = await stageOfflineAction({
+      actionType: 'general',
+      referenceId: params.cheque.chequeNumber,
+      summary: `Register Cheque ${params.cheque.chequeNumber} (${params.cheque.partyName})`,
+      payload: {
+        ...params.cheque,
+        collectionKey: 'cheques',
+        _offlineChequeOp: 'register',
+        _deductImmediately: Boolean(params.deductImmediately),
+        _isPosDirect: Boolean(params.isPosDirect),
+      },
+      locationId: params.cheque.locationId,
+      idempotencyKey: idemKey,
+    });
+    return {
+      success: true,
+      mode: 'offline_queued',
+      data: { cheque: params.cheque },
+      offlineItem,
+    };
+  }
+
+  if (serverMode) {
+    const res = await callAuthoritativeErpEndpoint<{
+      status?: string;
+      cheque?: ChequeRecord;
+      updatedCustomer?: Partial<Customer>;
+      updatedCreditAccount?: CustomerCreditAccount;
+      newCreditTx?: CustomerCreditTransaction;
+      updatedSupplier?: Partial<Supplier>;
+      newSupplierTx?: SupplierTransaction;
+      delta?: ErpMutationDelta;
+    }>('/api/erp/cheques/register', {
+      cheque: params.cheque,
+      deductImmediately: Boolean(params.deductImmediately),
+      isPosDirect: Boolean(params.isPosDirect),
+      idempotencyKey: idemKey,
+    });
+    if (!res.success) {
+      return {
+        success: false,
+        mode: serverMode,
+        error: res.error || `${serverMode.toUpperCase()} rejected cheque registration.`,
+      };
+    }
+    return {
+      success: true,
+      mode: serverMode,
+      duplicate: res.data?.status === 'duplicate_ignored',
+      data: {
+        cheque: res.data?.cheque || params.cheque,
+        updatedCustomer: res.data?.updatedCustomer,
+        updatedCreditAccount: res.data?.updatedCreditAccount,
+        newCreditTx: res.data?.newCreditTx,
+        updatedSupplier: res.data?.updatedSupplier,
+        newSupplierTx: res.data?.newSupplierTx,
+      },
+      delta: normalizeServerDelta(res.data?.delta),
+    };
+  }
+
+  params.localFallback?.();
+  return { success: true, mode: 'local', data: { cheque: params.cheque } };
+}
+
+export async function runAuthoritativeChequeEndorseTx(params: {
+  isOnline: boolean;
+  chequeId: string;
+  supplierId: string;
+  endorsedDate?: string;
+  notes?: string;
+  deductSupplierImmediately?: boolean;
+  chequeSnapshot?: ChequeRecord;
+  localFallback?: () => void;
+}): Promise<
+  ErpExecutionResult<{
+    cheque?: ChequeRecord;
+    updatedSupplier?: Partial<Supplier>;
+    newSupplierTx?: SupplierTransaction;
+  }>
+> {
+  const idemKey = `chq_endorse_${params.chequeId}_${params.supplierId}`;
+  const serverMode = getActiveServerMode();
+  const prodGuard = failClosedIfProductionWithoutBackend(serverMode);
+  if (prodGuard) return prodGuard;
+
+  if (isTerminalOffline(params.isOnline)) {
+    params.localFallback?.();
+    const offlineItem = params.chequeSnapshot
+      ? await stageOfflineAction({
+          actionType: 'general',
+          referenceId: params.chequeSnapshot.chequeNumber,
+          summary: `Endorse Cheque ${params.chequeSnapshot.chequeNumber} -> ${params.chequeSnapshot.endorsedToSupplierName || params.supplierId}`,
+          payload: {
+            ...params.chequeSnapshot,
+            collectionKey: 'cheques',
+            _offlineChequeOp: 'endorse',
+            _chequeId: params.chequeId,
+            _supplierId: params.supplierId,
+            _endorsedDate: params.endorsedDate,
+            _notes: params.notes,
+            _deductSupplierImmediately: Boolean(params.deductSupplierImmediately),
+          },
+          locationId: params.chequeSnapshot.locationId,
+          idempotencyKey: idemKey,
+        })
+      : undefined;
+    return {
+      success: true,
+      mode: 'offline_queued',
+      data: { cheque: params.chequeSnapshot },
+      offlineItem,
+    };
+  }
+
+  if (serverMode) {
+    const res = await callAuthoritativeErpEndpoint<{
+      status?: string;
+      cheque?: ChequeRecord;
+      updatedSupplier?: Partial<Supplier>;
+      newSupplierTx?: SupplierTransaction;
+      delta?: ErpMutationDelta;
+    }>('/api/erp/cheques/endorse', {
+      chequeId: params.chequeId,
+      supplierId: params.supplierId,
+      endorsedDate: params.endorsedDate,
+      notes: params.notes,
+      deductSupplierImmediately: Boolean(params.deductSupplierImmediately),
+      idempotencyKey: idemKey,
+    });
+    if (!res.success) {
+      return {
+        success: false,
+        mode: serverMode,
+        error: res.error || `${serverMode.toUpperCase()} rejected third-party cheque endorsement.`,
+      };
+    }
+    return {
+      success: true,
+      mode: serverMode,
+      duplicate: res.data?.status === 'duplicate_ignored',
+      data: {
+        cheque: res.data?.cheque || params.chequeSnapshot,
+        updatedSupplier: res.data?.updatedSupplier,
+        newSupplierTx: res.data?.newSupplierTx,
+      },
+      delta: normalizeServerDelta(res.data?.delta),
+    };
+  }
+
+  params.localFallback?.();
+  return { success: true, mode: 'local', data: { cheque: params.chequeSnapshot } };
+}
+
+export async function runAuthoritativeChequeDeleteTx(params: {
+  isOnline: boolean;
+  chequeId: string;
+}): Promise<ErpExecutionResult<{ deletedChequeId: string }>> {
+  const idemKey = `chq_del_${params.chequeId}`;
+  const serverMode = getActiveServerMode();
+  const prodGuard = failClosedIfProductionWithoutBackend<{ deletedChequeId: string }>(serverMode);
+  if (prodGuard) return prodGuard;
+
+  if (isTerminalOffline(params.isOnline) && serverMode) {
+    return {
+      success: false,
+      mode: 'offline_queued',
+      error: 'Deleting a cheque requires an active online server connection.',
+    };
+  }
+
+  if (serverMode) {
+    const res = await callAuthoritativeErpEndpoint<{
+      status?: string;
+      deletedChequeId?: string;
+      delta?: ErpMutationDelta;
+    }>('/api/erp/cheques/delete', {
+      chequeId: params.chequeId,
+      idempotencyKey: idemKey,
+    });
+    if (!res.success) {
+      return {
+        success: false,
+        mode: serverMode,
+        error: res.error || `${serverMode.toUpperCase()} rejected cheque deletion.`,
+      };
+    }
+    return {
+      success: true,
+      mode: serverMode,
+      duplicate: res.data?.status === 'duplicate_ignored',
+      data: { deletedChequeId: res.data?.deletedChequeId || params.chequeId },
+      delta: normalizeServerDelta(res.data?.delta),
+    };
+  }
+
+  return { success: true, mode: 'local', data: { deletedChequeId: params.chequeId } };
+}
+
+export async function runAuthoritativeChequeReturnToHandTx(params: {
+  isOnline: boolean;
+  chequeId: string;
+  notes?: string;
+}): Promise<ErpExecutionResult<{ cheque?: ChequeRecord; updatedSupplier?: Supplier; newSupplierTx?: SupplierTransaction }>> {
+  const idemKey = `chq_return_${params.chequeId}_${Date.now()}`;
+  const serverMode = getActiveServerMode();
+  const prodGuard = failClosedIfProductionWithoutBackend<{ cheque?: ChequeRecord; updatedSupplier?: Supplier; newSupplierTx?: SupplierTransaction }>(serverMode);
+  if (prodGuard) return prodGuard;
+
+  if (isTerminalOffline(params.isOnline) && serverMode) {
+    return {
+      success: false,
+      mode: 'offline_queued',
+      error: 'Returning an endorsed cheque to hand requires an active online server connection.',
+    };
+  }
+
+  if (serverMode) {
+    const res = await callAuthoritativeErpEndpoint<{
+      status?: string;
+      cheque?: ChequeRecord;
+      updatedSupplier?: Supplier;
+      newSupplierTx?: SupplierTransaction;
+      delta?: ErpMutationDelta;
+    }>('/api/erp/cheques/return-to-hand', {
+      chequeId: params.chequeId,
+      notes: params.notes,
+      idempotencyKey: idemKey,
+    });
+    if (!res.success) {
+      return {
+        success: false,
+        mode: serverMode,
+        error: res.error || `${serverMode.toUpperCase()} rejected return-to-hand.`,
+      };
+    }
+    return {
+      success: true,
+      mode: serverMode,
+      data: {
+        cheque: res.data?.cheque,
+        updatedSupplier: res.data?.updatedSupplier,
+        newSupplierTx: res.data?.newSupplierTx,
+      },
+      delta: normalizeServerDelta(res.data?.delta),
+    };
+  }
+
+  return { success: true, mode: 'local', data: {} };
+}
+
+export async function runAuthoritativeChequeBulkStatusTx(params: {
+  isOnline: boolean;
+  chequeIds: string[];
+  newStatus: 'deposited' | 'presented' | 'on_hold' | 'pending';
+  notes?: string;
+}): Promise<ErpExecutionResult<{ updatedCheques: ChequeRecord[]; skipped: Array<{ id: string; reason: string }> }>> {
+  const serverMode = getActiveServerMode();
+  const prodGuard = failClosedIfProductionWithoutBackend<{ updatedCheques: ChequeRecord[]; skipped: Array<{ id: string; reason: string }> }>(serverMode);
+  if (prodGuard) return prodGuard;
+
+  if (isTerminalOffline(params.isOnline) && serverMode) {
+    return {
+      success: false,
+      mode: 'offline_queued',
+      error: 'Bulk cheque updates require an active online server connection.',
+    };
+  }
+
+  if (serverMode === 'mysql') {
+    const res = await callAuthoritativeErpEndpoint<{
+      updatedCheques?: ChequeRecord[];
+      skipped?: Array<{ id: string; reason: string }>;
+    }>('/api/erp/cheques/bulk-status', {
+      chequeIds: params.chequeIds,
+      newStatus: params.newStatus,
+      notes: params.notes,
+      idempotencyKey: `chq_bulk_${params.newStatus}_${Date.now()}`,
+    });
+    if (!res.success) {
+      return {
+        success: false,
+        mode: serverMode,
+        error: res.error || 'Failed to bulk-update cheques.',
+      };
+    }
+    return {
+      success: true,
+      mode: serverMode,
+      data: {
+        updatedCheques: res.data?.updatedCheques || [],
+        skipped: res.data?.skipped || [],
+      },
+    };
+  }
+
+  return { success: true, mode: 'local', data: { updatedCheques: [], skipped: [] } };
+}
+
 export async function runAuthoritativePeriodCloseTx(params: {
   isOnline: boolean;
   coa: ChartOfAccount[];

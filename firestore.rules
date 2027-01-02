@@ -640,6 +640,53 @@ service cloud.firestore {
       allow delete: if isSuperAdmin();
     }
 
+    // Isolated server-only WhatsApp API credential vault (zero client read or write)
+    match /whatsappProviderSecrets/{secretId} {
+      allow read, write: if false;
+    }
+
+    match /whatsAppNotifications/{notifId} {
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow create, update: if isStaff()
+                            && isValidDocId(notifId)
+                            && hasBranchAccessIfPresent(request.resource.data);
+      allow delete: if isManager() && hasBranchAccessIfPresent(resource.data);
+    }
+
+    match /whatsAppCampaigns/{campaignId} {
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow create, update: if isManager()
+                            && isValidDocId(campaignId)
+                            && hasBranchAccessIfPresent(request.resource.data);
+      allow delete: if isManager() && hasBranchAccessIfPresent(resource.data);
+    }
+
+    match /whatsAppCrmRules/{ruleId} {
+      allow read: if isStaff() && hasBranchAccessIfPresent(resource.data);
+      allow create, update: if (isManager() || getTerminalRole() == 'accountant')
+                            && isValidDocId(ruleId)
+                            && hasBranchAccessIfPresent(request.resource.data);
+      allow delete: if (isManager() || getTerminalRole() == 'accountant') && hasBranchAccessIfPresent(resource.data);
+    }
+
+    match /supplierPaymentReminders/{reminderId} {
+      allow read: if isSupplierReader() && hasBranchAccessIfPresent(resource.data);
+      allow create, update: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
+                            && isValidDocId(reminderId)
+                            && hasBranchAccessIfPresent(request.resource.data)
+                            && isValidPrice(request.resource.data.amount);
+      allow delete: if isManager() && hasBranchAccessIfPresent(resource.data);
+    }
+
+    match /vendorReturns/{returnId} {
+      allow read: if isSupplierReader() && hasBranchAccess(resource.data.locationId);
+      allow create, update: if (isManager() || getTerminalRole() in ['inventory_manager', 'accountant'])
+                            && isValidDocId(returnId)
+                            && hasBranchAccess(request.resource.data.locationId)
+                            && isValidPrice(request.resource.data.totalDebitAmount);
+      allow delete: if isManager() && hasBranchAccess(resource.data.locationId);
+    }
+
     // =========================================================================
     // 20. DEFAULT CATCH-ALL: STRICTLY DENY ALL UNMAPPED PATHS
     // =========================================================================

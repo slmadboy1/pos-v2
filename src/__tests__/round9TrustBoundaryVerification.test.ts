@@ -360,7 +360,7 @@ describe('Round 9: Trust-Boundary Verification (No REPLACE INTO, Fail-Closed Aud
 
     // 6. Manager -> bank_accounts locked in ATOMIC_ERP_ONLY_TABLES
     expect(ATOMIC_ERP_ONLY_TABLES.has('bank_accounts')).toBe(true);
-    expect(ATOMIC_ERP_ONLY_TABLES.size).toBe(32);
+    expect(ATOMIC_ERP_ONLY_TABLES.size).toBe(33);
     const bankRes = authorizeMySqlOperation({
       table: 'bank_accounts',
       operation: 'UPDATE',

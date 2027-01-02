@@ -39,6 +39,15 @@ import {
 } from './runtimeConfig';
 import { SystemDatabaseResolution } from './backendAuthorityStore';
 import {
+  ALLOWED_BACKUP_MYSQL_TABLES,
+  mapRecordForMysqlBackupRestore,
+  mergePreservedStoreSettings,
+  sanitizeStaffUserForBackup,
+  stripPrototypePollutionDeep,
+  SYSTEM_BACKUP_MAPPINGS,
+  unwrapMysqlStoreSettingsRow,
+} from '../utils/systemBackupUtils';
+import {
   buildCashExpenseJournalInput,
   buildCustomerPaymentJournalInput,
   buildDefaultChartOfAccounts,
@@ -120,6 +129,16 @@ import {
   reconcileSaleAgainstServerAuthority,
   SaleValidationSecurityError,
 } from './saleSecurityEngine';
+import {
+  assertSafeWebhookUrlAsync,
+  buildWaMeLink,
+  dispatchViaWhatsAppProvider,
+  interpolateWhatsAppTemplate,
+  isWithinQuietHours,
+  normalizeWhatsAppPhone,
+  stripWhatsAppSecretsFromSettings,
+  WhatsAppProviderSecretBundle,
+} from './whatsappDispatcher';
 import {
   AnalyticsChannelFilter,
   AnalyticsGranularity,
@@ -3366,19 +3385,39 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
         // Server-validated cheque record locked to reconciled cheque payment amount
         if (reconciled.serverChequeTotal > 0 && chequeRecord?.id && chequeRecord?.chequeNumber) {
+          const posChqIssueDate = String(
+            chequeRecord.issueDate || stampedSale.date || new Date().toISOString()
+          ).slice(0, 10);
           await upsertUniqueChequeSql(conn, {
+            ...chequeRecord,
             id: String(chequeRecord.id),
             chequeNumber: String(chequeRecord.chequeNumber).trim(),
             bankName: String(chequeRecord.bankName || '').slice(0, 120),
             amount: reconciled.serverChequeTotal,
-            dueDate: chequeRecord.dueDate || stampedSale.date,
+            issueDate: posChqIssueDate,
+            dueDate: chequeRecord.dueDate || posChqIssueDate,
             status: 'pending',
             type: 'received',
+            partyType: 'customer',
+            partyId: stampedSale.customerId || chequeRecord.partyId || null,
             partyName: stampedSale.customerName || 'Walk-in',
-            customerId: stampedSale.customerId || null,
-            referenceId: stampedSale.id,
+            bankAccountId: chequeRecord.bankAccountId || null,
+            relatedInvoiceOrPo: stampedSale.invoiceNumber || chequeRecord.relatedInvoiceOrPo || null,
+            relatedSaleId: stampedSale.id,
+            accountingState: stampedSale.customerId ? 'pos_paid_direct' : 'pending_account',
+            partyAccountDeltaApplied: stampedSale.customerId ? reconciled.serverChequeTotal : 0,
             locationId: stampedSale.locationId,
-            createdAt: new Date().toISOString(),
+            statusHistory: Array.isArray(chequeRecord.statusHistory)
+              ? chequeRecord.statusHistory
+              : [
+                  {
+                    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+                    status: 'pending',
+                    actor: session.name || session.username,
+                    notes: `Registered at POS (#${stampedSale.invoiceNumber || stampedSale.id})`,
+                  },
+                ],
+            updatedAt: new Date().toISOString(),
           });
         }
 
@@ -4160,9 +4199,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           type: 'payment_received',
           amount: payAmt,
           balanceAfter: nextAccBal ?? 0,
+          receiptNumber: referenceNumber || paymentId,
+          paymentMode: paymentMode || 'cash',
           referenceNumber: referenceNumber || paymentId,
           description: notes || `Customer AR Payment ${referenceNumber || paymentId}`,
+          notes: notes || creditTx?.notes || `Customer AR Payment ${referenceNumber || paymentId}`,
           createdBy: session.name || session.username,
+          handledBy: session.name || session.username,
+          fromType: creditTx?.fromType || 'customer',
+          fromDetails: creditTx?.fromDetails || customerName || 'Customer',
+          toType: creditTx?.toType || (bankAccountId ? 'bank_account' : 'cash_drawer'),
+          toDetails: creditTx?.toDetails || null,
+          bankAccountId: bankAccountId ? String(bankAccountId) : null,
           date: now,
         });
         if (bankAccountId) {
@@ -4196,17 +4244,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           }
         }
         if (chequeRecord) {
-          await upsertUniqueChequeSql(
-            conn,
-            buildServerVerifiedChequeRecord({
+          await upsertUniqueChequeSql(conn, {
+            ...buildServerVerifiedChequeRecord({
               rawCheque: chequeRecord,
               authoritativeAmount: payAmt,
               locationId,
               partyId: String(customerId),
               partyName: String(customerName || 'Customer'),
               expectedType: 'received',
-            })
-          );
+            }),
+            partyType: 'customer',
+            issueDate: String(chequeRecord.issueDate || now.slice(0, 10)),
+            dueDate: String(chequeRecord.dueDate || now.slice(0, 10)),
+            bankAccountId: bankAccountId ? String(bankAccountId) : chequeRecord.bankAccountId || null,
+            relatedInvoiceOrPo: referenceNumber || chequeRecord.relatedInvoiceOrPo || null,
+            accountingState: 'deducted_on_issue',
+            partyAccountDeltaApplied: payAmt,
+            linkedCustomerTxId: derivedCreditTxId,
+            notes: notes || chequeRecord.notes || null,
+            updatedAt: now,
+          });
         }
 
         const audit = await insertAuditEventSql(
@@ -4766,26 +4823,48 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       'totalPurchases', 'paidAmount', 'outstandingPayable',
     ],
     store_settings: ['id', 'featureModules', 'settingsJson', 'updatedAt'],
-    locations: ['id', 'name', 'code', 'type', 'address', 'phone', 'taxNumber'],
+    locations: ['id', 'name', 'code', 'type', 'address', 'phone', 'taxNumber', 'email', 'managerName', 'branchSettings'],
     warehouse_locations: ['id', 'code', 'name', 'nodeType', 'purposeType', 'parentId', 'branchId', 'active', 'pathLabel'],
     chart_of_accounts: ['id', 'code', 'name', 'classification', 'normalBalance', 'parentAccountId', 'isControlAccount', 'controlType', 'isSystemLocked', 'active', 'branchId'],
     fiscal_periods: ['id', 'code', 'name', 'startDate', 'endDate', 'status', 'closedAt', 'closedBy', 'closingJournalEntryId'],
     staff_users: ['id', 'name', 'username', 'role', 'assignedLocationId', 'phone', 'email', 'active', 'sessionVersion', 'customPermissions'],
-    customer_credit_txs: ['id', 'customerId', 'locationId', 'saleId', 'invoiceNumber', 'date', 'type', 'amount', 'balanceAfter', 'paymentMode', 'referenceNumber', 'description', 'createdBy', 'notes'],
-    supplier_transactions: ['id', 'supplierId', 'locationId', 'date', 'type', 'amount', 'paymentMethod', 'referenceNumber', 'createdBy', 'notes'],
+    customer_credit_txs: [
+      'id', 'customerId', 'locationId', 'saleId', 'invoiceNumber', 'receiptNumber', 'date', 'type',
+      'amount', 'balanceAfter', 'paymentMode', 'referenceNumber', 'description', 'createdBy',
+      'handledBy', 'fromType', 'fromDetails', 'toType', 'toDetails', 'bankAccountId', 'notes',
+    ],
+    supplier_transactions: [
+      'id', 'supplierId', 'supplierName', 'locationId', 'date', 'type', 'amount', 'paymentMethod',
+      'referenceNumber', 'createdBy', 'notes', 'itemsSummary', 'lineItems', 'vendorReturnId',
+    ],
     inward_purchase_orders: ['id', 'poNumber', 'supplierId', 'supplierName', 'locationId', 'date', 'subtotal', 'taxTotal', 'grandTotal', 'status', 'items'],
     goods_received_notes: ['id', 'grnNumber', 'purchaseOrderId', 'poNumber', 'supplierId', 'supplierName', 'locationId', 'date', 'totalAcceptedAmount', 'status', 'items'],
     returns: ['id', 'returnNumber', 'originalSaleId', 'originalInvoiceNumber', 'locationId', 'date', 'type', 'taxReversedTotal', 'totalRefundValue', 'differenceAmount', 'settlementMethod', 'saleChannel', 'returnedItems'],
     return_vouchers: ['id', 'voucherNumber', 'originalInvoiceNumber', 'originLocationId', 'originLocationName', 'totalCreditAmount', 'remainingBalance', 'status', 'issuedAt'],
-    cheques: ['id', 'chequeNumber', 'type', 'partyId', 'partyName', 'locationId', 'amount', 'status', 'dueDate', 'bankName'],
+    cheques: [
+      'id', 'chequeNumber', 'type', 'partyId', 'partyName', 'partyType', 'locationId', 'amount',
+      'status', 'issueDate', 'dueDate', 'receivedOrIssuedDate', 'expectedDepositDate',
+      'clearedDate', 'bouncedDate', 'bounceReason', 'bankName', 'branchName', 'accountReference',
+      'isOwnCheque', 'originalOwnerName', 'originalOwnerAccount',
+      'bankAccountId', 'relatedInvoiceOrPo', 'relatedSaleId', 'notes', 'accountingState',
+      'partyAccountDeltaApplied', 'linkedCustomerTxId', 'linkedSupplierTxId', 'isThirdPartyEndorsed',
+      'endorsedToSupplierId', 'endorsedToSupplierName', 'endorsedDate', 'endorsedBy', 'endorsedNotes',
+      'endorsedAccountingState', 'endorsedSupplierDeltaApplied', 'endorsedSupplierTxId',
+      'bankBalanceApplied', 'isArchived', 'archivedAt', 'archivedBy', 'replacedByChequeId',
+      'reminderEnabled', 'reminderDate', 'reminderDaysBefore', 'reminderNotes',
+      'reminderConfigJson', 'attachmentsJson', 'statusHistory', 'updatedAt',
+    ],
     cash_transactions: ['id', 'locationId', 'shiftId', 'date', 'timestamp', 'type', 'category', 'amount', 'description', 'referenceId', 'paymentMode', 'performedBy', 'handledBy', 'fromType'],
     pos_shifts: ['id', 'shiftNumber', 'operatorId', 'operatorName', 'cashierId', 'locationId', 'status', 'openingFloat', 'cashSales', 'cardSales', 'creditSales', 'chequeSales', 'totalSalesAmount', 'expectedCashAtClose', 'totalBillsProcessed', 'cashRefunds', 'cashExpenses', 'nonSaleCashIn', 'openedAt', 'closedAt'],
-    bank_accounts: ['id', 'bankName', 'accountName', 'accountNumber', 'locationId', 'balance', 'currentBalance'],
+    bank_accounts: ['id', 'bankName', 'accountName', 'accountNumber', 'accountType', 'branch', 'currency', 'locationId', 'balance', 'currentBalance'],
     stock_transfer_notes: ['id', 'stnNumber', 'sourceLocationId', 'destinationLocationId', 'status', 'inTransitDispatched', 'inTransitDispatchedAt', 'inTransitTotalCost', 'receiptConfirmedAt', 'dispatchedAt', 'receivedAt', 'items'],
     stock_transfers: ['id', 'transferNumber', 'fromLocationId', 'toLocationId', 'status', 'date', 'items', 'notes', 'createdBy'],
     tailoring_orders: ['id', 'orderNumber', 'customerId', 'customerName', 'locationId', 'linkedFabricId', 'fabricMetersConsumed', 'metersConsumed', 'bookingDate', 'status', 'actualMaterialCost', 'materialUnitCostAtConsumption', 'materialConsumedMovementId'],
     inter_branch_settlements: ['id', 'originLocationId', 'returningLocationId', 'fromLocationId', 'toLocationId', 'amount', 'status', 'referenceId', 'createdBy', 'date'],
-    hand_exchanges: ['id', 'locationId', 'partyName', 'type', 'amount', 'status', 'date', 'dueDate', 'notes', 'handledBy'],
+    hand_exchanges: [
+      'id', 'locationId', 'partyName', 'partyPhone', 'type', 'direction', 'amount', 'settledAmount',
+      'status', 'date', 'dueDate', 'expectedReturnDate', 'purpose', 'notes', 'settlementNotes', 'handledBy',
+    ],
     system_alerts: ['id', 'sourceType', 'category', 'severity', 'status', 'title', 'summary', 'locationId'],
     pricing_rules: ['id', 'name', 'locationId', 'active', 'priority', 'rulesPayload'],
     fabric_remnants: ['id', 'fabricId', 'locationId', 'lengthMeters', 'totalDiscountedPrice'],
@@ -4794,14 +4873,50 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     day_closing_reports: ['id', 'locationId', 'date', 'totalSales', 'closedBy'],
     purchase_orders: ['id', 'poNumber', 'supplierId', 'locationId', 'totalAmount', 'status'],
     wholesale_orders: ['id', 'orderNumber', 'customerId', 'locationId', 'totalAmount', 'status'],
+    whatsapp_notifications: [
+      'id', 'locationId', 'customerId', 'supplierId', 'customerName', 'phoneNumber', 'type',
+      'status', 'provider', 'externalMessageId', 'campaignId', 'crmRuleId', 'templateKey',
+      'referenceId', 'messageText', 'errorMessage', 'waLinkUrl', 'sentBy', 'sentAt',
+      'deliveredAt', 'createdOffline',
+    ],
+    whatsapp_campaigns: [
+      'id', 'name', 'locationId', 'templateKey', 'messageTemplate', 'audienceSegment',
+      'audienceFilterCity', 'recipientCount', 'sentCount', 'failedCount', 'queuedOfflineCount',
+      'status', 'provider', 'scheduledAt', 'createdAt', 'completedAt', 'createdBy',
+      'recipientsSummary',
+    ],
+    whatsapp_crm_rules: [
+      'id', 'name', 'triggerType', 'enabled', 'daysOffset', 'cooldownDays', 'cooldownHours',
+      'minAmountThreshold', 'templateKey', 'customMessageTemplate', 'locationId', 'lastRunAt',
+      'lastDispatchedCount', 'updatedAt',
+    ],
+    whatsapp_provider_secrets: [
+      'id', 'metaAccessToken', 'twilioAuthToken', 'customWebhookSecret', 'updatedAt', 'updatedBy',
+    ],
+    supplier_payment_reminders: [
+      'id', 'supplierId', 'supplierName', 'locationId', 'amount', 'dueDate', 'nextDueDate',
+      'specificDate', 'reminderType', 'recurrencePattern', 'recurringFrequency', 'recurringDay',
+      'invoiceOrPoRef', 'status', 'notes', 'createdAt',
+    ],
+    vendor_returns: [
+      'id', 'returnNumber', 'debitNoteNumber', 'supplierId', 'supplierName', 'date', 'locationId',
+      'locationName', 'purchaseOrderId', 'originalBillNumber', 'items', 'totalMeters', 'subtotal',
+      'taxAdjustment', 'totalDebitAmount', 'status', 'settlementType', 'transporterName',
+      'trackingOrDocketNumber', 'notes', 'createdBy',
+    ],
     terminal_sessions: ['uid', 'staffId', 'username', 'role', 'assignedLocationId', 'updatedAt'],
   };
   const getTableCols = async (conn: mysql.Connection, table: string): Promise<Set<string>> => {
     try {
       const [rows]: any = await conn.query(`SHOW COLUMNS FROM \`${table}\``);
-      const fields = Array.isArray(rows) ? rows.map((r: any) => String(r.Field)).filter(Boolean) : [];
-      if (fields.length > 0) return new Set<string>(fields);
-    } catch {
+      if (Array.isArray(rows)) {
+        const fields = rows.map((r: any) => String(r.Field)).filter(Boolean);
+        return new Set<string>(fields);
+      }
+    } catch (err: any) {
+      if (err?.code === 'ER_NO_SUCH_TABLE' || err?.errno === 1146) {
+        return new Set<string>();
+      }
       // Fallback for in-memory SQL harnesses without SHOW COLUMNS support
     }
     return new Set<string>(CANONICAL_MYSQL_COLS[table] || []);
@@ -7087,14 +7202,19 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           [payAmt, payAmt, supplierId]
         );
 
+        const linkedSupTxId = String(txRecord?.id || resolvedPayId);
         await insertSupplierTransactionStrictSql(conn, {
-          id: String(txRecord?.id || resolvedPayId),
+          id: linkedSupTxId,
           supplierId: String(supplierId),
+          supplierName: authoritativeSupplierName,
           locationId: String(locationId),
-          type: 'payment',
+          type: String(txRecord?.type || 'payment_made'),
           amount: payAmt,
           paymentMethod: paymentMethod || 'bank_transfer',
           referenceNumber,
+          notes: txRecord?.notes ? String(txRecord.notes) : undefined,
+          itemsSummary: txRecord?.itemsSummary ? String(txRecord.itemsSummary) : undefined,
+          lineItems: txRecord?.lineItems,
           date: payDate,
           createdBy: session.name || session.username,
         });
@@ -7121,17 +7241,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           });
         }
         if (chequeRecord) {
-          await upsertUniqueChequeSql(
-            conn,
-            buildServerVerifiedChequeRecord({
+          await upsertUniqueChequeSql(conn, {
+            ...buildServerVerifiedChequeRecord({
               rawCheque: chequeRecord,
               authoritativeAmount: payAmt,
               locationId: String(locationId),
               partyId: String(supplierId),
-              partyName: String(supplierName || 'Supplier'),
+              partyName: authoritativeSupplierName,
               expectedType: 'issued',
-            })
-          );
+            }),
+            partyType: 'supplier',
+            issueDate: String(chequeRecord.issueDate || payDate),
+            dueDate: String(chequeRecord.dueDate || payDate),
+            bankAccountId: bankAccountId ? String(bankAccountId) : chequeRecord.bankAccountId || null,
+            relatedInvoiceOrPo: referenceNumber || chequeRecord.relatedInvoiceOrPo || null,
+            accountingState: 'deducted_on_issue',
+            partyAccountDeltaApplied: payAmt,
+            linkedSupplierTxId: linkedSupTxId,
+            notes: txRecord?.notes || chequeRecord.notes || null,
+            updatedAt: new Date().toISOString(),
+          });
         }
 
         const audit = await insertAuditEventSql(
@@ -8255,7 +8384,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
   // POST /api/erp/cheques/status
   app.post('/api/erp/cheques/status', apiRateLimiter, async (req, res) => {
-    const { cheque, chequeId: rawChequeId, newStatus, bankAccountId, idempotencyKey } = req.body || {};
+    const { cheque, chequeId: rawChequeId, newStatus, bankAccountId, updatedCheque: rawUpdatedCheque, idempotencyKey } = req.body || {};
     const resolvedChequeId = String(rawChequeId || cheque?.id || '').trim();
     if (!resolvedChequeId || !newStatus) {
       return res
@@ -8289,10 +8418,11 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       idempotencyKey || `chq_${resolvedChequeId}_${newStatus}`,
       'cheque_clearing',
       async (conn, session) => {
-        if (
-          typeof newStatus !== 'string' ||
-          (newStatus !== 'cleared' && newStatus !== 'bounced' && newStatus !== 'deposited' && newStatus !== 'cancelled')
-        ) {
+        const allowedChequeStatuses = new Set([
+          'pending', 'deposited', 'presented', 'cleared', 'bounced',
+          'on_hold', 'returned', 'replaced', 'cancelled', 'endorsed',
+        ]);
+        if (typeof newStatus !== 'string' || !allowedChequeStatuses.has(newStatus)) {
           throw new RedTeamSecurityError('INVALID_CHEQUE_STATUS', `Unsupported cheque status "${String(newStatus)}".`, 400);
         }
 
@@ -8300,14 +8430,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           'SELECT * FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE',
           [resolvedChequeId]
         );
-        const liveChq = chqRows?.[0];
-        if (!liveChq) {
+        const liveChqRaw = chqRows?.[0];
+        if (!liveChqRaw) {
           throw new RedTeamSecurityError(
             'CHEQUE_NOT_FOUND',
             `Cheque "${resolvedChequeId}" does not exist in the authoritative database.`,
             404
           );
         }
+        const liveChq = parseRowJsonFields(liveChqRaw);
         if (liveChq.locationId && !userHasBranchAccess(session, String(liveChq.locationId))) {
           throw new RedTeamSecurityError(
             'BRANCH_SCOPE_DENIED',
@@ -8316,14 +8447,23 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           );
         }
         const currentStatus = String(liveChq.status || 'pending');
-        if (currentStatus === 'cleared' || currentStatus === 'bounced' || currentStatus === 'cancelled') {
+        if (
+          currentStatus === 'cleared' ||
+          currentStatus === 'bounced' ||
+          currentStatus === 'cancelled' ||
+          currentStatus === 'returned' ||
+          currentStatus === 'replaced'
+        ) {
           throw new Error(
             `ALREADY_FINALIZED: Cheque #${liveChq.chequeNumber} is already finalized as "${currentStatus}".`
           );
         }
         const allowedNext: Record<string, Set<string>> = {
-          pending: new Set(['deposited', 'cleared', 'bounced', 'cancelled']),
-          deposited: new Set(['cleared', 'bounced']),
+          pending: new Set(['deposited', 'presented', 'cleared', 'bounced', 'cancelled', 'on_hold', 'returned', 'replaced', 'endorsed']),
+          deposited: new Set(['cleared', 'bounced', 'on_hold', 'returned', 'replaced']),
+          presented: new Set(['cleared', 'bounced', 'on_hold', 'returned', 'replaced']),
+          on_hold: new Set(['pending', 'deposited', 'presented', 'cleared', 'bounced', 'cancelled', 'returned', 'replaced', 'endorsed']),
+          endorsed: new Set(['pending', 'cleared', 'bounced', 'returned', 'replaced']),
         };
         const permittedSet = allowedNext[currentStatus];
         if (!permittedSet || !permittedSet.has(newStatus)) {
@@ -8338,23 +8478,123 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         let journalEntryId: string | undefined;
         const amt = validatePositiveMoneyAmount(liveChq.amount, 'cheque.amount');
         const isIssued = liveChq.type === 'issued';
+        const isThirdPartyEndorsed = Boolean(liveChq.isThirdPartyEndorsed);
         const chqLocationId = String(liveChq.locationId || '');
         const chqPartyId = liveChq.partyId ? String(liveChq.partyId) : '';
+        const chqPartyName = String(liveChq.partyName || (isIssued ? 'Supplier' : 'Customer'));
         const chqNumber = String(liveChq.chequeNumber || liveChq.id);
+        const resolvedPartyType = String(liveChq.partyType || (isIssued ? 'supplier' : 'customer'));
+        const endorsedToSupplierId = liveChq.endorsedToSupplierId ? String(liveChq.endorsedToSupplierId) : '';
+        const endorsedToSupplierName = String(liveChq.endorsedToSupplierName || 'Supplier');
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const nowTimeStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const actorName = session.name || session.username || 'Staff';
+        const noteText = String(rawUpdatedCheque?.bounceReason || rawUpdatedCheque?.notes || req.body?.notes || '').trim();
 
+        const currentPartyApplied = roundMoney(
+          liveChq.partyAccountDeltaApplied !== undefined && liveChq.partyAccountDeltaApplied !== null
+            ? Number(liveChq.partyAccountDeltaApplied)
+            : liveChq.accountingState === 'deducted_on_issue' || liveChq.accountingState === 'pos_paid_direct'
+            ? amt
+            : 0
+        );
+        const currentEndorsedApplied = roundMoney(
+          liveChq.endorsedSupplierDeltaApplied !== undefined && liveChq.endorsedSupplierDeltaApplied !== null
+            ? Number(liveChq.endorsedSupplierDeltaApplied)
+            : liveChq.endorsedAccountingState === 'deducted_on_issue'
+            ? amt
+            : 0
+        );
+        const currentBankApplied = roundMoney(Number(liveChq.bankBalanceApplied || 0));
+
+        const requestedBankId = String(bankAccountId || '').trim();
+        const effectiveClearBankId = isThirdPartyEndorsed
+          ? ''
+          : requestedBankId || String(liveChq.bankAccountId || '').trim();
+
+        // 1. Validate & reconcile bank balance BEFORE mutating cheque status (fail-closed 404/403)
+        let nextBankApplied = currentBankApplied;
+        if (newStatus === 'cleared' && amt > 0) {
+          if (isThirdPartyEndorsed) {
+            if (currentBankApplied !== 0 && liveChq.bankAccountId) {
+              await updateBankBalanceScopedSql(conn, {
+                bankAccountId: String(liveChq.bankAccountId),
+                branchId: chqLocationId,
+                deltaAmount: roundMoney(-currentBankApplied),
+              });
+            }
+            nextBankApplied = 0;
+          } else if (effectiveClearBankId) {
+            const targetBankDelta = isIssued ? -amt : amt;
+            if (liveChq.bankAccountId && String(liveChq.bankAccountId) !== effectiveClearBankId && currentBankApplied !== 0) {
+              await updateBankBalanceScopedSql(conn, {
+                bankAccountId: String(liveChq.bankAccountId),
+                branchId: chqLocationId,
+                deltaAmount: roundMoney(-currentBankApplied),
+              });
+              await updateBankBalanceScopedSql(conn, {
+                bankAccountId: effectiveClearBankId,
+                branchId: chqLocationId,
+                deltaAmount: targetBankDelta,
+              });
+            } else {
+              const neededBankDelta = roundMoney(targetBankDelta - currentBankApplied);
+              if (neededBankDelta !== 0) {
+                await updateBankBalanceScopedSql(conn, {
+                  bankAccountId: effectiveClearBankId,
+                  branchId: chqLocationId,
+                  deltaAmount: neededBankDelta,
+                });
+              }
+            }
+            nextBankApplied = targetBankDelta;
+          }
+        } else if (
+          (newStatus === 'bounced' || newStatus === 'cancelled' || newStatus === 'returned' || newStatus === 'replaced') &&
+          currentBankApplied !== 0
+        ) {
+          const revBankId = String(liveChq.bankAccountId || effectiveClearBankId || '').trim();
+          if (revBankId) {
+            await updateBankBalanceScopedSql(conn, {
+              bankAccountId: revBankId,
+              branchId: chqLocationId,
+              deltaAmount: roundMoney(-currentBankApplied),
+            });
+          }
+          nextBankApplied = 0;
+        }
+
+        // 2. Post balanced GL Journal Entries ONLY on cleared / bounced (pending -> cancelled keeps 0 GL)
         if ((newStatus === 'cleared' || newStatus === 'bounced') && amt > 0) {
           const je = await insertJournalAndLinesSql(conn, {
-            postingDate: new Date().toISOString().slice(0, 10),
+            postingDate: todayStr,
             locationId: chqLocationId,
             sourceModule: newStatus === 'cleared' ? 'cheque_clear' : 'cheque_bounce',
             sourceDocumentId: liveChq.id,
             sourceReference: chqNumber,
             description: `Cheque ${chqNumber} ${newStatus}`,
             idempotencyKey: `je_chq_${liveChq.id}_${newStatus}`,
-            createdBy: session.name || session.username,
+            createdBy: actorName,
             lines:
               newStatus === 'cleared'
-                ? isIssued
+                ? isThirdPartyEndorsed
+                  ? [
+                      {
+                        controlType: 'ap',
+                        debit: amt,
+                        locationId: chqLocationId,
+                        partyType: 'supplier',
+                        partyId: endorsedToSupplierId || chqPartyId,
+                        memo: `3rd-party endorsed cheque cleared ${chqNumber}`,
+                      },
+                      {
+                        controlType: 'cheque_clearing',
+                        credit: amt,
+                        locationId: chqLocationId,
+                        memo: `3rd-party endorsed cheque cleared ${chqNumber}`,
+                      },
+                    ]
+                  : isIssued
                   ? [
                       {
                         controlType: 'cheque_clearing',
@@ -8422,61 +8662,422 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           journalEntryId = je.journalEntryId;
         }
 
-        const nextCheque = { ...liveChq, status: newStatus };
-        await conn.query('UPDATE `cheques` SET `status` = ? WHERE `id` = ?', [
-          newStatus,
-          liveChq.id,
-        ]);
+        // 3. Reconcile Primary Party (Customer AR / Supplier AP) + Endorsed 3rd-Party Supplier + Subledgers
+        let nextPartyApplied = currentPartyApplied;
+        let nextAccountingState = String(liveChq.accountingState || 'none');
+        let nextEndorsedApplied = currentEndorsedApplied;
+        let nextEndorsedState = liveChq.endorsedAccountingState ? String(liveChq.endorsedAccountingState) : undefined;
 
-        if (newStatus === 'cleared' && bankAccountId && amt > 0) {
-          await updateBankBalanceScopedSql(conn, {
-            bankAccountId: String(bankAccountId),
-            branchId: chqLocationId,
-            deltaAmount: isIssued ? -amt : amt,
+        const updateCustomerAndCreditAccount = async (params: {
+          customerId: string;
+          balanceDelta: number;
+          paymentReceivedDelta: number;
+          creditSalesDelta: number;
+          txType: 'payment_received' | 'adjustment';
+          txAmount: number;
+          txDescription: string;
+          paymentDateForMeta?: string;
+        }) => {
+          let nextBal = 0;
+          let custName = chqPartyName;
+          let custPhone = '';
+          let custFound = false;
+          try {
+            const [custRows]: any = await conn.query(
+              'SELECT id, name, phone, creditLimit, outstandingBalance FROM `customers` WHERE id = ? LIMIT 1 FOR UPDATE',
+              [params.customerId]
+            );
+            if (custRows?.[0]) {
+              custFound = true;
+              custName = String(custRows[0].name || chqPartyName);
+              custPhone = String(custRows[0].phone || '');
+              const curCustBal = roundMoney(Number(custRows[0].outstandingBalance || 0));
+              nextBal = Math.max(0, roundMoney(curCustBal + params.balanceDelta));
+              await conn.query(
+                'UPDATE `customers` SET `outstandingBalance` = ? WHERE `id` = ?',
+                [nextBal, params.customerId]
+              );
+            }
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+          try {
+            const [accRows]: any = await conn.query(
+              'SELECT * FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE',
+              [params.customerId]
+            );
+            if (accRows?.[0]) {
+              const liveAcc = accRows[0];
+              const curAccBal = roundMoney(Number(liveAcc.outstandingBalance || 0));
+              nextBal = Math.max(0, roundMoney(curAccBal + params.balanceDelta));
+              const nextPayRec = Math.max(0, roundMoney(Number(liveAcc.totalPaymentsReceived || 0) + params.paymentReceivedDelta));
+              const nextCreditSales = Math.max(
+                roundMoney(Number(liveAcc.totalCreditSales || 0) + params.creditSalesDelta),
+                roundMoney(nextBal + nextPayRec)
+              );
+              const nextLastPaymentDate = params.paymentDateForMeta || liveAcc.lastPaymentDate || null;
+              const nextLastPaymentAmount =
+                params.paymentDateForMeta && params.txAmount > 0
+                  ? roundMoney(params.txAmount)
+                  : liveAcc.lastPaymentAmount ?? null;
+              await conn.query(
+                'UPDATE `customer_credit_accounts` SET `totalPaymentsReceived` = ?, `totalCreditSales` = ?, `outstandingBalance` = ?, `lastPaymentDate` = ?, `lastPaymentAmount` = ? WHERE `customerId` = ?',
+                [
+                  nextPayRec,
+                  nextCreditSales,
+                  nextBal,
+                  nextLastPaymentDate,
+                  nextLastPaymentAmount,
+                  params.customerId,
+                ]
+              );
+            } else if (custFound && (params.balanceDelta !== 0 || params.paymentReceivedDelta !== 0)) {
+              const nextPayRec = Math.max(0, roundMoney(params.paymentReceivedDelta));
+              const nextCreditSales = Math.max(roundMoney(params.creditSalesDelta), roundMoney(nextBal + nextPayRec));
+              await conn.query(
+                'INSERT INTO `customer_credit_accounts` (`customerId`, `customerName`, `customerPhone`, `creditLimit`, `creditPeriodDays`, `totalCreditSales`, `totalPaymentsReceived`, `outstandingBalance`, `isBlocked`, `lastPaymentDate`, `lastPaymentAmount`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)',
+                [
+                  params.customerId,
+                  custName,
+                  custPhone,
+                  15000,
+                  30,
+                  nextCreditSales,
+                  nextPayRec,
+                  nextBal,
+                  params.paymentDateForMeta || null,
+                  params.paymentDateForMeta && params.txAmount > 0 ? roundMoney(params.txAmount) : null,
+                ]
+              );
+            }
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+          await createCustomerCreditTxSql(conn, {
+            id: `cctx_${newStatus}_${liveChq.id}_${Date.now()}`,
+            customerId: params.customerId,
+            locationId: chqLocationId,
+            type: params.txType,
+            amount: params.txAmount,
+            balanceAfter: nextBal,
+            invoiceNumber: liveChq.relatedInvoiceOrPo || null,
+            receiptNumber: chqNumber,
+            paymentMode: 'cheque',
+            referenceNumber: chqNumber,
+            description: params.txDescription,
+            notes: params.txDescription,
+            createdBy: actorName,
+            handledBy: actorName,
+            fromType: params.txType === 'payment_received' ? 'customer' : 'bank_account',
+            fromDetails: params.txType === 'payment_received' ? `${custName} (Cheque #${chqNumber})` : `Dishonored Cheque #${chqNumber}`,
+            toType: isThirdPartyEndorsed ? 'supplier' : effectiveClearBankId ? 'bank_account' : 'customer',
+            toDetails: isThirdPartyEndorsed
+              ? `3rd-Party Endorsed -> ${endorsedToSupplierName}`
+              : params.txType === 'payment_received'
+              ? 'Cleared Cheque Settlement'
+              : `${custName} Receivable Restored`,
+            bankAccountId: effectiveClearBankId || null,
+            date: nowTimeStr,
           });
-        }
+        };
 
-        if (newStatus === 'bounced' && amt > 0 && chqPartyId) {
-          if (isIssued) {
-            try {
-              await conn.query(
-                'UPDATE `suppliers` SET `outstandingPayable` = COALESCE(`outstandingPayable`, 0) + ? WHERE `id` = ?',
-                [amt, chqPartyId]
-              );
-            } catch (err: any) {
-              if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+        if (newStatus === 'cleared' && amt > 0) {
+          const neededReduction = roundMoney(amt - currentPartyApplied);
+          if (!isIssued && chqPartyId && resolvedPartyType === 'customer') {
+            if (neededReduction > 0) {
+              await updateCustomerAndCreditAccount({
+                customerId: chqPartyId,
+                balanceDelta: -neededReduction,
+                paymentReceivedDelta: neededReduction,
+                creditSalesDelta: 0,
+                txType: 'payment_received',
+                txAmount: neededReduction,
+                txDescription: `Cheque #${chqNumber} PASSED / CLEARED — Deducted ${neededReduction.toFixed(2)} from customer balance`,
+                paymentDateForMeta: todayStr,
+              });
             }
-          } else {
-            try {
-              await conn.query(
-                'UPDATE `customers` SET `outstandingBalance` = COALESCE(`outstandingBalance`, 0) + ? WHERE `id` = ?',
-                [amt, chqPartyId]
-              );
-            } catch (err: any) {
-              if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+            nextPartyApplied = amt;
+            nextAccountingState =
+              liveChq.accountingState === 'pos_paid_direct' || liveChq.accountingState === 'deducted_on_issue'
+                ? String(liveChq.accountingState)
+                : 'deducted_on_clear';
+          } else if (isIssued && chqPartyId && (resolvedPartyType === 'supplier' || resolvedPartyType === 'weaver')) {
+            if (neededReduction > 0) {
+              let supName = chqPartyName;
+              try {
+                const [supRows]: any = await conn.query(
+                  'SELECT id, name, paidAmount, outstandingPayable FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE',
+                  [chqPartyId]
+                );
+                if (supRows?.[0]) {
+                  supName = String(supRows[0].name || chqPartyName);
+                  const nextPaid = roundMoney(Number(supRows[0].paidAmount || 0) + neededReduction);
+                  const nextPayable = Math.max(0, roundMoney(Number(supRows[0].outstandingPayable || 0) - neededReduction));
+                  await conn.query(
+                    'UPDATE `suppliers` SET `paidAmount` = ?, `outstandingPayable` = ? WHERE `id` = ?',
+                    [nextPaid, nextPayable, chqPartyId]
+                  );
+                }
+              } catch (err: any) {
+                if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+              }
+              await insertSupplierTransactionStrictSql(conn, {
+                id: `stx_clr_${liveChq.id}_${Date.now()}`,
+                supplierId: chqPartyId,
+                supplierName: supName,
+                locationId: chqLocationId,
+                type: 'payment_made',
+                amount: neededReduction,
+                paymentMethod: 'cheque',
+                referenceNumber: chqNumber,
+                notes: `Issued Cheque #${chqNumber} PASSED / CLEARED — Settled ${neededReduction.toFixed(2)} supplier payable`,
+                date: todayStr,
+                createdBy: actorName,
+              });
             }
-            try {
-              await conn.query(
-                'UPDATE `customer_credit_accounts` SET `outstandingBalance` = COALESCE(`outstandingBalance`, 0) + ? WHERE `customerId` = ?',
-                [amt, chqPartyId]
-              );
-            } catch (err: any) {
-              if (err?.code !== 'ER_NO_SUCH_TABLE') throw err;
+            nextPartyApplied = amt;
+            nextAccountingState =
+              liveChq.accountingState === 'deducted_on_issue' ? 'deducted_on_issue' : 'deducted_on_clear';
+          }
+
+          if (isThirdPartyEndorsed && endorsedToSupplierId) {
+            const neededEndorsed = roundMoney(amt - currentEndorsedApplied);
+            if (neededEndorsed > 0) {
+              let endSupName = endorsedToSupplierName;
+              try {
+                const [endRows]: any = await conn.query(
+                  'SELECT id, name, paidAmount, outstandingPayable FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE',
+                  [endorsedToSupplierId]
+                );
+                if (endRows?.[0]) {
+                  endSupName = String(endRows[0].name || endorsedToSupplierName);
+                  const nextPaid = roundMoney(Number(endRows[0].paidAmount || 0) + neededEndorsed);
+                  const nextPayable = Math.max(0, roundMoney(Number(endRows[0].outstandingPayable || 0) - neededEndorsed));
+                  await conn.query(
+                    'UPDATE `suppliers` SET `paidAmount` = ?, `outstandingPayable` = ? WHERE `id` = ?',
+                    [nextPaid, nextPayable, endorsedToSupplierId]
+                  );
+                }
+              } catch (err: any) {
+                if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+              }
+              await insertSupplierTransactionStrictSql(conn, {
+                id: `stx_3pclr_${liveChq.id}_${Date.now()}`,
+                supplierId: endorsedToSupplierId,
+                supplierName: endSupName,
+                locationId: chqLocationId,
+                type: 'payment_made',
+                amount: neededEndorsed,
+                paymentMethod: 'cheque',
+                referenceNumber: chqNumber,
+                notes: `3rd-Party Customer Cheque #${chqNumber} (From: ${chqPartyName}) PASSED — Settled ${neededEndorsed.toFixed(2)} payable`,
+                date: todayStr,
+                createdBy: actorName,
+              });
+            }
+            nextEndorsedApplied = amt;
+            nextEndorsedState =
+              liveChq.endorsedAccountingState === 'deducted_on_issue' ? 'deducted_on_issue' : 'deducted_on_clear';
+          }
+        } else if (
+          (newStatus === 'bounced' || newStatus === 'cancelled' || newStatus === 'returned' || newStatus === 'replaced') &&
+          amt > 0
+        ) {
+          // Wait: if legacy/test cheque had NO accountingState and NO partyAccountDeltaApplied field in DB, preserve exact legacy bounce reversal for un-tracked tests while NEVER double-charging explicit pending_account rows
+          const hasExplicitAccountingTracking =
+            liveChq.accountingState !== undefined && liveChq.accountingState !== null;
+          const revertAmount =
+            currentPartyApplied > 0
+              ? currentPartyApplied
+              : !hasExplicitAccountingTracking && newStatus === 'bounced'
+              ? amt
+              : 0;
+
+          if (chqPartyId) {
+            if (isIssued && (resolvedPartyType === 'supplier' || resolvedPartyType === 'weaver')) {
+              if (revertAmount > 0) {
+                let supName = chqPartyName;
+                try {
+                  const [supRows]: any = await conn.query(
+                    'SELECT id, name, paidAmount, outstandingPayable FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE',
+                    [chqPartyId]
+                  );
+                  if (supRows?.[0]) {
+                    supName = String(supRows[0].name || chqPartyName);
+                    const nextPaid = Math.max(0, roundMoney(Number(supRows[0].paidAmount || 0) - revertAmount));
+                    const nextPayable = roundMoney(Number(supRows[0].outstandingPayable || 0) + revertAmount);
+                    await conn.query(
+                      'UPDATE `suppliers` SET `paidAmount` = ?, `outstandingPayable` = ? WHERE `id` = ?',
+                      [nextPaid, nextPayable, chqPartyId]
+                    );
+                  }
+                } catch (err: any) {
+                  if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+                }
+                await insertSupplierTransactionStrictSql(conn, {
+                  id: `stx_bnc_${liveChq.id}_${Date.now()}`,
+                  supplierId: chqPartyId,
+                  supplierName: supName,
+                  locationId: chqLocationId,
+                  type: 'cheque_bounce_reversal',
+                  amount: revertAmount,
+                  paymentMethod: 'cheque',
+                  referenceNumber: chqNumber,
+                  notes: `Issued Cheque #${chqNumber} ${newStatus.toUpperCase()} — Recalculated payable +${revertAmount.toFixed(2)}`,
+                  date: todayStr,
+                  createdBy: actorName,
+                });
+              } else if (newStatus === 'bounced') {
+                await insertSupplierTransactionStrictSql(conn, {
+                  id: `stx_bnc_${liveChq.id}_${Date.now()}`,
+                  supplierId: chqPartyId,
+                  supplierName: chqPartyName,
+                  locationId: chqLocationId,
+                  type: 'cheque_bounce_reversal',
+                  amount: 0,
+                  paymentMethod: 'cheque',
+                  referenceNumber: chqNumber,
+                  notes: `Issued Cheque #${chqNumber} BOUNCED (${noteText || 'Dishonored'}) — Pending settlement voided`,
+                  date: todayStr,
+                  createdBy: actorName,
+                });
+              }
+            } else if (!isIssued && resolvedPartyType === 'customer') {
+              if (revertAmount > 0) {
+                const wasPosDirect = liveChq.accountingState === 'pos_paid_direct';
+                await updateCustomerAndCreditAccount({
+                  customerId: chqPartyId,
+                  balanceDelta: +revertAmount,
+                  paymentReceivedDelta: wasPosDirect ? 0 : -revertAmount,
+                  creditSalesDelta: wasPosDirect ? revertAmount : 0,
+                  txType: 'adjustment',
+                  txAmount: revertAmount,
+                  txDescription: `Cheque #${chqNumber} ${newStatus.toUpperCase()}${noteText ? ` (${noteText})` : ''} — Recalculated +${revertAmount.toFixed(2)} to customer receivable`,
+                });
+              } else if (newStatus === 'bounced') {
+                await updateCustomerAndCreditAccount({
+                  customerId: chqPartyId,
+                  balanceDelta: 0,
+                  paymentReceivedDelta: 0,
+                  creditSalesDelta: 0,
+                  txType: 'adjustment',
+                  txAmount: 0,
+                  txDescription: `Cheque #${chqNumber} BOUNCED (${noteText || 'Dishonored'}) — Pending cheque voided`,
+                });
+              }
             }
           }
+
+          if (isThirdPartyEndorsed && endorsedToSupplierId) {
+            if (currentEndorsedApplied > 0) {
+              let endSupName = endorsedToSupplierName;
+              try {
+                const [endRows]: any = await conn.query(
+                  'SELECT id, name, paidAmount, outstandingPayable FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE',
+                  [endorsedToSupplierId]
+                );
+                if (endRows?.[0]) {
+                  endSupName = String(endRows[0].name || endorsedToSupplierName);
+                  const nextPaid = Math.max(0, roundMoney(Number(endRows[0].paidAmount || 0) - currentEndorsedApplied));
+                  const nextPayable = roundMoney(Number(endRows[0].outstandingPayable || 0) + currentEndorsedApplied);
+                  await conn.query(
+                    'UPDATE `suppliers` SET `paidAmount` = ?, `outstandingPayable` = ? WHERE `id` = ?',
+                    [nextPaid, nextPayable, endorsedToSupplierId]
+                  );
+                }
+              } catch (err: any) {
+                if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+              }
+              await insertSupplierTransactionStrictSql(conn, {
+                id: `stx_3pbnc_${liveChq.id}_${Date.now()}`,
+                supplierId: endorsedToSupplierId,
+                supplierName: endSupName,
+                locationId: chqLocationId,
+                type: 'cheque_bounce_reversal',
+                amount: currentEndorsedApplied,
+                paymentMethod: 'cheque',
+                referenceNumber: chqNumber,
+                notes: `3rd-Party Customer Cheque #${chqNumber} (From: ${chqPartyName}) ${newStatus.toUpperCase()} — Recalculated payable +${currentEndorsedApplied.toFixed(2)}`,
+                date: todayStr,
+                createdBy: actorName,
+              });
+            } else if (newStatus === 'bounced') {
+              await insertSupplierTransactionStrictSql(conn, {
+                id: `stx_3pbnc_${liveChq.id}_${Date.now()}`,
+                supplierId: endorsedToSupplierId,
+                supplierName: endorsedToSupplierName,
+                locationId: chqLocationId,
+                type: 'cheque_bounce_reversal',
+                amount: 0,
+                paymentMethod: 'cheque',
+                referenceNumber: chqNumber,
+                notes: `3rd-Party Customer Cheque #${chqNumber} (From: ${chqPartyName}) BOUNCED (${noteText || 'Dishonored'}) — Endorsed credit voided`,
+                date: todayStr,
+                createdBy: actorName,
+              });
+            }
+            nextEndorsedApplied = 0;
+            if (newStatus === 'bounced') nextEndorsedState = 'recalculated_on_bounce';
+          }
+
+          nextPartyApplied = 0;
+          if (newStatus === 'bounced') nextAccountingState = 'recalculated_on_bounce';
         }
+
+        const existingHistory = Array.isArray(liveChq.statusHistory) ? liveChq.statusHistory : [];
+        const nextHistory = [
+          ...existingHistory,
+          {
+            timestamp: nowTimeStr,
+            status: newStatus,
+            actor: actorName,
+            notes: noteText || `Marked ${newStatus}`,
+          },
+        ];
+
+        const nextCheque: Record<string, any> = {
+          ...liveChq,
+          status: newStatus,
+          bankAccountId: isThirdPartyEndorsed ? null : effectiveClearBankId || liveChq.bankAccountId || null,
+          accountingState: nextAccountingState,
+          partyAccountDeltaApplied: nextPartyApplied,
+          ...(nextEndorsedState !== undefined ? { endorsedAccountingState: nextEndorsedState } : {}),
+          endorsedSupplierDeltaApplied: nextEndorsedApplied,
+          bankBalanceApplied: nextBankApplied,
+          replacedByChequeId: rawUpdatedCheque?.replacedByChequeId || liveChq.replacedByChequeId || null,
+          clearedDate: newStatus === 'cleared' ? todayStr : newStatus === 'bounced' || newStatus === 'cancelled' || newStatus === 'returned' || newStatus === 'replaced' ? null : liveChq.clearedDate || null,
+          bouncedDate: newStatus === 'bounced' ? todayStr : newStatus === 'cleared' ? null : liveChq.bouncedDate || null,
+          bounceReason: newStatus === 'bounced' || newStatus === 'returned' ? (noteText || liveChq.bounceReason || 'Dishonored / Returned') : newStatus === 'cleared' ? null : liveChq.bounceReason || null,
+          notes: noteText
+            ? `${liveChq.notes ? liveChq.notes + ' | ' : ''}[${newStatus.toUpperCase()}] ${noteText}`
+            : liveChq.notes || null,
+          statusHistory: nextHistory,
+          updatedAt: new Date().toISOString(),
+        };
+
+        // Schema-aware UPDATE on cheques with safe fallback for minimal SQL test tables
+        const chqCols = await getTableCols(conn, 'cheques');
+        await upsertMysqlFiltered(conn, 'cheques', chqCols, nextCheque, true, 'id');
 
         const audit = await insertAuditEventSql(
           conn,
           buildImmutableAuditEvent({
             actorId: session.staffId,
-            actorName: session.name || session.username,
+            actorName,
             actorRole: session.role,
             branchId: chqLocationId,
             action: `CHEQUE_${String(newStatus).toUpperCase()}`,
             targetEntity: 'cheques',
             targetId: liveChq.id,
-            newValue: { chequeNumber: chqNumber, amount: amt, journalEntryId },
+            newValue: {
+              chequeNumber: chqNumber,
+              amount: amt,
+              journalEntryId,
+              accountingState: nextAccountingState,
+              partyAccountDeltaApplied: nextPartyApplied,
+              endorsedSupplierDeltaApplied: nextEndorsedApplied,
+              bankBalanceApplied: nextBankApplied,
+            },
             referenceTxId: chqNumber,
           })
         );
@@ -8489,6 +9090,1123 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             journalEntryId,
             status: newStatus,
             delta,
+          },
+        };
+      }
+    );
+  });
+
+  const ALLOWED_CHEQUE_MGMT_ROLES = new Set(['super_admin', 'branch_admin', 'store_manager', 'accountant']);
+
+  // POST /api/erp/cheques/register (Authoritative Standalone Cheque Registration — MySQL + Firestore parity)
+  app.post('/api/erp/cheques/register', apiRateLimiter, async (req, res) => {
+    const { cheque, deductImmediately, isPosDirect, idempotencyKey } = req.body || {};
+    if (!cheque?.chequeNumber || !cheque?.partyName || !Number.isFinite(Number(cheque?.amount)) || Number(cheque?.amount) <= 0) {
+      return res.status(400).json({ success: false, error: 'chequeNumber, partyName, and positive amount are required.' });
+    }
+    const locId = String(cheque.locationId || '').trim();
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, 'cash_operation', locId, async ({ db: fsDb, session }) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot register cheques.`, 403);
+        }
+        const chqId = String(cheque.id || `chq_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+        const chqNumber = String(cheque.chequeNumber).trim();
+        const amt = validatePositiveMoneyAmount(cheque.amount, 'cheque.amount');
+        const type = cheque.type === 'issued' ? 'issued' : 'received';
+        const resolvedLoc = locId || session.assignedLocationId || 'loc-main';
+        if (!userHasBranchAccess(session, resolvedLoc)) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Branch "${resolvedLoc}" access denied.`, 403);
+        }
+        const existingSnap = await fsDb.collection('cheques').where('chequeNumber', '==', chqNumber).get();
+        if (existingSnap.docs.some((d) => d.id !== chqId)) {
+          throw new RedTeamSecurityError('DUPLICATE_CHEQUE', `Cheque #${chqNumber} already exists.`, 409);
+        }
+        const record = {
+          ...cheque,
+          id: chqId,
+          chequeNumber: chqNumber,
+          type,
+          amount: amt,
+          locationId: resolvedLoc,
+          status: cheque.status === 'deposited' ? 'deposited' : 'pending',
+          updatedAt: new Date().toISOString(),
+        };
+        const cleanRecord = JSON.parse(JSON.stringify(record));
+        await fsDb.runTransaction(async (tx) => {
+          tx.set(fsDb.collection('cheques').doc(chqId), cleanRecord, { merge: true });
+        });
+        return { status: 'applied' as const, resultDocId: chqId, extra: { cheque: cleanRecord } };
+      });
+      return;
+    }
+
+    const chqId = String(cheque.id || `chq_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+    await runMySqlErpTx(
+      req,
+      res,
+      'cash_operation',
+      locId,
+      idempotencyKey || `chq_reg_${chqId}`,
+      'cheque_register',
+      async (conn, session) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot register cheques.`, 403);
+        }
+        const resolvedLoc = locId || (session.assignedLocationId && session.assignedLocationId !== 'all' ? session.assignedLocationId : 'loc-main');
+        if (!userHasBranchAccess(session, resolvedLoc)) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Branch "${resolvedLoc}" access denied.`, 403);
+        }
+
+        const amt = validatePositiveMoneyAmount(cheque.amount, 'cheque.amount');
+        const chqNumber = String(cheque.chequeNumber).trim();
+        const chqType: 'received' | 'issued' = cheque.type === 'issued' ? 'issued' : 'received';
+        const resolvedPartyType = String(cheque.partyType || (chqType === 'issued' ? 'supplier' : 'customer'));
+        const partyId = cheque.partyId ? String(cheque.partyId).trim() : '';
+        const partyName = String(cheque.partyName || '').trim();
+        const actorName = session.name || session.username || 'Staff';
+        const now = new Date().toISOString();
+        const dateOnly = now.slice(0, 10);
+        const dateTime = now.replace('T', ' ').slice(0, 19);
+        const deductNow = Boolean(deductImmediately) && !isPosDirect;
+
+        let accountingState: string = isPosDirect ? 'pos_paid_direct' : 'pending_account';
+        let partyAccountDeltaApplied = isPosDirect ? amt : 0;
+        let linkedCustomerTxId: string | null = null;
+        let linkedSupplierTxId: string | null = null;
+        let updatedCustomer: Record<string, any> | undefined;
+        let updatedCreditAccount: Record<string, any> | undefined;
+        let newCreditTx: Record<string, any> | undefined;
+        let updatedSupplier: Record<string, any> | undefined;
+        let newSupplierTx: Record<string, any> | undefined;
+
+        if (chqType === 'received' && resolvedPartyType === 'customer' && partyId) {
+          let baseBalance = 0;
+          let custName = partyName;
+          let custPhone = '';
+          let custLimit = 15000;
+          try {
+            const [cRows]: any = await conn.query(
+              'SELECT * FROM `customers` WHERE id = ? LIMIT 1 FOR UPDATE',
+              [partyId]
+            );
+            if (cRows?.[0]) {
+              custName = String(cRows[0].name || partyName);
+              custPhone = String(cRows[0].phone || '');
+              custLimit = Number(cRows[0].creditLimit || 15000);
+              baseBalance = roundMoney(Number(cRows[0].outstandingBalance || 0));
+            }
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+
+          let liveAcc: any = null;
+          try {
+            const [aRows]: any = await conn.query(
+              'SELECT * FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE',
+              [partyId]
+            );
+            if (aRows?.[0]) {
+              liveAcc = aRows[0];
+              baseBalance = roundMoney(Number(liveAcc.outstandingBalance || baseBalance));
+            }
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+
+          const cctxId = String(cheque.linkedCustomerTxId || `cctx_chq_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+          linkedCustomerTxId = cctxId;
+
+          if (deductNow) {
+            const newBalance = Math.max(0, roundMoney(baseBalance - amt));
+            const nextPayRec = Math.max(0, roundMoney(Number(liveAcc?.totalPaymentsReceived || 0) + amt));
+            const nextTotalSales = Math.max(roundMoney(Number(liveAcc?.totalCreditSales || 0)), roundMoney(newBalance + nextPayRec));
+            accountingState = 'deducted_on_issue';
+            partyAccountDeltaApplied = amt;
+
+            try {
+              await conn.query('UPDATE `customers` SET `outstandingBalance` = ? WHERE `id` = ?', [newBalance, partyId]);
+              updatedCustomer = { id: partyId, outstandingBalance: newBalance };
+            } catch (err: any) {
+              if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+            }
+            try {
+              if (liveAcc) {
+                await conn.query(
+                  'UPDATE `customer_credit_accounts` SET `totalPaymentsReceived` = ?, `totalCreditSales` = ?, `outstandingBalance` = ?, `lastPaymentDate` = ?, `lastPaymentAmount` = ? WHERE `customerId` = ?',
+                  [nextPayRec, nextTotalSales, newBalance, dateOnly, amt, partyId]
+                );
+              } else {
+                await conn.query(
+                  'INSERT INTO `customer_credit_accounts` (`customerId`, `customerName`, `customerPhone`, `creditLimit`, `creditPeriodDays`, `totalCreditSales`, `totalPaymentsReceived`, `outstandingBalance`, `isBlocked`, `lastPaymentDate`, `lastPaymentAmount`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)',
+                  [partyId, custName, custPhone, custLimit, 30, nextTotalSales, nextPayRec, newBalance, dateOnly, amt]
+                );
+              }
+              updatedCreditAccount = {
+                customerId: partyId,
+                customerName: custName,
+                customerPhone: custPhone,
+                creditLimit: custLimit,
+                creditPeriodDays: liveAcc?.creditPeriodDays || 30,
+                totalCreditSales: nextTotalSales,
+                totalPaymentsReceived: nextPayRec,
+                outstandingBalance: newBalance,
+                isBlocked: Boolean(liveAcc?.isBlocked),
+                lastPaymentDate: dateOnly,
+                lastPaymentAmount: amt,
+              };
+            } catch (err: any) {
+              if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+            }
+            const desc = `Cheque #${chqNumber} (${cheque.bankName || 'Bank'}, Due ${cheque.dueDate || dateOnly}) received — Provisional settlement`;
+            await createCustomerCreditTxSql(conn, {
+              id: cctxId,
+              customerId: partyId,
+              locationId: resolvedLoc,
+              type: 'payment_received',
+              amount: amt,
+              balanceAfter: newBalance,
+              invoiceNumber: cheque.relatedInvoiceOrPo || null,
+              receiptNumber: chqNumber,
+              paymentMode: 'cheque',
+              referenceNumber: chqNumber,
+              description: desc,
+              notes: desc,
+              createdBy: actorName,
+              handledBy: actorName,
+              fromType: 'customer',
+              fromDetails: `${custName} (Cheque #${chqNumber})`,
+              toType: cheque.bankAccountId ? 'bank_account' : 'credit_ledger',
+              toDetails: 'Cheque Vault (Pending Clearing)',
+              bankAccountId: cheque.bankAccountId || null,
+              date: dateTime,
+            });
+            newCreditTx = {
+              id: cctxId,
+              customerId: partyId,
+              date: dateTime,
+              type: 'payment_received',
+              amount: amt,
+              balanceAfter: newBalance,
+              receiptNumber: chqNumber,
+              paymentMode: 'cheque',
+              notes: desc,
+              handledBy: actorName,
+            };
+          } else {
+            accountingState = isPosDirect ? 'pos_paid_direct' : 'pending_account';
+            partyAccountDeltaApplied = isPosDirect ? amt : 0;
+            if (!liveAcc && custName) {
+              try {
+                await conn.query(
+                  'INSERT INTO `customer_credit_accounts` (`customerId`, `customerName`, `customerPhone`, `creditLimit`, `creditPeriodDays`, `totalCreditSales`, `totalPaymentsReceived`, `outstandingBalance`, `isBlocked`) VALUES (?, ?, ?, ?, 30, ?, 0, ?, 0)',
+                  [partyId, custName, custPhone, custLimit, baseBalance, baseBalance]
+                );
+                updatedCreditAccount = {
+                  customerId: partyId,
+                  customerName: custName,
+                  customerPhone: custPhone,
+                  creditLimit: custLimit,
+                  creditPeriodDays: 30,
+                  totalCreditSales: baseBalance,
+                  totalPaymentsReceived: 0,
+                  outstandingBalance: baseBalance,
+                  isBlocked: false,
+                };
+              } catch (err: any) {
+                if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR' && err?.code !== 'ER_DUP_ENTRY') throw err;
+              }
+            }
+            const desc = isPosDirect
+              ? `POS Cheque #${chqNumber} (${amt.toFixed(2)}) received — Pending Clearing`
+              : `Cheque #${chqNumber} (${amt.toFixed(2)}, Due ${cheque.dueDate || dateOnly}) added to account — Deducts when Passed`;
+            await createCustomerCreditTxSql(conn, {
+              id: cctxId,
+              customerId: partyId,
+              locationId: resolvedLoc,
+              type: 'adjustment',
+              amount: 0,
+              balanceAfter: baseBalance,
+              invoiceNumber: cheque.relatedInvoiceOrPo || null,
+              receiptNumber: chqNumber,
+              paymentMode: 'cheque',
+              referenceNumber: chqNumber,
+              description: desc,
+              notes: desc,
+              createdBy: actorName,
+              handledBy: actorName,
+              fromType: 'customer',
+              fromDetails: `${custName} (Cheque #${chqNumber})`,
+              toType: 'credit_ledger',
+              toDetails: `Pending Clearing (${amt.toFixed(2)})`,
+              bankAccountId: cheque.bankAccountId || null,
+              date: dateTime,
+            });
+            newCreditTx = {
+              id: cctxId,
+              customerId: partyId,
+              date: dateTime,
+              type: 'adjustment',
+              amount: 0,
+              balanceAfter: baseBalance,
+              receiptNumber: chqNumber,
+              paymentMode: 'cheque',
+              notes: desc,
+              handledBy: actorName,
+            };
+          }
+        } else if (chqType === 'issued' && (resolvedPartyType === 'supplier' || resolvedPartyType === 'weaver') && partyId) {
+          let supName = partyName;
+          let liveSup: any = null;
+          try {
+            const [sRows]: any = await conn.query(
+              'SELECT * FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE',
+              [partyId]
+            );
+            if (sRows?.[0]) {
+              liveSup = sRows[0];
+              supName = String(liveSup.name || partyName);
+            }
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+          }
+
+          const stxId = String(cheque.linkedSupplierTxId || `stx_chq_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+          linkedSupplierTxId = stxId;
+
+          if (deductNow) {
+            accountingState = 'deducted_on_issue';
+            partyAccountDeltaApplied = amt;
+            if (liveSup) {
+              const nextPaid = roundMoney(Number(liveSup.paidAmount || 0) + amt);
+              const nextPayable = Math.max(0, roundMoney(Number(liveSup.outstandingPayable || 0) - amt));
+              await conn.query(
+                'UPDATE `suppliers` SET `paidAmount` = ?, `outstandingPayable` = ? WHERE `id` = ?',
+                [nextPaid, nextPayable, partyId]
+              );
+              updatedSupplier = { id: partyId, paidAmount: nextPaid, outstandingPayable: nextPayable };
+            }
+            const noteTxt = `Issued Cheque #${chqNumber} (${cheque.bankName || 'Bank'}, Due ${cheque.dueDate || dateOnly}) — Provisional settlement`;
+            await insertSupplierTransactionStrictSql(conn, {
+              id: stxId,
+              supplierId: partyId,
+              supplierName: supName,
+              locationId: resolvedLoc,
+              type: 'payment_made',
+              amount: amt,
+              paymentMethod: 'cheque',
+              referenceNumber: chqNumber,
+              notes: noteTxt,
+              date: dateOnly,
+              createdBy: actorName,
+            });
+            newSupplierTx = {
+              id: stxId,
+              supplierId: partyId,
+              supplierName: supName,
+              date: dateOnly,
+              type: 'payment_made',
+              amount: amt,
+              paymentMethod: 'cheque',
+              referenceNumber: chqNumber,
+              notes: noteTxt,
+              locationId: resolvedLoc,
+            };
+          } else {
+            accountingState = 'pending_account';
+            partyAccountDeltaApplied = 0;
+            const noteTxt = `Issued Cheque #${chqNumber} (${amt.toFixed(2)}, Due ${cheque.dueDate || dateOnly}) added to supplier account — Deducts when Passed`;
+            await insertSupplierTransactionStrictSql(conn, {
+              id: stxId,
+              supplierId: partyId,
+              supplierName: supName,
+              locationId: resolvedLoc,
+              type: 'payment_made',
+              amount: 0,
+              paymentMethod: 'cheque',
+              referenceNumber: chqNumber,
+              notes: noteTxt,
+              date: dateOnly,
+              createdBy: actorName,
+            });
+            newSupplierTx = {
+              id: stxId,
+              supplierId: partyId,
+              supplierName: supName,
+              date: dateOnly,
+              type: 'payment_made',
+              amount: 0,
+              paymentMethod: 'cheque',
+              referenceNumber: chqNumber,
+              notes: noteTxt,
+              locationId: resolvedLoc,
+            };
+          }
+        } else {
+          accountingState = 'pending_account';
+          partyAccountDeltaApplied = 0;
+        }
+
+        const savedCheque: Record<string, any> = {
+          ...cheque,
+          id: chqId,
+          chequeNumber: chqNumber,
+          type: chqType,
+          partyType: resolvedPartyType,
+          partyId: partyId || null,
+          partyName,
+          locationId: resolvedLoc,
+          amount: amt,
+          status: cheque.status === 'deposited' ? 'deposited' : 'pending',
+          issueDate: cheque.issueDate || dateOnly,
+          dueDate: cheque.dueDate || dateOnly,
+          bankName: cheque.bankName || 'Merchant Bank',
+          bankAccountId: cheque.bankAccountId || null,
+          accountingState,
+          partyAccountDeltaApplied,
+          linkedCustomerTxId,
+          linkedSupplierTxId,
+          bankBalanceApplied: 0,
+          isThirdPartyEndorsed: false,
+          reminderEnabled: Boolean(cheque.reminderEnabled),
+          reminderDate: cheque.reminderDate || null,
+          reminderDaysBefore: cheque.reminderDaysBefore !== undefined ? Number(cheque.reminderDaysBefore) : 2,
+          reminderNotes: cheque.reminderNotes || null,
+          statusHistory: Array.isArray(cheque.statusHistory) && cheque.statusHistory.length > 0
+            ? cheque.statusHistory
+            : [{ timestamp: dateTime, status: 'pending', actor: actorName, notes: `Cheque registered (${chqType})` }],
+          updatedAt: now,
+        };
+
+        await insertChequeStrictSql(conn, savedCheque);
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName,
+            actorRole: session.role,
+            branchId: resolvedLoc,
+            action: 'CHEQUE_REGISTERED',
+            targetEntity: 'cheques',
+            targetId: chqId,
+            newValue: { chequeNumber: chqNumber, amount: amt, type: chqType, accountingState },
+            referenceTxId: chqNumber,
+          })
+        );
+
+        return {
+          docId: chqId,
+          extra: {
+            cheque: savedCheque,
+            updatedCustomer,
+            updatedCreditAccount,
+            newCreditTx,
+            updatedSupplier,
+            newSupplierTx,
+            auditEventId: audit.id,
+          },
+        };
+      }
+    );
+  });
+
+  // POST /api/erp/cheques/endorse (Authoritative 3rd-Party Cheque Endorsement to Supplier)
+  app.post('/api/erp/cheques/endorse', apiRateLimiter, async (req, res) => {
+    const { chequeId, supplierId, endorsedDate, notes, deductSupplierImmediately, idempotencyKey } = req.body || {};
+    const resolvedChequeId = String(chequeId || '').trim();
+    const resolvedSupplierId = String(supplierId || '').trim();
+    if (!resolvedChequeId || !resolvedSupplierId) {
+      return res.status(400).json({ success: false, error: 'chequeId and supplierId are required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, 'cash_operation', '', async ({ db: fsDb, session }) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot endorse cheques.`, 403);
+        }
+        const chqRef = fsDb.collection('cheques').doc(resolvedChequeId);
+        const supRef = fsDb.collection('suppliers').doc(resolvedSupplierId);
+        const [chqSnap, supSnap] = await Promise.all([chqRef.get(), supRef.get()]);
+        if (!chqSnap.exists) throw new RedTeamSecurityError('CHEQUE_NOT_FOUND', 'Cheque not found.', 404);
+        if (!supSnap.exists) throw new RedTeamSecurityError('SUPPLIER_NOT_FOUND', 'Supplier not found.', 404);
+        const chq = chqSnap.data() as any;
+        const sup = supSnap.data() as any;
+        if (!userHasBranchAccess(session, String(chq.locationId || ''))) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', 'Cross-branch endorsement blocked.', 403);
+        }
+        if (chq.type !== 'received' || chq.isThirdPartyEndorsed || (chq.status !== 'pending' && chq.status !== 'deposited')) {
+          throw new RedTeamSecurityError('INVALID_CHEQUE_TRANSITION', 'Cheque is not eligible for 3rd-party endorsement.', 409);
+        }
+        const amt = validatePositiveMoneyAmount(chq.amount, 'cheque.amount');
+        const deductNow = Boolean(deductSupplierImmediately);
+        const effDate = String(endorsedDate || new Date().toISOString().slice(0, 10));
+        const stxId = `stx_3p_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const updatedCheque = {
+          ...chq,
+          isThirdPartyEndorsed: true,
+          endorsedToSupplierId: sup.id,
+          endorsedToSupplierName: sup.name,
+          endorsedDate: effDate,
+          endorsedBy: session.name || session.username,
+          endorsedNotes: notes || undefined,
+          endorsedAccountingState: deductNow ? 'deducted_on_issue' : 'pending_account',
+          endorsedSupplierDeltaApplied: deductNow ? amt : 0,
+          endorsedSupplierTxId: stxId,
+          bankAccountId: undefined,
+          updatedAt: new Date().toISOString(),
+        };
+        const cleanCheque = JSON.parse(JSON.stringify(updatedCheque));
+        const cleanSupplier = JSON.parse(JSON.stringify({
+          ...sup,
+          paidAmount: roundMoney(Number(sup.paidAmount || 0) + amt),
+          outstandingPayable: Math.max(0, roundMoney(Number(sup.outstandingPayable || 0) - amt)),
+        }));
+        await fsDb.runTransaction(async (tx) => {
+          tx.set(chqRef, cleanCheque, { merge: true });
+          if (deductNow) {
+            tx.set(supRef, cleanSupplier, { merge: true });
+          }
+        });
+        return { status: 'applied' as const, resultDocId: resolvedChequeId, extra: { cheque: cleanCheque } };
+      });
+      return;
+    }
+
+    await runMySqlErpTx(
+      req,
+      res,
+      'cash_operation',
+      '',
+      idempotencyKey || `chq_endorse_${resolvedChequeId}`,
+      'cheque_endorse',
+      async (conn, session) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot endorse cheques.`, 403);
+        }
+        const [chqRows]: any = await conn.query('SELECT * FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE', [resolvedChequeId]);
+        const liveChqRaw = chqRows?.[0];
+        if (!liveChqRaw) {
+          throw new RedTeamSecurityError('CHEQUE_NOT_FOUND', `Cheque "${resolvedChequeId}" not found.`, 404);
+        }
+        const liveChq = parseRowJsonFields(liveChqRaw);
+        const chqLoc = String(liveChq.locationId || '');
+        if (chqLoc && !userHasBranchAccess(session, chqLoc)) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cheque "${resolvedChequeId}" belongs to branch "${chqLoc}".`, 403);
+        }
+        if (
+          liveChq.type !== 'received' ||
+          Boolean(liveChq.isThirdPartyEndorsed) ||
+          (liveChq.status !== 'pending' && liveChq.status !== 'deposited' && liveChq.status !== 'on_hold')
+        ) {
+          throw new RedTeamSecurityError(
+            'INVALID_CHEQUE_TRANSITION',
+            'Only un-cleared, non-endorsed received cheques (Pending or Deposited) can be distributed to a supplier.',
+            409
+          );
+        }
+
+        const [supRows]: any = await conn.query('SELECT * FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE', [resolvedSupplierId]);
+        const liveSup = supRows?.[0];
+        if (!liveSup) {
+          throw new RedTeamSecurityError('SUPPLIER_NOT_FOUND', `Supplier "${resolvedSupplierId}" not found.`, 404);
+        }
+        if (liveSup.locationId && String(liveSup.locationId) !== 'all' && !userHasBranchAccess(session, String(liveSup.locationId))) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Supplier "${resolvedSupplierId}" belongs to another branch.`, 403);
+        }
+
+        const amt = validatePositiveMoneyAmount(liveChq.amount, 'cheque.amount');
+        const actorName = session.name || session.username || 'Staff';
+        const now = new Date().toISOString();
+        const effEndorseDate = String(endorsedDate || now.slice(0, 10));
+        const nowTimeStr = now.replace('T', ' ').slice(0, 19);
+        const deductNow = Boolean(deductSupplierImmediately);
+        const stxId = `stx_3p_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const chqNumber = String(liveChq.chequeNumber || liveChq.id);
+        let updatedSupplier: Record<string, any> | undefined;
+
+        if (deductNow) {
+          const nextPaid = roundMoney(Number(liveSup.paidAmount || 0) + amt);
+          const nextPayable = Math.max(0, roundMoney(Number(liveSup.outstandingPayable || 0) - amt));
+          await conn.query('UPDATE `suppliers` SET `paidAmount` = ?, `outstandingPayable` = ? WHERE `id` = ?', [
+            nextPaid,
+            nextPayable,
+            resolvedSupplierId,
+          ]);
+          updatedSupplier = { id: resolvedSupplierId, paidAmount: nextPaid, outstandingPayable: nextPayable };
+        }
+
+        const txNote = deductNow
+          ? `Paid via 3rd-Party Customer Cheque #${chqNumber} (From: ${liveChq.partyName}) — Provisional settlement${notes ? ` • ${notes}` : ''}`
+          : `3rd-Party Customer Cheque #${chqNumber} (${amt.toFixed(2)} from ${liveChq.partyName}) endorsed to ${liveSup.name} — Deducts when Passed${notes ? ` • ${notes}` : ''}`;
+
+        await insertSupplierTransactionStrictSql(conn, {
+          id: stxId,
+          supplierId: resolvedSupplierId,
+          supplierName: String(liveSup.name || ''),
+          locationId: chqLoc,
+          type: 'payment_made',
+          amount: deductNow ? amt : 0,
+          paymentMethod: 'cheque',
+          referenceNumber: chqNumber,
+          notes: txNote,
+          date: effEndorseDate,
+          createdBy: actorName,
+        });
+
+        const existingHistory = Array.isArray(liveChq.statusHistory) ? liveChq.statusHistory : [];
+        const updatedCheque: Record<string, any> = {
+          ...liveChq,
+          isThirdPartyEndorsed: true,
+          endorsedToSupplierId: resolvedSupplierId,
+          endorsedToSupplierName: String(liveSup.name || ''),
+          endorsedDate: effEndorseDate,
+          endorsedBy: actorName,
+          endorsedNotes: notes || null,
+          endorsedAccountingState: deductNow ? 'deducted_on_issue' : 'pending_account',
+          endorsedSupplierDeltaApplied: deductNow ? amt : 0,
+          endorsedSupplierTxId: stxId,
+          bankAccountId: null,
+          notes: `${liveChq.notes ? liveChq.notes + ' | ' : ''}Endorsed to Supplier: ${liveSup.name}${notes ? ` (${notes})` : ''}`,
+          statusHistory: [
+            ...existingHistory,
+            { timestamp: nowTimeStr, status: liveChq.status, actor: actorName, notes: `3rd-Party Cheque distributed/endorsed to Supplier ${liveSup.name}` },
+          ],
+          updatedAt: now,
+        };
+
+        const chqCols = await getTableCols(conn, 'cheques');
+        await upsertMysqlFiltered(conn, 'cheques', chqCols, { ...updatedCheque, isThirdPartyEndorsed: 1 }, true, 'id');
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName,
+            actorRole: session.role,
+            branchId: chqLoc,
+            action: 'CHEQUE_ENDORSED',
+            targetEntity: 'cheques',
+            targetId: resolvedChequeId,
+            newValue: {
+              chequeNumber: chqNumber,
+              endorsedToSupplierId: resolvedSupplierId,
+              endorsedSupplierDeltaApplied: deductNow ? amt : 0,
+            },
+            referenceTxId: chqNumber,
+          })
+        );
+
+        return {
+          docId: resolvedChequeId,
+          extra: {
+            cheque: updatedCheque,
+            updatedSupplier,
+            newSupplierTx: {
+              id: stxId,
+              supplierId: resolvedSupplierId,
+              supplierName: liveSup.name,
+              date: effEndorseDate,
+              type: 'payment_made',
+              amount: deductNow ? amt : 0,
+              paymentMethod: 'cheque',
+              referenceNumber: chqNumber,
+              notes: txNote,
+              locationId: chqLoc,
+            },
+            auditEventId: audit.id,
+          },
+        };
+      }
+    );
+  });
+
+  // POST /api/erp/cheques/delete (Authoritative Cheque Deletion with Account & Bank Reversal)
+  app.post('/api/erp/cheques/delete', apiRateLimiter, async (req, res) => {
+    const resolvedChequeId = String(req.body?.chequeId || '').trim();
+    if (!resolvedChequeId) {
+      return res.status(400).json({ success: false, error: 'chequeId is required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, 'cash_operation', '', async ({ db: fsDb, session }) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot delete cheques.`, 403);
+        }
+        const chqRef = fsDb.collection('cheques').doc(resolvedChequeId);
+        const snap = await chqRef.get();
+        if (!snap.exists) {
+          return { status: 'applied' as const, resultDocId: resolvedChequeId, extra: { deletedChequeId: resolvedChequeId } };
+        }
+        const liveChq = snap.data() as any;
+        if (!userHasBranchAccess(session, String(liveChq.locationId || ''))) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', 'Cross-branch cheque delete denied.', 403);
+        }
+        await fsDb.runTransaction(async (tx) => {
+          tx.delete(chqRef);
+        });
+        return { status: 'applied' as const, resultDocId: resolvedChequeId, extra: { deletedChequeId: resolvedChequeId } };
+      });
+      return;
+    }
+
+    await runMySqlErpTx(
+      req,
+      res,
+      'cash_operation',
+      '',
+      req.body?.idempotencyKey || `chq_del_${resolvedChequeId}`,
+      'cheque_delete',
+      async (conn, session) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot delete cheques.`, 403);
+        }
+        const [chqRows]: any = await conn.query('SELECT * FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE', [resolvedChequeId]);
+        const liveChqRaw = chqRows?.[0];
+        if (!liveChqRaw) {
+          return { docId: resolvedChequeId, extra: { deletedChequeId: resolvedChequeId, alreadyDeleted: true } };
+        }
+        const liveChq = parseRowJsonFields(liveChqRaw);
+        const chqLoc = String(liveChq.locationId || '');
+        if (chqLoc && !userHasBranchAccess(session, chqLoc)) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cheque "${resolvedChequeId}" belongs to branch "${chqLoc}".`, 403);
+        }
+
+        const actorName = session.name || session.username || 'Staff';
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const nowTimeStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const chqNumber = String(liveChq.chequeNumber || liveChq.id);
+        const chqPartyId = liveChq.partyId ? String(liveChq.partyId) : '';
+        const isIssued = liveChq.type === 'issued';
+        const resolvedPartyType = String(liveChq.partyType || (isIssued ? 'supplier' : 'customer'));
+        const partyDelta = roundMoney(Number(liveChq.partyAccountDeltaApplied || 0));
+        const endorsedDelta = roundMoney(Number(liveChq.endorsedSupplierDeltaApplied || 0));
+        const bankDelta = roundMoney(Number(liveChq.bankBalanceApplied || 0));
+
+        if (partyDelta > 0 && chqPartyId) {
+          if (isIssued && (resolvedPartyType === 'supplier' || resolvedPartyType === 'weaver')) {
+            await conn.query(
+              'UPDATE `suppliers` SET `paidAmount` = GREATEST(0, COALESCE(`paidAmount`, 0) - ?), `outstandingPayable` = COALESCE(`outstandingPayable`, 0) + ? WHERE `id` = ?',
+              [partyDelta, partyDelta, chqPartyId]
+            );
+            await insertSupplierTransactionStrictSql(conn, {
+              id: `stx_del_${liveChq.id}_${Date.now()}`,
+              supplierId: chqPartyId,
+              supplierName: String(liveChq.partyName || ''),
+              locationId: chqLoc,
+              type: 'cheque_bounce_reversal',
+              amount: partyDelta,
+              paymentMethod: 'cheque',
+              referenceNumber: chqNumber,
+              notes: `Issued Cheque #${chqNumber} deleted — Reverted ${partyDelta.toFixed(2)} payable deduction`,
+              date: todayStr,
+              createdBy: actorName,
+            });
+          } else if (!isIssued && resolvedPartyType === 'customer') {
+            const wasPosDirect = liveChq.accountingState === 'pos_paid_direct';
+            let nextBal = partyDelta;
+            const [cRows]: any = await conn.query('SELECT outstandingBalance FROM `customers` WHERE id = ? LIMIT 1 FOR UPDATE', [chqPartyId]);
+            if (cRows?.[0]) {
+              nextBal = roundMoney(Number(cRows[0].outstandingBalance || 0) + partyDelta);
+              await conn.query('UPDATE `customers` SET `outstandingBalance` = ? WHERE `id` = ?', [nextBal, chqPartyId]);
+            }
+            const [aRows]: any = await conn.query('SELECT outstandingBalance, totalPaymentsReceived, totalCreditSales FROM `customer_credit_accounts` WHERE customerId = ? LIMIT 1 FOR UPDATE', [chqPartyId]);
+            if (aRows?.[0]) {
+              nextBal = roundMoney(Number(aRows[0].outstandingBalance || 0) + partyDelta);
+              const nextPayRec = wasPosDirect
+                ? Number(aRows[0].totalPaymentsReceived || 0)
+                : Math.max(0, roundMoney(Number(aRows[0].totalPaymentsReceived || 0) - partyDelta));
+              const nextSales = Math.max(
+                roundMoney(Number(aRows[0].totalCreditSales || 0) + (wasPosDirect ? partyDelta : 0)),
+                roundMoney(nextBal + nextPayRec)
+              );
+              await conn.query(
+                'UPDATE `customer_credit_accounts` SET `totalPaymentsReceived` = ?, `totalCreditSales` = ?, `outstandingBalance` = ? WHERE `customerId` = ?',
+                [nextPayRec, nextSales, nextBal, chqPartyId]
+              );
+            }
+            await createCustomerCreditTxSql(conn, {
+              id: `cctx_del_${liveChq.id}_${Date.now()}`,
+              customerId: chqPartyId,
+              locationId: chqLoc,
+              type: 'adjustment',
+              amount: partyDelta,
+              balanceAfter: nextBal,
+              receiptNumber: chqNumber,
+              paymentMode: 'cheque',
+              referenceNumber: chqNumber,
+              description: `Cheque #${chqNumber} deleted — Reverted +${partyDelta.toFixed(2)} to customer receivable`,
+              notes: `Cheque #${chqNumber} deleted — Reverted +${partyDelta.toFixed(2)} to customer receivable`,
+              createdBy: actorName,
+              handledBy: actorName,
+              date: nowTimeStr,
+            });
+          }
+        }
+
+        if (endorsedDelta > 0 && liveChq.endorsedToSupplierId) {
+          const endId = String(liveChq.endorsedToSupplierId);
+          await conn.query(
+            'UPDATE `suppliers` SET `paidAmount` = GREATEST(0, COALESCE(`paidAmount`, 0) - ?), `outstandingPayable` = COALESCE(`outstandingPayable`, 0) + ? WHERE `id` = ?',
+            [endorsedDelta, endorsedDelta, endId]
+          );
+          await insertSupplierTransactionStrictSql(conn, {
+            id: `stx_3pdel_${liveChq.id}_${Date.now()}`,
+            supplierId: endId,
+            supplierName: String(liveChq.endorsedToSupplierName || ''),
+            locationId: chqLoc,
+            type: 'cheque_bounce_reversal',
+            amount: endorsedDelta,
+            paymentMethod: 'cheque',
+            referenceNumber: chqNumber,
+            notes: `3rd-Party Cheque #${chqNumber} deleted — Reverted ${endorsedDelta.toFixed(2)} supplier payable deduction`,
+            date: todayStr,
+            createdBy: actorName,
+          });
+        }
+
+        if (bankDelta !== 0 && liveChq.bankAccountId) {
+          await updateBankBalanceScopedSql(conn, {
+            bankAccountId: String(liveChq.bankAccountId),
+            branchId: chqLoc,
+            deltaAmount: roundMoney(-bankDelta),
+          });
+        }
+
+        await conn.query('DELETE FROM `cheques` WHERE `id` = ?', [resolvedChequeId]);
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName,
+            actorRole: session.role,
+            branchId: chqLoc,
+            action: 'CHEQUE_DELETED',
+            targetEntity: 'cheques',
+            targetId: resolvedChequeId,
+            previousValue: { chequeNumber: chqNumber, amount: liveChq.amount, status: liveChq.status },
+            referenceTxId: chqNumber,
+          })
+        );
+
+        return {
+          docId: resolvedChequeId,
+          extra: {
+            deletedChequeId: resolvedChequeId,
+            revertedPartyDelta: partyDelta,
+            revertedEndorsedDelta: endorsedDelta,
+            revertedBankDelta: bankDelta,
+            auditEventId: audit.id,
+          },
+        };
+      }
+    );
+  });
+
+  // POST /api/erp/cheques/return-to-hand (Reverse 3rd-party endorsement & return cheque physically to In Hand)
+  app.post('/api/erp/cheques/return-to-hand', apiRateLimiter, async (req, res) => {
+    const resolvedChequeId = String(req.body?.chequeId || '').trim();
+    const notes = String(req.body?.notes || '').trim();
+    const idempotencyKey = req.body?.idempotencyKey;
+    if (!resolvedChequeId) {
+      return res.status(400).json({ success: false, error: 'chequeId is required.' });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+
+    if (provider === 'firestore') {
+      await runFirestoreErpTx(req, res, 'cash_operation', '', async ({ db: fsDb, session }) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot return endorsed cheques.`, 403);
+        }
+        const chqRef = fsDb.collection('cheques').doc(resolvedChequeId);
+        const snap = await chqRef.get();
+        if (!snap.exists) {
+          throw new RedTeamSecurityError('CHEQUE_NOT_FOUND', `Cheque "${resolvedChequeId}" not found.`, 404);
+        }
+        const liveChq = snap.data() as any;
+        if (!userHasBranchAccess(session, String(liveChq.locationId || ''))) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', 'Cross-branch return-to-hand denied.', 403);
+        }
+        if (!liveChq.isThirdPartyEndorsed && liveChq.status !== 'endorsed') {
+          throw new RedTeamSecurityError('INVALID_CHEQUE_TRANSITION', 'Cheque is not currently endorsed to a party.', 409);
+        }
+        if (liveChq.status === 'cleared' || liveChq.status === 'bounced' || liveChq.status === 'cancelled') {
+          throw new RedTeamSecurityError('ALREADY_FINALIZED', `Cannot return finalized cheque (${liveChq.status}).`, 409);
+        }
+        const actorName = session.name || session.username || 'Staff';
+        const nowTimeStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const prevSupplier = String(liveChq.endorsedToSupplierName || 'Party');
+        const endorsedDelta = roundMoney(Number(liveChq.endorsedSupplierDeltaApplied || 0));
+        const updatedCheque = JSON.parse(JSON.stringify({
+          ...liveChq,
+          status: 'pending',
+          isThirdPartyEndorsed: false,
+          endorsedToSupplierId: null,
+          endorsedToSupplierName: null,
+          endorsedDate: null,
+          endorsedBy: null,
+          endorsedNotes: null,
+          endorsedAccountingState: null,
+          endorsedSupplierDeltaApplied: 0,
+          endorsedSupplierTxId: null,
+          notes: `${liveChq.notes ? liveChq.notes + ' | ' : ''}Returned to Hand from ${prevSupplier}${notes ? ` (${notes})` : ''}`,
+          statusHistory: [
+            ...(Array.isArray(liveChq.statusHistory) ? liveChq.statusHistory : []),
+            { timestamp: nowTimeStr, status: 'pending', actor: actorName, notes: `Returned to Hand from ${prevSupplier}${notes ? ` — ${notes}` : ''}` },
+          ],
+          updatedAt: new Date().toISOString(),
+        }));
+        await fsDb.runTransaction(async (tx) => {
+          tx.set(chqRef, updatedCheque, { merge: true });
+          if (endorsedDelta > 0 && liveChq.endorsedToSupplierId) {
+            const supRef = fsDb.collection('suppliers').doc(String(liveChq.endorsedToSupplierId));
+            const supSnap = await supRef.get();
+            if (supSnap.exists) {
+              const sup = supSnap.data() as any;
+              tx.set(supRef, JSON.parse(JSON.stringify({
+                ...sup,
+                paidAmount: Math.max(0, roundMoney(Number(sup.paidAmount || 0) - endorsedDelta)),
+                outstandingPayable: roundMoney(Number(sup.outstandingPayable || 0) + endorsedDelta),
+              })), { merge: true });
+            }
+          }
+        });
+        return { status: 'applied' as const, resultDocId: resolvedChequeId, extra: { cheque: updatedCheque } };
+      });
+      return;
+    }
+
+    await runMySqlErpTx(
+      req,
+      res,
+      'cash_operation',
+      '',
+      idempotencyKey || `chq_return_${resolvedChequeId}_${Date.now()}`,
+      'cheque_return_to_hand',
+      async (conn, session) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot return endorsed cheques.`, 403);
+        }
+        const [chqRows]: any = await conn.query('SELECT * FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE', [resolvedChequeId]);
+        const liveChqRaw = chqRows?.[0];
+        if (!liveChqRaw) {
+          throw new RedTeamSecurityError('CHEQUE_NOT_FOUND', `Cheque "${resolvedChequeId}" not found.`, 404);
+        }
+        const liveChq = parseRowJsonFields(liveChqRaw);
+        const chqLoc = String(liveChq.locationId || '');
+        if (chqLoc && !userHasBranchAccess(session, chqLoc)) {
+          throw new RedTeamSecurityError('BRANCH_SCOPE_DENIED', `Cheque "${resolvedChequeId}" belongs to branch "${chqLoc}".`, 403);
+        }
+        if (!liveChq.isThirdPartyEndorsed && liveChq.status !== 'endorsed') {
+          throw new RedTeamSecurityError('INVALID_CHEQUE_TRANSITION', 'Cheque is not currently endorsed to a party.', 409);
+        }
+        if (liveChq.status === 'cleared' || liveChq.status === 'bounced' || liveChq.status === 'cancelled' || liveChq.status === 'returned' || liveChq.status === 'replaced') {
+          throw new RedTeamSecurityError('ALREADY_FINALIZED', `Cannot return finalized cheque (${liveChq.status}).`, 409);
+        }
+
+        const actorName = session.name || session.username || 'Staff';
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const nowTimeStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const chqNumber = String(liveChq.chequeNumber || liveChq.id);
+        const prevSupId = liveChq.endorsedToSupplierId ? String(liveChq.endorsedToSupplierId) : '';
+        const prevSupName = String(liveChq.endorsedToSupplierName || 'Party');
+        const endorsedDelta = roundMoney(Number(liveChq.endorsedSupplierDeltaApplied || 0));
+
+        let updatedSupplier: Record<string, any> | undefined;
+        let newSupplierTx: Record<string, any> | undefined;
+        if (prevSupId && endorsedDelta > 0) {
+          const [supRows]: any = await conn.query('SELECT * FROM `suppliers` WHERE id = ? LIMIT 1 FOR UPDATE', [prevSupId]);
+          const liveSup = supRows?.[0];
+          if (liveSup) {
+            const nextPaid = Math.max(0, roundMoney(Number(liveSup.paidAmount || 0) - endorsedDelta));
+            const nextPayable = roundMoney(Number(liveSup.outstandingPayable || 0) + endorsedDelta);
+            await conn.query('UPDATE `suppliers` SET `paidAmount` = ?, `outstandingPayable` = ? WHERE `id` = ?', [nextPaid, nextPayable, prevSupId]);
+            updatedSupplier = { ...liveSup, paidAmount: nextPaid, outstandingPayable: nextPayable };
+          }
+          const stxId = `stx_3pret_${resolvedChequeId}_${Date.now()}`;
+          const txNotes = `3rd-Party Cheque #${chqNumber} returned to hand from ${prevSupName} — Reverted ${endorsedDelta.toFixed(2)} payable deduction${notes ? ` (${notes})` : ''}`;
+          await insertSupplierTransactionStrictSql(conn, {
+            id: stxId,
+            supplierId: prevSupId,
+            supplierName: prevSupName,
+            locationId: chqLoc,
+            type: 'cheque_bounce_reversal',
+            amount: endorsedDelta,
+            paymentMethod: 'cheque',
+            referenceNumber: chqNumber,
+            notes: txNotes,
+            date: todayStr,
+            createdBy: actorName,
+          });
+          newSupplierTx = {
+            id: stxId,
+            supplierId: prevSupId,
+            supplierName: prevSupName,
+            date: todayStr,
+            type: 'cheque_bounce_reversal',
+            amount: endorsedDelta,
+            paymentMethod: 'cheque',
+            referenceNumber: chqNumber,
+            notes: txNotes,
+            locationId: chqLoc,
+          };
+        }
+
+        const existingHistory = Array.isArray(liveChq.statusHistory) ? liveChq.statusHistory : [];
+        const updatedCheque: Record<string, any> = {
+          ...liveChq,
+          status: 'pending',
+          isThirdPartyEndorsed: false,
+          endorsedToSupplierId: null,
+          endorsedToSupplierName: null,
+          endorsedDate: null,
+          endorsedBy: null,
+          endorsedNotes: null,
+          endorsedAccountingState: null,
+          endorsedSupplierDeltaApplied: 0,
+          endorsedSupplierTxId: null,
+          notes: `${liveChq.notes ? liveChq.notes + ' | ' : ''}Returned to Hand from ${prevSupName}${notes ? ` (${notes})` : ''}`,
+          statusHistory: [
+            ...existingHistory,
+            { timestamp: nowTimeStr, status: 'pending', actor: actorName, notes: `Returned to Hand from ${prevSupName}${notes ? ` — ${notes}` : ''}` },
+          ],
+          updatedAt: new Date().toISOString(),
+        };
+
+        const chqCols = await getTableCols(conn, 'cheques');
+        await upsertMysqlFiltered(conn, 'cheques', chqCols, { ...updatedCheque, isThirdPartyEndorsed: 0 }, true, 'id');
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName,
+            actorRole: session.role,
+            branchId: chqLoc,
+            action: 'CHEQUE_RETURNED_TO_HAND',
+            targetEntity: 'cheques',
+            targetId: resolvedChequeId,
+            previousValue: { endorsedToSupplierId: prevSupId, endorsedSupplierDeltaApplied: endorsedDelta },
+            newValue: { status: 'pending', isThirdPartyEndorsed: false },
+            referenceTxId: chqNumber,
+          })
+        );
+
+        return {
+          docId: resolvedChequeId,
+          extra: {
+            cheque: updatedCheque,
+            updatedSupplier,
+            newSupplierTx,
+            auditEventId: audit.id,
+          },
+        };
+      }
+    );
+  });
+
+  // POST /api/erp/cheques/bulk-status (Bulk status update for non-accounting workflow stages)
+  app.post('/api/erp/cheques/bulk-status', apiRateLimiter, async (req, res) => {
+    const chequeIds: string[] = Array.isArray(req.body?.chequeIds)
+      ? req.body.chequeIds.map((id: any) => String(id || '').trim()).filter(Boolean)
+      : [];
+    const targetStatus = String(req.body?.newStatus || '').trim();
+    const notes = String(req.body?.notes || '').trim();
+    if (chequeIds.length === 0 || chequeIds.length > 100) {
+      return res.status(400).json({ success: false, error: 'Provide 1–100 chequeIds.' });
+    }
+    if (!['deposited', 'presented', 'on_hold', 'pending'].includes(targetStatus)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Bulk endpoint supports deposited, presented, on_hold, or pending. Clear cheques individually with bank selection.',
+      });
+    }
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider !== 'mysql') {
+      return res.status(409).json({ success: false, code: 'AUTHORITATIVE_BACKEND_MISMATCH', error: 'Use /api/erp/cheques/status per cheque in Firestore mode.' });
+    }
+    await runMySqlErpTx(
+      req,
+      res,
+      'cash_operation',
+      '',
+      req.body?.idempotencyKey || `chq_bulk_${targetStatus}_${Date.now()}`,
+      'cheque_bulk_status',
+      async (conn, session) => {
+        if (!ALLOWED_CHEQUE_MGMT_ROLES.has(session.role)) {
+          throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot bulk-update cheques.`, 403);
+        }
+        const allowedFrom: Record<string, Set<string>> = {
+          deposited: new Set(['pending', 'on_hold']),
+          presented: new Set(['pending', 'on_hold', 'deposited']),
+          on_hold: new Set(['pending', 'deposited', 'presented']),
+          pending: new Set(['on_hold']),
+        };
+        const chqCols = await getTableCols(conn, 'cheques');
+        const actorName = session.name || session.username || 'Staff';
+        const nowTimeStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const updatedCheques: Record<string, any>[] = [];
+        const skipped: Array<{ id: string; reason: string }> = [];
+
+        for (const cid of chequeIds) {
+          const [rows]: any = await conn.query('SELECT * FROM `cheques` WHERE id = ? LIMIT 1 FOR UPDATE', [cid]);
+          const raw = rows?.[0];
+          if (!raw) {
+            skipped.push({ id: cid, reason: 'Not found' });
+            continue;
+          }
+          const live = parseRowJsonFields(raw);
+          if (live.locationId && !userHasBranchAccess(session, String(live.locationId))) {
+            skipped.push({ id: cid, reason: 'Branch denied' });
+            continue;
+          }
+          const curStatus = String(live.status || 'pending');
+          if (!allowedFrom[targetStatus].has(curStatus)) {
+            skipped.push({ id: cid, reason: `Cannot move from ${curStatus} to ${targetStatus}` });
+            continue;
+          }
+          const history = Array.isArray(live.statusHistory) ? live.statusHistory : [];
+          const nextChq = {
+            ...live,
+            status: targetStatus,
+            notes: notes ? `${live.notes ? live.notes + ' | ' : ''}[${targetStatus.toUpperCase()}] ${notes}` : live.notes || null,
+            statusHistory: [...history, { timestamp: nowTimeStr, status: targetStatus, actor: actorName, notes: notes || `Bulk marked ${targetStatus}` }],
+            updatedAt: new Date().toISOString(),
+          };
+          await upsertMysqlFiltered(conn, 'cheques', chqCols, nextChq, true, 'id');
+          updatedCheques.push(nextChq);
+        }
+
+        const audit = await insertAuditEventSql(
+          conn,
+          buildImmutableAuditEvent({
+            actorId: session.staffId,
+            actorName,
+            actorRole: session.role,
+            branchId: session.role === 'super_admin' ? 'all' : session.assignedLocationId || 'all',
+            action: 'CHEQUE_BULK_STATUS',
+            targetEntity: 'cheques',
+            targetId: chequeIds[0],
+            newValue: { targetStatus, updatedCount: updatedCheques.length, skippedCount: skipped.length },
+          })
+        );
+        return {
+          docId: chequeIds[0],
+          extra: {
+            updatedCheques,
+            updatedCount: updatedCheques.length,
+            skipped,
+            auditEventId: audit.id,
           },
         };
       }
@@ -9116,6 +10834,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       }
       delete clean.apiKeys;
       delete clean.internalSecrets;
+      Object.assign(clean, stripWhatsAppSecretsFromSettings(clean));
       if (clean.databaseConfig && typeof clean.databaseConfig === 'object') {
         clean.databaseConfig = {
           activeProvider: 'mysql',
@@ -9133,6 +10852,20 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const featureModules = clean.featureModules && typeof clean.featureModules === 'object' ? clean.featureModules : {};
 
       const colSet = await getTableCols(conn, 'store_settings');
+      if (colSet.size === 0) {
+        throw new RedTeamSecurityError(
+          'SCHEMA_TABLE_MISSING',
+          'Required MySQL table "store_settings" does not exist. Run database migrations first.',
+          503
+        );
+      }
+      if (!colSet.has('settingsJson')) {
+        throw new RedTeamSecurityError(
+          'SCHEMA_COLUMN_MISSING',
+          'MySQL table "store_settings" is missing the "settingsJson" column. Run database migrations (migration_007+) so all settings persist reliably.',
+          503
+        );
+      }
       const [existingRows]: any = await conn.query(
         'SELECT `id` FROM `store_settings` WHERE `id` = ? LIMIT 1 FOR UPDATE',
         ['global_config']
@@ -9141,15 +10874,13 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const payload: Record<string, any> = {
         id: 'global_config',
         featureModules,
+        settingsJson: clean,
         updatedAt: nowIso,
       };
-      if (colSet.has('settingsJson')) {
-        payload.settingsJson = clean;
-      }
       await upsertMysqlFiltered(
         conn,
         'store_settings',
-        colSet.size > 0 ? colSet : new Set(['id', 'featureModules', 'updatedAt']),
+        colSet,
         payload,
         exists,
         'id'
@@ -9285,6 +11016,23 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
     warehouseLocations: { table: 'warehouse_locations', pkCol: 'id' },
     warehouse_locations: { table: 'warehouse_locations', pkCol: 'id' },
     locations: { table: 'locations', pkCol: 'id' },
+    rfqs: { table: 'rfqs', pkCol: 'id' },
+    supplierQuotations: { table: 'supplier_quotations', pkCol: 'id' },
+    supplier_quotations: { table: 'supplier_quotations', pkCol: 'id' },
+    storefrontOrders: { table: 'storefront_orders', pkCol: 'id' },
+    storefront_orders: { table: 'storefront_orders', pkCol: 'id' },
+    storefrontSessions: { table: 'storefront_sessions', pkCol: 'id' },
+    storefront_sessions: { table: 'storefront_sessions', pkCol: 'id' },
+    vendorReturns: { table: 'vendor_returns', pkCol: 'id' },
+    vendor_returns: { table: 'vendor_returns', pkCol: 'id' },
+    supplierPaymentReminders: { table: 'supplier_payment_reminders', pkCol: 'id' },
+    supplier_payment_reminders: { table: 'supplier_payment_reminders', pkCol: 'id' },
+    whatsAppNotifications: { table: 'whatsapp_notifications', pkCol: 'id' },
+    whatsapp_notifications: { table: 'whatsapp_notifications', pkCol: 'id' },
+    whatsAppCampaigns: { table: 'whatsapp_campaigns', pkCol: 'id' },
+    whatsapp_campaigns: { table: 'whatsapp_campaigns', pkCol: 'id' },
+    whatsAppCrmRules: { table: 'whatsapp_crm_rules', pkCol: 'id' },
+    whatsapp_crm_rules: { table: 'whatsapp_crm_rules', pkCol: 'id' },
   };
   const MYSQL_FIN_OP_TABLES = new Set([
     'sales', 'returns', 'return_vouchers', 'cash_transactions', 'customer_credit_txs',
@@ -9396,6 +11144,33 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           if (!isManagerOrAdmin(session.role) && session.role !== 'accountant') {
             throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot mutate pricing_rules.`, 403);
           }
+        } else if (table === 'rfqs' || table === 'supplier_quotations' || table === 'vendor_returns' || table === 'supplier_payment_reminders') {
+          if (!isManagerOrAdmin(session.role) && session.role !== 'inventory_manager' && session.role !== 'accountant') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot mutate "${table}".`, 403);
+          }
+        } else if (table === 'whatsapp_campaigns') {
+          if (!isManagerOrAdmin(session.role)) {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Manager or Admin role required to mutate whatsapp_campaigns.`, 403);
+          }
+        } else if (table === 'whatsapp_crm_rules') {
+          if (!isManagerOrAdmin(session.role) && session.role !== 'accountant') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Manager or Accountant role required to mutate whatsapp_crm_rules.`, 403);
+          }
+        } else if (table === 'whatsapp_notifications' && op === 'delete') {
+          if (!isManagerOrAdmin(session.role)) {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Manager or Admin role required to delete whatsapp_notifications.`, 403);
+          }
+        } else if (table === 'storefront_orders') {
+          if (op === 'delete' && session.role !== 'super_admin') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Super Admin required to delete storefront_orders.`, 403);
+          }
+          if (session.role === 'auditor') {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Auditor role cannot mutate storefront_orders.`, 403);
+          }
+        } else if (table === 'storefront_sessions') {
+          if (!isManagerOrAdmin(session.role)) {
+            throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Manager/Admin required to mutate or clear storefront_sessions.`, 403);
+          }
         } else if (table === 'warehouse_locations' || table === 'locations') {
           if (session.role !== 'super_admin' && session.role !== 'branch_admin') {
             throw new RedTeamSecurityError('RBAC_FORBIDDEN', `Role "${session.role}" cannot mutate "${table}".`, 403);
@@ -9478,11 +11253,15 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
               }
             }
             if (table === 'cheques') {
-              const changed = ['status', 'amount', 'type', 'locationId', 'partyId', 'chequeNumber'].find(
+              const changed = [
+                'status', 'amount', 'type', 'locationId', 'partyId', 'chequeNumber',
+                'partyAccountDeltaApplied', 'endorsedSupplierDeltaApplied', 'bankBalanceApplied',
+                'accountingState', 'isThirdPartyEndorsed', 'endorsedToSupplierId', 'endorsedAccountingState',
+              ].find(
                 (k) => data[k] !== undefined && JSON.stringify(data[k] ?? null) !== JSON.stringify(existing[k] ?? null)
               );
               if (changed) {
-                throw new RedTeamSecurityError('MUTATION_VIA_ATOMIC_ERP_ONLY', `Cheque field "${changed}" must be changed via /api/erp/cheques/status.`, 403);
+                throw new RedTeamSecurityError('MUTATION_VIA_ATOMIC_ERP_ONLY', `Cheque field "${changed}" must be changed via /api/erp/cheques/*.`, 403);
               }
             }
             if (table === 'fiscal_periods') {
@@ -9503,6 +11282,35 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         } else {
           const colSet = await getCachedCols(table);
           const rowPayload: Record<string, any> = { ...data, [pkCol]: docId };
+          if (table === 'bank_accounts') {
+            const rawBal = data.currentBalance ?? data.balance ?? existing?.currentBalance ?? existing?.balance;
+            if (rawBal !== undefined && Number.isFinite(Number(rawBal))) {
+              const syncedBal = roundMoney(Number(rawBal));
+              rowPayload.currentBalance = syncedBal;
+              rowPayload.balance = syncedBal;
+            }
+            if (!rowPayload.accountName && rowPayload.bankName) {
+              rowPayload.accountName = `${rowPayload.bankName}${rowPayload.accountType ? ` (${rowPayload.accountType})` : ''}`;
+            }
+          }
+          if (table === 'cheques') {
+            if (data.reminderConfig !== undefined) {
+              rowPayload.reminderConfigJson = data.reminderConfig
+                ? typeof data.reminderConfig === 'string'
+                  ? data.reminderConfig
+                  : JSON.stringify(data.reminderConfig)
+                : null;
+              delete rowPayload.reminderConfig;
+            }
+            if (data.attachments !== undefined) {
+              rowPayload.attachmentsJson = data.attachments
+                ? typeof data.attachments === 'string'
+                  ? data.attachments
+                  : JSON.stringify(data.attachments)
+                : null;
+              delete rowPayload.attachments;
+            }
+          }
           // Normalize booleans for MySQL TINYINT columns safely
           for (const [k, v] of Object.entries(rowPayload)) {
             if (typeof v === 'boolean') rowPayload[k] = v ? 1 : 0;
@@ -9903,6 +11711,18 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         try { copy[k] = JSON.parse(copy[k]); } catch {}
       }
     }
+    if ('reminderConfigJson' in copy) {
+      copy.reminderConfig = copy.reminderConfigJson ?? null;
+    }
+    if ('attachmentsJson' in copy) {
+      copy.attachments = Array.isArray(copy.attachmentsJson) ? copy.attachmentsJson : [];
+    }
+    if ('isOwnCheque' in copy && copy.isOwnCheque !== null && copy.isOwnCheque !== undefined) {
+      copy.isOwnCheque = Boolean(Number(copy.isOwnCheque));
+    }
+    if ('isArchived' in copy && copy.isArchived !== null && copy.isArchived !== undefined) {
+      copy.isArchived = Boolean(Number(copy.isArchived));
+    }
     return copy;
   }
 
@@ -10133,7 +11953,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       if ('error' in scope) return {};
       let paged: { rows: Record<string, any>[]; total: number; limit: number; offset: number; hasMore: boolean };
       let bankAccounts: Record<string, any>[] = [];
-      const canReadBanks = ['super_admin', 'accountant', 'auditor', 'branch_admin'].includes(liveUser.role);
+      const canReadBanks = ['super_admin', 'accountant', 'auditor', 'branch_admin', 'store_manager'].includes(liveUser.role);
 
       if (conn) {
         const whereParts: string[] = [];
@@ -10150,22 +11970,29 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         });
         if (canReadBanks) {
           const bankPage = await queryMysqlPaged(conn, 'bank_accounts', {
-            whereSql: scope.effectiveBranch ? '`locationId` = ?' : '',
-            params: scope.effectiveBranch ? [scope.effectiveBranch] : [],
+            whereSql: scope.effectiveBranch ? '(`locationId` = ? OR `locationId` = ?)' : '',
+            params: scope.effectiveBranch ? [scope.effectiveBranch, 'all'] : [],
             orderBySql: '`id` ASC',
             limit: 200,
             offset: 0,
           });
           bankAccounts = bankPage.rows
-            .filter((b) => !scope.effectiveBranch || b.locationId === scope.effectiveBranch)
-            .map((b) => ({
-              id: b.id,
-              bankName: b.bankName,
-              accountName: b.accountName,
-              accountNumberMasked: typeof b.accountNumber === 'string' && b.accountNumber.length > 4 ? `****${b.accountNumber.slice(-4)}` : '****',
-              balance: toFiniteNum(b.balance, 0),
-              locationId: b.locationId,
-            }));
+            .filter((b) => !scope.effectiveBranch || b.locationId === scope.effectiveBranch || b.locationId === 'all')
+            .map((b) => {
+              const resolvedBalance = toFiniteNum(b.currentBalance ?? b.balance, 0);
+              return {
+                id: b.id,
+                bankName: b.bankName,
+                accountName: b.accountName,
+                accountNumberMasked: typeof b.accountNumber === 'string' && b.accountNumber.length > 4 ? `****${b.accountNumber.slice(-4)}` : '****',
+                accountType: b.accountType || 'Current Account',
+                branch: b.branch || '',
+                currency: b.currency || 'USD',
+                balance: resolvedBalance,
+                currentBalance: resolvedBalance,
+                locationId: b.locationId,
+              };
+            });
         }
       } else if (fsDb) {
         const filters = scope.effectiveBranch ? [{ field: 'locationId', op: '==', value: scope.effectiveBranch }] : [];
@@ -10173,17 +12000,24 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         const scopedCash = rawCash.filter((c) => !scope.effectiveBranch || c.locationId === scope.effectiveBranch);
         paged = applyDateAndPagination(scopedCash, ['date', 'timestamp'], scope.fromDate, scope.toDate, scope.limit, scope.offset);
         if (canReadBanks) {
-          const rawBanks = await queryFirestoreFiltered(fsDb, 'bankAccounts', filters);
+          const rawBanks = await queryFirestoreFiltered(fsDb, 'bankAccounts', []);
           bankAccounts = rawBanks
-            .filter((b) => !scope.effectiveBranch || b.locationId === scope.effectiveBranch)
-            .map((b) => ({
-              id: b.id,
-              bankName: b.bankName,
-              accountName: b.accountName,
-              accountNumberMasked: typeof b.accountNumber === 'string' && b.accountNumber.length > 4 ? `****${b.accountNumber.slice(-4)}` : '****',
-              balance: toFiniteNum(b.balance, 0),
-              locationId: b.locationId,
-            }));
+            .filter((b) => !scope.effectiveBranch || b.locationId === scope.effectiveBranch || b.locationId === 'all')
+            .map((b) => {
+              const resolvedBalance = toFiniteNum(b.currentBalance ?? b.balance, 0);
+              return {
+                id: b.id,
+                bankName: b.bankName,
+                accountName: b.accountName,
+                accountNumberMasked: typeof b.accountNumber === 'string' && b.accountNumber.length > 4 ? `****${b.accountNumber.slice(-4)}` : '****',
+                accountType: b.accountType || 'Current Account',
+                branch: b.branch || '',
+                currency: b.currency || 'USD',
+                balance: resolvedBalance,
+                currentBalance: resolvedBalance,
+                locationId: b.locationId,
+              };
+            });
         }
       } else {
         paged = { rows: [], total: 0, limit: scope.limit, offset: scope.offset, hasMore: false };
@@ -10812,10 +12646,45 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return { settings: null };
       }
 
+      // Inspect server-side WhatsApp provider secret vault flags without returning secret strings
+      let waSecretFlags = {
+        hasMetaAccessToken: false,
+        hasTwilioAuthToken: false,
+        hasCustomWebhookSecret: false,
+      };
+      if (conn) {
+        try {
+          const [secRows]: any = await conn.query(
+            'SELECT `metaAccessToken`, `twilioAuthToken`, `customWebhookSecret` FROM `whatsapp_provider_secrets` WHERE `id` = ? LIMIT 1',
+            ['global_config']
+          );
+          const secRow = Array.isArray(secRows) ? secRows[0] : null;
+          if (secRow) {
+            waSecretFlags = {
+              hasMetaAccessToken: Boolean(secRow.metaAccessToken && String(secRow.metaAccessToken).trim().length > 0),
+              hasTwilioAuthToken: Boolean(secRow.twilioAuthToken && String(secRow.twilioAuthToken).trim().length > 0),
+              hasCustomWebhookSecret: Boolean(secRow.customWebhookSecret && String(secRow.customWebhookSecret).trim().length > 0),
+            };
+          }
+        } catch {}
+      } else if (fsDb) {
+        try {
+          const secSnap = await fsDb.collection('whatsappProviderSecrets').doc('global_config').get();
+          const secData = secSnap.exists ? (secSnap.data() || {}) : null;
+          if (secData) {
+            waSecretFlags = {
+              hasMetaAccessToken: Boolean(secData.metaAccessToken && String(secData.metaAccessToken).trim().length > 0),
+              hasTwilioAuthToken: Boolean(secData.twilioAuthToken && String(secData.twilioAuthToken).trim().length > 0),
+              hasCustomWebhookSecret: Boolean(secData.customWebhookSecret && String(secData.customWebhookSecret).trim().length > 0),
+            };
+          }
+        } catch {}
+      }
+
       // Always scrub credentials / sensitive secrets from any API response
       const dummySession = resolveDummyAdminFromSettings(raw, liveUser);
       const sanitizeDbAndSecrets = (s: Record<string, any>) => {
-        const copy = { ...s };
+        const copy = stripWhatsAppSecretsFromSettings(s);
         if (dummySession.settings && liveUser.role === 'super_admin' && !dummySession.isDummyAdmin) {
           copy.dummyAdminSettings = dummySession.settings;
         } else {
@@ -10823,6 +12692,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         }
         delete copy.apiKeys;
         delete copy.internalSecrets;
+        if (copy.whatsAppSettings && typeof copy.whatsAppSettings === 'object') {
+          copy.whatsAppSettings = {
+            ...copy.whatsAppSettings,
+            ...waSecretFlags,
+          };
+        }
         if (copy.databaseConfig && typeof copy.databaseConfig === 'object') {
           copy.databaseConfig = {
             ...copy.databaseConfig,
@@ -10838,6 +12713,31 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       if (liveUser.role === 'super_admin' && !dummySession.isDummyAdmin) {
         return { settings: sanitizeDbAndSecrets(raw), projection: 'super_admin' };
       }
+
+      const rawWa = raw.whatsAppSettings && typeof raw.whatsAppSettings === 'object' ? raw.whatsAppSettings : {};
+      const safeOperationalWhatsApp = {
+        enabled: Boolean(rawWa.enabled !== false),
+        provider: rawWa.provider || 'wa_link',
+        defaultCountryCode: rawWa.defaultCountryCode || '+94',
+        queueWhenOffline: Boolean(rawWa.queueWhenOffline !== false),
+        autoRetryOfflineOnReconnect: Boolean(rawWa.autoRetryOfflineOnReconnect ?? rawWa.autoFlushOfflineQueueOnReconnect ?? true),
+        fallbackToWaLinkWhenGatewayDown: Boolean(rawWa.fallbackToWaLinkWhenGatewayDown !== false),
+        quietHoursEnabled: Boolean(rawWa.quietHoursEnabled),
+        quietHoursStart: rawWa.quietHoursStart || '21:30',
+        quietHoursEnd: rawWa.quietHoursEnd || '08:30',
+        maxMessagesPerMinute: Number(rawWa.maxMessagesPerMinute ?? rawWa.rateLimitPerMinute ?? 25),
+        crmCooldownHours: Number(rawWa.crmCooldownHours ?? 48),
+        autoRunCrmOnLoad: Boolean(rawWa.autoRunCrmOnLoad),
+        autoSendCreditReminder: Boolean(rawWa.autoSendCreditReminder !== false),
+        autoSendChequeDueAlert: Boolean(rawWa.autoSendChequeDueAlert !== false),
+        autoSendChequeBounceAlert: Boolean(rawWa.autoSendChequeBounceAlert !== false),
+        autoSendTailoringReady: Boolean(rawWa.autoSendTailoringReady !== false),
+        autoSendSupplierDueAlert: Boolean(rawWa.autoSendSupplierDueAlert !== false),
+        autoSendLoyaltyMilestone: Boolean(rawWa.autoSendLoyaltyMilestone !== false),
+        autoSendWinbackAlert: Boolean(rawWa.autoSendWinbackAlert),
+        templates: rawWa.templates || undefined,
+        ...waSecretFlags,
+      };
 
       // Public + POS-safe operational fields only (no databaseConfig, no security/infra internals)
       const publicSafeFields = {
@@ -10871,6 +12771,22 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         customUnits: raw.customUnits || [],
         customPaymentMethods: raw.customPaymentMethods || [],
         customTaxSlabs: raw.customTaxSlabs || [],
+        whatsAppSettings: safeOperationalWhatsApp,
+        ...(raw.featureModules && typeof raw.featureModules === 'object' ? { featureModules: raw.featureModules } : {}),
+        ...(raw.dashboardSettings && typeof raw.dashboardSettings === 'object' ? { dashboardSettings: raw.dashboardSettings } : {}),
+        ...(raw.chequeManagerSettings && typeof raw.chequeManagerSettings === 'object' ? { chequeManagerSettings: raw.chequeManagerSettings } : {}),
+        ...(raw.navbarKpiSettings && typeof raw.navbarKpiSettings === 'object' ? { navbarKpiSettings: raw.navbarKpiSettings } : {}),
+        ...(raw.loyaltySettings && typeof raw.loyaltySettings === 'object' ? { loyaltySettings: raw.loyaltySettings } : {}),
+        ...(raw.receiptColumns && typeof raw.receiptColumns === 'object' ? { receiptColumns: raw.receiptColumns } : {}),
+        ...(raw.invoiceHeader && typeof raw.invoiceHeader === 'object' ? { invoiceHeader: raw.invoiceHeader } : {}),
+        ...(raw.documentPaperSettings && typeof raw.documentPaperSettings === 'object' ? { documentPaperSettings: raw.documentPaperSettings } : {}),
+        ...(Array.isArray(raw.posTerminals) ? { posTerminals: raw.posTerminals } : {}),
+        ...(raw.receiptFontWeight ? { receiptFontWeight: raw.receiptFontWeight } : {}),
+        ...(raw.receiptBaseFontSizePx !== undefined ? { receiptBaseFontSizePx: raw.receiptBaseFontSizePx } : {}),
+        ...(raw.receiptLineHeight !== undefined ? { receiptLineHeight: raw.receiptLineHeight } : {}),
+        ...(raw.selectedReceiptPrinterId ? { selectedReceiptPrinterId: raw.selectedReceiptPrinterId } : {}),
+        ...(raw.selectedBarcodePrinterId ? { selectedBarcodePrinterId: raw.selectedBarcodePrinterId } : {}),
+        ...(raw.themeMode ? { themeMode: raw.themeMode } : {}),
         ...(dummySession.isDummyAdmin && dummySession.settings ? { dummyAdminSettings: dummySession.settings } : {}),
       };
 
@@ -10926,6 +12842,10 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       const canShifts = ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'auditor'].includes(r);
       const canStorefrontSessions = ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor'].includes(r);
       const canSystemAlerts = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant', 'auditor'].includes(r);
+      const canSupplierOps = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'accountant', 'auditor'].includes(r);
+      const canRemnants = ['super_admin', 'branch_admin', 'store_manager', 'inventory_manager', 'cashier', 'accountant', 'auditor', 'staff'].includes(r);
+      const canChats = ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'staff'].includes(r);
+      const canWhatsApp = ['super_admin', 'branch_admin', 'store_manager', 'cashier', 'accountant', 'wholesale_manager', 'tailor_master', 'auditor', 'staff'].includes(r);
       const hideCosts = ['cashier', 'staff', 'cutting_master', 'tailor_master'].includes(r);
       const limit = Math.min(Math.max(1, scope.limit || 200), 200);
       const branch = scope.effectiveBranch || '';
@@ -10975,14 +12895,36 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
       let shiftsOut: Record<string, any>[] = [];
       let storefrontSessionsOut: Record<string, any>[] = [];
       let systemAlertsOut: Record<string, any>[] = [];
+      let branchChatsOut: Record<string, any>[] = [];
+      let dayClosingReportsOut: Record<string, any>[] = [];
+      let interBranchSettlementsOut: Record<string, any>[] = [];
+      let fabricRemnantsOut: Record<string, any>[] = [];
+      let purchaseOrdersOut: Record<string, any>[] = [];
+      let vendorReturnsOut: Record<string, any>[] = [];
+      let supplierPaymentRemindersOut: Record<string, any>[] = [];
+      let rfqsOut: Record<string, any>[] = [];
+      let supplierQuotationsOut: Record<string, any>[] = [];
+      let pricingRulesOut: Record<string, any>[] = [];
+      let storefrontOrdersOut: Record<string, any>[] = [];
+      let whatsAppNotificationsOut: Record<string, any>[] = [];
+      let whatsAppCampaignsOut: Record<string, any>[] = [];
+      let whatsAppCrmRulesOut: Record<string, any>[] = [];
 
       if (conn) {
         const locWhere = branch ? '`locationId` = ?' : '';
         const locParams = branch ? [branch] : [];
+        const locNullableWhere = branch ? '(`locationId` = ? OR `locationId` IS NULL OR `locationId` = \'\')' : '';
         const transferWhere = branch ? '(`fromLocationId` = ? OR `toLocationId` = ?)' : '';
         const transferParams = branch ? [branch, branch] : [];
+        const stnWhere = branch ? '(`sourceLocationId` = ? OR `destinationLocationId` = ? OR `fromLocationId` = ? OR `toLocationId` = ?)' : '';
+        const stnParams = branch ? [branch, branch, branch, branch] : [];
+        const settleWhere = branch ? '(`originLocationId` = ? OR `returningLocationId` = ?)' : '';
+        const settleParams = branch ? [branch, branch] : [];
 
-        const [rets, chqs, ws, tail, xfers, stns, floats, logs, handEx, shfts, sfSess, sysAl] = await Promise.all([
+        const [
+          rets, chqs, ws, tail, xfers, stns, floats, logs, handEx, shfts, sfSess, sysAl,
+          chats, dayCloses, settlements, remnants, pos, vReturns, supRem, rfqs, quotes, pRules, sfOrders, waNotifs, waCamps, waRules,
+        ] = await Promise.all([
           canReturns
             ? safeMysqlList('returns', { whereSql: locWhere, params: locParams, orderBySql: '`date` DESC, `id` DESC' })
             : Promise.resolve([]),
@@ -10999,7 +12941,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             ? safeMysqlList('stock_transfers', { whereSql: transferWhere, params: transferParams, orderBySql: '`id` DESC' })
             : Promise.resolve([]),
           canTransfers
-            ? safeMysqlList('stock_transfer_notes', { whereSql: transferWhere, params: transferParams, orderBySql: '`id` DESC' })
+            ? safeMysqlList('stock_transfer_notes', { whereSql: stnWhere, params: stnParams, orderBySql: '`id` DESC' })
             : Promise.resolve([]),
           canFloatAlerts
             ? safeMysqlList('float_discrepancy_alerts', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
@@ -11019,6 +12961,44 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           canSystemAlerts
             ? safeMysqlList('system_alerts', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
             : Promise.resolve([]),
+          canChats
+            ? safeMysqlList('branch_chats', { whereSql: locWhere, params: locParams, orderBySql: '`lastActivityAt` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canShifts
+            ? safeMysqlList('day_closing_reports', { whereSql: locWhere, params: locParams, orderBySql: '`date` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canReturns
+            ? safeMysqlList('inter_branch_settlements', { whereSql: settleWhere, params: settleParams, orderBySql: '`date` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canRemnants
+            ? safeMysqlList('fabric_remnants', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          canSupplierOps
+            ? safeMysqlList('purchase_orders', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          canSupplierOps
+            ? safeMysqlList('vendor_returns', { whereSql: locWhere, params: locParams, orderBySql: '`date` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canSupplierOps
+            ? safeMysqlList('supplier_payment_reminders', { whereSql: locNullableWhere, params: locParams, orderBySql: '`createdAt` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canSupplierOps
+            ? safeMysqlList('rfqs', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          canSupplierOps
+            ? safeMysqlList('supplier_quotations', { whereSql: locWhere, params: locParams, orderBySql: '`id` DESC' })
+            : Promise.resolve([]),
+          safeMysqlList('pricing_rules', { orderBySql: '`priority` DESC, `id` ASC' }),
+          safeMysqlList('storefront_orders', { whereSql: locNullableWhere, params: locParams, orderBySql: '`id` DESC' }),
+          canWhatsApp
+            ? safeMysqlList('whatsapp_notifications', { whereSql: locNullableWhere, params: locParams, orderBySql: '`sentAt` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canWhatsApp
+            ? safeMysqlList('whatsapp_campaigns', { whereSql: locNullableWhere, params: locParams, orderBySql: '`createdAt` DESC, `id` DESC' })
+            : Promise.resolve([]),
+          canWhatsApp
+            ? safeMysqlList('whatsapp_crm_rules', { whereSql: locNullableWhere, params: locParams, orderBySql: '`id` ASC' })
+            : Promise.resolve([]),
         ]);
 
         returnsOut = rets;
@@ -11033,9 +13013,26 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         shiftsOut = shfts;
         storefrontSessionsOut = sfSess;
         systemAlertsOut = sysAl;
+        branchChatsOut = chats;
+        dayClosingReportsOut = dayCloses;
+        interBranchSettlementsOut = settlements;
+        fabricRemnantsOut = remnants;
+        purchaseOrdersOut = pos;
+        vendorReturnsOut = vReturns;
+        supplierPaymentRemindersOut = supRem;
+        rfqsOut = rfqs;
+        supplierQuotationsOut = quotes;
+        pricingRulesOut = pRules;
+        storefrontOrdersOut = sfOrders;
+        whatsAppNotificationsOut = waNotifs;
+        whatsAppCampaignsOut = waCamps;
+        whatsAppCrmRulesOut = waRules;
       } else if (fsDb) {
         const locFilter = branch ? [{ field: 'locationId', op: '==', value: branch }] : [];
-        const [rets, chqs, ws, tail, xfers, stns, floats, logs, handEx, shfts, sfSess, sysAl] = await Promise.all([
+        const [
+          rets, chqs, ws, tail, xfers, stns, floats, logs, handEx, shfts, sfSess, sysAl,
+          chats, dayCloses, settlements, remnants, pos, vReturns, supRem, rfqs, quotes, pRules, sfOrders, waNotifs, waCamps, waRules,
+        ] = await Promise.all([
           canReturns ? safeFsList('returns', locFilter) : Promise.resolve([]),
           canCheques ? safeFsList('cheques', locFilter) : Promise.resolve([]),
           canWholesale ? safeFsList('wholesaleOrders', locFilter) : Promise.resolve([]),
@@ -11048,7 +13045,24 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           canShifts ? safeFsList('posShifts', locFilter) : Promise.resolve([]),
           canStorefrontSessions ? safeFsList('storefrontSessions', []) : Promise.resolve([]),
           canSystemAlerts ? safeFsList('systemAlerts', locFilter) : Promise.resolve([]),
+          canChats ? safeFsList('branchChats', locFilter) : Promise.resolve([]),
+          canShifts ? safeFsList('dayClosingReports', locFilter) : Promise.resolve([]),
+          canReturns ? safeFsList('interBranchSettlements', []) : Promise.resolve([]),
+          canRemnants ? safeFsList('fabricRemnants', locFilter) : Promise.resolve([]),
+          canSupplierOps ? safeFsList('purchaseOrders', locFilter) : Promise.resolve([]),
+          canSupplierOps ? safeFsList('vendorReturns', locFilter) : Promise.resolve([]),
+          canSupplierOps ? safeFsList('supplierPaymentReminders', []) : Promise.resolve([]),
+          canSupplierOps ? safeFsList('rfqs', []) : Promise.resolve([]),
+          canSupplierOps ? safeFsList('supplierQuotations', []) : Promise.resolve([]),
+          safeFsList('pricingRules', []),
+          safeFsList('storefrontOrders', []),
+          canWhatsApp ? safeFsList('whatsAppNotifications', []) : Promise.resolve([]),
+          canWhatsApp ? safeFsList('whatsAppCampaigns', []) : Promise.resolve([]),
+          canWhatsApp ? safeFsList('whatsAppCrmRules', []) : Promise.resolve([]),
         ]);
+
+        const branchMatchesOrEmpty = (row: Record<string, any>) =>
+          !branch || !row.locationId || String(row.locationId) === branch;
 
         returnsOut = rets;
         chequesOut = chqs;
@@ -11058,7 +13072,12 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           (t) => !branch || t.fromLocationId === branch || t.toLocationId === branch
         );
         stockTransferNotesOut = stns.filter(
-          (t) => !branch || t.fromLocationId === branch || t.toLocationId === branch
+          (t) =>
+            !branch ||
+            t.fromLocationId === branch ||
+            t.toLocationId === branch ||
+            t.sourceLocationId === branch ||
+            t.destinationLocationId === branch
         );
         floatAlertsOut = floats;
         activityLogsOut = logs;
@@ -11066,6 +13085,22 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         shiftsOut = shfts;
         storefrontSessionsOut = sfSess;
         systemAlertsOut = sysAl;
+        branchChatsOut = chats;
+        dayClosingReportsOut = dayCloses;
+        interBranchSettlementsOut = settlements.filter(
+          (s) => !branch || s.originLocationId === branch || s.returningLocationId === branch
+        );
+        fabricRemnantsOut = remnants;
+        purchaseOrdersOut = pos;
+        vendorReturnsOut = vReturns;
+        supplierPaymentRemindersOut = supRem.filter(branchMatchesOrEmpty);
+        rfqsOut = rfqs.filter((q) => !branch || q.locationId === branch || q.branchId === branch);
+        supplierQuotationsOut = quotes.filter((q) => !branch || q.locationId === branch || q.branchId === branch);
+        pricingRulesOut = pRules.filter(branchMatchesOrEmpty);
+        storefrontOrdersOut = sfOrders.filter(branchMatchesOrEmpty);
+        whatsAppNotificationsOut = waNotifs.filter(branchMatchesOrEmpty);
+        whatsAppCampaignsOut = waCamps.filter(branchMatchesOrEmpty);
+        whatsAppCrmRulesOut = waRules.filter(branchMatchesOrEmpty);
       }
 
       // Apply strict numeric normalization & role-based cost redaction
@@ -11075,35 +13110,91 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         const { costReversedTotal: _c, cogsReversed: _g, unitCost: _u, ...safeRow } = n;
         return safeRow;
       });
-      chequesOut = chequesOut.map((row) => coerceNumericFields(row, ['amount']));
-      wholesaleOut = wholesaleOut.map((row) => coerceNumericFields(row, ['totalAmount', 'paidAmount', 'balanceDue']));
+      chequesOut = chequesOut.map((row) => {
+        const n = coerceNumericFields(row, [
+          'amount',
+          'partyAccountDeltaApplied',
+          'endorsedSupplierDeltaApplied',
+          'bankBalanceApplied',
+          'reminderDaysBefore',
+        ]);
+        let parsedReminderConfig = n.reminderConfig;
+        if (!parsedReminderConfig && typeof n.reminderConfigJson === 'string' && n.reminderConfigJson.trim().startsWith('{')) {
+          try { parsedReminderConfig = JSON.parse(n.reminderConfigJson); } catch {}
+        } else if (n.reminderConfigJson && typeof n.reminderConfigJson === 'object') {
+          parsedReminderConfig = n.reminderConfigJson;
+        }
+        let parsedAttachments = n.attachments;
+        if (!parsedAttachments && typeof n.attachmentsJson === 'string' && n.attachmentsJson.trim().startsWith('[')) {
+          try { parsedAttachments = JSON.parse(n.attachmentsJson); } catch {}
+        } else if (Array.isArray(n.attachmentsJson)) {
+          parsedAttachments = n.attachmentsJson;
+        }
+        return {
+          ...n,
+          isOwnCheque: n.isOwnCheque === undefined ? true : Boolean(n.isOwnCheque),
+          isArchived: Boolean(n.isArchived),
+          isThirdPartyEndorsed: Boolean(n.isThirdPartyEndorsed),
+          reminderEnabled: Boolean(n.reminderEnabled),
+          statusHistory: Array.isArray(n.statusHistory) ? n.statusHistory : [],
+          ...(parsedReminderConfig ? { reminderConfig: parsedReminderConfig } : {}),
+          ...(parsedAttachments ? { attachments: parsedAttachments } : {}),
+        };
+      });
+      wholesaleOut = wholesaleOut.map((row) => coerceNumericFields(row, ['subtotal', 'taxAmount', 'shippingCharges', 'totalAmount', 'paidAmount', 'balanceDue', 'baleCount']));
       tailoringOut = tailoringOut.map((row) => {
         const n = coerceNumericFields(row, [
           'fabricMetersConsumed',
           'metersConsumed',
+          'storeFabricMeters',
+          'stitchingCharge',
+          'fabricCharge',
+          'liningCharge',
+          'materialCharge',
           'actualMaterialCost',
           'materialUnitCostAtConsumption',
           'totalAmount',
           'advancePaid',
+          'balanceDue',
         ]);
         if (!hideCosts) return n;
         const { actualMaterialCost: _a, materialUnitCostAtConsumption: _m, ...safeRow } = n;
         return safeRow;
       });
       stockTransferNotesOut = stockTransferNotesOut.map((row) => {
-        const n = coerceNumericFields(row, ['totalQty', 'totalValue', 'inTransitTotalCost']);
+        const n = coerceNumericFields(row, ['totalQty', 'totalMeters', 'totalRolls', 'packageCount', 'totalValue', 'inTransitTotalCost', 'totalVarianceMeters', 'totalVarianceCost']);
         if (!hideCosts) return n;
-        const { inTransitTotalCost: _t, totalValue: _v, ...safeRow } = n;
+        const { inTransitTotalCost: _t, totalValue: _v, totalVarianceCost: _vc, ...safeRow } = n;
         return safeRow;
       });
-      floatAlertsOut = floatAlertsOut.map((row) => coerceNumericFields(row, ['amount', 'expectedCash', 'declaredFloat', 'discrepancyAmount']));
+      floatAlertsOut = floatAlertsOut.map((row) => coerceNumericFields(row, ['amount', 'expectedCash', 'declaredFloat', 'discrepancyAmount', 'previousShiftClosingFloat', 'enteredOpeningFloat']));
       activityLogsOut = activityLogsOut.map((row) => coerceNumericFields(row, ['amount']));
       handExchangesOut = handExchangesOut.map((row) => coerceNumericFields(row, ['amount', 'settledAmount']));
       shiftsOut = shiftsOut.map((row) => coerceNumericFields(row, [
         'openingFloat', 'cashSales', 'cardSales', 'creditSales', 'chequeSales',
         'totalSalesAmount', 'expectedCashAtClose', 'totalBillsProcessed', 'cashRefunds', 'cashExpenses', 'nonSaleCashIn',
       ]));
-      storefrontSessionsOut = storefrontSessionsOut.map((row) => coerceNumericFields(row, ['durationSeconds']));
+      storefrontSessionsOut = storefrontSessionsOut.map((row) => coerceNumericFields(row, ['durationSeconds', 'totalProductViews', 'totalInquiries']));
+      dayClosingReportsOut = dayClosingReportsOut.map((row) => coerceNumericFields(row, [
+        'totalSales', 'grossSales', 'totalGrossSales', 'netSales', 'taxCollected', 'discountGiven', 'totalDiscountsGiven',
+        'billsCount', 'totalInvoicesCount', 'itemsSoldCount', 'totalRefundsAmount', 'cashSalesExpected', 'totalCashSales',
+        'cardSalesTotal', 'totalCardSales', 'upiSalesTotal', 'totalUpiSales', 'chequeSalesTotal', 'totalChequeSales',
+        'creditUdharSalesTotal', 'totalCreditSales', 'openingFloat', 'openingCashFloat', 'cashInExpenses',
+        'expectedCashInDrawer', 'actualCountedCash', 'countedPhysicalCash', 'varianceAmount', 'cashVariance',
+      ]));
+      interBranchSettlementsOut = interBranchSettlementsOut.map((row) => coerceNumericFields(row, ['amount']));
+      fabricRemnantsOut = fabricRemnantsOut.map((row) => coerceNumericFields(row, ['lengthMeters', 'originalRetailPricePerMeter', 'discountPercent', 'totalDiscountedPrice']));
+      purchaseOrdersOut = purchaseOrdersOut.map((row) => coerceNumericFields(row, ['totalAmount', 'paidAmount']));
+      vendorReturnsOut = vendorReturnsOut.map((row) => coerceNumericFields(row, ['totalMeters', 'subtotal', 'taxAdjustment', 'totalDebitAmount']));
+      supplierPaymentRemindersOut = supplierPaymentRemindersOut.map((row) => coerceNumericFields(row, ['amount', 'recurringDay']));
+      supplierQuotationsOut = supplierQuotationsOut.map((row) => coerceNumericFields(row, ['subtotal', 'taxAmount', 'totalAmount', 'grandTotal', 'leadTimeDays']));
+      storefrontOrdersOut = storefrontOrdersOut.map((row) => coerceNumericFields(row, ['subtotal', 'taxAmount', 'shippingCharges', 'grandTotal']));
+      whatsAppNotificationsOut = whatsAppNotificationsOut.map((row) => ({ ...row, createdOffline: Boolean(row.createdOffline) }));
+      whatsAppCampaignsOut = whatsAppCampaignsOut.map((row) => coerceNumericFields(row, ['recipientCount', 'sentCount', 'failedCount', 'queuedOfflineCount']));
+      whatsAppCrmRulesOut = whatsAppCrmRulesOut.map((row) => ({
+        ...coerceNumericFields(row, ['daysOffset', 'cooldownDays', 'minAmountThreshold', 'lastDispatchedCount']),
+        enabled: Boolean(row.enabled),
+      }));
 
       return {
         returns: returnsOut,
@@ -11118,7 +13209,684 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         shifts: shiftsOut,
         storefrontSessions: storefrontSessionsOut,
         systemAlerts: systemAlertsOut,
+        branchChats: branchChatsOut,
+        dayClosingReports: dayClosingReportsOut,
+        interBranchSettlements: interBranchSettlementsOut,
+        fabricRemnants: fabricRemnantsOut,
+        purchaseOrders: purchaseOrdersOut,
+        vendorReturns: vendorReturnsOut,
+        supplierPaymentReminders: supplierPaymentRemindersOut,
+        rfqs: rfqsOut,
+        supplierQuotations: supplierQuotationsOut,
+        pricingRules: pricingRulesOut,
+        storefrontOrders: storefrontOrdersOut,
+        whatsAppNotifications: whatsAppNotificationsOut,
+        whatsAppCampaigns: whatsAppCampaignsOut,
+        whatsAppCrmRules: whatsAppCrmRulesOut,
         branchFilter: branch || 'all',
+      };
+    });
+  });
+
+  // ============================================================================
+  // WHATSAPP MARKETING & AUTOMATED CRM SERVER GATEWAY (MySQL + Firestore Parity)
+  // ============================================================================
+  const waDispatchWindows = new Map<string, number[]>();
+  const checkWhatsAppThrottle = (actorKey: string, maxPerMinute: number): boolean => {
+    const cap = Math.max(1, Math.min(200, Math.round(maxPerMinute || 20)));
+    const now = Date.now();
+    const recent = (waDispatchWindows.get(actorKey) || []).filter((ts) => now - ts < 60_000);
+    if (recent.length >= cap) {
+      waDispatchWindows.set(actorKey, recent);
+      return false;
+    }
+    recent.push(now);
+    waDispatchWindows.set(actorKey, recent);
+    return true;
+  };
+
+  async function loadServerWhatsAppSettingsAndSecrets(ctx: {
+    conn: mysql.Connection | null;
+    fsDb: FirestoreAdminLike | null;
+  }): Promise<{ settings: Record<string, any>; waSettings: Record<string, any>; secrets: WhatsAppProviderSecretBundle }> {
+    let settings: Record<string, any> = {};
+    const secrets: WhatsAppProviderSecretBundle = {
+      metaAccessToken: '',
+      twilioAuthToken: '',
+      customWebhookSecret: '',
+    };
+    if (ctx.conn) {
+      try {
+        const [rows]: any = await ctx.conn.query(
+          'SELECT * FROM `store_settings` WHERE `id` IN (?, ?) LIMIT 2',
+          ['global_config', 'store_main']
+        );
+        const list = Array.isArray(rows) ? rows.map(parseRowJsonFields) : [];
+        const chosen = list.find((r) => r.id === 'global_config') || list[0];
+        if (chosen) {
+          settings =
+            chosen.settingsJson && typeof chosen.settingsJson === 'object' && !Array.isArray(chosen.settingsJson)
+              ? chosen.settingsJson
+              : chosen;
+        }
+      } catch {}
+      try {
+        const [secRows]: any = await ctx.conn.query(
+          'SELECT * FROM `whatsapp_provider_secrets` WHERE `id` = ? LIMIT 1',
+          ['global_config']
+        );
+        const sec = Array.isArray(secRows) ? secRows[0] : null;
+        if (sec) {
+          secrets.metaAccessToken = String(sec.metaAccessToken || '');
+          secrets.twilioAuthToken = String(sec.twilioAuthToken || '');
+          secrets.customWebhookSecret = String(sec.customWebhookSecret || '');
+        }
+      } catch {}
+    } else if (ctx.fsDb) {
+      try {
+        const snap = await ctx.fsDb.collection('storeSettings').doc('global_config').get();
+        settings = snap.exists ? (snap.data() || {}) : {};
+      } catch {}
+      try {
+        const secSnap = await ctx.fsDb.collection('whatsappProviderSecrets').doc('global_config').get();
+        const sec = secSnap.exists ? (secSnap.data() || {}) : null;
+        if (sec) {
+          secrets.metaAccessToken = String(sec.metaAccessToken || '');
+          secrets.twilioAuthToken = String(sec.twilioAuthToken || '');
+          secrets.customWebhookSecret = String(sec.customWebhookSecret || '');
+        }
+      } catch {}
+    }
+    const waSettings = settings.whatsAppSettings && typeof settings.whatsAppSettings === 'object'
+      ? settings.whatsAppSettings
+      : {};
+    return { settings, waSettings, secrets };
+  }
+
+  async function saveWhatsAppNotificationToDb(
+    ctx: { conn: mysql.Connection | null; fsDb: FirestoreAdminLike | null },
+    notif: Record<string, any>
+  ) {
+    if (ctx.conn) {
+      const colSet = await getTableCols(ctx.conn, 'whatsapp_notifications');
+      if (colSet.size === 0) return;
+      const row = { ...notif, createdOffline: notif.createdOffline ? 1 : 0 };
+      await upsertMysqlFiltered(ctx.conn, 'whatsapp_notifications', colSet, row, false, 'id');
+    } else if (ctx.fsDb) {
+      const ref = ctx.fsDb.collection('whatsAppNotifications').doc(String(notif.id));
+      const payload = sanitizePlainForDb(notif);
+      await ctx.fsDb.runTransaction(async (tx) => {
+        tx.set(ref, payload, { merge: true });
+      });
+    }
+  }
+
+  app.post('/api/erp/whatsapp/config/save', apiRateLimiter, async (req, res) => {
+    await runScopedErpQuery(req, res, ['super_admin'], async ({ conn, fsDb, liveUser }) => {
+      const incomingWa = req.body?.whatsAppSettings;
+      if (!incomingWa || typeof incomingWa !== 'object' || Array.isArray(incomingWa)) {
+        throw new RedTeamSecurityError('VALIDATION_FAILED', 'Valid whatsAppSettings configuration object is required.', 400);
+      }
+
+      const webhookUrl = String(incomingWa.customWebhookUrl || '').trim();
+      if (incomingWa.provider === 'custom_webhook' || webhookUrl.length > 0) {
+        const safeCheck = await assertSafeWebhookUrlAsync(webhookUrl);
+        if (safeCheck.ok === false) {
+          throw new RedTeamSecurityError('UNSAFE_WEBHOOK_URL', safeCheck.error, 400);
+        }
+      }
+
+      const loaded = await loadServerWhatsAppSettingsAndSecrets({ conn, fsDb });
+      const cleanWa = stripWhatsAppSecretsFromSettings({ whatsAppSettings: incomingWa }).whatsAppSettings || {};
+      const incomingSecrets = req.body?.secrets && typeof req.body.secrets === 'object' ? req.body.secrets : {};
+      const clearFlags = req.body?.clearSecrets && typeof req.body.clearSecrets === 'object' ? req.body.clearSecrets : {};
+
+      const nextSecrets: WhatsAppProviderSecretBundle = {
+        metaAccessToken: clearFlags.metaAccessToken
+          ? ''
+          : typeof incomingSecrets.metaAccessToken === 'string' && incomingSecrets.metaAccessToken.trim()
+          ? incomingSecrets.metaAccessToken.trim()
+          : loaded.secrets.metaAccessToken,
+        twilioAuthToken: clearFlags.twilioAuthToken
+          ? ''
+          : typeof incomingSecrets.twilioAuthToken === 'string' && incomingSecrets.twilioAuthToken.trim()
+          ? incomingSecrets.twilioAuthToken.trim()
+          : loaded.secrets.twilioAuthToken,
+        customWebhookSecret: clearFlags.customWebhookSecret
+          ? ''
+          : typeof incomingSecrets.customWebhookSecret === 'string' && incomingSecrets.customWebhookSecret.trim()
+          ? incomingSecrets.customWebhookSecret.trim()
+          : loaded.secrets.customWebhookSecret,
+      };
+
+      const flags = {
+        hasMetaAccessToken: Boolean(nextSecrets.metaAccessToken),
+        hasTwilioAuthToken: Boolean(nextSecrets.twilioAuthToken),
+        hasCustomWebhookSecret: Boolean(nextSecrets.customWebhookSecret),
+      };
+      const sanitizedWa = { ...cleanWa, ...flags };
+      const nowIso = new Date().toISOString();
+
+      if (conn) {
+        await conn.beginTransaction();
+        try {
+          const secCols = await getTableCols(conn, 'whatsapp_provider_secrets');
+          if (secCols.size === 0) {
+            throw new RedTeamSecurityError(
+              'SCHEMA_TABLE_MISSING',
+              'Required MySQL table "whatsapp_provider_secrets" does not exist. Run database migrations (migration_010+) first.',
+              503
+            );
+          }
+          const [secExist]: any = await conn.query('SELECT `id` FROM `whatsapp_provider_secrets` WHERE `id` = ? LIMIT 1', ['global_config']);
+          await upsertMysqlFiltered(
+            conn,
+            'whatsapp_provider_secrets',
+            secCols,
+            {
+              id: 'global_config',
+              ...nextSecrets,
+              updatedAt: nowIso,
+              updatedBy: liveUser.name || liveUser.username,
+            },
+            Boolean(secExist?.[0]),
+            'id'
+          );
+
+          const stCols = await getTableCols(conn, 'store_settings');
+          if (stCols.size === 0) {
+            throw new RedTeamSecurityError(
+              'SCHEMA_TABLE_MISSING',
+              'Required MySQL table "store_settings" does not exist. Run database migrations first.',
+              503
+            );
+          }
+          if (!stCols.has('settingsJson')) {
+            throw new RedTeamSecurityError(
+              'SCHEMA_COLUMN_MISSING',
+              'MySQL table "store_settings" is missing the "settingsJson" column. Run database migrations (migration_007+) first.',
+              503
+            );
+          }
+          const nextSettings = {
+            ...loaded.settings,
+            whatsAppSettings: cleanWa,
+            lastSavedToDbAt: nowIso,
+          };
+          const [stExist]: any = await conn.query('SELECT `id` FROM `store_settings` WHERE `id` = ? LIMIT 1', ['global_config']);
+          await upsertMysqlFiltered(
+            conn,
+            'store_settings',
+            stCols,
+            {
+              id: 'global_config',
+              settingsJson: nextSettings,
+              updatedAt: nowIso,
+            },
+            Boolean(stExist?.[0]),
+            'id'
+          );
+          await conn.commit();
+        } catch (err) {
+          try { await conn.rollback(); } catch {}
+          throw err;
+        }
+      } else if (fsDb) {
+        const secRef = fsDb.collection('whatsappProviderSecrets').doc('global_config');
+        const setRef = fsDb.collection('storeSettings').doc('global_config');
+        await fsDb.runTransaction(async (tx) => {
+          tx.set(secRef, {
+            id: 'global_config',
+            ...nextSecrets,
+            updatedAt: nowIso,
+            updatedBy: liveUser.name || liveUser.username,
+          }, { merge: true });
+          tx.set(setRef, {
+            whatsAppSettings: cleanWa,
+            lastSavedToDbAt: nowIso,
+            updatedAt: nowIso,
+          }, { merge: true });
+        });
+      }
+
+      return { whatsAppSettings: sanitizedWa, updatedAt: nowIso };
+    });
+  });
+
+  app.post('/api/erp/whatsapp/send', apiRateLimiter, async (req, res) => {
+    const allowed = [
+      'super_admin', 'branch_admin', 'store_manager', 'cashier',
+      'accountant', 'wholesale_manager', 'tailor_master', 'staff',
+    ];
+    await runScopedErpQuery(req, res, allowed, async ({ conn, fsDb, liveUser, scope }) => {
+      const { waSettings, secrets } = await loadServerWhatsAppSettingsAndSecrets({ conn, fsDb });
+      const phoneNumber = String(req.body?.phoneNumber || '').trim();
+      const customerName = String(req.body?.customerName || 'Customer').trim().slice(0, 150);
+      const messageText = String(req.body?.messageText || '').trim();
+      const type = String(req.body?.type || 'manual_message').slice(0, 48);
+      const bypassQuietHours = Boolean(req.body?.bypassQuietHours);
+      const createdOffline = Boolean(req.body?.createdOffline);
+
+      if (waSettings.enabled === false) {
+        throw new RedTeamSecurityError(
+          'WHATSAPP_DISABLED',
+          'WhatsApp automation engine is disabled in Settings -> WhatsApp.',
+          409
+        );
+      }
+
+      if (!phoneNumber || !messageText) {
+        throw new RedTeamSecurityError('VALIDATION_FAILED', 'Recipient phoneNumber and messageText are required.', 400);
+      }
+
+      if (!bypassQuietHours && isWithinQuietHours(waSettings)) {
+        throw new RedTeamSecurityError(
+          'WHATSAPP_QUIET_HOURS',
+          `Automated dispatch paused during configured quiet hours (${waSettings.quietHoursStart || '21:30'} - ${waSettings.quietHoursEnd || '08:30'}).`,
+          429
+        );
+      }
+
+      const maxPerMin = Number(waSettings.maxMessagesPerMinute ?? waSettings.rateLimitPerMinute ?? 25);
+      if (!checkWhatsAppThrottle(liveUser.id, maxPerMin)) {
+        throw new RedTeamSecurityError(
+          'WHATSAPP_RATE_LIMITED',
+          'WhatsApp dispatch rate limit reached. Wait a moment before sending more messages.',
+          429
+        );
+      }
+
+      const dispatchResult = await dispatchViaWhatsAppProvider({
+        settings: waSettings,
+        secrets,
+        phoneNumber,
+        customerName,
+        messageText,
+        metadata: {
+          type,
+          customerId: req.body?.customerId,
+          supplierId: req.body?.supplierId,
+          referenceId: req.body?.referenceId,
+        },
+      });
+
+      const branch = scope.effectiveBranch || String(req.body?.locationId || liveUser.assignedLocationId || '').trim() || undefined;
+      const nowIso = new Date().toISOString();
+      const notifId = `wa_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const notification = {
+        id: notifId,
+        ...(branch && branch !== 'all' ? { locationId: branch } : {}),
+        ...(req.body?.customerId ? { customerId: String(req.body.customerId) } : {}),
+        ...(req.body?.supplierId ? { supplierId: String(req.body.supplierId) } : {}),
+        customerName,
+        phoneNumber: dispatchResult.normalizedPhone || normalizeWhatsAppPhone(phoneNumber, waSettings.defaultCountryCode),
+        type,
+        status: dispatchResult.ok ? 'sent' : 'failed',
+        provider: dispatchResult.provider,
+        externalMessageId: dispatchResult.externalMessageId || (req.body?.referenceId ? String(req.body.referenceId) : undefined),
+        referenceId: req.body?.referenceId ? String(req.body.referenceId) : undefined,
+        campaignId: req.body?.campaignId ? String(req.body.campaignId) : undefined,
+        crmRuleId: req.body?.crmRuleId ? String(req.body.crmRuleId) : undefined,
+        templateKey: req.body?.templateKey ? String(req.body.templateKey) : undefined,
+        messageText,
+        errorMessage: dispatchResult.errorMessage,
+        waLinkUrl: dispatchResult.waLinkUrl,
+        sentBy: String(req.body?.sentBy || liveUser.name || liveUser.username),
+        sentAt: nowIso,
+        createdOffline,
+      };
+
+      await saveWhatsAppNotificationToDb({ conn, fsDb }, notification);
+      return { notification, dispatchResult };
+    });
+  });
+
+  app.post('/api/erp/whatsapp/test', apiRateLimiter, async (req, res) => {
+    await runScopedErpQuery(req, res, ['super_admin', 'branch_admin', 'store_manager'], async ({ conn, fsDb, liveUser }) => {
+      const phoneNumber = String(req.body?.phoneNumber || '').trim();
+      const messageText = String(req.body?.messageText || 'Test WhatsApp connectivity check from Textile ERP.').trim();
+      if (!phoneNumber) {
+        throw new RedTeamSecurityError('VALIDATION_FAILED', 'Test phone number is required.', 400);
+      }
+      const loaded = await loadServerWhatsAppSettingsAndSecrets({ conn, fsDb });
+      const overrideWa = req.body?.whatsAppSettings && typeof req.body.whatsAppSettings === 'object'
+        ? { ...loaded.waSettings, ...stripWhatsAppSecretsFromSettings({ whatsAppSettings: req.body.whatsAppSettings }).whatsAppSettings }
+        : loaded.waSettings;
+      const overrideSecrets: WhatsAppProviderSecretBundle = {
+        metaAccessToken: String(req.body?.secrets?.metaAccessToken || loaded.secrets.metaAccessToken || ''),
+        twilioAuthToken: String(req.body?.secrets?.twilioAuthToken || loaded.secrets.twilioAuthToken || ''),
+        customWebhookSecret: String(req.body?.secrets?.customWebhookSecret || loaded.secrets.customWebhookSecret || ''),
+      };
+
+      const dispatchResult = await dispatchViaWhatsAppProvider({
+        settings: overrideWa,
+        secrets: overrideSecrets,
+        phoneNumber,
+        customerName: 'Test Recipient',
+        messageText,
+        metadata: { type: 'test_message' },
+      });
+
+      const notif = {
+        id: `wa_test_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        customerName: 'Gateway Test',
+        phoneNumber: dispatchResult.normalizedPhone || phoneNumber,
+        type: 'test_message',
+        status: dispatchResult.ok ? 'sent' : 'failed',
+        provider: dispatchResult.provider,
+        externalMessageId: dispatchResult.externalMessageId,
+        messageText,
+        errorMessage: dispatchResult.errorMessage,
+        waLinkUrl: dispatchResult.waLinkUrl,
+        sentBy: liveUser.name || liveUser.username,
+        sentAt: new Date().toISOString(),
+        createdOffline: false,
+      };
+      await saveWhatsAppNotificationToDb({ conn, fsDb }, notif);
+      return { notification: notif, dispatchResult };
+    });
+  });
+
+  app.post('/api/erp/whatsapp/campaign/launch', apiRateLimiter, async (req, res) => {
+    await runScopedErpQuery(req, res, ['super_admin', 'branch_admin', 'store_manager'], async ({ conn, fsDb, liveUser, scope }) => {
+      const { settings, waSettings, secrets } = await loadServerWhatsAppSettingsAndSecrets({ conn, fsDb });
+      if (waSettings.enabled === false) {
+        throw new RedTeamSecurityError(
+          'WHATSAPP_DISABLED',
+          'WhatsApp automation engine is disabled in Settings -> WhatsApp.',
+          409
+        );
+      }
+
+      const campaignName = String(req.body?.name || '').trim().slice(0, 200);
+      const messageTemplate = String(req.body?.messageTemplate || '').trim();
+      const audienceSegment = String(req.body?.audienceSegment || 'all').slice(0, 48);
+      const audienceFilterCity = req.body?.audienceFilterCity ? String(req.body.audienceFilterCity).slice(0, 128) : undefined;
+      const recipients: any[] = Array.isArray(req.body?.recipients) ? req.body.recipients : [];
+      const ignoreQuietHours = Boolean(req.body?.ignoreQuietHours);
+
+      if (!campaignName || !messageTemplate || recipients.length === 0) {
+        throw new RedTeamSecurityError('VALIDATION_FAILED', 'Campaign name, messageTemplate, and at least one recipient are required.', 400);
+      }
+
+      if (!ignoreQuietHours && isWithinQuietHours(waSettings)) {
+        throw new RedTeamSecurityError(
+          'WHATSAPP_QUIET_HOURS',
+          `Campaign dispatch paused during quiet hours (${waSettings.quietHoursStart || '21:30'} - ${waSettings.quietHoursEnd || '08:30'}). Toggle override or try outside quiet hours.`,
+          429
+        );
+      }
+
+      const maxPerMin = Number(waSettings.maxMessagesPerMinute ?? waSettings.rateLimitPerMinute ?? 25);
+      const maxBatch = Math.max(1, Math.min(200, Number(waSettings.maxCampaignBatchSize || 50)));
+      const sliced = recipients.slice(0, maxBatch);
+      const campaignId = `wacamp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const branch = scope.effectiveBranch || (liveUser.assignedLocationId !== 'all' ? liveUser.assignedLocationId : undefined);
+      const storeName = String(settings.businessName || settings.storeName || 'Our Store');
+      const currency = String(settings.currencySymbol || '₹');
+      const nowIso = new Date().toISOString();
+
+      let sentCount = 0;
+      let failedCount = 0;
+      const logs: Record<string, any>[] = [];
+      const recipientsSummary: Array<{ customerId?: string; name: string; phone: string; status: 'sent' | 'failed' | 'queued_offline'; error?: string }> = [];
+
+      for (const rec of sliced) {
+        const phone = String(rec?.phone || rec?.phoneNumber || '').trim();
+        const name = String(rec?.name || rec?.customerName || 'Customer').trim();
+        if (!phone) continue;
+
+        if (!checkWhatsAppThrottle(`camp:${liveUser.id}`, maxPerMin)) {
+          failedCount += 1;
+          recipientsSummary.push({
+            customerId: rec?.customerId || rec?.id,
+            name,
+            phone,
+            status: 'failed',
+            error: `Rate limit exceeded (${maxPerMin}/min). Try again in a minute.`,
+          });
+          continue;
+        }
+
+        const rendered = interpolateWhatsAppTemplate(messageTemplate, {
+          customerName: name,
+          storeName,
+          city: String(rec?.city || ''),
+          loyaltyPoints: String(rec?.loyaltyPoints ?? 0),
+          outstandingAmount: `${currency}${Number(rec?.outstandingAmount || 0).toFixed(2)}`,
+          promoCode: String(req.body?.promoCode || 'VIP10'),
+          offerText: String(req.body?.offerText || 'New arrivals in store!'),
+        });
+
+        const dispatchRes = await dispatchViaWhatsAppProvider({
+          settings: waSettings,
+          secrets,
+          phoneNumber: phone,
+          customerName: name,
+          messageText: rendered,
+          metadata: { campaignId, type: 'marketing_campaign' },
+        });
+
+        const status = dispatchRes.ok ? 'sent' : 'failed';
+        if (dispatchRes.ok) sentCount += 1;
+        else failedCount += 1;
+
+        const notif = {
+          id: `wa_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+          ...(branch ? { locationId: branch } : {}),
+          ...(rec?.customerId || rec?.id ? { customerId: String(rec.customerId || rec.id) } : {}),
+          customerName: name,
+          phoneNumber: dispatchRes.normalizedPhone || phone,
+          type: 'marketing_campaign',
+          status,
+          provider: dispatchRes.provider,
+          externalMessageId: dispatchRes.externalMessageId,
+          campaignId,
+          templateKey: req.body?.templateKey ? String(req.body.templateKey) : undefined,
+          messageText: rendered,
+          errorMessage: dispatchRes.errorMessage,
+          waLinkUrl: dispatchRes.waLinkUrl,
+          sentBy: liveUser.name || liveUser.username,
+          sentAt: new Date().toISOString(),
+          createdOffline: false,
+        };
+        await saveWhatsAppNotificationToDb({ conn, fsDb }, notif);
+        logs.push(notif);
+        recipientsSummary.push({
+          customerId: rec?.customerId || rec?.id,
+          name,
+          phone: notif.phoneNumber,
+          status,
+          ...(dispatchRes.errorMessage ? { error: dispatchRes.errorMessage } : {}),
+        });
+      }
+
+      const campaign = {
+        id: campaignId,
+        name: campaignName,
+        ...(branch ? { locationId: branch } : {}),
+        ...(req.body?.templateKey ? { templateKey: String(req.body.templateKey) } : {}),
+        messageTemplate,
+        audienceSegment,
+        ...(audienceFilterCity ? { audienceFilterCity } : {}),
+        recipientCount: sliced.length,
+        sentCount,
+        failedCount,
+        queuedOfflineCount: 0,
+        status: failedCount === 0 ? 'completed' : sentCount > 0 ? 'partial' : 'failed',
+        provider: waSettings.provider || 'wa_link',
+        createdAt: nowIso,
+        completedAt: new Date().toISOString(),
+        createdBy: liveUser.name || liveUser.username,
+        recipientsSummary,
+      };
+
+      if (conn) {
+        const colSet = await getTableCols(conn, 'whatsapp_campaigns');
+        if (colSet.size > 0) {
+          await upsertMysqlFiltered(conn, 'whatsapp_campaigns', colSet, campaign, false, 'id');
+        }
+      } else if (fsDb) {
+        const campRef = fsDb.collection('whatsAppCampaigns').doc(campaignId);
+        const payload = sanitizePlainForDb(campaign);
+        await fsDb.runTransaction(async (tx) => {
+          tx.set(campRef, payload, { merge: true });
+        });
+      }
+
+      return { campaign, notifications: logs };
+    });
+  });
+
+  app.post('/api/erp/whatsapp/crm/run', apiRateLimiter, async (req, res) => {
+    await runScopedErpQuery(req, res, ['super_admin', 'branch_admin', 'store_manager', 'accountant'], async ({ conn, fsDb, liveUser, scope }) => {
+      const { waSettings, secrets } = await loadServerWhatsAppSettingsAndSecrets({ conn, fsDb });
+      if (waSettings.enabled === false) {
+        throw new RedTeamSecurityError(
+          'WHATSAPP_DISABLED',
+          'WhatsApp automation engine is disabled in Settings -> WhatsApp.',
+          409
+        );
+      }
+
+      const ignoreQuietHours = Boolean(req.body?.ignoreQuietHours);
+      if (!ignoreQuietHours && isWithinQuietHours(waSettings)) {
+        throw new RedTeamSecurityError(
+          'WHATSAPP_QUIET_HOURS',
+          `Automated CRM dispatch paused during quiet hours (${waSettings.quietHoursStart || '21:30'} - ${waSettings.quietHoursEnd || '08:30'}).`,
+          429
+        );
+      }
+
+      const candidates: any[] = Array.isArray(req.body?.candidates) ? req.body.candidates.slice(0, 150) : [];
+      const branch = scope.effectiveBranch || (liveUser.assignedLocationId !== 'all' ? liveUser.assignedLocationId : undefined);
+      const nowMs = Date.now();
+      const nowIso = new Date().toISOString();
+
+      // Load recent CRM notifications for cooldown deduplication
+      let recentNotifs: Record<string, any>[] = [];
+      if (conn) {
+        try {
+          const [rows]: any = await conn.query(
+            'SELECT `crmRuleId`, `customerId`, `supplierId`, `phoneNumber`, `sentAt` FROM `whatsapp_notifications` WHERE `crmRuleId` IS NOT NULL ORDER BY `sentAt` DESC LIMIT 500'
+          );
+          recentNotifs = Array.isArray(rows) ? rows : [];
+        } catch {}
+      } else if (fsDb) {
+        try {
+          const snap = await fsDb.collection('whatsAppNotifications').limit(500).get();
+          recentNotifs = (snap.docs || []).map((d: any) => d.data());
+        } catch {}
+      }
+
+      const maxPerMin = Number(waSettings.maxMessagesPerMinute ?? waSettings.rateLimitPerMinute ?? 25);
+      let dispatchedCount = 0;
+      let skippedCooldownCount = 0;
+      let failedCount = 0;
+      const notifications: Record<string, any>[] = [];
+      const ruleHitCounts = new Map<string, number>();
+
+      for (const c of candidates) {
+        const ruleId = String(c?.ruleId || '').trim();
+        const phone = String(c?.phoneNumber || '').trim();
+        const customerName = String(c?.customerName || 'Customer').trim();
+        const messageText = String(c?.messageText || '').trim();
+        const cooldownHours =
+          c?.cooldownHours !== undefined && Number.isFinite(Number(c.cooldownHours)) && Number(c.cooldownHours) > 0
+            ? Number(c.cooldownHours)
+            : Math.max(1, Number(c?.cooldownDays || 1)) * 24;
+        if (!ruleId || !phone || !messageText) continue;
+
+        const normPhone = normalizeWhatsAppPhone(phone, waSettings.defaultCountryCode);
+        const cooldownMs = cooldownHours * 3_600_000;
+        const alreadySentRecently = recentNotifs.some((n) => {
+          if (String(n.crmRuleId || '') !== ruleId) return false;
+          const sameRecipient =
+            (c.customerId && String(n.customerId || '') === String(c.customerId)) ||
+            (c.supplierId && String(n.supplierId || '') === String(c.supplierId)) ||
+            (normPhone && normalizeWhatsAppPhone(String(n.phoneNumber || ''), waSettings.defaultCountryCode) === normPhone);
+          if (!sameRecipient) return false;
+          const sentMs = new Date(String(n.sentAt || 0)).getTime();
+          return Number.isFinite(sentMs) && nowMs - sentMs < cooldownMs;
+        });
+
+        if (alreadySentRecently) {
+          skippedCooldownCount += 1;
+          continue;
+        }
+
+        if (!checkWhatsAppThrottle(`crm:${liveUser.id}`, maxPerMin)) {
+          failedCount += 1;
+          continue;
+        }
+
+        const dispatchRes = await dispatchViaWhatsAppProvider({
+          settings: waSettings,
+          secrets,
+          phoneNumber: phone,
+          customerName,
+          messageText,
+          metadata: { crmRuleId: ruleId, type: 'crm_alert', referenceId: c?.referenceId },
+        });
+
+        if (dispatchRes.ok) dispatchedCount += 1;
+        else failedCount += 1;
+        ruleHitCounts.set(ruleId, (ruleHitCounts.get(ruleId) || 0) + (dispatchRes.ok ? 1 : 0));
+
+        const notif = {
+          id: `wa_crm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+          ...(branch ? { locationId: branch } : {}),
+          ...(c?.customerId ? { customerId: String(c.customerId) } : {}),
+          ...(c?.supplierId ? { supplierId: String(c.supplierId) } : {}),
+          customerName,
+          phoneNumber: dispatchRes.normalizedPhone || normPhone || phone,
+          type: 'crm_alert',
+          status: dispatchRes.ok ? 'sent' : 'failed',
+          provider: dispatchRes.provider,
+          externalMessageId: dispatchRes.externalMessageId || (c?.referenceId ? String(c.referenceId) : undefined),
+          crmRuleId: ruleId,
+          templateKey: c?.templateKey ? String(c.templateKey) : undefined,
+          messageText,
+          errorMessage: dispatchRes.errorMessage,
+          waLinkUrl: dispatchRes.waLinkUrl,
+          sentBy: liveUser.name || liveUser.username,
+          sentAt: nowIso,
+          createdOffline: false,
+        };
+        await saveWhatsAppNotificationToDb({ conn, fsDb }, notif);
+        notifications.push(notif);
+        recentNotifs.unshift(notif);
+      }
+
+      // Persist rule run counters
+      for (const [rId, count] of ruleHitCounts.entries()) {
+        if (conn) {
+          try {
+            await conn.query(
+              'UPDATE `whatsapp_crm_rules` SET `lastRunAt` = ?, `lastDispatchedCount` = ?, `updatedAt` = ? WHERE `id` = ?',
+              [nowIso, count, nowIso, rId]
+            );
+          } catch {}
+        } else if (fsDb) {
+          try {
+            const ruleRef = fsDb.collection('whatsAppCrmRules').doc(rId);
+            await fsDb.runTransaction(async (tx) => {
+              tx.set(ruleRef, {
+                lastRunAt: nowIso,
+                lastDispatchedCount: count,
+                updatedAt: nowIso,
+              }, { merge: true });
+            });
+          } catch {}
+        }
+      }
+
+      return {
+        dispatchedCount,
+        skippedCooldownCount,
+        failedCount,
+        notifications,
+        ranAt: nowIso,
       };
     });
   });
@@ -11350,6 +14118,7 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           cashTransactionsR,
           posShiftsR,
           journalEntriesR,
+          chequesR,
           settingsR,
         ] = await Promise.all([
           perms.canViewSales || perms.canViewInventory
@@ -11383,6 +14152,9 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
             : Promise.resolve(emptyRes),
           perms.canViewAccounting
             ? queryAllMysqlRowsPaged(conn, 'journal_entries', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`postingDate` DESC, `id` ASC' })
+            : Promise.resolve(emptyRes),
+          perms.canViewTreasuryAndSuppliers || perms.canViewAccounting
+            ? queryAllMysqlRowsPaged(conn, 'cheques', { whereSql: locWhere || undefined, params: locParams, orderBySql: '`id` DESC' })
             : Promise.resolve(emptyRes),
           queryAllMysqlRowsPaged(conn, 'store_settings', { whereSql: "`id` IN ('global_config', 'store_main')", pageSize: 10, maxSafetyRows: 10 }),
         ]);
@@ -11472,11 +14244,21 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
           customerCreditAccounts: track('customerCreditAccounts', creditAccountsR),
           suppliers: track('suppliers', suppliersR),
           supplierInvoices: track('supplierInvoices', supplierInvoicesR),
-          bankAccounts: track('bankAccounts', bankAccountsR),
+          bankAccounts: track('bankAccounts', bankAccountsR).map((b: any) => ({
+            ...b,
+            balance: toFiniteNum(b.currentBalance ?? b.balance, 0),
+            currentBalance: toFiniteNum(b.currentBalance ?? b.balance, 0),
+          })),
           cashTransactions: track('cashTransactions', cashTransactionsR),
           posShifts: track('posShifts', posShiftsR),
           journalEntries,
           journalLines,
+          cheques: track('cheques', chequesR).map((c: any) => ({
+            ...coerceNumericFields(c, ['amount', 'partyAccountDeltaApplied', 'endorsedSupplierDeltaApplied', 'bankBalanceApplied', 'reminderDaysBefore']),
+            isThirdPartyEndorsed: Boolean(c.isThirdPartyEndorsed),
+            reminderEnabled: Boolean(c.reminderEnabled),
+            statusHistory: Array.isArray(c.statusHistory) ? c.statusHistory : [],
+          })),
           storeSettings: unwrappedSettings,
         };
       } else if (fsDb) {
@@ -12202,5 +14984,277 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
 
       return { type, rows: [], total: 0, limit, offset, hasMore: false, isComplete: true };
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // System Data Backup, Export & Restore (Super Admin Only, MySQL)
+  // ---------------------------------------------------------------------------
+  app.post('/api/db/mysql/export-backup', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider !== 'mysql') {
+      return res.status(409).json({
+        success: false,
+        code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+        error: 'MySQL backup export is blocked while another backend is active.',
+      });
+    }
+    const authCtx = extractIdentityAndOverride(req, res);
+    if (!authCtx) return;
+    const { session: tokenSession } = authCtx;
+    const cfg = resolveEffectiveMysqlConfig(req, res, tokenSession.role);
+    if (!cfg) return;
+
+    let conn: mysql.Connection | null = null;
+    try {
+      conn = await createConnection(cfg);
+      const liveRes = await resolveMySqlLiveStaff(conn, tokenSession.staffId, tokenSession);
+      if (!liveRes.ok || !liveRes.user) {
+        return res.status(liveRes.statusCode || 403).json({
+          success: false,
+          code: liveRes.code || 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: liveRes.error || 'Staff account missing or deactivated.',
+        });
+      }
+      const liveStaff = liveRes.user;
+      if (liveStaff.role !== 'super_admin') {
+        return res.status(403).json({ success: false, code: 'RBAC_FORBIDDEN', error: 'Only Super Admin can export a full MySQL system backup.' });
+      }
+
+      const snapshot: Record<string, any> = {
+        version: '2.7',
+        exportedAt: new Date().toISOString(),
+        sourceBackend: 'mysql',
+      };
+      let totalRecords = 0;
+      const errors: string[] = [];
+
+      // Read store_settings safely (credentials redacted)
+      try {
+        const [settingsRows]: any = await conn.query('SELECT * FROM `store_settings` LIMIT 1');
+        if (Array.isArray(settingsRows) && settingsRows[0]) {
+          const unwrapped = unwrapMysqlStoreSettingsRow(settingsRows[0]);
+          if (unwrapped) snapshot.storeSettings = unwrapped;
+        }
+      } catch (err: any) {
+        if (err?.code !== 'ER_NO_SUCH_TABLE') errors.push(`store_settings: ${err?.message || 'read failed'}`);
+      }
+
+      for (const mapping of SYSTEM_BACKUP_MAPPINGS) {
+        if (!ALLOWED_BACKUP_MYSQL_TABLES.has(mapping.mysqlTable)) continue;
+        try {
+          const [rawRows]: any = await conn.query(`SELECT * FROM \`${mapping.mysqlTable}\``);
+          const list = Array.isArray(rawRows) ? rawRows : [];
+          snapshot[mapping.jsonKey] = list.map((raw: any) => {
+            const parsed = parseRowJsonFields(raw);
+            return mapping.mysqlTable === 'staff_users' ? sanitizeStaffUserForBackup(parsed) : parsed;
+          });
+          totalRecords += snapshot[mapping.jsonKey].length;
+        } catch (err: any) {
+          snapshot[mapping.jsonKey] = [];
+          if (err?.code !== 'ER_NO_SUCH_TABLE') {
+            errors.push(`${mapping.mysqlTable}: ${err?.message || 'read failed'}`);
+          }
+        }
+      }
+
+      return res.json({ success: true, snapshot, totalRecords, errors });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
+    } finally {
+      if (conn) {
+        try { await conn.end(); } catch {}
+      }
+    }
+  });
+
+  app.post('/api/db/mysql/restore-backup', apiRateLimiter, async (req, res) => {
+    const provider = resolveAuthoritativeProvider(req, res);
+    if (!provider) return;
+    if (provider !== 'mysql') {
+      return res.status(409).json({
+        success: false,
+        code: 'AUTHORITATIVE_BACKEND_MISMATCH',
+        error: 'MySQL backup restore is blocked while another backend is active.',
+      });
+    }
+    const authCtx = extractIdentityAndOverride(req, res);
+    if (!authCtx) return;
+    const { session: tokenSession } = authCtx;
+    const cfg = resolveEffectiveMysqlConfig(req, res, tokenSession.role);
+    if (!cfg) return;
+
+    const rawSnapshot = req.body?.snapshot;
+    const mode: 'merge' | 'replace' = req.body?.mode === 'replace' ? 'replace' : 'merge';
+    if (!rawSnapshot || typeof rawSnapshot !== 'object' || Array.isArray(rawSnapshot)) {
+      return res.status(400).json({ success: false, code: 'VALIDATION_FAILED', error: 'A valid backup snapshot object is required.' });
+    }
+    const snapshot = stripPrototypePollutionDeep(rawSnapshot) as Record<string, any>;
+
+    let conn: mysql.Connection | null = null;
+    try {
+      conn = await createConnection(cfg);
+      const liveRes = await resolveMySqlLiveStaff(conn, tokenSession.staffId, tokenSession);
+      if (!liveRes.ok || !liveRes.user) {
+        return res.status(liveRes.statusCode || 403).json({
+          success: false,
+          code: liveRes.code || 'ACCOUNT_INVALID_OR_DEACTIVATED',
+          error: liveRes.error || 'Staff account missing or deactivated.',
+        });
+      }
+      const liveStaff = liveRes.user;
+      if (liveStaff.role !== 'super_admin') {
+        return res.status(403).json({ success: false, code: 'RBAC_FORBIDDEN', error: 'Only Super Admin can restore a full MySQL system backup.' });
+      }
+
+      let restoredCount = 0;
+      const tableCounts: Record<string, number> = {};
+      const errors: string[] = [];
+      let fkDisabled = false;
+
+      await conn.beginTransaction();
+      try {
+        try {
+          await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+          fkDisabled = true;
+        } catch {}
+
+        // 1. Restore store_settings while preserving live databaseConfig & dummy credentials
+        if (snapshot.storeSettings && typeof snapshot.storeSettings === 'object' && !Array.isArray(snapshot.storeSettings)) {
+          try {
+            const cols = await getTableCols(conn, 'store_settings');
+            const [existingRows]: any = await conn.query('SELECT * FROM `store_settings` WHERE `id` = ? LIMIT 1', ['global_config']);
+            const existingRaw = Array.isArray(existingRows) && existingRows[0] ? existingRows[0] : null;
+            let liveSettings: Record<string, any> | null = null;
+            if (existingRaw) {
+              const rawJson = existingRaw.settingsJson ?? existingRaw.settings_json;
+              if (typeof rawJson === 'string' && rawJson.trim().startsWith('{')) {
+                try { liveSettings = JSON.parse(rawJson); } catch { liveSettings = null; }
+              } else if (rawJson && typeof rawJson === 'object') {
+                liveSettings = { ...rawJson };
+              }
+            }
+            const merged = mergePreservedStoreSettings(snapshot.storeSettings, liveSettings);
+            await upsertMysqlFiltered(
+              conn,
+              'store_settings',
+              cols,
+              {
+                id: 'global_config',
+                featureModules: merged.featureModules ? JSON.stringify(merged.featureModules) : null,
+                settingsJson: JSON.stringify(merged),
+                updatedAt: new Date().toISOString(),
+              },
+              Boolean(existingRaw),
+              'id'
+            );
+            tableCounts.store_settings = 1;
+            restoredCount += 1;
+          } catch (err: any) {
+            if (err?.code !== 'ER_NO_SUCH_TABLE') errors.push(`store_settings: ${err?.message || 'restore failed'}`);
+          }
+        }
+
+        // 2. Restore each allowed backup table
+        for (const mapping of SYSTEM_BACKUP_MAPPINGS) {
+          if (!ALLOWED_BACKUP_MYSQL_TABLES.has(mapping.mysqlTable)) continue;
+          const rows = snapshot[mapping.jsonKey];
+          if (!Array.isArray(rows)) continue;
+
+          try {
+            const cols = await getTableCols(conn, mapping.mysqlTable);
+            if (cols.size === 0) continue;
+
+            if (mode === 'replace' && !mapping.preserveOnReplace) {
+              try {
+                await conn.query(`DELETE FROM \`${mapping.mysqlTable}\``);
+              } catch (delErr: any) {
+                if (delErr?.code === 'ER_NO_SUCH_TABLE') continue;
+                throw delErr;
+              }
+            } else if (mode === 'replace' && mapping.mysqlTable === 'staff_users') {
+              // Never lock out the active Super Admin account during restore
+              await conn.query('DELETE FROM `staff_users` WHERE `id` <> ? AND `id` <> ?', [liveStaff.id, 'usr_superadmin']);
+            }
+
+            let count = 0;
+            for (const rawRow of rows) {
+              if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) continue;
+              const prepared = mapRecordForMysqlBackupRestore(mapping.mysqlTable, rawRow);
+              const pkVal = prepared[mapping.idField] ?? prepared.id;
+              if (!pkVal || !isSafeMasterDocId(String(pkVal))) continue;
+              prepared[mapping.idField] = String(pkVal);
+
+              // Preserve active Super Admin role & active flag so caller cannot accidentally lock themselves out
+              if (mapping.mysqlTable === 'staff_users' && String(pkVal) === liveStaff.id) {
+                prepared.role = 'super_admin';
+                prepared.active = 1;
+              }
+
+              const [existing]: any = await conn.query(
+                `SELECT \`${mapping.idField}\` FROM \`${mapping.mysqlTable}\` WHERE \`${mapping.idField}\` = ? LIMIT 1`,
+                [prepared[mapping.idField]]
+              );
+              const isUpdate = Array.isArray(existing) && existing.length > 0;
+              await upsertMysqlFiltered(conn, mapping.mysqlTable, cols, prepared, isUpdate, mapping.idField);
+              count += 1;
+            }
+            tableCounts[mapping.mysqlTable] = count;
+            restoredCount += count;
+          } catch (err: any) {
+            if (err?.code === 'ER_NO_SUCH_TABLE') continue;
+            throw err;
+          }
+        }
+
+        // 3. Record audit trail entry for the restore operation
+        try {
+          const auditCols = await getTableCols(conn, 'audit_events');
+          if (auditCols.size > 0) {
+            await upsertMysqlFiltered(
+              conn,
+              'audit_events',
+              auditCols,
+              {
+                id: `aud_restore_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                eventType: 'SYSTEM_BACKUP_RESTORED',
+                actorId: liveStaff.id,
+                actorName: liveStaff.name || liveStaff.username,
+                actorRole: liveStaff.role,
+                targetEntity: 'system_backup',
+                targetId: String(snapshot.version || 'v2'),
+                summary: `System backup restored (${mode} mode, ${restoredCount} records across ${Object.keys(tableCounts).length} tables)`,
+                createdAt: new Date().toISOString(),
+              },
+              false,
+              'id'
+            );
+          }
+        } catch {}
+
+        await conn.commit();
+      } catch (txErr) {
+        try { await conn.rollback(); } catch {}
+        throw txErr;
+      } finally {
+        if (fkDisabled) {
+          try { await conn.query('SET FOREIGN_KEY_CHECKS = 1'); } catch {}
+        }
+      }
+
+      return res.json({
+        success: true,
+        mode,
+        restoredCount,
+        tableCounts,
+        errors,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: formatMySqlError(err, cfg) });
+    } finally {
+      if (conn) {
+        try { await conn.end(); } catch {}
+      }
+    }
   });
 }

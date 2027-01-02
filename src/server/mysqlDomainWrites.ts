@@ -143,9 +143,20 @@ export interface CustomerCreditTxInput {
   type: 'sale_credit' | 'payment_received' | 'adjustment' | 'credit_note_return';
   amount: number;
   balanceAfter: number;
+  saleId?: string | null;
+  invoiceNumber?: string | null;
+  receiptNumber?: string | null;
+  paymentMode?: string | null;
   referenceNumber?: string | null;
   description?: string;
+  notes?: string;
   createdBy: string;
+  handledBy?: string | null;
+  fromType?: string | null;
+  fromDetails?: string | null;
+  toType?: string | null;
+  toDetails?: string | null;
+  bankAccountId?: string | null;
   date?: string;
 }
 
@@ -155,24 +166,65 @@ export async function createCustomerCreditTxSql(
 ): Promise<void> {
   const amt = roundMoney(Number(input.amount));
   const balAfter = roundMoney(Number(input.balanceAfter));
-  if (!input.id || !input.customerId || !Number.isFinite(amt) || amt <= 0) {
+  const allowZeroMemo = amt === 0 && input.type === 'adjustment';
+  if (!input.id || !input.customerId || !Number.isFinite(amt) || amt < 0 || (!allowZeroMemo && amt <= 0)) {
     throw new Error('INVALID_CREDIT_TX: id, customerId, and positive amount are required.');
   }
   const now = new Date().toISOString();
+  const extendedPayload: Record<string, any> = {
+    id: String(input.id),
+    customerId: String(input.customerId),
+    locationId: String(input.locationId || ''),
+    saleId: input.saleId || null,
+    invoiceNumber: input.invoiceNumber || null,
+    receiptNumber: input.receiptNumber || null,
+    date: input.date || now,
+    type: input.type,
+    amount: amt,
+    balanceAfter: Math.max(0, balAfter),
+    paymentMode: input.paymentMode || null,
+    referenceNumber: input.referenceNumber || null,
+    description: String(input.description || input.notes || '').slice(0, 500),
+    createdBy: String(input.createdBy || 'system').slice(0, 120),
+    handledBy: input.handledBy ? String(input.handledBy).slice(0, 120) : null,
+    fromType: input.fromType || null,
+    fromDetails: input.fromDetails ? String(input.fromDetails).slice(0, 255) : null,
+    toType: input.toType || null,
+    toDetails: input.toDetails ? String(input.toDetails).slice(0, 255) : null,
+    bankAccountId: input.bankAccountId || null,
+    notes: input.notes ? String(input.notes).slice(0, 500) : null,
+  };
+  try {
+    const [colRows]: any = await conn.query('SHOW COLUMNS FROM `customer_credit_txs`');
+    if (Array.isArray(colRows) && colRows.length > 0) {
+      const colSet = new Set(colRows.map((r: any) => String(r.Field)));
+      const entries = Object.entries(extendedPayload).filter(([k, v]) => colSet.has(k) && v !== undefined);
+      if (entries.length > 0) {
+        await conn.query(
+          `INSERT INTO \`customer_credit_txs\` (${entries.map(([k]) => `\`${k}\``).join(', ')}) VALUES (${entries.map(() => '?').join(', ')})`,
+          entries.map(([, v]) => v)
+        );
+        return;
+      }
+    }
+  } catch (err: any) {
+    if (err?.code === 'ER_NO_SUCH_TABLE') return;
+    // Fall through to legacy fixed-column insert for lightweight SQL test harnesses
+  }
   try {
     await conn.query(
       'INSERT INTO `customer_credit_txs` (`id`, `customerId`, `locationId`, `type`, `amount`, `balanceAfter`, `referenceNumber`, `description`, `createdBy`, `date`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
-        String(input.id),
-        String(input.customerId),
-        String(input.locationId || ''),
-        input.type,
-        amt,
-        Math.max(0, balAfter),
-        input.referenceNumber || null,
-        String(input.description || '').slice(0, 500),
-        String(input.createdBy || 'system').slice(0, 120),
-        input.date || now,
+        extendedPayload.id,
+        extendedPayload.customerId,
+        extendedPayload.locationId,
+        extendedPayload.type,
+        extendedPayload.amount,
+        extendedPayload.balanceAfter,
+        extendedPayload.referenceNumber,
+        extendedPayload.description,
+        extendedPayload.createdBy,
+        extendedPayload.date,
       ]
     );
   } catch (err: any) {
@@ -567,30 +619,71 @@ export async function insertSupplierTransactionStrictSql(
   tx: {
     id: string;
     supplierId: string;
+    supplierName?: string;
     locationId: string;
     type: string;
     amount: number;
     paymentMethod?: string;
     referenceNumber?: string;
+    notes?: string;
+    itemsSummary?: string;
+    lineItems?: any;
+    vendorReturnId?: string;
     date: string;
     createdBy: string;
   }
 ): Promise<void> {
   const amt = roundMoney(Number(tx.amount));
-  if (!tx.id || !tx.supplierId || amt <= 0) return;
+  const allowZeroMemo =
+    amt === 0 &&
+    (tx.type === 'cheque_bounce_reversal' || tx.type === 'payment_made' || tx.type === 'debit_note' || Boolean(tx.notes));
+  if (!tx.id || !tx.supplierId || !Number.isFinite(amt) || amt < 0 || (!allowZeroMemo && amt <= 0)) return;
+  const extendedPayload: Record<string, any> = {
+    id: String(tx.id),
+    supplierId: String(tx.supplierId),
+    supplierName: tx.supplierName ? String(tx.supplierName).slice(0, 255) : null,
+    locationId: String(tx.locationId || ''),
+    type: tx.type || 'payment_made',
+    amount: amt,
+    paymentMethod: tx.paymentMethod || 'bank_transfer',
+    referenceNumber: tx.referenceNumber || null,
+    notes: tx.notes ? String(tx.notes).slice(0, 1000) : null,
+    itemsSummary: tx.itemsSummary || null,
+    lineItems: tx.lineItems !== undefined ? JSON.stringify(tx.lineItems) : null,
+    vendorReturnId: tx.vendorReturnId || null,
+    date: tx.date,
+    createdBy: String(tx.createdBy || 'system').slice(0, 120),
+  };
+  try {
+    const [colRows]: any = await conn.query('SHOW COLUMNS FROM `supplier_transactions`');
+    if (Array.isArray(colRows) && colRows.length > 0) {
+      const colSet = new Set(colRows.map((r: any) => String(r.Field)));
+      const entries = Object.entries(extendedPayload).filter(([k, v]) => colSet.has(k) && v !== undefined);
+      if (entries.length > 0) {
+        await conn.query(
+          `INSERT INTO \`supplier_transactions\` (${entries.map(([k]) => `\`${k}\``).join(', ')}) VALUES (${entries.map(() => '?').join(', ')})`,
+          entries.map(([, v]) => v)
+        );
+        return;
+      }
+    }
+  } catch (err: any) {
+    if (err?.code === 'ER_NO_SUCH_TABLE') return;
+    // Fall through to legacy 9-column insert
+  }
   try {
     await conn.query(
       'INSERT INTO `supplier_transactions` (`id`, `supplierId`, `locationId`, `type`, `amount`, `paymentMethod`, `referenceNumber`, `date`, `createdBy`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
-        tx.id,
-        tx.supplierId,
-        tx.locationId,
-        tx.type || 'payment',
+        extendedPayload.id,
+        extendedPayload.supplierId,
+        extendedPayload.locationId,
+        extendedPayload.type,
         amt,
-        tx.paymentMethod || 'bank_transfer',
-        tx.referenceNumber || null,
-        tx.date,
-        tx.createdBy,
+        extendedPayload.paymentMethod,
+        extendedPayload.referenceNumber,
+        extendedPayload.date,
+        extendedPayload.createdBy,
       ]
     );
   } catch (err: any) {
@@ -647,6 +740,7 @@ export async function updateBankBalanceScopedSql(
   params: { bankAccountId: string; branchId: string; deltaAmount: number }
 ): Promise<void> {
   if (!params.bankAccountId) return;
+  const delta = roundMoney(params.deltaAmount);
   try {
     const [rows]: any = await conn.query(
       'SELECT * FROM `bank_accounts` WHERE `id` = ? LIMIT 1 FOR UPDATE',
@@ -658,15 +752,28 @@ export async function updateBankBalanceScopedSql(
         `BANK_ACCOUNT_NOT_FOUND: Bank account "${params.bankAccountId}" does not exist.`
       );
     }
-    if (live.locationId && live.locationId !== 'all' && live.locationId !== params.branchId) {
+    if (live.locationId && live.locationId !== 'all' && params.branchId && live.locationId !== params.branchId) {
       throw new Error(
         `BRANCH_SCOPE_DENIED: Bank account "${params.bankAccountId}" belongs to branch "${live.locationId}", not "${params.branchId}".`
       );
     }
-    await conn.query(
-      'UPDATE `bank_accounts` SET `currentBalance` = COALESCE(`currentBalance`, 0) + ? WHERE `id` = ?',
-      [roundMoney(params.deltaAmount), params.bankAccountId]
-    );
+    const baseBalance = Number(live.currentBalance ?? live.balance ?? 0);
+    const nextBalance = roundMoney(baseBalance + delta);
+    try {
+      await conn.query(
+        'UPDATE `bank_accounts` SET `currentBalance` = ?, `balance` = ? WHERE `id` = ?',
+        [nextBalance, nextBalance, params.bankAccountId]
+      );
+    } catch (updErr: any) {
+      if (updErr?.code === 'ER_BAD_FIELD_ERROR') {
+        await conn.query(
+          'UPDATE `bank_accounts` SET `currentBalance` = ? WHERE `id` = ?',
+          [nextBalance, params.bankAccountId]
+        );
+      } else {
+        throw updErr;
+      }
+    }
   } catch (err: any) {
     if (err?.code === 'ER_NO_SUCH_TABLE' || err?.code === 'ER_BAD_FIELD_ERROR') return;
     throw err;
@@ -746,20 +853,106 @@ export async function insertChequeStrictSql(
     if (String(err?.message || '').startsWith('DUPLICATE_CHEQUE:')) throw err;
     if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
   }
+
+  const normalizedStatus =
+    chequeRecord.status === 'deposited' ||
+    chequeRecord.status === 'presented' ||
+    chequeRecord.status === 'on_hold'
+      ? chequeRecord.status
+      : 'pending';
+  const rawReminderCfg = chequeRecord.reminderConfigJson ?? chequeRecord.reminderConfig;
+  const rawAttachments = chequeRecord.attachmentsJson ?? chequeRecord.attachments;
+  const fullPayload: Record<string, any> = {
+    id: String(chequeRecord.id),
+    chequeNumber: chqNumber,
+    type: String(chequeRecord.type || 'received'),
+    partyId: chequeRecord.partyId ? String(chequeRecord.partyId) : '',
+    partyName: String(chequeRecord.partyName || ''),
+    partyType: chequeRecord.partyType ? String(chequeRecord.partyType) : null,
+    locationId: String(chequeRecord.locationId || ''),
+    amount: roundMoney(Number(chequeRecord.amount || 0)),
+    status: normalizedStatus,
+    issueDate: chequeRecord.issueDate || null,
+    dueDate: chequeRecord.dueDate || null,
+    bankName: chequeRecord.bankName || null,
+    branchName: chequeRecord.branchName || null,
+    accountReference: chequeRecord.accountReference || null,
+    receivedOrIssuedDate: chequeRecord.receivedOrIssuedDate || null,
+    expectedDepositDate: chequeRecord.expectedDepositDate || null,
+    isOwnCheque: chequeRecord.isOwnCheque === false || chequeRecord.isOwnCheque === 0 ? 0 : 1,
+    originalOwnerName: chequeRecord.originalOwnerName || null,
+    originalOwnerAccount: chequeRecord.originalOwnerAccount || null,
+    bankAccountId: chequeRecord.bankAccountId || null,
+    relatedInvoiceOrPo: chequeRecord.relatedInvoiceOrPo || null,
+    relatedSaleId: chequeRecord.relatedSaleId || chequeRecord.referenceId || null,
+    notes: chequeRecord.notes ? String(chequeRecord.notes).slice(0, 1000) : null,
+    accountingState: chequeRecord.accountingState || null,
+    partyAccountDeltaApplied: roundMoney(Number(chequeRecord.partyAccountDeltaApplied || 0)),
+    linkedCustomerTxId: chequeRecord.linkedCustomerTxId || null,
+    linkedSupplierTxId: chequeRecord.linkedSupplierTxId || null,
+    isThirdPartyEndorsed: chequeRecord.isThirdPartyEndorsed ? 1 : 0,
+    bankBalanceApplied: roundMoney(Number(chequeRecord.bankBalanceApplied || 0)),
+    isArchived: chequeRecord.isArchived ? 1 : 0,
+    archivedAt: chequeRecord.archivedAt || null,
+    archivedBy: chequeRecord.archivedBy || null,
+    replacedByChequeId: chequeRecord.replacedByChequeId || null,
+    reminderEnabled: chequeRecord.reminderEnabled ? 1 : 0,
+    reminderDate: chequeRecord.reminderDate || null,
+    reminderDaysBefore: chequeRecord.reminderDaysBefore !== undefined ? Number(chequeRecord.reminderDaysBefore) : 2,
+    reminderNotes: chequeRecord.reminderNotes || null,
+    reminderConfigJson: rawReminderCfg
+      ? typeof rawReminderCfg === 'string'
+        ? rawReminderCfg
+        : JSON.stringify(rawReminderCfg)
+      : null,
+    attachmentsJson: rawAttachments
+      ? typeof rawAttachments === 'string'
+        ? rawAttachments
+        : JSON.stringify(rawAttachments)
+      : null,
+    statusHistory: Array.isArray(chequeRecord.statusHistory)
+      ? JSON.stringify(chequeRecord.statusHistory)
+      : typeof chequeRecord.statusHistory === 'string'
+      ? chequeRecord.statusHistory
+      : null,
+    updatedAt: chequeRecord.updatedAt || new Date().toISOString(),
+  };
+
+  try {
+    const [colRows]: any = await conn.query('SHOW COLUMNS FROM `cheques`');
+    if (Array.isArray(colRows) && colRows.length > 0) {
+      const colSet = new Set(colRows.map((r: any) => String(r.Field)));
+      const entries = Object.entries(fullPayload).filter(([k, v]) => colSet.has(k) && v !== undefined);
+      if (entries.length > 0) {
+        await conn.query(
+          `INSERT INTO \`cheques\` (${entries.map(([k]) => `\`${k}\``).join(', ')}) VALUES (${entries.map(() => '?').join(', ')})`,
+          entries.map(([, v]) => v)
+        );
+        return;
+      }
+    }
+  } catch (err: any) {
+    if (err?.code === 'ER_DUP_ENTRY') {
+      throw new Error(`DUPLICATE_CHEQUE: Cheque #${chqNumber} already exists.`);
+    }
+    if (err?.code === 'ER_NO_SUCH_TABLE') return;
+    // Fall through to legacy 10-column insert for mock harnesses without SHOW COLUMNS
+  }
+
   try {
     await conn.query(
       'INSERT INTO `cheques` (`id`, `chequeNumber`, `type`, `partyId`, `partyName`, `locationId`, `amount`, `status`, `bankName`, `dueDate`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
-        String(chequeRecord.id),
-        chqNumber,
-        String(chequeRecord.type || 'received'),
-        String(chequeRecord.partyId || ''),
-        String(chequeRecord.partyName || ''),
-        String(chequeRecord.locationId || ''),
-        roundMoney(Number(chequeRecord.amount || 0)),
-        'pending',
-        chequeRecord.bankName || null,
-        chequeRecord.dueDate || null,
+        fullPayload.id,
+        fullPayload.chequeNumber,
+        fullPayload.type,
+        fullPayload.partyId,
+        fullPayload.partyName,
+        fullPayload.locationId,
+        fullPayload.amount,
+        fullPayload.status,
+        fullPayload.bankName,
+        fullPayload.dueDate,
       ]
     );
   } catch (err: any) {

@@ -21,6 +21,11 @@ export const ERP_COLLECTIONS = {
   syncIdempotencyKeys: { firestore: 'syncIdempotencyKeys', mysql: 'sync_idempotency_keys' },
   pricingRules: { firestore: 'pricingRules', mysql: 'pricing_rules' },
   storefrontOrders: { firestore: 'storefrontOrders', mysql: 'storefront_orders' },
+  vendorReturns: { firestore: 'vendorReturns', mysql: 'vendor_returns' },
+  supplierPaymentReminders: { firestore: 'supplierPaymentReminders', mysql: 'supplier_payment_reminders' },
+  whatsAppNotifications: { firestore: 'whatsAppNotifications', mysql: 'whatsapp_notifications' },
+  whatsAppCampaigns: { firestore: 'whatsAppCampaigns', mysql: 'whatsapp_campaigns' },
+  whatsAppCrmRules: { firestore: 'whatsAppCrmRules', mysql: 'whatsapp_crm_rules' },
 } as const;
 
 export type ErpCollectionKey = keyof typeof ERP_COLLECTIONS;
@@ -41,6 +46,26 @@ const OPERATIONAL_VIA_SERVER_KEYS = new Set<ErpCollectionKey>([
   'chartOfAccounts',
   'fiscalPeriods',
   'pricingRules',
+  'rfqs',
+  'supplierQuotations',
+  'storefrontOrders',
+  'vendorReturns',
+  'supplierPaymentReminders',
+  'whatsAppNotifications',
+  'whatsAppCampaigns',
+  'whatsAppCrmRules',
+]);
+
+const OPERATIONS_QUERY_KEYS = new Set<ErpCollectionKey>([
+  'rfqs',
+  'supplierQuotations',
+  'pricingRules',
+  'storefrontOrders',
+  'vendorReturns',
+  'supplierPaymentReminders',
+  'whatsAppNotifications',
+  'whatsAppCampaigns',
+  'whatsAppCrmRules',
 ]);
 
 export interface OperationalBatchItem {
@@ -57,7 +82,7 @@ function getClientDbConfigPayload(): Record<string, any> {
 
 export async function fetchErpCollection<T>(key: ErpCollectionKey): Promise<T[] | null> {
   const mapping = ERP_COLLECTIONS[key];
-  if (isMySqlActive()) {
+  if (isMySqlActive() || isFirestoreActive()) {
     if (key === 'journalEntries' || key === 'journalLines') {
       const res = await queryErpScopeFromServer<{ journalEntries?: any[]; journalLines?: any[] }>(
         '/api/erp/query/ledger',
@@ -90,64 +115,29 @@ export async function fetchErpCollection<T>(key: ErpCollectionKey): Promise<T[] 
       if (!res.success || !res.data) return null;
       return (res.data.rows || []) as T[];
     }
+    if (OPERATIONS_QUERY_KEYS.has(key)) {
+      const res = await queryErpScopeFromServer<Record<string, any>>(
+        '/api/erp/query/operations',
+        { limit: 200 }
+      );
+      if (!res.success || !res.data) return null;
+      const list = res.data[key];
+      return Array.isArray(list) ? (list as T[]) : [];
+    }
     if (
-      key === 'rfqs' ||
-      key === 'supplierQuotations' ||
-      key === 'storefrontOrders' ||
       key === 'paymentAllocations' ||
       key === 'inventoryCostSnapshots' ||
       key === 'syncIdempotencyKeys'
     ) {
-      // Broad reads of sensitive transactional/operational tables are disabled
+      // Broad reads of sensitive transactional tables are disabled
       return null;
     }
+  }
+
+  if (isMySqlActive()) {
     return fetchTableFromMySql<T>(mapping.mysql);
   }
   if (isFirestoreActive()) {
-    if (key === 'journalEntries' || key === 'journalLines') {
-      const res = await queryErpScopeFromServer<{ journalEntries?: any[]; journalLines?: any[] }>(
-        '/api/erp/query/ledger',
-        { limit: 200 }
-      );
-      if (!res.success || !res.data) return null;
-      return (key === 'journalEntries' ? res.data.journalEntries : res.data.journalLines) as T[] | null;
-    }
-    if (key === 'stockBalances' || key === 'stockMovements') {
-      const res = await queryErpScopeFromServer<{ stockBalances?: any[]; stockMovements?: any[] }>(
-        '/api/erp/query/stock',
-        { limit: 200 }
-      );
-      if (!res.success || !res.data) return null;
-      return (key === 'stockBalances' ? res.data.stockBalances : res.data.stockMovements) as T[] | null;
-    }
-    if (key === 'supplierInvoices') {
-      const res = await queryErpScopeFromServer<{ supplierInvoices?: any[] }>(
-        '/api/erp/query/suppliers',
-        { limit: 200 }
-      );
-      if (!res.success || !res.data) return null;
-      return (res.data.supplierInvoices || []) as T[];
-    }
-    if (key === 'auditEvents') {
-      const res = await queryErpScopeFromServer<{ rows?: any[] }>(
-        '/api/erp/query/audit-events',
-        { limit: 200 }
-      );
-      if (!res.success || !res.data) return null;
-      return (res.data.rows || []) as T[];
-    }
-    if (
-      key === 'rfqs' ||
-      key === 'supplierQuotations' ||
-      key === 'storefrontOrders' ||
-      key === 'paymentAllocations' ||
-      key === 'inventoryCostSnapshots' ||
-      key === 'syncIdempotencyKeys' ||
-      key === 'pricingRules'
-    ) {
-      // Locked/server-only collections are never directly queried from the client SDK
-      return null;
-    }
     try {
       await ensureAuthReady();
       await waitForTerminalSessionReady();
@@ -161,6 +151,35 @@ export async function fetchErpCollection<T>(key: ErpCollectionKey): Promise<T[] 
   return null;
 }
 
+export async function commitOperationalOps(
+  operations: OperationalBatchItem[],
+  auditNote?: string
+): Promise<{ success: boolean; appliedCount?: number; error?: string }> {
+  const endpoint = isMySqlActive()
+    ? '/api/erp/mysql/operational/commit'
+    : isFirestoreActive()
+    ? '/api/erp/operational/commit'
+    : null;
+
+  if (!endpoint) {
+    if (isProductionEnvironment()) {
+      return { success: false, error: 'Active authoritative backend (MySQL or Firestore) is required.' };
+    }
+    return { success: true, appliedCount: operations.length };
+  }
+  if (!operations || operations.length === 0) {
+    return { success: true, appliedCount: 0 };
+  }
+  const res = await callAuthoritativeErpEndpoint<{ appliedCount?: number }>(
+    endpoint,
+    { operations, ...(auditNote ? { auditNote } : {}) }
+  );
+  if (!res.success) {
+    return { success: false, error: res.error || 'Server rejected operational commit.' };
+  }
+  return { success: true, appliedCount: res.data?.appliedCount ?? operations.length };
+}
+
 export async function commitFirestoreOperationalOps(
   operations: OperationalBatchItem[],
   auditNote?: string
@@ -168,17 +187,7 @@ export async function commitFirestoreOperationalOps(
   if (!isFirestoreActive()) {
     return { success: false, error: 'Firestore is not active.' };
   }
-  if (!operations || operations.length === 0) {
-    return { success: true, appliedCount: 0 };
-  }
-  const res = await callAuthoritativeErpEndpoint<{ appliedCount?: number }>(
-    '/api/erp/operational/commit',
-    { operations, ...(auditNote ? { auditNote } : {}) }
-  );
-  if (!res.success) {
-    return { success: false, error: res.error || 'Server rejected operational Firestore commit.' };
-  }
-  return { success: true, appliedCount: res.data?.appliedCount ?? operations.length };
+  return commitOperationalOps(operations, auditNote);
 }
 
 export async function postServerAuditEvent(
@@ -212,12 +221,7 @@ export async function saveErpRecord<T extends Record<string, any>>(
   const docId = String(record[docIdField] || record.idempotencyKey || '');
   if (!docId) return false;
 
-  if (isMySqlActive()) {
-    const res = await dispatchMySqlMutation(mapping.mysql, 'INSERT', record);
-    return res.success;
-  }
-
-  if (isFirestoreActive()) {
+  if (isMySqlActive() || isFirestoreActive()) {
     if (STRICTLY_SERVER_ATOMIC_ERP_KEYS.has(key)) {
       console.error(
         `[ERP Trust Boundary] Direct client saveErpRecord("${key}") is blocked. Use authoritative /api/erp/* transactions.`
@@ -225,10 +229,10 @@ export async function saveErpRecord<T extends Record<string, any>>(
       return false;
     }
     if (OPERATIONAL_VIA_SERVER_KEYS.has(key)) {
-      const res = await commitFirestoreOperationalOps([
+      const res = await commitOperationalOps([
         {
           op: 'set',
-          collection: mapping.firestore,
+          collection: isMySqlActive() ? mapping.mysql : mapping.firestore,
           docId,
           data: sanitizeFirestorePayload(record),
           merge: true,
@@ -239,6 +243,14 @@ export async function saveErpRecord<T extends Record<string, any>>(
       }
       return res.success;
     }
+  }
+
+  if (isMySqlActive()) {
+    const res = await dispatchMySqlMutation(mapping.mysql, 'INSERT', record);
+    return res.success;
+  }
+
+  if (isFirestoreActive()) {
     try {
       await ensureAuthReady();
       await waitForTerminalSessionReady();
@@ -256,6 +268,35 @@ export async function saveErpRecord<T extends Record<string, any>>(
   return true;
 }
 
+export async function deleteErpRecord(
+  key: ErpCollectionKey,
+  docId: string
+): Promise<boolean> {
+  const cleanId = String(docId || '').trim();
+  if (!cleanId) return false;
+  const mapping = ERP_COLLECTIONS[key];
+
+  if (isMySqlActive() || isFirestoreActive()) {
+    if (STRICTLY_SERVER_ATOMIC_ERP_KEYS.has(key)) {
+      console.error(`[ERP Trust Boundary] Direct client deleteErpRecord("${key}") is blocked.`);
+      return false;
+    }
+    const res = await commitOperationalOps([
+      {
+        op: 'delete',
+        collection: isMySqlActive() ? mapping.mysql : mapping.firestore,
+        docId: cleanId,
+      },
+    ]);
+    return res.success;
+  }
+
+  if (isProductionEnvironment()) {
+    return false;
+  }
+  return true;
+}
+
 export async function bulkSaveErpRecords<T extends Record<string, any>>(
   key: ErpCollectionKey,
   records: T[],
@@ -263,6 +304,37 @@ export async function bulkSaveErpRecords<T extends Record<string, any>>(
 ): Promise<boolean> {
   if (!records || records.length === 0) return true;
   const mapping = ERP_COLLECTIONS[key];
+
+  if (isMySqlActive() || isFirestoreActive()) {
+    if (STRICTLY_SERVER_ATOMIC_ERP_KEYS.has(key)) {
+      console.error(
+        `[ERP Trust Boundary] Direct client bulkSaveErpRecords("${key}") is blocked. Use authoritative /api/erp/* transactions.`
+      );
+      return false;
+    }
+    if (OPERATIONAL_VIA_SERVER_KEYS.has(key)) {
+      const targetCollection = isMySqlActive() ? mapping.mysql : mapping.firestore;
+      const ops: OperationalBatchItem[] = records
+        .map((rec) => {
+          const id = String(rec[docIdField] || rec.idempotencyKey || '');
+          if (!id) return null;
+          return {
+            op: 'set' as const,
+            collection: targetCollection,
+            docId: id,
+            data: sanitizeFirestorePayload(rec),
+            merge: true,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+      if (ops.length === 0) return true;
+      for (let i = 0; i < ops.length; i += 150) {
+        const res = await commitOperationalOps(ops.slice(i, i + 150));
+        if (!res.success) return false;
+      }
+      return true;
+    }
+  }
 
   if (isMySqlActive()) {
     let allOk = true;
@@ -274,33 +346,6 @@ export async function bulkSaveErpRecords<T extends Record<string, any>>(
   }
 
   if (isFirestoreActive()) {
-    if (STRICTLY_SERVER_ATOMIC_ERP_KEYS.has(key)) {
-      console.error(
-        `[ERP Trust Boundary] Direct client bulkSaveErpRecords("${key}") is blocked. Use authoritative /api/erp/* transactions.`
-      );
-      return false;
-    }
-    if (OPERATIONAL_VIA_SERVER_KEYS.has(key)) {
-      const ops: OperationalBatchItem[] = records
-        .map((rec) => {
-          const id = String(rec[docIdField] || rec.idempotencyKey || '');
-          if (!id) return null;
-          return {
-            op: 'set' as const,
-            collection: mapping.firestore,
-            docId: id,
-            data: sanitizeFirestorePayload(rec),
-            merge: true,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x));
-      if (ops.length === 0) return true;
-      for (let i = 0; i < ops.length; i += 150) {
-        const res = await commitFirestoreOperationalOps(ops.slice(i, i + 150));
-        if (!res.success) return false;
-      }
-      return true;
-    }
     try {
       await ensureAuthReady();
       await waitForTerminalSessionReady();

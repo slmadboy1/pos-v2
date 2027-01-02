@@ -187,6 +187,8 @@ export function validateBackupJsonStructure(parsed: any): { valid: boolean; reas
     'vendorReturns',
     'activityLogs',
     'whatsAppNotifications',
+    'whatsAppCampaigns',
+    'whatsAppCrmRules',
     'branchChats',
     'storefrontSessions',
     'floatDiscrepancyAlerts',
@@ -206,6 +208,7 @@ export function validateBackupJsonStructure(parsed: any): { valid: boolean; reas
     'syncIdempotencyKeys',
     'pricingRules',
     'storefrontOrders',
+    'inventoryCostSnapshots',
   ];
 
   for (const field of arrayFields) {
@@ -215,8 +218,15 @@ export function validateBackupJsonStructure(parsed: any): { valid: boolean; reas
   }
 
   // Validate settings if present
-  if ('storeSettings' in parsed && (typeof parsed.storeSettings !== 'object' || parsed.storeSettings === null)) {
+  if ('storeSettings' in parsed && (typeof parsed.storeSettings !== 'object' || parsed.storeSettings === null || Array.isArray(parsed.storeSettings))) {
     return { valid: false, reason: 'Data integrity violation: "storeSettings" must be a valid object.' };
+  }
+  if (
+    'chequeManagerSettings' in parsed &&
+    parsed.chequeManagerSettings !== null &&
+    (typeof parsed.chequeManagerSettings !== 'object' || Array.isArray(parsed.chequeManagerSettings))
+  ) {
+    return { valid: false, reason: 'Data integrity violation: "chequeManagerSettings" must be a valid object.' };
   }
 
   return { valid: true };

@@ -65,6 +65,12 @@ export const ALLOWED_MYSQL_TABLES = new Set<string>([
   'pricing_rules',
   'storefront_orders',
   'staff_credentials_private',
+  'whatsapp_notifications',
+  'whatsapp_campaigns',
+  'whatsapp_crm_rules',
+  'whatsapp_provider_secrets',
+  'supplier_payment_reminders',
+  'vendor_returns',
 ]);
 
 export const IMMUTABLE_LEDGER_TABLES = new Set<string>([
@@ -115,6 +121,7 @@ export const ATOMIC_ERP_ONLY_TABLES = new Set<string>([
   'stock_transfers',
   'inter_branch_settlements',
   'staff_credentials_private',
+  'whatsapp_provider_secrets',
 ]);
 
 export function isAtomicErpOnlyTable(table: string): boolean {
@@ -169,6 +176,11 @@ export const BROAD_READ_DISABLED_TABLES = new Set<string>([
   'system_alerts',
   'branch_chats',
   'pricing_rules',
+  'whatsapp_notifications',
+  'whatsapp_campaigns',
+  'whatsapp_crm_rules',
+  'supplier_payment_reminders',
+  'vendor_returns',
 ]);
 
 export const SUPER_ADMIN_DELETE_TABLES = new Set<string>([
@@ -206,6 +218,11 @@ export const MANAGER_DELETE_TABLES = new Set<string>([
   'supplier_transactions',
   'storefront_sessions',
   'locations',
+  'whatsapp_notifications',
+  'whatsapp_campaigns',
+  'whatsapp_crm_rules',
+  'supplier_payment_reminders',
+  'vendor_returns',
 ]);
 
 /**
@@ -253,6 +270,11 @@ export const OPERATIONAL_WIPE_MYSQL_TABLES: readonly string[] = [
   'audit_events',
   'sync_idempotency_keys',
   'storefront_orders',
+  'whatsapp_notifications',
+  'whatsapp_campaigns',
+  'whatsapp_crm_rules',
+  'supplier_payment_reminders',
+  'vendor_returns',
 ] as const;
 
 const SQL_IDENTIFIER_REGEX = /^[a-zA-Z0-9_]{1,64}$/;
@@ -405,12 +427,12 @@ export function authorizeMySqlOperation(params: {
 
   // READ operations (mirrors firestore.rules + restricts broad dumps of sensitive ERP tables)
   if (operation === 'READ') {
-    if (normalizedTable === 'staff_credentials_private') {
+    if (normalizedTable === 'staff_credentials_private' || normalizedTable === 'whatsapp_provider_secrets') {
       return {
         allowed: false,
         statusCode: 403,
         code: 'CREDENTIAL_ISOLATED',
-        reason: 'Private staff credential hashes cannot be read over client table fetch endpoints.',
+        reason: `Private vault table "${normalizedTable}" cannot be read over client table fetch endpoints.`,
       };
     }
     if (PUBLIC_READ_TABLES.has(normalizedTable)) {
@@ -1449,6 +1471,56 @@ export function authorizeMySqlOperation(params: {
           code: 'MUTATION_VIA_ATOMIC_ERP_ONLY',
           reason: `Authoritative storefront order field "${disallowedKey}" cannot be modified via generic CRUD.`,
         };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'whatsapp_notifications': {
+      if (!staffAllowed || role === 'auditor') {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Operational staff session required for WhatsApp logs.' };
+      }
+      if (typeof data.phoneNumber !== 'string' || !data.phoneNumber.trim() || typeof data.messageText !== 'string') {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'WhatsApp notification requires phoneNumber and messageText.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'whatsapp_campaigns': {
+      if (!managerAllowed) {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Manager or Super Admin authority required for WhatsApp campaigns.' };
+      }
+      if (typeof data.name !== 'string' || !data.name.trim() || typeof data.messageTemplate !== 'string') {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'WhatsApp campaign requires name and messageTemplate.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'whatsapp_crm_rules': {
+      if (!managerAllowed && role !== 'accountant') {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Manager or Accountant authority required for WhatsApp CRM rules.' };
+      }
+      if (typeof data.name !== 'string' || !data.name.trim() || typeof data.triggerType !== 'string') {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'WhatsApp CRM rule requires name and triggerType.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'supplier_payment_reminders': {
+      if (!managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Manager, Inventory Manager, or Accountant authority required for supplier payment reminders.' };
+      }
+      if (typeof data.supplierId !== 'string' || !data.supplierId.trim() || !isValidPrice(Number(data.amount ?? 0))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Supplier payment reminder requires supplierId and non-negative amount.' };
+      }
+      return { allowed: true, statusCode: 200, code: 'OK' };
+    }
+
+    case 'vendor_returns': {
+      if (!managerAllowed && role !== 'inventory_manager' && role !== 'accountant') {
+        return { allowed: false, statusCode: 403, code: 'RBAC_FORBIDDEN', reason: 'Manager, Inventory Manager, or Accountant authority required for vendor returns.' };
+      }
+      if (typeof data.returnNumber !== 'string' || !data.returnNumber.trim() || typeof data.supplierId !== 'string' || !isValidPrice(Number(data.totalDebitAmount ?? 0))) {
+        return { allowed: false, statusCode: 400, code: 'VALIDATION_FAILED', reason: 'Vendor return requires returnNumber, supplierId, and non-negative totalDebitAmount.' };
       }
       return { allowed: true, statusCode: 200, code: 'OK' };
     }

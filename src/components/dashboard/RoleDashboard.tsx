@@ -6,7 +6,9 @@ import { getCurrencySymbol } from '../../utils/currencyUtils';
 import { computePnlMetrics } from '../../utils/profitCalculation';
 import { ActivityLogsModal } from '../activity/ActivityLogsModal';
 import { WebsiteAnalyticsSection } from './WebsiteAnalyticsSection';
-import { ManagementIntelligenceDashboard } from './intelligence/ManagementIntelligenceDashboard';
+import { IntelTab, ManagementIntelligenceDashboard } from './intelligence/ManagementIntelligenceDashboard';
+import { ChequeDashboardWidget } from './ChequeDashboardWidget';
+import { resolveDashboardVisibility } from '../../utils/dashboardVisibility';
 import {
   Store,
   Layers,
@@ -136,7 +138,28 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
   const [resolutionNotes, setResolutionNotes] = React.useState<string>('');
   const [showAuditModal, setShowAuditModal] = React.useState<boolean>(false);
 
-  const canViewExecutiveIntelligence = [
+  const dashVis = useMemo(
+    () => resolveDashboardVisibility(storeSettings.dashboardSettings),
+    [storeSettings.dashboardSettings]
+  );
+
+  const visibleIntelTabs = useMemo<IntelTab[]>(() => {
+    const tabs: IntelTab[] = [];
+    if (dashVis.showIntelOverviewTab) tabs.push('overview');
+    if (dashVis.showIntelProfitTab) tabs.push('profit');
+    if (dashVis.showIntelTextileTab) tabs.push('textile');
+    if (dashVis.showIntelBranchesTab) tabs.push('branches');
+    if (dashVis.showIntelCashTab) tabs.push('cash');
+    return tabs;
+  }, [
+    dashVis.showIntelOverviewTab,
+    dashVis.showIntelProfitTab,
+    dashVis.showIntelTextileTab,
+    dashVis.showIntelBranchesTab,
+    dashVis.showIntelCashTab,
+  ]);
+
+  const isExecutiveRole = [
     'super_admin',
     'branch_admin',
     'store_manager',
@@ -145,34 +168,43 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
     'wholesale_manager',
     'inventory_manager',
   ].includes(userRole);
-  const [dashboardView, setDashboardView] = React.useState<'executive' | 'operations'>(() =>
-    ['super_admin', 'branch_admin', 'store_manager', 'accountant', 'auditor', 'wholesale_manager', 'inventory_manager'].includes(userRole)
-      ? 'executive'
-      : 'operations'
-  );
+  const canViewExecutiveIntelligence =
+    isExecutiveRole && dashVis.showExecutiveIntelligence && visibleIntelTabs.length > 0;
+
+  const preferredView: 'executive' | 'operations' =
+    canViewExecutiveIntelligence && dashVis.defaultViewMode === 'executive' ? 'executive' : 'operations';
+
+  const [dashboardView, setDashboardView] = React.useState<'executive' | 'operations'>(preferredView);
 
   React.useEffect(() => {
-    setDashboardView(canViewExecutiveIntelligence ? 'executive' : 'operations');
-  }, [canViewExecutiveIntelligence, userRole]);
+    setDashboardView(preferredView);
+  }, [preferredView, userRole]);
 
-  // Dashboard RBAC Controls (granular per role / per feature matrix)
-  const canViewSalesKpi = checkModuleFeature('dashboard', 'view_sales_kpi');
-  const canViewInventoryKpi = checkModuleFeature('dashboard', 'view_inventory_kpi') && isInventoryEnabled;
-  const canViewOpsKpi = checkModuleFeature('dashboard', 'view_ops_kpi');
-  const canViewTransfersKpi = checkModuleFeature('dashboard', 'view_transfers_kpi') && isTransfersEnabled;
+  // Dashboard RBAC Controls (granular per role / per feature matrix + global Dashboard Settings)
+  const canViewSalesKpi = dashVis.showKpiCardsRow && dashVis.showSalesKpi && checkModuleFeature('dashboard', 'view_sales_kpi');
+  const canViewInventoryKpi = dashVis.showKpiCardsRow && dashVis.showInventoryKpi && checkModuleFeature('dashboard', 'view_inventory_kpi') && isInventoryEnabled;
+  const canViewOpsKpi = dashVis.showKpiCardsRow && dashVis.showOpsKpi && checkModuleFeature('dashboard', 'view_ops_kpi');
+  const canViewTransfersKpi = dashVis.showKpiCardsRow && dashVis.showTransfersKpi && checkModuleFeature('dashboard', 'view_transfers_kpi') && isTransfersEnabled;
 
-  const canAlertStock = checkModuleFeature('dashboard', 'alerts_stock') && isInventoryEnabled;
-  const canAlertExpiry = (checkModuleFeature('dashboard', 'alerts_expiry') || canAlertStock) && isInventoryEnabled;
-  const canAlertVendors = checkModuleFeature('dashboard', 'alerts_vendors') && isVendorsEnabled;
-  const canAlertCustomers = checkModuleFeature('dashboard', 'alerts_customers') && isCreditEnabled;
-  const canAlertCheques = checkModuleFeature('dashboard', 'alerts_cheques') && isAccountingEnabled;
-  const canAlertFloat = checkModuleFeature('dashboard', 'alerts_float');
-  const canAlertSecurity = checkModuleFeature('dashboard', 'alerts_security');
+  const canAlertStock = dashVis.showOperationalAlertCenter && checkModuleFeature('dashboard', 'alerts_stock') && isInventoryEnabled;
+  const canAlertExpiry = dashVis.showOperationalAlertCenter && (checkModuleFeature('dashboard', 'alerts_expiry') || canAlertStock) && isInventoryEnabled;
+  const canAlertVendors = dashVis.showOperationalAlertCenter && checkModuleFeature('dashboard', 'alerts_vendors') && isVendorsEnabled;
+  const canAlertCustomers = dashVis.showOperationalAlertCenter && checkModuleFeature('dashboard', 'alerts_customers') && isCreditEnabled;
+  const canAlertCheques = dashVis.showOperationalAlertCenter && checkModuleFeature('dashboard', 'alerts_cheques') && isAccountingEnabled;
+  const canViewChequeDashboard =
+    isAccountingEnabled &&
+    checkPermission('canManageCheques') &&
+    checkModuleFeature('accounting', 'cheque_management');
+  const openChequeManagerView = (filter: string) => {
+    navigateTo('accounting', { subTab: 'cheques', filter, timestamp: Date.now() });
+  };
+  const canAlertFloat = dashVis.showFloatAlerts && checkModuleFeature('dashboard', 'alerts_float');
+  const canAlertSecurity = dashVis.showSecurityAlerts && checkModuleFeature('dashboard', 'alerts_security');
   const canResolveAlerts = checkModuleFeature('dashboard', 'resolve_alerts');
 
-  const canViewWebsiteAnalytics = checkModuleFeature('dashboard', 'website_analytics') && isStorefrontEnabled;
-  const canViewQuickActions = checkModuleFeature('dashboard', 'quick_actions');
-  const canViewRoleWorkspace = checkModuleFeature('dashboard', 'role_workspace');
+  const canViewWebsiteAnalytics = dashVis.showWebsiteAnalytics && checkModuleFeature('dashboard', 'website_analytics') && isStorefrontEnabled;
+  const canViewQuickActions = dashVis.showQuickActions && checkModuleFeature('dashboard', 'quick_actions');
+  const canViewRoleWorkspace = dashVis.showRoleWorkspace && checkModuleFeature('dashboard', 'role_workspace');
 
   // Float Discrepancy Alerts for authorized managers / admins
   const activeFloatAlerts = useMemo(() => {
@@ -579,7 +611,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
 
   return (
     <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6 animate-fadeIn">
-      {canViewExecutiveIntelligence && (
+      {canViewExecutiveIntelligence && dashVis.showViewModeSwitcher && (
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
           <div className="inline-flex border border-slate-200 dark:border-slate-700 rounded-lg p-0.5 bg-slate-50 dark:bg-slate-800/70">
             <button
@@ -618,11 +650,23 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       )}
 
       {canViewExecutiveIntelligence && dashboardView === 'executive' ? (
-        <ManagementIntelligenceDashboard
-          currency={currency}
-          defaultBranchId={isGlobalLocation ? 'all' : currentLocation?.id || activeUser.assignedLocationId || 'all'}
-          onNavigate={onNavigate}
-        />
+        <div className="space-y-6">
+          <ManagementIntelligenceDashboard
+            currency={currency}
+            defaultBranchId={isGlobalLocation ? 'all' : currentLocation?.id || activeUser.assignedLocationId || 'all'}
+            onNavigate={onNavigate}
+            visibleTabs={visibleIntelTabs}
+          />
+          {canViewChequeDashboard && dashVis.showChequeWidgetOnExecutive && (
+            <ChequeDashboardWidget
+              cheques={cheques}
+              currency={currency}
+              onOpenChequeView={openChequeManagerView}
+              visibility={dashVis}
+              chequeSettings={storeSettings.chequeManagerSettings}
+            />
+          )}
+        </div>
       ) : (
       <>
       {/* Denied Tab Access Notification */}
@@ -991,6 +1035,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
       )}
 
       {/* Top Welcome & Role Banner */}
+      {dashVis.showWelcomeBanner && (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 shadow-xs relative overflow-hidden">
         <div className="absolute top-0 right-0 w-96 h-96 bg-indigo-500/5 dark:bg-indigo-500/10 rounded-full blur-3xl pointer-events-none" />
 
@@ -1098,6 +1143,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
           )}
         </div>
       </div>
+      )}
 
       {/* KPI Cards Row (Role- & Dashboard-RBAC-Tailored) */}
       {(canViewSalesKpi || canViewInventoryKpi || canViewOpsKpi || canViewTransfersKpi) && (
@@ -1255,8 +1301,19 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
         </div>
       )}
 
+      {/* LIVE CHEQUE MANAGER OVERVIEW (Click any card to open Cheque Manager pre-filtered) */}
+      {canViewChequeDashboard && dashVis.showChequeWidgetOnOperations && (
+        <ChequeDashboardWidget
+          cheques={cheques}
+          currency={currency}
+          onOpenChequeView={openChequeManagerView}
+          visibility={dashVis}
+          chequeSettings={storeSettings.chequeManagerSettings}
+        />
+      )}
+
       {/* OPERATIONAL ALERT CENTER (Click any alert to open its origin module pre-filtered) */}
-      {hasAnyOperationalAlertPermission && (
+      {dashVis.showOperationalAlertCenter && hasAnyOperationalAlertPermission && (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xs overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -2033,6 +2090,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
         )}
 
       {/* 8. GENERAL MODULE ACCESS GRID FOR ALL ROLES (Toggled-off modules completely hidden) */}
+      {dashVis.showModuleDirectory && (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
         <div className="flex items-center justify-between">
           <div>
@@ -2104,6 +2162,7 @@ export const RoleDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) => {
           })}
         </div>
       </div>
+      )}
 
       </>
       )}

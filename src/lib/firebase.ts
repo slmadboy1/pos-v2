@@ -1042,6 +1042,13 @@ export function sanitizeSettingsForCloud(settings: StoreSettings): StoreSettings
       pin: '',
     };
   }
+  if (safe.whatsAppSettings && typeof safe.whatsAppSettings === 'object') {
+    const wa = { ...safe.whatsAppSettings } as Record<string, any>;
+    delete wa.metaAccessToken;
+    delete wa.twilioAuthToken;
+    delete wa.customWebhookSecret;
+    safe.whatsAppSettings = wa as StoreSettings['whatsAppSettings'];
+  }
   return safe;
 }
 
@@ -1399,6 +1406,10 @@ export async function deleteShiftFromFirestore(id: string): Promise<boolean> {
  * Purge/clear all POS shifts and float discrepancy alerts from Firestore DB
  */
 export async function clearAllShiftsFromFirestore(): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
   try {
     const deleteColChunked = async (colName: string) => {
       const colRef = collection(db, colName);
@@ -1707,6 +1718,29 @@ export async function bulkSaveSystemAlertsToFirestore(
   alerts: SystemAlertRecord[],
   forceRetry = false
 ): Promise<number> {
+  if (isMySqlActive()) {
+    if (!alerts || alerts.length === 0) return 0;
+    const cleanForMysql = alerts
+      .map((a) => sanitizeSystemAlertForFirestore(a))
+      .filter((a): a is SystemAlertRecord => Boolean(a));
+    if (cleanForMysql.length === 0) return 0;
+    let saved = 0;
+    const chunkSize = 150;
+    for (let i = 0; i < cleanForMysql.length; i += chunkSize) {
+      const chunk = cleanForMysql.slice(i, i + chunkSize);
+      const res = await callOperationalCommitEndpoint({
+        operations: chunk.map((a) => ({
+          op: 'set',
+          collection: SYSTEM_ALERTS_COLLECTION,
+          docId: a.id,
+          data: a,
+          merge: true,
+        })),
+      });
+      if (res.ok) saved += chunk.length;
+    }
+    return saved;
+  }
   if (!isFirestoreActive()) {
     recordBlockedCrossDatabaseAttempt('firestore');
     return 0;
@@ -1798,6 +1832,24 @@ export async function deleteSystemAlertFromFirestore(alertId: string): Promise<b
 }
 
 export async function clearResolvedSystemAlertsFromFirestore(alertIds: string[]): Promise<number> {
+  if (isMySqlActive()) {
+    const cleanIds = (alertIds || []).filter((id): id is string => Boolean(id));
+    if (cleanIds.length === 0) return 0;
+    let deleted = 0;
+    const chunkSize = 150;
+    for (let i = 0; i < cleanIds.length; i += chunkSize) {
+      const chunk = cleanIds.slice(i, i + chunkSize);
+      const res = await callOperationalCommitEndpoint({
+        operations: chunk.map((id) => ({
+          op: 'delete',
+          collection: SYSTEM_ALERTS_COLLECTION,
+          docId: id,
+        })),
+      });
+      if (res.ok) deleted += chunk.length;
+    }
+    return deleted;
+  }
   if (!isFirestoreActive()) {
     recordBlockedCrossDatabaseAttempt('firestore');
     return 0;
@@ -1933,6 +1985,10 @@ export async function deleteBranchChatFromFirestore(chatId: string): Promise<boo
  * Permanently delete ALL website branch chat sessions from Firestore DB
  */
 export async function clearAllBranchChatsFromFirestore(): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
   try {
     const colRef = collection(db, BRANCH_CHATS_COLLECTION);
     const snap = await withTimeout(getDocs(colRef), 4000);
@@ -3308,6 +3364,10 @@ export async function saveActivityLogToFirestore(log: ActivityLog): Promise<bool
 }
 
 export async function deleteActivityLogFromFirestore(id: string): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
   try {
     const docRef = doc(db, ACTIVITY_LOGS_COLLECTION, id);
     await withTimeout(deleteDoc(docRef), 3500);
@@ -3319,6 +3379,10 @@ export async function deleteActivityLogFromFirestore(id: string): Promise<boolea
 }
 
 export async function clearAllActivityLogsFromFirestore(): Promise<boolean> {
+  if (!isFirestoreActive()) {
+    recordBlockedCrossDatabaseAttempt('firestore');
+    return false;
+  }
   try {
     await ensureAuthReady();
     const colRef = collection(db, ACTIVITY_LOGS_COLLECTION);
@@ -3501,45 +3565,11 @@ export async function wipeFirestoreCollectionsExceptSettings(preserveStaffId?: s
 /**
  * Push all local application datasets to Firestore via authenticated Super Admin server `/api/db/firestore/push-migration`
  */
-export async function pushAllLocalDataToFirestore(data: {
-  storeSettings?: StoreSettings;
-  fabrics?: FabricItem[];
-  staffUsers?: StaffUser[];
-  staffCredentialsPrivate?: StaffPrivateCredentialRecord[];
-  customers?: Customer[];
-  suppliers?: Supplier[];
-  sales?: SaleTransaction[];
-  bankAccounts?: BankAccount[];
-  posShifts?: PosShift[];
-  customerCreditAccounts?: CustomerCreditAccount[];
-  customerCreditTxs?: CustomerCreditTransaction[];
-  tailoringOrders?: TailoringOrder[];
-  cheques?: ChequeRecord[];
-  wholesaleOrders?: WholesaleOrder[];
-  purchaseOrders?: PurchaseOrder[];
-  inwardPurchaseOrders?: InwardPurchaseOrder[];
-  goodsReceivedNotes?: GoodsReceivedNote[];
-  supplierInvoices?: SupplierInvoice[];
-  paymentAllocations?: PaymentAllocation[];
-  rfqs?: RfqRecord[];
-  supplierQuotations?: SupplierQuotation[];
-  stockTransfers?: StockTransfer[];
-  stockTransferNotes?: StockTransferNote[];
-  chartOfAccounts?: ChartOfAccount[];
-  fiscalPeriods?: FiscalPeriod[];
-  stockBalances?: StockBalance[];
-  stockMovements?: StockMovement[];
-  journalEntries?: JournalEntry[];
-  journalLines?: JournalLine[];
-  auditEvents?: AuditEvent[];
-  syncIdempotencyKeys?: SyncIdempotencyRecord[];
-  fabricRemnants?: FabricRemnant[];
-  floatDiscrepancyAlerts?: FloatDiscrepancyAlert[];
-  systemAlerts?: SystemAlertRecord[];
-}): Promise<{ success: boolean; pushedCount: number; errors: string[] }> {
+export async function pushAllLocalDataToFirestore(data: Record<string, any>): Promise<{ success: boolean; pushedCount: number; errors: string[] }> {
   const toDocs = <T extends Record<string, any>>(items?: T[], idField = 'id') =>
-    (items || [])
+    (Array.isArray(items) ? items : [])
       .map((item) => {
+        if (!item || typeof item !== 'object') return null;
         const id = String(
           item[idField] ||
             item.id ||
@@ -3556,40 +3586,70 @@ export async function pushAllLocalDataToFirestore(data: {
   const collections: Record<string, Array<{ id: string; data: Record<string, any> }>> = {
     staffUsers: toDocs(data.staffUsers),
     storeSettings: data.storeSettings
-      ? [{ id: 'global_config', data: sanitizeFirestorePayload(data.storeSettings) }]
+      ? [{ id: 'global_config', data: sanitizeFirestorePayload(sanitizeSettingsForCloud(data.storeSettings)) }]
       : [],
-    fabrics: toDocs(data.fabrics?.map(sanitizeFabricForFirestoreRule)),
+    locations: toDocs(data.locations),
+    fabrics: toDocs(Array.isArray(data.fabrics) ? data.fabrics.map(sanitizeFabricForFirestoreRule) : []),
     customers: toDocs(data.customers),
     suppliers: toDocs(data.suppliers),
+    supplierTransactions: toDocs(data.supplierTransactions),
+    supplierPaymentReminders: toDocs(data.supplierPaymentReminders),
+    vendorReturns: toDocs(data.vendorReturns),
     sales: toDocs(data.sales),
+    returns: toDocs(data.returns),
+    returnVouchers: toDocs(data.returnVouchers),
     bankAccounts: toDocs(data.bankAccounts),
-    posShifts: toDocs(data.posShifts),
+    cashTransactions: toDocs(data.cashTransactions),
+    handExchanges: toDocs(data.handExchanges),
+    posShifts: toDocs(data.posShifts || data.shifts),
+    dayClosingReports: toDocs(data.dayClosingReports),
     customerCreditAccounts: toDocs(data.customerCreditAccounts, 'customerId'),
     customerCreditTxs: toDocs(data.customerCreditTxs),
     tailoringOrders: toDocs(data.tailoringOrders),
     cheques: toDocs(data.cheques),
     wholesaleOrders: toDocs(data.wholesaleOrders),
+    purchaseOrders: toDocs(data.purchaseOrders),
     inwardPurchaseOrders: toDocs(data.inwardPurchaseOrders),
     goodsReceivedNotes: toDocs(data.goodsReceivedNotes),
+    rfqs: toDocs(data.rfqs),
+    supplierQuotations: toDocs(data.supplierQuotations),
     supplierInvoices: toDocs(data.supplierInvoices),
     paymentAllocations: toDocs(data.paymentAllocations),
     stockTransfers: toDocs(data.stockTransfers),
     stockTransferNotes: toDocs(data.stockTransferNotes),
+    interBranchSettlements: toDocs(data.interBranchSettlements),
+    warehouseLocations: toDocs(data.warehouseLocations),
     chartOfAccounts: toDocs(data.chartOfAccounts),
     fiscalPeriods: toDocs(data.fiscalPeriods),
     stockBalances: toDocs(data.stockBalances),
     stockMovements: toDocs(data.stockMovements),
+    inventoryCostSnapshots: toDocs(data.inventoryCostSnapshots),
     journalEntries: toDocs(data.journalEntries),
     journalLines: toDocs(data.journalLines),
     auditEvents: toDocs(data.auditEvents),
+    activityLogs: toDocs(data.activityLogs),
+    pricingRules: toDocs(data.pricingRules),
+    storefrontOrders: toDocs(data.storefrontOrders),
+    storefrontSessions: toDocs(data.storefrontSessions),
+    branchChats: toDocs(data.branchChats),
+    whatsAppNotifications: toDocs(data.whatsAppNotifications),
+    whatsAppCampaigns: toDocs(data.whatsAppCampaigns),
+    whatsAppCrmRules: toDocs(data.whatsAppCrmRules),
     fabricRemnants: toDocs(data.fabricRemnants),
     floatDiscrepancyAlerts: toDocs(data.floatDiscrepancyAlerts),
+    systemAlerts: toDocs(data.systemAlerts),
   };
+
+  // Only include non-empty collections to avoid unnecessary server payload work
+  const filteredCollections: Record<string, Array<{ id: string; data: Record<string, any> }>> = {};
+  for (const [k, docs] of Object.entries(collections)) {
+    if (docs.length > 0) filteredCollections[k] = docs;
+  }
 
   const res = await callFirestoreServerEndpoint<{
     successCount?: number;
     errorCount?: number;
-  }>('/api/db/firestore/push-migration', { collections }, 30000);
+  }>('/api/db/firestore/push-migration', { collections: filteredCollections }, 60000);
 
   if (!res.ok) {
     return {
@@ -3606,6 +3666,37 @@ export async function pushAllLocalDataToFirestore(data: {
       Number(res.data?.errorCount || 0) > 0
         ? [`${res.data?.errorCount} record(s) failed server migration validation.`]
         : [],
+  };
+}
+
+/**
+ * Super Admin full system backup export from authoritative Firestore database.
+ */
+export async function exportAllDataFromFirestore(): Promise<{
+  success: boolean;
+  snapshot?: Record<string, any>;
+  totalRecords: number;
+  errors: string[];
+}> {
+  const res = await callFirestoreServerEndpoint<{
+    snapshot?: Record<string, any>;
+    totalRecords?: number;
+    errors?: string[];
+  }>('/api/db/firestore/export-backup', {}, 45000);
+
+  if (!res.ok || !res.data?.snapshot) {
+    return {
+      success: false,
+      totalRecords: 0,
+      errors: [res.error || 'Server Firestore backup export failed.'],
+    };
+  }
+
+  return {
+    success: true,
+    snapshot: res.data.snapshot,
+    totalRecords: Number(res.data.totalRecords || 0),
+    errors: Array.isArray(res.data.errors) ? res.data.errors : [],
   };
 }
 

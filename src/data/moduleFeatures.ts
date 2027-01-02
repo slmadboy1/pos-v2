@@ -19,6 +19,7 @@ export const SETTINGS_TAB_CATALOG: SettingsTabMeta[] = [
   { key: 'loyalty', label: 'Customer Loyalty Program', desc: 'Points earning rate, redemption thresholds, and VIP tiers', category: 'POS & Operations' },
   { key: 'whatsapp', label: 'WhatsApp Automation', desc: 'Sender profile and auto-send rules for bills & dispatches', category: 'POS & Operations' },
   { key: 'feature_modules', label: 'Feature Modules & Toggles', desc: 'Show or hide navigation modules & operational sub-features system-wide', category: 'POS & Operations' },
+  { key: 'dashboard_settings', label: 'Dashboard & Widgets', desc: 'Toggle which dashboard views, KPI cards, BI tabs, alerts, and cheque widget cards are shown', category: 'POS & Operations' },
   { key: 'locations', label: 'Branches & Showrooms', desc: 'Create showrooms, warehouses, and per-branch custom receipt overrides', category: 'Inventory & Hardware' },
   { key: 'inter_branch_clearing', label: 'Inter-Branch Clearing', desc: 'Cross-branch return settlements and mutual debt reconciliation', category: 'Inventory & Hardware' },
   { key: 'categories', label: 'Master Catalogs & Slabs', desc: 'Categories, fabric weaves, colors, units, and GST tax slabs', category: 'Inventory & Hardware' },
@@ -285,7 +286,7 @@ export const MODULE_FEATURE_GROUPS: ModuleFeatureGroup[] = [
     moduleId: 'settings',
     moduleName: 'System Settings, Sub-Tabs & Audit Controls',
     badge: 'bg-amber-100 text-amber-800 border-amber-300',
-    description: 'Control exact Settings sub-tab visibility (all 23 settings panels), high-risk actions, Feature Module hiding, and Activity Logs',
+    description: 'Control exact Settings sub-tab visibility (all 25 settings panels), high-risk actions, Feature Module hiding, and Activity Logs',
     features: [
       // Legacy & Core Settings Capability Keys
       { id: 'store_profile', key: 'settings:store_profile', label: 'Edit Store Profile & Branding', description: 'Modify company name, tax IDs, terms, and branding assets', category: 'General Actions', actionKind: 'admin' },

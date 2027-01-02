@@ -213,7 +213,34 @@ export function buildAuthoritativeOfflineSyncHandlers(params: {
       return { success: true, status: 'applied', resultDocId: payload?.id };
     },
 
-    general: async (payload) => {
+    general: async (payload, item) => {
+      if (isServerManaged() && payload?._offlineChequeOp === 'register') {
+        const { _offlineChequeOp, _deductImmediately, _isPosDirect, collectionKey, ...cheque } = payload;
+        const res = await callAuthoritativeErpEndpoint<{ status?: string; delta?: ErpMutationDelta }>(
+          '/api/erp/cheques/register',
+          {
+            cheque,
+            deductImmediately: Boolean(_deductImmediately),
+            isPosDirect: Boolean(_isPosDirect),
+            idempotencyKey: item.idempotencyKey,
+          }
+        );
+        return mapEndpointResult(res, cheque?.id);
+      }
+      if (isServerManaged() && payload?._offlineChequeOp === 'endorse') {
+        const res = await callAuthoritativeErpEndpoint<{ status?: string; delta?: ErpMutationDelta }>(
+          '/api/erp/cheques/endorse',
+          {
+            chequeId: payload._chequeId || payload.id,
+            supplierId: payload._supplierId || payload.endorsedToSupplierId,
+            endorsedDate: payload._endorsedDate || payload.endorsedDate,
+            notes: payload._notes,
+            deductSupplierImmediately: Boolean(payload._deductSupplierImmediately),
+            idempotencyKey: item.idempotencyKey,
+          }
+        );
+        return mapEndpointResult(res, payload?._chequeId || payload?.id);
+      }
       if (payload?.id && payload?.collectionKey) {
         const ok = await saveErpRecord(payload.collectionKey, payload);
         if (!ok) {

@@ -736,7 +736,7 @@ describe('CSV Export Safety & Security Invariants', () => {
     expect(revokeObjectUrlSpy).toHaveBeenCalledWith('blob:mock-csv-url');
   });
 
-  it('keeps ATOMIC_ERP_ONLY_TABLES locked at 32 tables', () => {
-    expect(ATOMIC_ERP_ONLY_TABLES.size).toBe(32);
+  it('keeps ATOMIC_ERP_ONLY_TABLES locked at 33 tables', () => {
+    expect(ATOMIC_ERP_ONLY_TABLES.size).toBe(33);
   });
 });

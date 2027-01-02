@@ -45,6 +45,7 @@ import {
   verifyFirestoreStaffCredential,
 } from './src/server/firestoreAuth';
 import {
+  exportAllFirestoreAdmin,
   pushMigrationToFirestoreAdmin,
   wipeOperationalFirestoreAdmin,
 } from './src/server/firestoreErpEngine';
@@ -709,6 +710,104 @@ app.post('/api/public/storefront-order', apiRateLimiter, async (req, res) => {
   }
 });
 
+// Public Web Storefront visitor analytics session tracker (Firestore + MySQL parity)
+app.post('/api/public/storefront-session', apiRateLimiter, async (req, res) => {
+  const body = req.body || {};
+  const sessionId = String(body.id || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,96}$/.test(sessionId)) {
+    return res.status(400).json({ success: false, error: 'Invalid storefront session ID.' });
+  }
+  const durationRaw = Number(body.durationSeconds ?? 0);
+  const durationSeconds = Number.isFinite(durationRaw)
+    ? Math.max(0, Math.min(86400, Math.round(durationRaw)))
+    : 0;
+  const deviceType = ['mobile', 'tablet', 'desktop'].includes(String(body.deviceType))
+    ? String(body.deviceType)
+    : 'desktop';
+  const entryMode = ['direct', 'qr_branch', 'customer_portal'].includes(String(body.entryMode))
+    ? String(body.entryMode)
+    : 'direct';
+  const nowIso = new Date().toISOString();
+  const payload = {
+    id: sessionId,
+    visitorId: String(body.visitorId || '').slice(0, 96),
+    isReturningVisitor: Boolean(body.isReturningVisitor),
+    startedAt: typeof body.startedAt === 'string' ? body.startedAt.slice(0, 64) : nowIso,
+    lastActiveAt: typeof body.lastActiveAt === 'string' ? body.lastActiveAt.slice(0, 64) : nowIso,
+    durationSeconds,
+    deviceType,
+    entryMode,
+    isStaffPreview: Boolean(body.isStaffPreview),
+    totalProductViews: Math.max(0, Math.min(10000, Math.round(Number(body.totalProductViews || 0)))),
+    totalInquiries: Math.max(0, Math.min(1000, Math.round(Number(body.totalInquiries || 0)))),
+    productViews: Array.isArray(body.productViews) ? body.productViews.slice(0, 50) : [],
+    categoriesBrowsed: Array.isArray(body.categoriesBrowsed) ? body.categoriesBrowsed.slice(0, 20) : [],
+    searchQueries: Array.isArray(body.searchQueries) ? body.searchQueries.slice(0, 20) : [],
+    offersFilterUsed: Boolean(body.offersFilterUsed),
+    timestamp: nowIso,
+  };
+
+  const state = resolveSystemDatabaseState({
+    firebaseConfigured: getFirebaseProjectConfig().configured,
+  });
+
+  if (state.effectiveAuthoritativeBackend === 'firestore') {
+    try {
+      const fsDb = getAdminFirestore();
+      await fsDb.collection('storefrontSessions').doc(sessionId).set(payload, { merge: true });
+      return res.json({ success: true, id: sessionId });
+    } catch {
+      return res.status(500).json({ success: false, error: 'Failed to save storefront session.' });
+    }
+  }
+
+  const cfgCheck = resolveMysqlConfigForRequest(undefined, {});
+  if (!cfgCheck.allowed || !cfgCheck.config) {
+    return res.status(200).json({ success: true, id: sessionId, skipped: true });
+  }
+
+  let conn: mysql.Connection | null = null;
+  try {
+    conn = await openPinnedMySqlConnection(cfgCheck.config);
+    const [colRows]: any = await conn.query(
+      'SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+      ['storefront_sessions']
+    );
+    const colSet = new Set<string>(
+      Array.isArray(colRows) ? colRows.map((r: any) => String(r.COLUMN_NAME || '')) : []
+    );
+    if (colSet.size === 0) {
+      await conn.end();
+      return res.json({ success: true, id: sessionId, skipped: true });
+    }
+
+    const rowData: Record<string, any> = {};
+    for (const [k, v] of Object.entries(payload)) {
+      if (!colSet.has(k)) continue;
+      if (typeof v === 'boolean') rowData[k] = v ? 1 : 0;
+      else if (Array.isArray(v) || (v && typeof v === 'object')) rowData[k] = JSON.stringify(v);
+      else rowData[k] = v;
+    }
+
+    const cols = Object.keys(rowData);
+    const placeholders = cols.map(() => '?').join(', ');
+    const updates = cols
+      .filter((c) => c !== 'id' && c !== 'startedAt')
+      .map((c) => `\`${c}\` = VALUES(\`${c}\`)`)
+      .join(', ');
+    await conn.query(
+      `INSERT INTO \`storefront_sessions\` (${cols.map((c) => `\`${c}\``).join(', ')}) VALUES (${placeholders}) ON DUPLICATE KEY UPDATE ${updates || '`id` = VALUES(`id`)'}`,
+      cols.map((c) => rowData[c])
+    );
+    await conn.end();
+    conn = null;
+    return res.json({ success: true, id: sessionId });
+  } catch {
+    if (conn) try { await conn.end(); } catch {}
+    return res.status(500).json({ success: false, error: 'Failed to save storefront session.' });
+  }
+});
+
 // Non-sensitive capabilities, Firebase config setup, and server-persisted authoritative backend selection
 registerSystemProvisioningRoutes({
   app,
@@ -1310,6 +1409,77 @@ app.post('/api/db/firestore/wipe-operational', apiRateLimiter, async (req, res) 
     return res.status(500).json({
       success: false,
       error: sanitizeServerErrorMessage(err, 'Firestore wipe failed.'),
+    });
+  }
+});
+
+app.post('/api/db/firestore/export-backup', apiRateLimiter, async (req, res) => {
+  const activeProvider = enforceBackendExclusivity(res, 'firestore');
+  if (!activeProvider) return;
+  const session = extractRequestSession(req);
+  if (!session) {
+    return res.status(401).json({
+      success: false,
+      code: 'UNAUTHORIZED',
+      error: 'Verified Super Admin session required to export a full Firestore backup.',
+    });
+  }
+  try {
+    const fsDb = getAdminFirestore();
+    const liveActor = await resolveFirestoreLiveStaff(fsDb, session.staffId);
+    if (!liveActor) {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_INVALID_OR_DEACTIVATED',
+        error: 'Staff account missing or deactivated.',
+      });
+    }
+    if (Number(session.sessionVersion ?? 1) !== liveActor.sessionVersion) {
+      return res.status(401).json({
+        success: false,
+        code: 'SESSION_REVOKED',
+        error: 'Session has been invalidated. Please sign in again.',
+      });
+    }
+    if (liveActor.role !== 'super_admin') {
+      return res.status(403).json({
+        success: false,
+        code: 'RBAC_FORBIDDEN',
+        error: 'Only Super Admin can export a full Firestore backup.',
+      });
+    }
+    const exported = await exportAllFirestoreAdmin({ db: fsDb });
+    const snapshot: Record<string, any> = {
+      version: '2.7',
+      exportedAt: new Date().toISOString(),
+      sourceBackend: 'firestore',
+    };
+    for (const [col, docs] of Object.entries(exported.collections)) {
+      if (col === 'storeSettings') {
+        const cfg = docs.find((d) => d.id === 'global_config') || docs[0];
+        if (cfg?.data) snapshot.storeSettings = cfg.data;
+        continue;
+      }
+      const key = col === 'posShifts' ? 'shifts' : col;
+      snapshot[key] = docs.map((d) => ({ id: d.id, ...d.data }));
+    }
+    return res.json({
+      success: true,
+      snapshot,
+      totalRecords: exported.totalRecords,
+      errors: exported.errors,
+    });
+  } catch (err: any) {
+    if (isFirestoreAdminPermissionError(err)) {
+      return res.status(503).json({
+        success: false,
+        code: 'FIRESTORE_ADMIN_IAM_REQUIRED',
+        error: 'Backend Firestore access requires Cloud IAM permission (roles/datastore.user).',
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: sanitizeServerErrorMessage(err, 'Firestore backup export failed.'),
     });
   }
 });

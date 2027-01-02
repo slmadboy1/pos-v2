@@ -721,7 +721,9 @@ describe('Blockers 1–3: Least-Privilege Server Projections for /fabrics, /cust
       const adminSet = await post('/api/erp/query/settings', { config: { activeProvider: 'firestore' } }, adminTok);
       expect(adminSet.status).toBe(200);
       expect(adminSet.data.projection).toBe('super_admin');
-      expect(adminSet.data.settings.dummyAdminSettings).toBeUndefined();
+      expect(adminSet.data.settings.dummyAdminSettings?.internalToken).toBeUndefined();
+      expect(adminSet.data.settings.dummyAdminSettings?.password).toBe('');
+      expect(adminSet.data.settings.dummyAdminSettings?.pin).toBe('');
       expect(adminSet.data.settings.databaseConfig.password).toBe('');
       expect(adminSet.data.settings.databaseConfig.connectionUri).toContain(':***@');
       expect(adminSet.data.settings.databaseConfig.connectionUri).not.toContain('URI_SECRET_PASS');

@@ -11,4 +11,3 @@ data/erp-authority.json
 *.enc.json
 *.key
 firebase-adminsdk-*.json
-
