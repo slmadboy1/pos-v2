@@ -86,27 +86,51 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
     return staffUsers.find((u) => u.id === selectedUserId) || null;
   }, [selectedUserId, staffUsers]);
 
+  // Normalize rows from both MySQL (action/actorId/performedBy/targetId) and Firestore (actionType/operatorId/operatorName/referenceId)
+  const normalizedLogs = useMemo<ActivityLog[]>(() => {
+    return (Array.isArray(activityLogs) ? activityLogs : []).map((raw) => {
+      const r = raw as ActivityLog & {
+        action?: string;
+        actorId?: string;
+        performedBy?: string;
+        targetId?: string;
+      };
+      return {
+        ...r,
+        id: String(r.id || ''),
+        timestamp: String(r.timestamp || ''),
+        actionType: String(r.actionType || r.action || 'system') as ActivityLog['actionType'],
+        operatorId: String(r.operatorId || r.actorId || ''),
+        operatorName: String(r.operatorName || r.performedBy || 'System'),
+        summary: String(r.summary || ''),
+        details: r.details ? String(r.details) : undefined,
+        referenceId: r.referenceId || r.targetId ? String(r.referenceId || r.targetId) : undefined,
+      };
+    });
+  }, [activityLogs]);
+
   // Compute the selected user's latest shift start event timestamp
   const latestShiftStartLog = useMemo(() => {
     if (!selectedUserObj) return null;
-    const shiftLogs = activityLogs.filter(
+    const shiftLogs = normalizedLogs.filter(
       (l) =>
-        (l.operatorId === selectedUserObj.id || l.operatorName.toLowerCase() === selectedUserObj.name.toLowerCase()) &&
+        (l.operatorId === selectedUserObj.id ||
+          (l.operatorName || '').toLowerCase() === selectedUserObj.name.toLowerCase()) &&
         l.actionType === 'shift_start'
     );
     if (shiftLogs.length === 0) return null;
     return shiftLogs.reduce((latest, current) => {
       return new Date(current.timestamp).getTime() > new Date(latest.timestamp).getTime() ? current : latest;
     });
-  }, [activityLogs, selectedUserObj]);
+  }, [normalizedLogs, selectedUserObj]);
 
   const filteredLogs = useMemo(() => {
-    return activityLogs.filter((log) => {
+    return normalizedLogs.filter((log) => {
       // User / Operator filter
       if (selectedUserObj) {
         const matchesUser =
           log.operatorId === selectedUserObj.id ||
-          log.operatorName.toLowerCase() === selectedUserObj.name.toLowerCase();
+          (log.operatorName || '').toLowerCase() === selectedUserObj.name.toLowerCase();
         if (!matchesUser) return false;
 
         // If 'since_shift' filter is active, only include events from latest shift_start onwards
@@ -134,21 +158,23 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
       const q = searchQuery.toLowerCase().trim();
       const matchesSearch =
         !q ||
-        log.summary.toLowerCase().includes(q) ||
+        (log.summary || '').toLowerCase().includes(q) ||
         (log.details && log.details.toLowerCase().includes(q)) ||
-        log.operatorName.toLowerCase().includes(q) ||
+        (log.operatorName || '').toLowerCase().includes(q) ||
         (log.referenceId && log.referenceId.toLowerCase().includes(q)) ||
-        log.id.toLowerCase().includes(q);
+        (log.id || '').toLowerCase().includes(q);
 
       return matchesType && matchesStatus && matchesSearch;
     });
-  }, [activityLogs, selectedUserObj, shiftFilterMode, latestShiftStartLog, selectedActionType, statusFilter, searchQuery]);
+  }, [normalizedLogs, selectedUserObj, shiftFilterMode, latestShiftStartLog, selectedActionType, statusFilter, searchQuery]);
 
   // Statistics for selected user
   const userActionStats = useMemo(() => {
     if (!selectedUserObj) return null;
-    const allUserLogs = activityLogs.filter(
-      (l) => l.operatorId === selectedUserObj.id || l.operatorName.toLowerCase() === selectedUserObj.name.toLowerCase()
+    const allUserLogs = normalizedLogs.filter(
+      (l) =>
+        l.operatorId === selectedUserObj.id ||
+        (l.operatorName || '').toLowerCase() === selectedUserObj.name.toLowerCase()
     );
     const deletedByUser = allUserLogs.filter(isLogDeleted).length;
     const editedByUser = allUserLogs.filter(isLogEdited).length;
@@ -162,10 +188,10 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
       sales: salesByUser,
       voids: voidsByUser,
     };
-  }, [activityLogs, selectedUserObj]);
+  }, [normalizedLogs, selectedUserObj]);
 
-  const deletedCount = useMemo(() => activityLogs.filter(isLogDeleted).length, [activityLogs]);
-  const editedCount = useMemo(() => activityLogs.filter(isLogEdited).length, [activityLogs]);
+  const deletedCount = useMemo(() => normalizedLogs.filter(isLogDeleted).length, [normalizedLogs]);
+  const editedCount = useMemo(() => normalizedLogs.filter(isLogEdited).length, [normalizedLogs]);
 
   const actionTypeLabels: Record<string, { label: string; badgeColor: string }> = {
     shift_start: { label: 'Shift Start', badgeColor: 'bg-emerald-100 text-emerald-800' },
@@ -454,8 +480,10 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
                 >
                   <option value="all">All Users / Staff ({staffUsers.length})</option>
                   {staffUsers.map((u) => {
-                    const logCount = activityLogs.filter(
-                      (l) => l.operatorId === u.id || l.operatorName.toLowerCase() === u.name.toLowerCase()
+                    const logCount = normalizedLogs.filter(
+                      (l) =>
+                        l.operatorId === u.id ||
+                        (l.operatorName || '').toLowerCase() === u.name.toLowerCase()
                     ).length;
                     return (
                       <option key={u.id} value={u.id}>
@@ -640,11 +668,11 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
             <div className="py-16 text-center text-slate-400">
               <ListChecks className="w-12 h-12 mx-auto stroke-1 text-slate-300 mb-2" />
               <p className="text-sm font-semibold text-slate-700">
-                {activityLogs.length === 0 ? 'No activity logs in Cloud Database' : 'No activity logs matching criteria'}
+                {normalizedLogs.length === 0 ? 'No activity logs in database' : 'No activity logs matching criteria'}
               </p>
               <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
-                {activityLogs.length === 0
-                  ? 'System is clean and fresh. All upcoming actions (sales, inventory adjustments, register drawer moves) will be audited in Cloud Firestore in real-time.'
+                {normalizedLogs.length === 0
+                  ? 'System is clean and fresh. All upcoming actions (sales, inventory adjustments, register drawer moves) will be audited in the active database in real-time.'
                   : 'Try resetting filters or adjusting search terms.'}
               </p>
             </div>
@@ -655,7 +683,7 @@ export const ActivityLogsModal: React.FC<ActivityLogsModalProps> = ({ isOpen, on
               const isEdited = isLogEdited(log);
 
               const config = actionTypeLabels[log.actionType] || {
-                label: log.actionType.replace('_', ' '),
+                label: String(log.actionType || 'system').replace(/_/g, ' '),
                 badgeColor: 'bg-slate-100 text-slate-800',
               };
 

@@ -13168,7 +13168,24 @@ export function registerErpServerRoutes(deps: ErpRouteDependencies): void {
         return safeRow;
       });
       floatAlertsOut = floatAlertsOut.map((row) => coerceNumericFields(row, ['amount', 'expectedCash', 'declaredFloat', 'discrepancyAmount', 'previousShiftClosingFloat', 'enteredOpeningFloat']));
-      activityLogsOut = activityLogsOut.map((row) => coerceNumericFields(row, ['amount']));
+      activityLogsOut = activityLogsOut.map((row) => {
+        const n = coerceNumericFields(row, ['amount']);
+        const actionType = String(n.actionType || n.action || 'system');
+        const operatorId = String(n.operatorId || n.actorId || '');
+        const operatorName = String(n.operatorName || n.performedBy || 'System');
+        const referenceId = n.referenceId ?? n.targetId ?? undefined;
+        return {
+          ...n,
+          actionType,
+          operatorId,
+          operatorName,
+          ...(referenceId !== undefined && referenceId !== null && referenceId !== ''
+            ? { referenceId: String(referenceId) }
+            : {}),
+          summary: String(n.summary ?? ''),
+          timestamp: String(n.timestamp ?? ''),
+        };
+      });
       handExchangesOut = handExchangesOut.map((row) => coerceNumericFields(row, ['amount', 'settledAmount']));
       shiftsOut = shiftsOut.map((row) => coerceNumericFields(row, [
         'openingFloat', 'cashSales', 'cardSales', 'creditSales', 'chequeSales',

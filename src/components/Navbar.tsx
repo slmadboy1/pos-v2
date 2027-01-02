@@ -295,7 +295,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
 
   return (
     <header className="bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-40 shadow-xs select-none">
-      <div className="w-full px-2 sm:px-4 py-2 flex items-center justify-between gap-2 sm:gap-4">
+      <div className="w-full px-2 sm:px-4 py-2 flex items-center justify-between gap-2 sm:gap-4 md:flex-wrap md:gap-y-1.5">
         {/* Brand & Logo (Left) */}
         <div className="flex items-center gap-2 shrink-0">
           {safeImageSrc(storeSettings.dashboardLogoUrl) ? (
@@ -359,7 +359,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
         </div>
 
         {/* Center: Sidewards Scrollable Navigation (Tablet & Desktop only; on mobile, sleek bottom bar & drawer are used) */}
-        <div className="hidden md:flex flex-1 min-w-0 relative items-center group">
+        <div className="hidden md:flex flex-1 min-w-0 relative items-center group md:order-3 md:basis-full md:w-full md:border-t md:border-slate-800/80 md:pt-1">
           {/* Scroll Left Button */}
           {canScrollLeft && (
             <button
@@ -376,7 +376,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onNavig
           {/* Nav Tabs with Access Matrix Protection - Horizontal Sidewards Scrollable */}
           <nav
             ref={navScrollRef}
-            className="w-full flex items-center gap-1.5 overflow-x-auto whitespace-nowrap scroll-smooth py-1 px-1 text-xs scrollbar-thin scrollbar-thumb-slate-700/80 hover:scrollbar-thumb-slate-600 scrollbar-track-transparent"
+            className="w-full flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto whitespace-nowrap scroll-smooth py-1 px-1 text-xs scrollbar-thin scrollbar-thumb-slate-700/80 hover:scrollbar-thumb-slate-600 scrollbar-track-transparent"
             style={{ WebkitOverflowScrolling: 'touch' }}
           >
             {/* Role-Specific Executive & Operations Dashboard */}
